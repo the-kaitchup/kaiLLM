@@ -536,13 +536,13 @@ class OffloadPlan:
 def _inspect_gguf_sizes(model) -> tuple[int, int, dict[int, int]]:
     """Return (embed_bytes, non_expert_bytes, layer_expert_bytes) from GGUF headers (< 2 ms)."""
     import re
-    import gguf
+    from ..weight_utils import open_gguf_reader
 
     embed_bytes = 0
     non_expert_bytes = 0
     layer_exp: dict[int, int] = {}
     for path in getattr(model, "gguf_paths", []):
-        reader = gguf.GGUFReader(str(path))
+        reader = open_gguf_reader(path)
         for t in reader.tensors:
             nb = int(t.n_bytes)
             nm = t.name

@@ -70,6 +70,116 @@ def read_kv(cache: torch.Tensor, block_row: torch.Tensor, start: int, end: int, 
     return kv[..., :D], kv[..., D:]
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# the cache as 16-token pages
+
+def pages16_enabled(device) -> bool:
+    """KAILLM_INKLING_PAGES16 = 1 / 0; by default on AMD RDNA GPUs (ROCm)."""
+    env = os.getenv("KAILLM_INKLING_PAGES16")
+    return env != "0" if env is not None else blackwell.is_rocm_rdna(device)
+
+
+def _pages16_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def table(BT, OUT, cols, stride_bt, M, r, RP: tl.constexpr, BLOCK: tl.constexpr):
+        c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        j = tl.arange(0, RP)
+        blk = tl.load(BT + tl.program_id(0) * stride_bt + c, mask=c < cols, other=0).to(tl.int32)
+        tl.store(OUT + tl.program_id(0) * cols * r + c[:, None] * r + j[None, :], blk[:, None] * M + j[None, :],
+                 mask=(c < cols)[:, None] & (j < r)[None, :])
+
+    @triton.jit
+    def slots(SLOT, OUT, n, bs, M, BLOCK: tl.constexpr):
+        t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        s = tl.load(SLOT + t, mask=t < n, other=-1)
+        blk = s // bs
+        off = s - blk * bs
+        tl.store(OUT + t, tl.where(s >= 0, (blk * M + off // 16) * 16 + off % 16, s), mask=t < n)
+
+    @triton.jit
+    def table_and_slots(BT, OUT, SLOT, SLOT_OUT, cols, stride_bt, slot_n, bs, M, r,
+                        RP: tl.constexpr, BLOCK: tl.constexpr):
+        p0 = tl.program_id(0)
+        p1 = tl.program_id(1)
+        c = p1 * BLOCK + tl.arange(0, BLOCK)
+        j = tl.arange(0, RP)
+        blk = tl.load(BT + p0 * stride_bt + c, mask=c < cols, other=0).to(tl.int32)
+        tl.store(OUT + p0 * cols * r + c[:, None] * r + j[None, :], blk[:, None] * M + j[None, :],
+                 mask=(c < cols)[:, None] & (j < r)[None, :])
+        if p0 == 0 and p1 == 0:
+            for s0 in range(0, slot_n, BLOCK):
+                t = s0 + tl.arange(0, BLOCK)
+                s = tl.load(SLOT + t, mask=t < slot_n, other=-1)
+                sb = s // bs
+                so = s - sb * bs
+                tl.store(SLOT_OUT + t, tl.where(s >= 0, (sb * M + so // 16) * 16 + so % 16, s), mask=t < slot_n)
+
+    return table, slots, table_and_slots
+
+
+_PAGES16: list = []
+
+
+def pages16(cache: torch.Tensor, md):
+    """(cache, md) with the KV cache addressed as 16-token pages, for the kernels written for that page size.
+
+    vLLM raises the attention block size of a hybrid model to a multiple of 16 when the convolution state of a
+    request (which grows with the draft tokens) no longer fits one 16-token page.  A block still holds its tokens in
+    order, so page p of block b is block b * M + p of a view whose block stride is 16 tokens (M = pages per block
+    stride), with the same head and token strides: the block table and the slot mapping are rewritten for that view
+    (two launches per forward, shared by every layer), the memory is the same.  Returned unchanged when it does not
+    apply."""
+    bs = cache.shape[2] if cache.dim() == 4 else 16
+    s0, s2 = (cache.stride(0), cache.stride(2)) if cache.dim() == 4 else (0, 1)
+    if (bs == 16 or bs % 16 or md is None or not cache.is_cuda or s0 % (16 * s2) or cache.shape[0] < 1
+            or md.block_table.dim() != 2 or md.slot_mapping.dtype != torch.int64 or not pages16_enabled(cache.device)):
+        return cache, md
+    import triton
+    from dataclasses import replace
+    from .conv_graph import forward_plan_cache
+    r, M = bs // 16, s0 // (16 * s2)
+    view = torch.as_strided(cache, ((cache.shape[0] - 1) * M + r, cache.shape[1], 16, cache.shape[3]),
+                            (16 * s2, cache.stride(1), s2, cache.stride(3)))
+    bt, slot = md.block_table, md.slot_mapping
+    bt_key = ("pages16_bt", bt.data_ptr(), tuple(bt.shape), bt.stride(0), bs, M)
+    slot_key = ("pages16_slot", slot.data_ptr(), slot.shape[0], bs, M)
+    plans = forward_plan_cache()
+    bt16 = plans.get(bt_key)
+    slot16 = plans.get(slot_key)
+    if bt16 is None or slot16 is None:
+        if not _PAGES16:
+            _PAGES16.extend(_pages16_kernels())
+        table, slots, table_and_slots = _PAGES16
+        n, cols = bt.shape
+        if bt16 is None and slot16 is None and n > 0 and cols > 0 and slot.shape[0] <= 256:
+            bt16 = torch.empty(n, cols * r, dtype=torch.int32, device=bt.device)
+            slot16 = torch.empty_like(slot)
+            if bt.stride(1) != 1 or bt.dtype != torch.int32:
+                bt = bt.to(torch.int32).contiguous()
+            table_and_slots[(n, triton.cdiv(cols, 64))](
+                bt, bt16, slot.contiguous(), slot16, cols, bt.stride(0), slot.shape[0], bs, M, r,
+                RP=triton.next_power_of_2(r), BLOCK=64, num_warps=1)
+            plans[bt_key] = bt16
+            plans[slot_key] = slot16
+        else:
+            if bt16 is None:
+                bt16 = torch.empty(n, cols * r, dtype=torch.int32, device=bt.device)
+                if bt.stride(1) != 1 or bt.dtype != torch.int32:
+                    bt = bt.to(torch.int32).contiguous()
+                table[(n, triton.cdiv(cols, 64))](bt, bt16, cols, bt.stride(0), M, r, RP=triton.next_power_of_2(r),
+                                                   BLOCK=64, num_warps=1)
+                plans[bt_key] = bt16
+            if slot16 is None:
+                slot16 = torch.empty_like(slot)
+                slots[(triton.cdiv(slot.shape[0], 256),)](slot.contiguous(), slot16, slot.shape[0], bs, M, BLOCK=256,
+                                                          num_warps=1)
+                plans[slot_key] = slot16
+    return view, replace(md, block_table=bt16, slot_mapping=slot16)
+
+
 def rel_attention_torch(q, rel, sink, bias, positions, cache, md, scale: float, window: int | None, extent: int):
     """q [T, H, D], rel [T, H, n_rel], sink [T, H], bias [extent, n_rel] -> [T, H, D] (float32 math)."""
     from .ref import attention
@@ -325,15 +435,16 @@ def attend(cache_layer: InklingKVCache, q, k, v, rel, sink, bias, positions, sca
 
 
 def attend_prepped(cache_layer: InklingKVCache, q, rel, sink, bias, positions, scale, window, extent,
-                   k_contig=None, v_contig=None):
-    """Attend when k/v have already been written into cache_layer.kv_cache by post_proj_write_kv_cuda."""
+                   k_contig=None, v_contig=None, gate=None):
+    """Attend when k/v have already been written into cache_layer.kv_cache by post_proj_write_kv_cuda.  gate: see
+    rel_attention_triton (the result may then be the gated 16-bit output and its q8_1)."""
     md = cache_layer.metadata()
     if md is None:
         return torch.zeros_like(q, dtype=torch.float32)
     from .triton_attention import rel_attention_triton
     qkmin, qkmax = cache_layer.ensure_quest_buffers()
     return rel_attention_triton(q, rel, sink, bias, positions, cache_layer.kv_cache, md, scale, window, extent,
-                                k_contig=k_contig, v_contig=v_contig, quest_kmin=qkmin, quest_kmax=qkmax)
+                                k_contig=k_contig, v_contig=v_contig, quest_kmin=qkmin, quest_kmax=qkmax, gate=gate)
 
 
 def triton_available() -> bool:

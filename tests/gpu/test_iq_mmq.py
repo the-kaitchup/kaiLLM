@@ -65,7 +65,12 @@ def ms(fn, reps: int = 10) -> float:
 
 
 def q8_ref(x: torch.Tensor):
-    xf = x.float().reshape(x.shape[0], -1, 32)
+    """The quantizer's arithmetic in float32: on CUDA on the GPU, as before; on ROCm in IEEE float32 on the CPU
+    (PyTorch's division on AMD GPUs is not correctly rounded, while the kernel's div_rn is)."""
+    xf = x.float()
+    if torch.version.hip:
+        xf = xf.cpu()
+    xf = xf.reshape(x.shape[0], -1, 32)
     amax = xf.abs().amax(dim=2)
     d = amax / 127.0
     nz = amax > 0
@@ -283,7 +288,7 @@ def main():
         x[3, 64:96] = 0
         q, s = Q.quantize_q8(x)
         qr, sr = q8_ref(x)
-        qsame = torch.equal(q, qr) and torch.equal(s.view(torch.int32), sr.view(torch.int32))
+        qsame = torch.equal(q.cpu(), qr.cpu()) and torch.equal(s.cpu().view(torch.int32), sr.cpu().view(torch.int32))
         ok &= qsame
         print(f"{name}: Q8_1 quantizer == torch port bitwise: {qsame}", flush=True)
         # 3. grouped GEMM vs float64 (and the BF16 workspace path's distance)

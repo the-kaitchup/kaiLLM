@@ -319,11 +319,60 @@ def checkout_source():
     return stamp.read_text().strip() if stamp.is_file() else None
 
 
+KFD_TOPOLOGY = Path("/sys/class/kfd/kfd/topology/nodes")
+
+
+def query_rocm_gpu(device="0", topology=None):
+    """AMD GPUs from the amdgpu driver's KFD topology (HIP numbers the GPU nodes in node order): the gfx target as the
+    compute capability, e.g. gfx1100."""
+    def properties(path):
+        pairs = (line.partition(" ")[::2] for line in path.read_text().splitlines())
+        return {key: int(value) for key, value in pairs if value.strip().isdigit()}
+
+    topology = Path(topology or KFD_TOPOLOGY)
+    nodes = sorted((p for p in topology.iterdir() if p.name.isdigit()), key=lambda p: int(p.name)) \
+        if topology.is_dir() else []
+    gpus = []
+    for node in nodes:
+        values = properties(node / "properties")
+        version = values.get("gfx_target_version", 0)
+        if version and values.get("simd_count"):
+            banks = sorted((node / "mem_banks").glob("*/properties"))
+            vram = sum(properties(bank).get("size_in_bytes", 0) for bank in banks)
+            gfx = f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}"
+            gpus.append({"compute_capability": gfx, "total_memory_MiB": vram >> 20,
+                         "name": f"AMD {gfx} (device 0x{values.get('device_id', 0):04x})"})
+    try:
+        rows = [gpus[int(index)] for index in device.split(",") if index.strip()]
+    except (ValueError, IndexError):
+        raise ValueError(f"ROCm device {device} does not exist ({len(gpus)} AMD GPUs)") from None
+    if not rows:
+        raise ValueError("Missing ROCm device inventory")
+    if len({row["compute_capability"] for row in rows}) != 1:
+        raise ValueError("Select GPUs with the same gfx target for a shared runtime")
+    return {"compute_capability": rows[0]["compute_capability"],
+            "total_memory_MiB": min(row["total_memory_MiB"] for row in rows),
+            "name": ", ".join(row["name"] for row in rows)}
+
+
 def query_gpu(device="0"):
-    completed = subprocess.run(
-        ["nvidia-smi", "--query-gpu=compute_cap,memory.total,name", "--format=csv,noheader,nounits", "-i", device],
-        capture_output=True, text=True, check=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap,memory.total,name", "--format=csv,noheader,nounits", "-i", device],
+            capture_output=True, text=True, check=True,
+        )
+    except FileNotFoundError:
+        if not KFD_TOPOLOGY.is_dir():
+            raise
+        return query_rocm_gpu(device)
+    except subprocess.CalledProcessError:
+        # NVIDIA utilities without an NVIDIA GPU or driver behind them: an AMD GPU answers.
+        if KFD_TOPOLOGY.is_dir():
+            try:
+                return query_rocm_gpu(device)
+            except ValueError:
+                pass
+        raise
     rows = [line.split(",", 2) for line in completed.stdout.splitlines() if line.strip()]
     if not rows or any(len(row) != 3 for row in rows):
         raise ValueError("Missing CUDA device inventory")
@@ -368,7 +417,8 @@ def parser():
     serve.add_argument("--tensor-parallel-size", type=int, default=1,
                        help="Number of GPUs to shard model weights across")
     serve.add_argument("--dry-run", action="store_true", help="Prepare a command without starting the runtime")
-    serve.add_argument("--compute-capability", choices=("7.5", "8.6", "12.0", "12.1"), help=argparse.SUPPRESS)
+    serve.add_argument("--compute-capability", choices=("7.5", "8.6", "12.0", "12.1", "gfx1100"),
+                       help=argparse.SUPPRESS)
     return result
 
 
@@ -395,8 +445,9 @@ def prepare_serve(args, forwarded):
         raise ValueError("Select at least one distinct CUDA device per parallel worker")
     gpu = None if args.compute_capability else query_gpu(device)
     capability = args.compute_capability or gpu["compute_capability"]
-    if capability not in ("7.5", "8.6", "12.0", "12.1"):
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.6, 12.0 and 12.1")
+    if capability not in ("7.5", "8.6", "12.0", "12.1", "gfx1100"):
+        raise ValueError("Supported GPUs are CUDA compute capabilities 7.5, 8.6, 12.0 and 12.1, "
+                         "and AMD gfx1100 under ROCm")
     # DSpine adds a 1.5 GB drafter. On GPUs with 16 GB or less, a 1 GiB KV cache (8,192 tokens for one sequence) and
     # 512-token prefill chunks keep the server within the GPU's memory: beyond it, decoding gets about 4x slower.
     small_dspine = any(a == "--dspine" or a.startswith("--dspine=") for a in forwarded) and (
@@ -459,6 +510,14 @@ def prepare_serve(args, forwarded):
         command.extend(["--dry-run", "--compute-capability", capability])
     environment = dict(os.environ)
     environment.setdefault("OMP_NUM_THREADS", "8")
+    cache_base = Path(environment.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    inductor_dir = environment.get("TORCHINDUCTOR_CACHE_DIR", "")
+    if not inductor_dir or inductor_dir.startswith("/tmp/torchinductor_"):
+        environment["TORCHINDUCTOR_CACHE_DIR"] = str(cache_base / "kaillm/torchinductor")
+    if not environment.get("TRITON_CACHE_DIR", "").strip():
+        environment["TRITON_CACHE_DIR"] = str(cache_base / "kaillm/triton")
+    environment.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    environment.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     if ple is not None:
         environment["KAILLM_QWEN4_PLE"] = ple
     assets = root / "runtime-native-cache/native-assets.json"

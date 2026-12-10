@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.linear import LinearMethodBase
 
-from ..weight_utils import gguf_tensor_views
+from ..weight_utils import gguf_tensor_views, open_gguf_reader
 from ..yaqa_gguf import load_yaqa_components, read_yaqa_profile
 from .yaqa import PackedYAQALinear
 from .yaqa_prefill_cache_out import apply as apply_merged_prefill
@@ -31,7 +31,7 @@ def configure_yaqa_loading(quant_config, load_spec):
         sources[hf_name] = source
 
     for path in load_spec.weights_source:
-        reader = gguf.GGUFReader(path)
+        reader = open_gguf_reader(path)
         readers[path] = reader
         views = gguf_tensor_views(
             reader.tensors,

@@ -10,6 +10,13 @@
 #include "../dispatch_utils.h"
 
 #include "ggml-common.h"
+#if defined(USE_ROCM)
+// hipcc's default contracts floating-point operations across statements, wherever the optimizer finds a multiply
+// feeding an add, so one inlined dot product can round differently in two instantiations of a kernel.  With
+// contraction decided per expression, a row of activations gets the same bits whether its wave computes it alone or
+// together with other rows (mmvq.cuh).
+#pragma clang fp contract(on)
+#endif
 #include "vecdotq.cuh"
 #include "dequantize.cuh"
 #include "mmvq.cuh"
@@ -91,7 +98,12 @@ Tensor ggml_dequantize(Tensor W,  // quant weight
   const int32_t device_idx = W.get_device_index();
   const DeviceGuard device_guard(device_idx);
   const auto dtype_ = dtype.value_or(ScalarType::Half);
+#if defined(USE_ROCM)
+  // every element is written: a quantized tensor is whole blocks (the fill costs a pass over the output per call)
+  Tensor DW = torch::stable::new_empty(W, {m, n}, dtype_);
+#else
   Tensor DW = torch::stable::new_zeros(W, {m, n}, dtype_);
+#endif
   cudaStream_t stream = get_current_cuda_stream(device_idx);
 
   VLLM_DISPATCH_FLOATING_TYPES(DW.scalar_type(), "ggml_dequantize", [&] {
@@ -117,21 +129,59 @@ Tensor ggml_iq_codes(Tensor W, int64_t type, int64_t m, int64_t n) {
   return B;
 }
 
-Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
-                           Tensor X,  // input
-                           int64_t type, int64_t row) {
+// The types that have a matvec kernel below.  Each of these kernels writes every element of the output.
+static bool mul_mat_vec_has_kernel(int64_t type) {
+  switch (type) {
+    case 2: case 3: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14: case 16: case
+    17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// X in the q8_1 layout the matvec kernels read: quantized once, for several projections of the same input.
+Tensor ggml_quantize_q8_1(Tensor X) {
   int64_t col = X.sizes()[1];
   int64_t vecs = X.sizes()[0];
   const int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
-      torch::stable::new_empty(W, {vecs, padded / 32 * 9}, ScalarType::Int);
-  VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {
+      torch::stable::new_empty(X, {vecs, padded / 32 * 9}, ScalarType::Int);
+  VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_quantize_q8_1", [&] {
     quantize_row_q8_1_cuda<scalar_t>(
         (scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, vecs, stream);
+  });
+  return quant_X;
+}
+
+// quant_in: ggml_quantize_q8_1(X), or nullptr to quantize X here.
+static Tensor mul_mat_vec_a8(Tensor W,  // quant weight
+                             Tensor X,  // input
+                             const Tensor* quant_in, int64_t type,
+                             int64_t row) {
+  int64_t col = X.sizes()[1];
+  int64_t vecs = X.sizes()[0];
+  const int64_t padded = (col + 512 - 1) / 512 * 512;
+  const int32_t device_idx = X.get_device_index();
+  const DeviceGuard device_guard(device_idx);
+  Tensor Y = mul_mat_vec_has_kernel(type)
+                 ? torch::stable::new_empty(W, {vecs, row}, X.scalar_type())
+                 : torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
+  cudaStream_t stream = get_current_cuda_stream(device_idx);
+  Tensor quant_X =
+      quant_in != nullptr
+          ? *quant_in
+          : torch::stable::new_empty(W, {vecs, padded / 32 * 9},
+                                     ScalarType::Int);
+  VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {
+    if (quant_in == nullptr) {
+      quantize_row_q8_1_cuda<scalar_t>((scalar_t*)X.data_ptr(),
+                                       (void*)quant_X.data_ptr(), col, vecs,
+                                       stream);
+    }
     switch (type) {
       case 2:
         mul_mat_vec_q4_0_q8_1_cuda<scalar_t>(
@@ -231,6 +281,24 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
     }
   });
   return Y;
+}
+
+Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
+                           Tensor X,  // input
+                           int64_t type, int64_t row) {
+  return mul_mat_vec_a8(W, X, nullptr, type, row);
+}
+
+// As ggml_mul_mat_vec_a8, with X already quantized by ggml_quantize_q8_1.
+Tensor ggml_mul_mat_vec_a8_pre(Tensor W,  // quant weight
+                               Tensor X,  // input (shape and dtype)
+                               Tensor quant_X, int64_t type, int64_t row) {
+  if (quant_X.sizes()[0] != X.sizes()[0] ||
+      quant_X.sizes()[1] != (X.sizes()[1] + 512 - 1) / 512 * 512 / 32 * 9) {
+    throw std::invalid_argument(
+        "ggml_mul_mat_vec_a8_pre: quant_X does not match X");
+  }
+  return mul_mat_vec_a8(W, X, &quant_X, type, row);
 }
 
 Tensor ggml_mul_mat_a8(Tensor W,  // quant weight

@@ -12,6 +12,9 @@ This module memory-maps the packed GGUF tensor directly from disk with 0 MiB VRA
   chunked `readinto` + `POSIX_FADV_DONTNEED`) + CUDA UVA when the driver rejects
   file-backed mmap registration, so lookups execute directly on GPU inside
   unbroken CUDA graphs (`supports_prefetch=False`, ~1.15-4 KiB/token over PCIe).
+  On ROCm the table always goes into exact-size `hipHostMalloc` memory locked with
+  `mlock`: ROCm leaves registered pages to the kernel, and each page it moves
+  suspends the process's GPU queues (see `_RocmHostBuffer`).
 - Demand-paged CPU mmap mode (`KAILLM_QWEN4_ENGRAM_PIN=0`, or `auto` on tight-RAM
   hosts): gathers only the `16 * T` active rows per step on CPU from OS page cache /
   SSD and transfers + dequantizes on a side CUDA stream with `@eager_break_during_capture`.
@@ -59,6 +62,51 @@ def _get_iq4nl_lut(device: torch.device) -> torch.Tensor:
         lut = torch.tensor(_KVALUES_IQ4NL, dtype=torch.float32, device=device)
         _IQ4NL_LUT_CACHE[device] = lut
     return lut
+
+
+_HIP_HOST_MALLOC_NON_COHERENT = 0x80000000
+
+
+def _loaded_hip_runtime() -> ctypes.CDLL:
+    """The HIP runtime this process already uses (PyTorch's), never a second copy from the library path."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            path = line.rsplit(None, 1)[-1]
+            if os.path.basename(path).startswith("libamdhip64.so"):
+                return ctypes.CDLL(path)
+    raise RuntimeError("the HIP runtime is not loaded in this process")
+
+
+class _RocmHostBuffer:
+    """Exact-size host memory the GPU reads directly, on ROCm.
+
+    ROCm does not pin the host memory it maps for the GPU the way CUDA does: hipHostRegister'ed and hipHostMalloc'ed
+    pages stay under the kernel's memory management, mirrored for the GPU. When the kernel reclaims, swaps or migrates
+    one of them, the driver suspends every GPU queue of the process until it has revalidated the range (for the
+    10.7 GiB Engram file mapping, hundreds of milliseconds to seconds), and the queues may come back on a slower
+    hardware layout. hipHostMalloc memory sits on transparent huge pages, which compaction leaves alone, and mlock
+    keeps reclaim and swap away from it (that needs RLIMIT_MEMLOCK of at least the table: `ulimit -l unlimited`).
+    """
+
+    def __init__(self, nbytes: int) -> None:
+        self.hip = _loaded_hip_runtime()
+        ptr = ctypes.c_void_p()
+        err = self.hip.hipHostMalloc(
+            ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(_HIP_HOST_MALLOC_NON_COHERENT)
+        )
+        if err != 0 or not ptr.value:
+            raise RuntimeError(f"hipHostMalloc({nbytes} bytes) failed with error {err}")
+        self.ptr = ptr.value
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.locked = libc.mlock(ctypes.c_void_p(self.ptr), ctypes.c_size_t(nbytes)) == 0
+        self.lock_error = "" if self.locked else os.strerror(ctypes.get_errno())
+        self.tensor = torch.frombuffer((ctypes.c_uint8 * nbytes).from_address(self.ptr), dtype=torch.uint8)
+
+    def free(self) -> None:
+        self.tensor = None
+        if self.ptr:
+            self.hip.hipHostFree(ctypes.c_void_p(self.ptr))
+            self.ptr = 0
 
 
 def _is_pin_memory_available() -> bool:
@@ -325,6 +373,7 @@ class Qwen4HostEngramTable:
             self.packed = torch.from_numpy(raw).view(self.rows, self.row_bytes)
         self._uva_packed: torch.Tensor | None = None
         self._pinned_backing: torch.Tensor | None = None
+        self._host_buffer: _RocmHostBuffer | None = None
         self._finalizer = None
 
     @property
@@ -383,7 +432,23 @@ class Qwen4HostEngramTable:
                 )
                 return False
         reg_exc: Exception | None = None
+        locked_exc: Exception | None = None
         get_uva_view = None
+        if torch.version.hip:
+            # ROCm: a registered file mapping stays reclaimable and movable (see _RocmHostBuffer), so the table goes
+            # into locked host memory; the file mapping is registered only if that fails.
+            try:
+                from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+                return self._load_pinned_uva(get_accelerator_view_from_cpu_tensor)
+            except Exception as exc:
+                _clear_cuda_last_error()
+                locked_exc = exc
+                print(
+                    f"kaiLLM qwen4 engram: locked host RAM failed ({exc}); registering the file mapping instead",
+                    file=sys.stderr,
+                    flush=True,
+                )
         try:
             from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -434,7 +499,12 @@ class Qwen4HostEngramTable:
         # on x86_64 PCIe / CUDA 13 drivers. Allocate anonymous pinned host RAM
         # (`cudaHostAlloc` via `device="cpu", pin_memory=True`), stream tensor bytes in
         # chunks while evicting OS file page cache (`POSIX_FADV_DONTNEED`), and map UVA.
-        if get_uva_view is not None:
+        if torch.version.hip:
+            # ROCm: the pinned-RAM load below is the locked load that has already failed.
+            reg_exc = RuntimeError(
+                f"locked host RAM failed ({locked_exc}); registering the file mapping failed ({reg_exc})"
+            )
+        elif get_uva_view is not None:
             try:
                 return self._load_pinned_uva(get_uva_view, reg_exc=reg_exc)
             except Exception as pin_exc:
@@ -458,20 +528,29 @@ class Qwen4HostEngramTable:
         t0 = time.monotonic()
         if self.nbytes >= (1 << 30):
             reason = f" ({reg_exc})" if reg_exc is not None else ""
+            where = "locked host RAM (ROCm)" if torch.version.hip else "UVA pinned host RAM"
+            if not torch.version.hip:
+                reason = f"mmap cudaHostRegister unavailable{reason}; "
             print(
-                f"kaiLLM qwen4 engram: mmap cudaHostRegister unavailable{reason}; "
-                f"loading {self.nbytes / (1 << 30):.2f} GiB {self.type} table into UVA pinned host RAM...",
+                f"kaiLLM qwen4 engram: {reason}"
+                f"loading {self.nbytes / (1 << 30):.2f} GiB {self.type} table into {where}...",
                 file=sys.stderr,
                 flush=True,
             )
         buf: torch.Tensor | None = None
         pinned_view: torch.Tensor | None = None
+        host: _RocmHostBuffer | None = None
         try:
-            # Explicit device="cpu" is mandatory: model construction runs under
-            # `with torch.device("cuda:...")`, where omitting device fails pinning.
-            buf = torch.empty(
-                self.nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
-            )
+            if torch.version.hip:
+                # The exact size: PyTorch's pinned allocator rounds up to a power of two (16 GiB for this table).
+                host = _RocmHostBuffer(self.nbytes)
+                buf = host.tensor
+            else:
+                # Explicit device="cpu" is mandatory: model construction runs under
+                # `with torch.device("cuda:...")`, where omitting device fails pinning.
+                buf = torch.empty(
+                    self.nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
+                )
             chunk_bytes = 128 * (1 << 20)
             with open(self.path, "rb", buffering=0) as f:
                 f.seek(self.offset)
@@ -499,16 +578,30 @@ class Qwen4HostEngramTable:
             _clear_cuda_last_error()
             del pinned_view
             del buf
+            if host is not None:
+                host.free()
             raise
         self._pinned_backing = pinned_view
         self.packed = pinned_view
         self._mmap = None
         self._uva_packed = uva
+        locked = ""
+        if host is not None:
+            self._host_buffer = host
+            finalizer = weakref.finalize(self, host.free)
+            finalizer.atexit = False
+            self._finalizer = finalizer
+            locked = (
+                ", locked"
+                if host.locked
+                else f", NOT locked ({host.lock_error}): the kernel may still move it, which suspends the GPU queues; "
+                "raise the locked-memory limit (ulimit -l unlimited)"
+            )
         elapsed = time.monotonic() - t0
         print(
             f"kaiLLM qwen4 engram: UVA-pinned {self.type} table in pinned host RAM "
             f"({self.rows}x{self.dim}, {self.nbytes / (1 << 30):.2f} GiB host, "
-            f"0 MiB VRAM, loaded in {elapsed:.1f}s)",
+            f"0 MiB VRAM, loaded in {elapsed:.1f}s{locked})",
             file=sys.stderr,
             flush=True,
         )

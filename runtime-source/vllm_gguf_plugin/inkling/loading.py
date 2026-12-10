@@ -73,6 +73,8 @@ def load_inkling_weights(model, weights) -> set[str]:
                         "itq-moe experts (and compensators) were not read; serve the .gguf path itself "
                         "or owner/repository:file.gguf") from e
                 raise
+    from .warmup import register_inkling_warmup
+    register_inkling_warmup(model, device)
     return loaded
 
 
@@ -81,15 +83,17 @@ def load_itq_experts(model, device) -> int:
     joined; any expert tensor not in the manifest stays a GGML stage (formats mix per tensor)."""
     import re
 
-    import gguf
-
+    from ..weight_utils import open_gguf_reader
     from ..yaqa_gguf import load_yaqa_components, read_yaqa_manifest
     from . import expert_offload
     from .itq_moe import SplitGateUp
 
+    dev = torch.device(device)
+    layers = model.model.layers
     found: dict = {}
     for path in getattr(model, "gguf_paths", []):
-        reader = gguf.GGUFReader(str(path))
+        reader = open_gguf_reader(path)
+        tensor_map = {tensor.name: tensor for tensor in reader.tensors}
         for name, desc in read_yaqa_manifest(reader).items():
             if desc.get("codec") != "itq-moe":
                 continue
@@ -97,10 +101,17 @@ def load_itq_experts(model, device) -> int:
             if m is None:
                 raise ValueError(f"itq-moe tensor with an unknown name: {name}")
             layer_idx = int(m.group(1))
-            found[(layer_idx, m.group(2))] = expert_offload.load_itq_stage_with_plan(
-                model, layer_idx, desc, load_yaqa_components(reader, desc), device
+            plan = getattr(layers[layer_idx].experts, "_offload_plan", None)
+            is_offloaded = plan is not None and plan.is_layer_offloaded(layer_idx)
+            comps = load_yaqa_components(
+                reader,
+                desc,
+                tensor_map=tensor_map,
+                copy_bytes=(dev.type != "cuda" or is_offloaded),
             )
-    layers = model.model.layers
+            found[(layer_idx, m.group(2))] = expert_offload.load_itq_stage_with_plan(
+                model, layer_idx, desc, comps, device
+            )
     for (L, part), stage in found.items():
         ex = layers[L].experts
         if part == "gate_up":

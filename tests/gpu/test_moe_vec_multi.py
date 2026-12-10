@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The multi-row MoE-vec kernel
 (csrc/gguf/moe_vec.cuh moe_vec_q_multi, KAILLM_MOE_VEC_MULTI=2|4, 4 by default on sm_86) vs the one-row kernel (moe_vec_q) on random
-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S experts at Inkling's gate_up shape (128 experts, 2304 x 2304, top-8),
+IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts at Inkling's gate_up shape (128 experts, 2304 x 2304, top-8),
 T = 1 / 2 / 4 / 8 / 16 (shared input) and one row per slot (T = 1 / 8): outputs must be bit-identical (each row sums the
-same sub-blocks in the same order); plus a CUDA-graph replay == eager and per-call times in CUDA graphs.
+same sub-blocks in the same order); plus a CUDA-graph replay == eager, padding tokens (expert id -1, as vLLM masks
+them) leaving their rows at zero and the other rows unchanged, and per-call times in CUDA graphs.
 The setting is read once per process, so the script runs itself once per KAILLM_MOE_VEC_MULTI value and compares.
 GPU only, ~0.2 GB per type, ~1-2 min.
 
@@ -19,12 +20,12 @@ import tempfile
 
 import torch
 
-TYPES = {19: ("IQ1_S", 50), 29: ("IQ1_M", 56), 16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 22: ("IQ2_S", 82)}
+TYPES = {19: ("IQ1_S", 50), 29: ("IQ1_M", 56), 16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 22: ("IQ2_S", 82), 18: ("IQ3_XXS", 98)}
 E, ROWS, COLS, K = 128, 2304, 2304, 8
 
 
 def random_blocks(t: int, gen: torch.Generator) -> torch.Tensor:
-    """Random block bytes with a sane scale: f16 d = 0.01 at bytes 0-1 (IQ1_S / IQ2_*), or IQ1_M's scale nibbles."""
+    """Random block bytes with a sane scale: f16 d = 0.01 at bytes 0-1 (IQ1_S / IQ2_* / IQ3_XXS), or IQ1_M's scale nibbles."""
     nb = COLS // 256
     size = TYPES[t][1]
     b = torch.randint(0, 256, (E, ROWS, nb, size), generator=gen, dtype=torch.uint8)
@@ -95,6 +96,22 @@ def dump(out_path: str):
         g.replay()
         torch.cuda.synchronize()
         res[f"{name}|graph_eq"] = torch.tensor([float(torch.equal(static, eager))])
+        # padding tokens: vLLM masks their expert ids with -1; their rows stay zero, every other row is unchanged
+        x = (torch.randn(4, COLS, generator=gen) * 0.6).to(torch.bfloat16).to(dev)
+        xs = (torch.randn(4 * K, COLS, generator=gen) * 0.6).to(torch.bfloat16).to(dev)
+        ids = torch.stack([torch.randperm(E, generator=gen)[:K] for _ in range(4)]).to(torch.int32).to(dev)
+        pad = ids.clone()
+        pad[2:] = -1
+        pad[0, 3] = -1
+        keep = (pad.reshape(-1) >= 0).cpu()
+        ok_pad = True
+        for args_full, args_pad in (((x, W, ids, K, t, ROWS, 4), (x, W, pad, K, t, ROWS, 4)),
+                                    ((xs, W, ids.reshape(-1, 1).contiguous(), 1, t, ROWS, 4 * K),
+                                     (xs, W, pad.reshape(-1, 1).contiguous(), 1, t, ROWS, 4 * K))):
+            full = torch.ops._C_gguf.ggml_moe_a8_vec(*args_full).float().cpu()
+            masked = torch.ops._C_gguf.ggml_moe_a8_vec(*args_pad).float().cpu()
+            ok_pad &= torch.equal(masked[keep], full[keep]) and bool((masked[~keep] == 0).all())
+        res[f"{name}|padding_ok"] = torch.tensor([float(ok_pad)])
         del W
     torch.save({"res": res, "times": times}, out_path)
 
@@ -123,6 +140,9 @@ def main():
         for k in base["times"]:
             print(f"   {k:16s} {base['times'][k]:8.1f} us -> {r['times'][k]:8.1f} us "
                   f"({base['times'][k] / r['times'][k]:.2f}x)", flush=True)
+    pad_ok = all(float(run["res"][k][0]) == 1.0 for run in runs.values() for k in run["res"] if k.endswith("padding_ok"))
+    ok &= pad_ok
+    print(f"padding tokens (expert id -1) left at zero, other rows unchanged: {pad_ok}", flush=True)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

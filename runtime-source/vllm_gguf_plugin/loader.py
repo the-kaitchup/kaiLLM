@@ -17,7 +17,7 @@ from vllm.model_executor.model_loader.utils import (
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from .quantization import GGUFConfig
-from .weight_utils import download_gguf, resolve_local_gguf
+from .weight_utils import download_gguf, gguf_reader_cache, resolve_local_gguf
 from .weights_adapter import get_weights_adapter
 
 logger = init_logger(__name__)
@@ -100,11 +100,18 @@ class GGUFModelLoader(BaseModelLoader):
             raise ValueError(
                 "Reloading compact GGUF/YAQA weights requires a new engine instance."
             )
-        adapter = self._prepare_adapter(model_config)
-        adapter.prepare_model(model)
-        model.load_weights(adapter.prepare_weights(model_config))
+        with gguf_reader_cache():
+            adapter = self._prepare_adapter(model_config)
+            adapter.prepare_model(model)
+            model.load_weights(adapter.prepare_weights(model_config))
 
     def load_model(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        with gguf_reader_cache():
+            return self._load_model_cached(vllm_config, model_config, prefix=prefix)
+
+    def _load_model_cached(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         from .native.runtime import activate_for_model
@@ -136,8 +143,11 @@ class GGUFModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = initialize_model(vllm_config=vllm_config, prefix=prefix)
-            # Release YAQA GGUF memmap readers right after initialize_model() so they
-            # don't hold duplicate file VMAs during CPU-offloaded model.load_weights().
+            # Release YAQA GGUF memmap pages right after initialize_model() (as before the
+            # shared reader): in cgroup-limited, swapless hosts the pages initialize_model()
+            # touched must not stay resident through CPU-offloaded load_weights(). The
+            # single shared reader in gguf_reader_cache() is reused by load_weights() and
+            # closed when load_model() returns.
             from .weight_utils import _evict_gguf_reader_pages
 
             for _ypath, _yreader in list(vllm_config.quant_config.yaqa_readers.items()):

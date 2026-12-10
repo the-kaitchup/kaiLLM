@@ -67,9 +67,14 @@ setup(name="c_gguf", ext_modules=[CUDAExtension(
     sources={sources!r},
     include_dirs=["vllm_gguf_plugin/csrc", "vllm_gguf_plugin/csrc/gguf"], py_limited_api=True,
     extra_compile_args={{"cxx": ["-O3", "-std=c++17"],
-                        "nvcc": ["-O3", "-std=c++17", "--use_fast_math", "-DUSE_CUDA"]}})],
+                        "nvcc": {nvcc!r}}})],
     cmdclass={{"build_ext": BuildExtension}})
 """
+
+NVCC_FLAGS = ["-O3", "-std=c++17", "--use_fast_math", "-DUSE_CUDA"]
+# ROCm: torch hipifies the CUDA sources and compiles them with hipcc for PYTORCH_ROCM_ARCH. No true16 register halves:
+# LLVM 21 (ROCm 7.1's compiler) miscompiles gfx11 code with them (vllm_gguf_plugin/native/hip_toolchain.py).
+HIP_FLAGS = ["-O3", "-std=c++17", "-DUSE_ROCM", "-Xclang", "-target-feature", "-Xclang", "-real-true16"]
 
 VERIFY = """\
 import json
@@ -120,7 +125,8 @@ def venv_cuda_home(purelib=None):
 
 
 def gpu_capability(device="0"):
-    """Compute capability from KAILLM_CUDA_CAPABILITY (for GPU-less builds) or nvidia-smi."""
+    """Compute capability from KAILLM_CUDA_CAPABILITY (for GPU-less builds), of the selected GPU (nvidia-smi), the gfx
+    target of an AMD GPU under ROCm (e.g. gfx1100), or None without a usable GPU."""
     override = os.environ.get("KAILLM_CUDA_CAPABILITY", "").strip()
     if override:
         return override
@@ -129,6 +135,13 @@ def gpu_capability(device="0"):
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", device],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True,
         )
+    except (FileNotFoundError, subprocess.CalledProcessError):   # no NVIDIA utilities, or no NVIDIA GPU behind them
+        from .cli import query_rocm_gpu
+
+        try:
+            return query_rocm_gpu(device)["compute_capability"]
+        except (OSError, ValueError):
+            return None
     except (OSError, subprocess.SubprocessError):
         return None
     values = {line.strip() for line in completed.stdout.splitlines() if line.strip()}
@@ -261,12 +274,62 @@ class BuildError(RuntimeError):
     pass
 
 
+def _compile_and_verify(payload, plugin, environment, nvcc, drop, record):
+    """Compile the extension in a scratch directory, install it into the plugin and import it with its required ops:
+    (installed path, import report)."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kaillm"
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gguf-extension-", dir=cache) as temporary:
+        work = Path(temporary)
+        shutil.copytree(plugin / "csrc", work / "vllm_gguf_plugin/csrc")
+        (work / "setup.py").write_text(SETUP.format(drop=json.dumps(drop), sources=list(SOURCES), nvcc=nvcc))
+        command = [sys.executable, "-I", "setup.py", "build_ext", "--inplace"]
+        record("  " + " ".join(f"{key}={environment[key]}" for key in
+                               ("TORCH_CUDA_ARCH_LIST", "PYTORCH_ROCM_ARCH", "MAX_JOBS", "NVCC_PREPEND_FLAGS")
+                               if key in environment)
+               + " " + " ".join(command))
+        try:
+            completed = subprocess.run(command, cwd=work, env=environment, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                       errors="replace", timeout=3600)
+        except subprocess.TimeoutExpired as error:
+            raise BuildError("the compiler did not finish within an hour") from error
+        for line in completed.stdout.splitlines():
+            record("    " + line)
+        built = work / "vllm_gguf_plugin" / EXTENSION
+        if completed.returncode != 0 or not built.is_file():
+            raise BuildError(f"the compiler exited with status {completed.returncode}")
+        target = plugin / EXTENSION
+        staged = plugin / (EXTENSION + ".tmp")
+        shutil.copyfile(built, staged)
+        staged.chmod(0o755)
+        (plugin / STAMP).unlink(missing_ok=True)
+        staged.replace(target)
+    verify = subprocess.run([sys.executable, "-I", "-c", VERIFY, str(payload), *REQUIRED_OPS],
+                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            errors="replace", timeout=1800)
+    report = None
+    if verify.returncode == 0 and verify.stdout.strip():
+        try:
+            report = json.loads(verify.stdout.strip().splitlines()[-1])
+        except ValueError:
+            report = None
+    if not report or not all(report["ops"].values()) or Path(report["module"]).resolve() != target.resolve():
+        target.unlink(missing_ok=True)
+        for line in (verify.stdout + verify.stderr).splitlines()[-20:]:
+            record("    " + line)
+        raise BuildError("the built extension did not import with " + ", ".join(REQUIRED_OPS))
+    return target, report
+
+
 def build(*, payload=None, log=None, force=False, device="0", capability=None, out=print):
     """Build and install the extension when this GPU needs it: 0 when it is installed, current or not needed, WARNED
     after a failure (the warning is printed)."""
     payload = Path(payload or payload_root())
     started = time.monotonic()
     capability = capability or gpu_capability(device)
+    if capability is not None and capability.startswith("gfx"):
+        return build_rocm(capability, payload=payload, log=log, force=force, out=out, started=started)
     cuda_home = venv_cuda_home()
     action, message, warning = decide(capability, cuda_home, payload)
     if action == "skip":
@@ -334,47 +397,7 @@ def build(*, payload=None, log=None, force=False, device="0", capability=None, o
         record(f"  CUDA headers: {strategy} ({include})")
         drop = rejected_flags(cxx, config_flags(), environment)
         record("  host-compiler flags dropped from Python's build configuration: " + (" ".join(drop) or "none"))
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kaillm"
-        cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="gguf-extension-", dir=cache) as temporary:
-            work = Path(temporary)
-            shutil.copytree(plugin / "csrc", work / "vllm_gguf_plugin/csrc")
-            (work / "setup.py").write_text(SETUP.format(drop=json.dumps(drop), sources=list(SOURCES)))
-            command = [sys.executable, "-I", "setup.py", "build_ext", "--inplace"]
-            record("  " + " ".join(f"{key}={environment[key]}" for key in
-                                   ("TORCH_CUDA_ARCH_LIST", "MAX_JOBS", "NVCC_PREPEND_FLAGS") if key in environment)
-                   + " " + " ".join(command))
-            try:
-                completed = subprocess.run(command, cwd=work, env=environment, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                           errors="replace", timeout=3600)
-            except subprocess.TimeoutExpired as error:
-                raise BuildError("the compiler did not finish within an hour") from error
-            for line in completed.stdout.splitlines():
-                record("    " + line)
-            built = work / "vllm_gguf_plugin" / EXTENSION
-            if completed.returncode != 0 or not built.is_file():
-                raise BuildError(f"the compiler exited with status {completed.returncode}")
-            target = plugin / EXTENSION
-            staged = plugin / (EXTENSION + ".tmp")
-            shutil.copyfile(built, staged)
-            staged.chmod(0o755)
-            (plugin / STAMP).unlink(missing_ok=True)
-            staged.replace(target)
-        verify = subprocess.run([sys.executable, "-I", "-c", VERIFY, str(payload), *REQUIRED_OPS],
-                                env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                errors="replace", timeout=1800)
-        report = None
-        if verify.returncode == 0 and verify.stdout.strip():
-            try:
-                report = json.loads(verify.stdout.strip().splitlines()[-1])
-            except ValueError:
-                report = None
-        if not report or not all(report["ops"].values()) or Path(report["module"]).resolve() != target.resolve():
-            target.unlink(missing_ok=True)
-            for line in (verify.stdout + verify.stderr).splitlines()[-20:]:
-                record("    " + line)
-            raise BuildError("the built extension did not import with " + ", ".join(REQUIRED_OPS))
+        target, report = _compile_and_verify(payload, plugin, environment, NVCC_FLAGS, drop, record)
         stamp = {
             "schema": SCHEMA, "capability": capability, "csrc_sha256": csrc_sha256(payload),
             "extension_sha256": file_sha256(target), "torch": torch_version, "nvcc": nvcc_version[-1],
@@ -391,6 +414,89 @@ def build(*, payload=None, log=None, force=False, device="0", capability=None, o
     except (BuildError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         record(f"Warning: the GGUF CUDA extension was not built ({error}); {FALLBACK}, which decode several times "
                "slower on RTX 30-series GPUs." + (f" Details: {logfile}" if logfile else ""))
+        return WARNED
+    finally:
+        if stream:
+            stream.close()
+
+
+def hipcc():
+    """hipcc from ROCM_PATH / HIP_PATH, then PATH, then /opt/rocm, or None."""
+    for variable in ("ROCM_PATH", "HIP_PATH"):
+        if os.environ.get(variable) and (Path(os.environ[variable]) / "bin/hipcc").is_file():
+            return Path(os.environ[variable]) / "bin/hipcc"
+    found = shutil.which("hipcc")
+    if found:
+        return Path(found)
+    default = Path("/opt/rocm/bin/hipcc")
+    return default if default.is_file() else None
+
+
+def build_rocm(target, *, payload, log=None, force=False, out=print, started=None):
+    """The ROCm route of build(): torch's CUDAExtension hipifies the sources and compiles them with hipcc for the
+    GPU's gfx target."""
+    started = time.monotonic() if started is None else started
+    if not wanted(target, payload):
+        out(f"GGUF extension: not used on {target}.")
+        return 0
+    plugin = plugin_directory(payload)
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        torch_version = version("torch")
+    except PackageNotFoundError:
+        out(f"Warning: the installed environment has no torch, so the GGUF extension was not built; {FALLBACK}.")
+        return WARNED
+    if not force and up_to_date(target, payload, torch_version):
+        out(f"GGUF extension: up to date ({plugin / EXTENSION}).")
+        return 0
+    compiler = hipcc()
+    if compiler is None:
+        out(f"Warning: no hipcc (set ROCM_PATH), so the GGUF extension was not built; {FALLBACK}.")
+        return WARNED
+    stream = Path(log).open("a") if log else None
+
+    def record(text):
+        out(text)
+        if stream:
+            stream.write(text + "\n")
+            stream.flush()
+
+    try:
+        record(f"GGUF extension: building for {target} with ROCm")
+        environment = dict(os.environ)
+        environment.pop("PYTHONPATH", None)
+        # ROCM_PATH stays as the user set it: hipcc finds its device libraries itself (distribution packages keep them
+        # under LLVM's tree, not under the hipcc prefix).
+        environment.update({
+            "PATH": os.pathsep.join((str(compiler.parent), str(Path(sys.executable).parent),
+                                     environment.get("PATH", os.defpath))),
+            "PYTORCH_ROCM_ARCH": target,
+            "MAX_JOBS": environment.get("MAX_JOBS") or str(max(1, min(4, os.cpu_count() or 1))),
+        })
+        hip_version = [line for line in tool_version([str(compiler), "--version"], environment) or ["?"]
+                       if "version" in line.lower()] or ["?"]
+        cxx = environment.get("CXX") or "c++"
+        record(f"  hipcc: {compiler} ({hip_version[0]}); torch {torch_version}")
+        drop = rejected_flags(cxx, config_flags(), environment)
+        record("  host-compiler flags dropped from Python's build configuration: " + (" ".join(drop) or "none"))
+        target_path, report = _compile_and_verify(payload, plugin, environment, HIP_FLAGS, drop, record)
+        stamp = {
+            "schema": SCHEMA, "capability": target, "csrc_sha256": csrc_sha256(payload),
+            "extension_sha256": file_sha256(target_path), "torch": torch_version, "hipcc": hip_version[0],
+            "device_flags": HIP_FLAGS, "dropped_flags": drop, "ops": report["ops"],
+            "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "seconds": round(time.monotonic() - started, 1),
+        }
+        temporary_stamp = plugin / (STAMP + ".tmp")
+        temporary_stamp.write_text(json.dumps(stamp, indent=2) + "\n")
+        temporary_stamp.replace(plugin / STAMP)
+        record(f"GGUF extension: installed {target_path} in {stamp['seconds']:.0f} s "
+               f"(sha256 {stamp['extension_sha256'][:12]}; {', '.join(REQUIRED_OPS)} verified)")
+        return 0
+    except (BuildError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        record(f"Warning: the GGUF extension was not built ({error}); {FALLBACK}."
+               + (f" Details: {log}" if log else ""))
         return WARNED
     finally:
         if stream:

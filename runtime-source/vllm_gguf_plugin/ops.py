@@ -132,6 +132,22 @@ if (
     ) -> torch.Tensor:
         return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
 
+    if hasattr(torch.ops._C_gguf, "ggml_mul_mat_vec_a8_pre"):
+
+        @register_fake("_C_gguf::ggml_quantize_q8_1")
+        def _ggml_quantize_q8_1_fake(X: torch.Tensor) -> torch.Tensor:
+            return torch.empty((X.shape[0], (X.shape[1] + 511) // 512 * 512 // 32 * 9), dtype=torch.int32, device=X.device)
+
+        @register_fake("_C_gguf::ggml_mul_mat_vec_a8_pre")
+        def _ggml_mul_mat_vec_a8_pre_fake(
+            W: torch.Tensor,
+            X: torch.Tensor,
+            quant_X: torch.Tensor,
+            quant_type: int,
+            row: torch.SymInt,
+        ) -> torch.Tensor:
+            return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
+
     @register_fake("_C_gguf::ggml_mul_mat_a8")
     def _ggml_mul_mat_a8_fake(
         W: torch.Tensor,
@@ -204,13 +220,24 @@ def ggml_iq_codes(W: torch.Tensor, quant_type: int, m: int, n: int) -> tuple[tor
     return codes, scales
 
 
+def ggml_quantize_q8_1(X: torch.Tensor) -> torch.Tensor | None:
+    """X in the q8_1 layout of the matvec kernels, for ggml_mul_mat_vec_a8(..., quant_X): several projections of one
+    input then share one quantization.  None when the build lacks the op."""
+    if X.dim() != 2 or not _cuda_kernel_available("ggml_mul_mat_vec_a8_pre"):
+        return None
+    return torch.ops._C_gguf.ggml_quantize_q8_1(X)
+
+
 def ggml_mul_mat_vec_a8(
     W: torch.Tensor,
     X: torch.Tensor,
     quant_type: int,
     row: int,
+    quant_X: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if _cuda_kernel_available("ggml_mul_mat_vec_a8", quant_type):
+        if quant_X is not None:
+            return torch.ops._C_gguf.ggml_mul_mat_vec_a8_pre(W, X, quant_X, quant_type, row)
         return torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
 

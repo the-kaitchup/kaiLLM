@@ -220,7 +220,7 @@ def _control_out_fused_kernel(
     mask = tm[:, None] & dm[None, :]
     c = tl.load(CUR + t[:, None] * stride_c + d[None, :], mask=mask, other=0.0)
     m = tl.load(MSG + t[:, None] * stride_m + d[None, :], mask=mask, other=0.0)
-    out = c - tl.extra.cuda.libdevice.tanh(fo) * c + tl.extra.cuda.libdevice.tanh(ga) * m
+    out = c - libdevice.tanh(fo) * c + libdevice.tanh(ga) * m
     tl.store(OUT + t[:, None] * stride_o + d[None, :], out, mask=mask)
 
 
@@ -244,9 +244,9 @@ def _gate_up_epilogue_kernel(
         sc = tl.load(SCALE + eid).to(tl.float32)
         g = g * sc
         u = u * sc
-    act = beta * tl.extra.cuda.libdevice.tanh(g / beta) * tl.sigmoid(g)
+    act = beta * libdevice.tanh(g / beta) * tl.sigmoid(g)
     if HAS_LB:
-        u = lb * tl.extra.cuda.libdevice.tanh(u / lb)
+        u = lb * libdevice.tanh(u / lb)
     tl.store(OUT + r.to(tl.int64) * stride_o + offs, act * u, mask=m)
 
 

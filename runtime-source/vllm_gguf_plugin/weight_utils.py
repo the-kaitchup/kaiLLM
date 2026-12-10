@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import contextvars
 import ctypes
 import glob
 import itertools
 import logging
 import mmap
 import os
+import threading
+import warnings
 from collections.abc import Generator
 from pathlib import Path
 
@@ -17,6 +21,114 @@ from huggingface_hub import snapshot_download
 logger = logging.getLogger(__name__)
 SCALAR_GGUF_TYPES = frozenset(("F32", "F16", "BF16", "F64", "I8", "I16", "I32", "I64"))
 _LIBC_MADVISE = None
+_ACTIVE_GGUF_READERS: contextvars.ContextVar[dict[str, gguf.GGUFReader] | None] = (
+    contextvars.ContextVar("_active_gguf_readers", default=None)
+)
+
+
+@contextlib.contextmanager
+def gguf_reader_cache() -> Generator[dict[str, gguf.GGUFReader], None, None]:
+    """Share opened ``gguf.GGUFReader`` instances within a load scope."""
+    existing = _ACTIVE_GGUF_READERS.get()
+    if existing is not None:
+        yield existing
+        return
+    cache: dict[str, gguf.GGUFReader] = {}
+    token = _ACTIVE_GGUF_READERS.set(cache)
+    try:
+        yield cache
+    finally:
+        cache.clear()
+        release_pinned_staging()
+        _ACTIVE_GGUF_READERS.reset(token)
+
+
+_PINNED_CHUNK_BYTES = 32 << 20
+_PINNED_MIN_BYTES = 256 << 10
+_PINNED_POOL: dict[int, tuple[list[torch.Tensor], list[torch.cuda.Event]]] = {}
+_PINNED_DISABLED = False
+_PINNED_LOCK = threading.RLock()
+
+
+def release_pinned_staging() -> None:
+    """Release reusable pinned H2D staging buffers once model loading finishes."""
+    with _PINNED_LOCK:
+        for _bufs, events in _PINNED_POOL.values():
+            for ev in events:
+                try:
+                    ev.synchronize()
+                except Exception:
+                    pass
+        _PINNED_POOL.clear()
+
+
+def _numpy_to_tensor_zerocopy(array: np.ndarray) -> torch.Tensor:
+    """Wrap a contiguous numpy array (including read-only memmap slices) without copying."""
+    if not array.flags.c_contiguous:
+        array = np.ascontiguousarray(array)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The given NumPy array is not writable",
+            category=UserWarning,
+        )
+        return torch.from_numpy(array)
+
+
+def copy_to_device_fast(src: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """Transfer a CPU tensor to GPU through double-buffered pinned staging (bit-exact)."""
+    global _PINNED_DISABLED
+    target = torch.device(device)
+    if target.type != "cuda" or src.is_cuda or src.numel() == 0:
+        return src.to(device=target)
+    nbytes = int(src.nbytes)
+    if _PINNED_DISABLED or nbytes < _PINNED_MIN_BYTES:
+        return src.to(device=target)
+    if not src.is_contiguous():
+        src = src.contiguous()
+    dev_idx = target.index if target.index is not None else torch.cuda.current_device()
+    pool = _PINNED_POOL.get(dev_idx)
+    if pool is None:
+        try:
+            bufs = [
+                torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True),
+                torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True),
+            ]
+            with torch.cuda.device(target):
+                events = [torch.cuda.Event(), torch.cuda.Event()]
+            pool = _PINNED_POOL[dev_idx] = (bufs, events)
+        except RuntimeError:
+            _PINNED_DISABLED = True
+            return src.to(device=target)
+    bufs, events = pool
+    stream = torch.cuda.current_stream(target)     # the stream the copies below run on (dst's device)
+    dst = torch.empty(src.shape, dtype=src.dtype, device=target)
+    src_u8 = src.reshape(-1).view(torch.uint8)
+    dst_u8 = dst.reshape(-1).view(torch.uint8)
+    slot = 0
+    off = 0
+    with _PINNED_LOCK:     # the two staging buffers are per process: one copy at a time (threaded loaders)
+        while off < nbytes:
+            chunk = min(_PINNED_CHUNK_BYTES, nbytes - off)
+            events[slot].synchronize()
+            bufs[slot][:chunk].copy_(src_u8[off:off + chunk])
+            dst_u8[off:off + chunk].copy_(bufs[slot][:chunk], non_blocking=True)
+            events[slot].record(stream)
+            off += chunk
+            slot ^= 1
+    return dst
+
+
+def open_gguf_reader(path: str | Path) -> gguf.GGUFReader:
+    """Return a cached ``GGUFReader`` when inside ``gguf_reader_cache()``."""
+    cache = _ACTIVE_GGUF_READERS.get()
+    key = str(Path(path).resolve()) if cache is not None else None
+    if cache is not None and key in cache:
+        return cache[key]
+    reader = gguf.GGUFReader(str(path))
+    if cache is not None and key is not None:
+        cache[key] = reader
+    return reader
 
 
 def _find_memmap_mmap(obj) -> tuple[object | None, np.ndarray | None]:
@@ -296,7 +408,7 @@ def gguf_quant_weights_iterator_multi(
     are skipped and names are translated accordingly.
     """
     for gguf_file in gguf_files:
-        reader = gguf.GGUFReader(gguf_file)
+        reader = open_gguf_reader(gguf_file)
         try:
             for tensor in gguf_tensor_views(
                 reader.tensors, row_splits, row_concats=row_concats, col_splits=col_splits
@@ -329,9 +441,15 @@ def gguf_quant_weights_iterator_multi(
                     weight = weight.view(np.uint16)
                     if reader.byte_order == "S":
                         weight = weight.byteswap()
-                    param = torch.tensor(weight).view(torch.bfloat16)
-                else:
+                        param = torch.tensor(weight).view(torch.bfloat16)
+                    elif evict_page_cache:
+                        param = torch.tensor(weight).view(torch.bfloat16)
+                    else:
+                        param = _numpy_to_tensor_zerocopy(weight).view(torch.bfloat16)
+                elif evict_page_cache or reader.byte_order == "S":
                     param = torch.tensor(weight)
+                else:
+                    param = _numpy_to_tensor_zerocopy(weight)
                 nbytes = int(param.nbytes)
                 yield name, param
                 if evict_page_cache and nbytes >= (16 << 20):

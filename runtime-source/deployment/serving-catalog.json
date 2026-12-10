@@ -1,6 +1,8 @@
 {
   "controlled_environment_keys": [
+    "GPU_MAX_HW_QUEUES",
     "HUMMING_MAX_PARALLEL_BUILD_WORKERS",
+    "ROCPROFILER_REGISTER_ENABLED",
     "TRITON_BACKENDS_IN_TREE",
     "TRITON_F32_DEFAULT",
     "VLLM_ENABLE_V1_MULTIPROCESSING",
@@ -152,7 +154,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "6ff709748728b4ef742a74aa2962d1c0bb4212a92ffca709a2c0c3c54d5feb3a",
+          "model_executor/models/inkling2_loop.py": "4e031d9b301946c5e8d1d99389059ea8de83a0c3f7ac9ce860315e093b075fb6",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -169,7 +171,12 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120",
+          "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
+          "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
+          "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -304,7 +311,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "6ff709748728b4ef742a74aa2962d1c0bb4212a92ffca709a2c0c3c54d5feb3a",
+          "model_executor/models/inkling2_loop.py": "4e031d9b301946c5e8d1d99389059ea8de83a0c3f7ac9ce860315e093b075fb6",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -321,7 +328,12 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120",
+          "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
+          "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
+          "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -413,7 +425,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "6ff709748728b4ef742a74aa2962d1c0bb4212a92ffca709a2c0c3c54d5feb3a",
+          "model_executor/models/inkling2_loop.py": "4e031d9b301946c5e8d1d99389059ea8de83a0c3f7ac9ce860315e093b075fb6",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -428,7 +440,12 @@
           "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
           "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120",
+          "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
+          "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
+          "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -470,7 +487,7 @@
           "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
           "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
           "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
-          "model_executor/models/inkling2_loop.py": "6ff709748728b4ef742a74aa2962d1c0bb4212a92ffca709a2c0c3c54d5feb3a",
+          "model_executor/models/inkling2_loop.py": "4e031d9b301946c5e8d1d99389059ea8de83a0c3f7ac9ce860315e093b075fb6",
           "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
           "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
           "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
@@ -485,7 +502,12 @@
           "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
           "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120",
+          "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
+          "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
+          "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -510,6 +532,91 @@
       "environment_paths": {},
       "library_dirs": [],
       "scope": "NVIDIA Turing SM75 (RTX 20xx / GTX 16xx), FP16 Inkling GGUF/ITQ serving."
+    },
+    "gfx1100": {
+      "assets": {
+        "native/kernels/itq_kernels.cu": "3c44746fb88213c308db237fa3469c7685b1daec4ae7f2c603bb84954dc39b16",
+        "native/kernels/hip/cooperative_groups.h": "d1d2c12c256838bfa836b1166e1589b2a70a3e0d10370b1b0b6d662eb39bc0e8",
+        "native/kernels/hip/cuda_bf16.h": "af97dfc94c14c4d00b39640d93991a6ac09c177518da40e5a7c0d7d45460bf2d",
+        "native/kernels/hip/cuda_fp16.h": "d4553edcc3e523729700ebd525efdd5022905b63545417e6ca70917deaf45b8a",
+        "native/kernels/hip/cuda_runtime.h": "43b806861f9b394beac4b0d328882356beba3a1aa11d5b66f46e826bfb110c77",
+        "native/kernels/hip/hip_compat.cuh": "23608d7f1a13d739d79355ace76956a698c180e5f0b7cd4b4bf666dda5a8977b",
+        "native/kernels/hip/cuda_fp8.h": "5930acbff86d3c889e0b2f6a982f300ff78c69d7f93d201bb022717a9a145857",
+        "native/kernels/inkling_glue_cuda.cu": "431eed81313a5ec94f41b2211d4effe0977b020d1c2da4cd836179cd43686755",
+        "native/kernels/inkling_attn_cuda.cu": "0384943a5dc90f1c6678093bc5133b1b5985e22b3ac2833803e5c3441d8b438f",
+        "native/kernels/inkling_decode_fused.cu": "670f29056b88a847346a636edef9d6ad457cadf84ab797a4487ab20341927496",
+        "native/kernels/inkling_iq_moe.cu": "c3a0a747aab0bf71f0c3575e38766124220e0b8b2b48a7f48dd96e8a2fb2ca9d",
+        "native/kernels/inkling_comp.cu": "9fd70a9f1581c929f6d404e8a5b7d4f3f48342059c1097ad7dcc30b18292723b",
+        "native/kernels/inkling_conv_prefill.cu": "44215616f8d86dc853710a82d6cfd6f812e879b7fb00bb59eace2de5481739cd",
+        "native/kernels/inkling_itq_moe_fast.cu": "b3537a3db0dec99750cb1ba829a83fc01b15d0403c7a3a850b246cf57c1bd991",
+        "native/kernels/gguf_new_moe.cu": "4af005ba846e72a517f9acff460f9ea55a992490c178164ba95c946c0986df55",
+        "native/kernels/gguf_iq_core_moe.cu": "6f785fd38a2978a013f3b0cedfeec5c141546f3f6cee6139ce6ab699ec5a0629",
+        "native/kernels/gguf_iq_ext_moe.cu": "f9b979b98487bd4c358762dbcc8fd58bc4efcc2ec09b65a440c2a8c9e4c95b75",
+        "native/kernels/gguf_kquant_moe.cu": "13296598efaab89c777aa86a39f57f65a839a22defdfd80b38960c5b8ea8f371",
+        "native/kernels/inkling_attn_rdna.cu": "598fe14fcb04e7b7fca57c14c9aea4f9d33ae06f874d598c772beea6e5aac40a",
+        "native/kernels/inkling_comp_rdna.cu": "699435b68e457afe0b3e1cc7f97577cc774f484182837019e967b85fc95eb5b5",
+        "native/kernels/inkling_decode_fused_rdna.cu": "c95038d2550059abfcd88e8c187f3859be6bc895ec8739964087d64b539adc2c",
+        "native/kernels/inkling_glue_rdna.cu": "e73c6927fd4a5c5f7620ed36d448bd2d185153ac0d8319507bd60f7ffe6e8c2d",
+        "native/kernels/inkling_itq_moe_rdna.cu": "e65ddc217dd0e6001a36daa71c8b53ca3d900677cdbd451ef7274c90008f447f"
+      },
+      "available": true,
+      "core_contract": {
+        "base_identity": {
+          "base_fast_overlay_receipt_sha256": "6b5d4e94e4d0a50c66a358dce2465f2c29339a918d9d60ee9a8999017e3e1247",
+          "core_source_manifest_sha256": "8a15143f0d7093cffed8dfa2522fa43c66aef809fe254c0370ddee3e910684d8",
+          "parent_snapshot_receipt_sha256": "1f9ae9f9bda589fb98d2e12366b315aa872eced154f092c7fe7c3afc98ef119b"
+        },
+        "files": {
+          "config/speculative.py": "0ca8bf7e5cd5ec83e5d5e5e54d7dc80027e6d7c9985c8044631ae99bddff3bce",
+          "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
+          "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
+          "forward_context.py": "86959aa929096135a7384fb8391f8b17fbd6e5b7d68db83b5b6dced9878c9de2",
+          "model_executor/layers/mamba/short_conv.py": "4e90df098f1b62fd985281aee685f061b69d0180e8307e6e7b543fa093cb1dde",
+          "model_executor/models/hy_v4_flash.py": "a97b997d738583b20aa736b1f5effa72ce584e44f83d8674ac447117e6145ec6",
+          "model_executor/models/inkling2_loop.py": "4e031d9b301946c5e8d1d99389059ea8de83a0c3f7ac9ce860315e093b075fb6",
+          "model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
+          "transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
+          "transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
+          "transformers_utils/configs/lfm3.py": "378431adc69b51e479607a30a2239176b4e5f3c6c7a0309e069ffe1908106153",
+          "v1/attention/backends/short_conv_attn.py": "90d95cfc4ed0d98f96187cebe9bc0e60101aad8efaf054546bf9128068009f47",
+          "v1/worker/gpu/buffer_utils.py": "2003383dd226d864f5b17f382d1cfd0349aaa222a246a08b0b1f5027825c5a9a",
+          "v1/worker/gpu/cudagraph_utils.py": "46f43554543febbda3cb8a8e37eb81f6dfbd200e384d4b9ea0052d6d1b3d0f34",
+          "v1/worker/gpu/input_batch.py": "28ee9f154d0dbe12c2467b0aac322ba822687ec7af5c5bffcb7b999874feac06",
+          "v1/worker/gpu/model_runner.py": "4e0c27cbb0882bf7dadd717df3b4a0c608b8eb1b09dbca9d4e6d58edce87d73b",
+          "v1/worker/gpu/spec_decode/ngram/conditional.py": "40c3e64190019582223d34b056f4c89b08dfe0f420b4c3f9579d7a186298ca8d",
+          "v1/worker/gpu/spec_decode/ngram/conditional_kernels.py": "6de90d5f70b2421456f44714947cd42d339ec404fa11473d460ac821b696dbbf",
+          "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
+          "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
+          "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "41defdd1412cb7e73d5c78d2b11b2820861ae752f3b2664fe0845574f95e8120",
+          "v1/core/sched/scheduler.py": "c13f783869e2f44ecbfe1c82bc6b92cdc70652558fa98b1a19286f415bddec79",
+          "v1/core/single_type_kv_cache_manager.py": "3dcf7c6fd8eee6b7a4fcfe641b39e165edfcf8fcfb926914a3e93ab87dd4cc2b",
+          "model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
+          "transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",
+          "v1/worker/gpu/spec_decode/dflash/speculator.py": "4219153440b1f4e1da5744870b410a665cddcf230190d5565d5f22736f0c228d"
+        },
+        "package": "vllm",
+        "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
+      },
+      "environment": {
+        "GPU_MAX_HW_QUEUES": "1",
+        "HUMMING_MAX_PARALLEL_BUILD_WORKERS": "2",
+        "ROCPROFILER_REGISTER_ENABLED": "0",
+        "TRITON_F32_DEFAULT": "ieee",
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "1",
+        "VLLM_GGUF_BODY_PREFILL_CACHE": "none",
+        "VLLM_GGUF_ORDINARY_MARLIN_PHYSICAL": "none",
+        "VLLM_GGUF_USE_CUDA": "1",
+        "VLLM_MOE_SKIP_PADDING": "1",
+        "VLLM_TARGET_DEVICE": "rocm",
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+        "VLLM_USE_FLASHINFER_SAMPLER": "0",
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+      },
+      "environment_paths": {},
+      "library_dirs": [],
+      "scope": "AMD RDNA 3 gfx1100 (Radeon RX 7900 series) under ROCm, one GPU, BF16 Qwen4 GGUF/ITQ serving; native kernels built with hipcc."
     }
   }
 }

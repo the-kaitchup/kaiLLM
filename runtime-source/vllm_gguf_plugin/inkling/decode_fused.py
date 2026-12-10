@@ -214,6 +214,11 @@ def decode_pre_attn_fused(
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
     fn = lib.inkling_decode_pre_attn_fused_f16 if is_f16 else lib.inkling_decode_pre_attn_fused
+    from . import decode_fused_rdna
+
+    if decode_fused_rdna.pre_attn_split_enabled(dev):   # AMD: K and V of a KV head in two workgroups
+        rlib = decode_fused_rdna.library(dev)
+        fn = rlib.inkling_decode_pre_attn_split_rdna_f16 if is_f16 else rlib.inkling_decode_pre_attn_split_rdna
     _check(fn(
         qi.data_ptr(), qi.stride(0),
         kpi.data_ptr(), kpi.stride(0),
@@ -308,6 +313,10 @@ def attn_rms_3(xs: list[torch.Tensor], ws: tuple[torch.Tensor, torch.Tensor, tor
 
 
 def mix_2pass(blocks: list[torch.Tensor], cur: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+    from . import decode_fused_rdna
+
+    if decode_fused_rdna.mix_enabled(cur.device):
+        return decode_fused_rdna.mix_rdna(blocks, cur, query)
     states = [b if (b.dtype == torch.float32 and b.stride(-1) == 1) else b.float().contiguous() for b in blocks]
     c = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
     states.append(c)
@@ -381,6 +390,11 @@ def verify_pre_attn_fused(
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
     fn = lib.inkling_verify_pre_attn_fused_f16 if is_f16 else lib.inkling_verify_pre_attn_fused
+    from . import decode_fused_rdna
+
+    if decode_fused_rdna.pre_attn_split_enabled(dev):   # AMD: K and V of a KV head in two workgroups
+        rlib = decode_fused_rdna.library(dev)
+        fn = rlib.inkling_verify_pre_attn_split_rdna_f16 if is_f16 else rlib.inkling_verify_pre_attn_split_rdna
     _check(fn(
         qi.data_ptr(), qi.stride(0),
         kpi.data_ptr(), kpi.stride(0),

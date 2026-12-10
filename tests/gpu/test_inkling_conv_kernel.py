@@ -3,6 +3,9 @@
 on random states: static and dynamic taps (8 heads), BF16 and float32 states in both vLLM conv-state layouts,
 channel offsets inside the state, shuffled state indices with null-block padding rows, float32 inputs and BF16
 inputs (the projections' outputs, widened in the kernel) with float32 outputs.  Output and updated state.
+Then the in-place history shift under load: 39 requests at once, 40 calls on fresh states (a store that overtakes
+the load of the value it replaces, triton_conv.py's module comment, showed in most calls of this size on a Radeon
+RX 7900 XTX).
 GPU only.
 
     $PY tests/gpu/test_inkling_conv_kernel.py
@@ -71,6 +74,20 @@ def main():
         print(f"{str(st_dtype)[6:]:9s} {'DS' if dim_first else 'SD'} in {str(in_dt)[6:]:8s} C {C} off {offset} "
               f"dyn {dyn_heads} T {T:2d}: "
               f"out rel {e_out:.1e} state {e_st:.1e} others {e_rest:.1e} {'ok' if good else 'FAIL'}", flush=True)
+    C, offset, T, wrong = 2304, 2048, slots - 1, 0
+    for _ in range(40):
+        st = torch.randn(slots, total, n_conv - 1, device="cuda").to(torch.bfloat16)
+        idx = (torch.randperm(slots - 1, device="cuda")[:T] + 1).to(torch.int32)
+        x = torch.randn(T, C, device="cuda")
+        w = torch.randn(C, n_conv, device="cuda") * 0.5
+        md = SimpleNamespace(num_decodes=T, num_prefills=0, num_decode_tokens=T, num_prefill_tokens=0,
+                             state_indices_tensor_d=idx.view(T, 1), query_start_loc_d=None)
+        st_ref, st_got = st.clone(), st.clone()
+        ref = conv_step_batched(_State(st_ref, n_conv), x, w, offset, md, None, 1)
+        got = conv_decode(st_got, x, w, offset, idx, None, 1, torch.float32)
+        wrong += not (torch.equal(st_got, st_ref) and float((got - ref).abs().max() / ref.abs().max()) < 1e-5)
+    print(f"in-place history shift, {T} requests, 40 calls: {wrong} wrong {'ok' if wrong == 0 else 'FAIL'}", flush=True)
+    ok &= wrong == 0
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

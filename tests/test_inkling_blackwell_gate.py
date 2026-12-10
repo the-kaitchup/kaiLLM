@@ -16,6 +16,9 @@ class BlackwellGate(unittest.TestCase):
     def setUp(self):
         blackwell._capability.cache_clear()
         blackwell._device_name.cache_clear()
+        hip = patch.object(torch.version, "hip", None)     # the CUDA rules, also where the tests run on ROCm PyTorch
+        hip.start()
+        self.addCleanup(hip.stop)
 
     def tearDown(self):
         blackwell._capability.cache_clear()
@@ -24,8 +27,28 @@ class BlackwellGate(unittest.TestCase):
     def check(self, capability, env=None):
         blackwell._capability.cache_clear()
         with patch.object(torch.cuda, "get_device_capability", return_value=capability), \
-                patch.dict("os.environ", env or {}, clear=True):
+                patch.object(torch.version, "hip", None), patch.dict("os.environ", env or {}, clear=True):
             return blackwell.enabled(cuda())
+
+    def test_rocm_gates_on_the_gfx_target(self):
+        """ROCm reports the gfx IP version as the capability (RDNA 4's (12, 0) is Blackwell's number): the paths are
+        on for RDNA 3+ GPUs whatever it says, without tensor cores, and KAILLM_INKLING_BLACKWELL_FAST=0 turns
+        them off."""
+        for capability, rdna in (((12, 0), True), ((11, 0), True), ((12, 1), True), ((9, 0), False), ((8, 6), False)):
+            for mode, on in (("auto", True), ("1", True), ("0", False)):
+                with self.subTest(capability=capability, mode=mode):
+                    blackwell._capability.cache_clear()
+                    with patch.object(torch.cuda, "get_device_capability", return_value=capability), \
+                            patch.object(torch.version, "hip", "7.2.53211"), \
+                            patch.object(blackwell, "_rocm_rdna", return_value=rdna), \
+                            patch.dict("os.environ", {blackwell.ENV: mode}, clear=True):
+                        self.assertEqual(blackwell.enabled(cuda()), rdna and on)
+                        self.assertFalse(blackwell.has_tensor_cores(cuda()))
+                        self.assertFalse(blackwell.is_gb10(cuda()))
+                        self.assertFalse(blackwell.is_ampere(cuda()) and rdna)
+        with patch.object(torch.version, "hip", "7.2.53211"), patch.object(blackwell, "_rocm_rdna", return_value=True), \
+                patch.dict("os.environ", {blackwell.VERIFIER_ENVS[0]: "1"}, clear=True):
+            self.assertFalse(blackwell.enabled(cuda()))
 
     def test_auto_is_compute_capability_7_5_8_6_12_0_and_12_1(self):
         self.assertTrue(self.check((7, 5)))

@@ -30,7 +30,86 @@ class FusedBF16Linear(nn.Module):
                 and not blackwell.has_tensor_cores(x.device)):
             return torch.nn.functional.linear(x.float(), self.weight.float()).to(torch.float16)
         xin = x if x.dtype == self.weight.dtype else x.to(self.weight.dtype)
+        if (torch.version.hip and xin.is_cuda and xin.dim() == 2 and 1 <= xin.shape[0] <= 16
+                and xin.shape[1] == 2304 and self.weight.dtype in (torch.bfloat16, torch.float16)
+                and self.weight.shape[0] <= 1024 and _skinny_rdna(xin.device)):
+            from .glue_cuda import skinny_bf16_gemv
+
+            # AMD RDNA: the 2304-wide skinny GEMV (one workgroup a weight row, FP32 sums) instead of hipBLASLt's
+            # split-K GEMV for decode-sized inputs (Inkling's rel_proj + sink_proj: 408 rows)
+            return skinny_bf16_gemv(xin, self.weight)
         return torch.nn.functional.linear(xin, self.weight)
+
+
+def _skinny_unquantized(mod) -> bool:
+    """Give an unquantized BF16/FP16 vLLM linear ([N <= 1024, 2304], no bias) the skinny-GEMV method."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    qm = getattr(mod, "quant_method", None)
+    w = getattr(mod, "weight", None)
+    if (type(qm) is not UnquantizedLinearMethod or getattr(mod, "bias", None) is not None or w is None
+            or w.dim() != 2 or w.shape[1] != 2304 or w.shape[0] > 1024 or not w.is_cuda
+            or w.dtype not in (torch.bfloat16, torch.float16)):
+        return False
+    mod.quant_method = _SkinnyUnquantizedMethod()
+    return True
+
+
+def _make_skinny_method():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    class SkinnyUnquantizedMethod(UnquantizedLinearMethod):
+        """UnquantizedLinearMethod with decode-sized inputs (1-16 rows of 2304) through skinny_bf16_gemv."""
+
+        def apply(self, layer, x, bias=None):
+            if (bias is None and x.dim() == 2 and 1 <= x.shape[0] <= 16 and x.shape[1] == 2304
+                    and x.dtype == layer.weight.dtype):
+                from .glue_cuda import skinny_bf16_gemv
+
+                return skinny_bf16_gemv(x, layer.weight)
+            return super().apply(layer, x, bias)
+
+    return SkinnyUnquantizedMethod
+
+
+def _SkinnyUnquantizedMethod():
+    global _SKINNY_METHOD_CLS
+    if _SKINNY_METHOD_CLS is None:
+        _SKINNY_METHOD_CLS = _make_skinny_method()
+    return _SKINNY_METHOD_CLS()
+
+
+_SKINNY_METHOD_CLS = None
+
+
+def _skinny_rdna(device) -> bool:
+    """FusedBF16Linear through skinny_bf16_gemv on AMD RDNA GPUs, unless KAILLM_INKLING_SKINNY_FUSED_RDNA=0."""
+    return blackwell.is_rocm_rdna(device) and os.getenv("KAILLM_INKLING_SKINNY_FUSED_RDNA", "1") != "0"
+
+
+class FusedGGUFLinear(nn.Module):
+    """Exact concatenated same-type GGUF linear for same-input quantized projections (0-ULP on decode)."""
+
+    def __init__(self, qweight: torch.Tensor, qtype: int):
+        super().__init__()
+        self.register_buffer("qweight", qweight)
+        self.qtype = int(qtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from ..quantization import fused_mul_mat_gguf as fused_mul_mat_gguf_op
+
+        # Pass 2-D activations untouched so id(x) hits _Q8_1_SHARED precomputed by decode_fused_rdna.
+        if x.dim() == 2:
+            return fused_mul_mat_gguf_op(x, self.qweight, self.qtype)
+        out = fused_mul_mat_gguf_op(x.reshape(-1, x.shape[-1]), self.qweight, self.qtype)
+        return out.reshape(*x.shape[:-1], out.shape[-1])
+
+    def forward_rows(self, x: torch.Tensor, s0: int, s1: int) -> torch.Tensor:
+        """One projection of the fused weight (its rows s0:s1, contiguous) for a 2-D input: the unfused layer's
+        computation, with a contiguous result."""
+        from ..quantization import fused_mul_mat_gguf as fused_mul_mat_gguf_op
+
+        return fused_mul_mat_gguf_op(x, self.qweight[s0:s1], self.qtype)
 
 
 class _T2HummingLinearMethod:
@@ -85,6 +164,12 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
     )
     if not use_humming and torch.cuda.get_device_capability(device) < (7, 5):
         return 0
+    fuse_gguf = (not use_humming) and os.environ.get("KAILLM_INKLING_FUSED_GGUF", "1") != "0"
+    if fuse_gguf:
+        from ..quantization.linear import DEQUANT_TYPES, MMVQ_QUANT_TYPES, _NEW_TYPES
+        gguf_fuse_types = MMVQ_QUANT_TYPES | DEQUANT_TYPES | _NEW_TYPES
+    else:
+        gguf_fuse_types = frozenset()
 
     tmb_level = blackwell.trust_me_bro_level()
     t2_quant_bf16 = use_humming and tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0"
@@ -117,6 +202,7 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
             if len(names) < 2:
                 continue
             buckets: dict = {}
+            gguf_buckets: dict = {}
             bf16_items: list = []
             for nm in names:
                 mod = getattr(a, nm, None)
@@ -126,7 +212,7 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                 if w_bf16 is not None:
                     bf16_items.append((nm, mod, w_bf16, kind))
                     continue
-                if not use_humming:
+                if not use_humming and not fuse_gguf:
                     continue
                 qm = getattr(mod, "quant_method", None)
                 if qm is None or not hasattr(qm, "_materialize_gguf_parameters"):
@@ -141,13 +227,16 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                 if len(shard_ids) > 1:
                     continue
                 qt = int(mod.qweight_type.weight_type)
-                if qt not in SUPPORTED_QUANT_TYPES:
-                    continue
-                packed, eff_qt, a_quant = repack_gguf_for_humming(
-                    qw, qt, prefix=getattr(mod, "prefix", "")
-                )
-                key = (packed.bits, packed.group_size, packed.zero_points is not None, packed.shape[1], a_quant)
-                buckets.setdefault(key, []).append((nm, mod, packed, eff_qt, a_quant))
+                if use_humming:
+                    if qt not in SUPPORTED_QUANT_TYPES:
+                        continue
+                    packed, eff_qt, a_quant = repack_gguf_for_humming(
+                        qw, qt, prefix=getattr(mod, "prefix", "")
+                    )
+                    key = (packed.bits, packed.group_size, packed.zero_points is not None, packed.shape[1], a_quant)
+                    buckets.setdefault(key, []).append((nm, mod, packed, eff_qt, a_quant))
+                elif qt in gguf_fuse_types:
+                    gguf_buckets.setdefault((qt, int(qw.shape[1])), []).append((nm, mod, qw))
 
             for key, items in buckets.items():
                 if len(items) < 2:
@@ -175,6 +264,27 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                     if hasattr(mod, "qweight_type"):
                         del mod.qweight_type
                     mod.quant_method = None
+                fused_entries.append((inp_idx, mod_idx, tuple(slices)))
+                total_fused += len(items)
+
+            for (qt, _width), items in gguf_buckets.items():
+                if len(items) < 2:
+                    continue
+                w_cat = torch.cat([qw.detach() for _, _, qw in items], dim=0).contiguous()
+                slices = []
+                off = 0
+                for nm, mod, qw in items:
+                    rows_i = int(qw.shape[0])
+                    slices.append((nm, off, off + rows_i))
+                    off += rows_i
+                    absorbed.add(nm)
+                    if hasattr(mod, "qweight"):
+                        del mod.qweight
+                    if hasattr(mod, "qweight_type"):
+                        del mod.qweight_type
+                    mod.quant_method = None
+                mod_idx = len(fused_mods)
+                fused_mods.append(FusedGGUFLinear(w_cat, qt))
                 fused_entries.append((inp_idx, mod_idx, tuple(slices)))
                 total_fused += len(items)
 
@@ -233,6 +343,14 @@ def fuse_inkling_projections(model, device: torch.device) -> int:
                     else:
                         mod.gguf_humming = nn.ModuleList([hlin])
                     total_fused += 1
+
+        if torch.version.hip and _skinny_rdna(device):
+            # AMD RDNA: the attention's remaining BF16/FP16 linears (sink_proj, the conv projections) through the
+            # 2304-wide skinny GEMV for decode-sized inputs instead of the generic split-K GEMV
+            for nm in ("q_proj", "k_proj", "v_proj", "gate_proj", "rel_proj", "sink_proj", "k_conv_proj", "v_conv_proj"):
+                mod = getattr(a, nm, None)
+                if mod is not None and nm not in absorbed:
+                    _skinny_unquantized(mod)
 
         if fused_entries:
             a._fused_projs = fused_mods
@@ -301,9 +419,16 @@ def run_fused_projections(layer, inputs, lin_fn, lin_dynamic_fn, use_streams: bo
 
     # Build lightweight task list
     n_tasks = len(fused_entries) + len(unfused_entries)
-    if not use_streams or n_tasks <= 1:
+    if not use_streams or n_tasks <= 1 or torch.version.hip:
         for inp_idx, mod_idx, slices in fused_entries:
-            y = fused_mods[mod_idx](inputs[inp_idx])
+            x_in, fm = inputs[inp_idx], fused_mods[mod_idx]
+            if isinstance(fm, FusedGGUFLinear) and x_in.dim() == 2 and 2 <= x_in.shape[0] <= 8:
+                # column slices of a several-row result are not contiguous and their consumers copy them; each
+                # projection's own rows of the fused weight give the same bits without the copies
+                for nm, s0, s1 in slices:
+                    out[nm] = fm.forward_rows(x_in, s0, s1)
+                continue
+            y = fm(x_in)
             for nm, s0, s1 in slices:
                 out[nm] = y[:, s0:s1]
         for inp_idx, nm in unfused_entries:

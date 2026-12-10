@@ -71,7 +71,7 @@ def cublas_fp16_mm_f32(
     from . import blackwell
     # On non-TC Turing (GTX 16xx TU116), cuBLAS 16F->32F falls back to a 0.49 TF kernel whereas
     # FP32 SGEMM hits 2.33 TF (4.8x faster!) with exact FP32 accumulation.
-    if not blackwell.has_tensor_cores(x.device) and M >= 8:
+    if not blackwell.triton_dot_tc(x.device) and M >= 8:
         xf = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.float()
         wf = w if (w.dtype == torch.float32 and w.is_contiguous()) else w.float()
         if out.dtype == torch.float32 and out.is_contiguous():
@@ -306,7 +306,7 @@ def grouped_moe_triton(
     """Grouped MoE GEMM -> exact float32 [R, N]."""
     from . import blackwell
     cublas_env = os.environ.get("KAILLM_MOE_CUBLAS")
-    no_tc = not blackwell.has_tensor_cores(x.device)
+    no_tc = not blackwell.triton_dot_tc(x.device)
     # On GTX 16xx (no TC), Triton NO_TC IEEE (BN=128, BK=8, w=4, s=2) hits 2.23 TF (7.9x faster than cuBLAS 16F!).
     # On RTX 20xx Turing TC, cuBLAS HMMA hits 24.6ms (3.5-7.1 TF) across BOTH gate_up & down, beating Triton's
     # sm_75 MMA spill cliff (85-2625ms) by 3.5x-107x!

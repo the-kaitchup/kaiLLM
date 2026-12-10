@@ -91,15 +91,9 @@ class GGUFConfigParser(ConfigParserBase):
     @staticmethod
     def _resolve_config_source(model: str | Path) -> str | Path:
         if check_gguf_file(model):
-            arch = None
-            try:
-                from .serving_defaults import read_header
+            from .qwen4_metadata import peek_gguf_architecture
 
-                arch = read_header(model, tensor_names=False)[0].get(
-                    "general.architecture"
-                )
-            except Exception:
-                arch = None
+            arch = peek_gguf_architecture(model)
 
             if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
                 if metadata_path := prepare_qwen4_metadata(model):

@@ -1444,6 +1444,7 @@ class TestQwen4GGUF(unittest.TestCase):
                 patch.object(torch.cuda, "is_available", return_value=True),
                 patch.object(torch.cuda, "mem_get_info", return_value=(80 * (1 << 30), 96 * (1 << 30))),
                 patch.object(torch.cuda, "cudart", return_value=fake_cudart),
+                patch.object(torch.version, "hip", None),  # the CUDA path (ROCm: see the test below)
                 patch.object(torch, "empty", side_effect=fake_empty),
                 patch.object(q4_engram, "_is_pin_memory_available", return_value=True),
                 patch.object(q4_engram, "effective_host_mem_bytes", return_value=(256 * (1 << 30), 128 * (1 << 30))),
@@ -1477,6 +1478,7 @@ class TestQwen4GGUF(unittest.TestCase):
                 patch.object(torch.cuda, "is_available", return_value=True),
                 patch.object(torch.cuda, "mem_get_info", return_value=(80 * (1 << 30), 96 * (1 << 30))),
                 patch.object(torch.cuda, "cudart", return_value=fake_cudart),
+                patch.object(torch.version, "hip", None),  # the CUDA path (ROCm: see the test below)
                 patch.object(torch, "empty", side_effect=RuntimeError("pin OOM")),
                 patch.object(q4_engram, "_is_pin_memory_available", return_value=True),
                 patch.object(q4_engram, "effective_host_mem_bytes", return_value=(256 * (1 << 30), 128 * (1 << 30))),
@@ -1501,6 +1503,7 @@ class TestQwen4GGUF(unittest.TestCase):
                 ),
                 patch.object(torch.cuda, "is_available", return_value=True),
                 patch.object(torch.cuda, "cudart", return_value=fake_cudart),
+                patch.object(torch.version, "hip", None),  # the CUDA path (ROCm: see the test below)
                 patch.object(torch, "empty", side_effect=RuntimeError("pin OOM")),
                 patch.object(q4_engram, "_is_pin_memory_available", return_value=True),
                 patch.object(q4_engram, "_clear_cuda_last_error") as mock_clear_strict,
@@ -1508,6 +1511,110 @@ class TestQwen4GGUF(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     table_strict.maybe_register_uva(torch.device("cuda:0"))
             self.assertGreaterEqual(mock_clear_strict.call_count, 2)
+
+    def test_engram_rocm_locked_host_ram(self):
+        """On ROCm the table goes into exact-size locked host memory, and the file mapping is never registered:
+        ROCm leaves registered pages to the kernel, and every page it moves suspends the GPU queues."""
+        from unittest.mock import Mock, patch
+        from vllm_gguf_plugin.qwen4 import engram as q4_engram
+
+        rows, dim = 8, 32
+        offset = 64
+        payload = np.arange(rows * dim, dtype=np.uint16).tobytes()
+        nbytes = len(payload)
+
+        class FakeHostBuffer:
+            made: list = []
+
+            def __init__(self, size):
+                self.tensor = torch.zeros(size, dtype=torch.uint8)
+                self.locked, self.lock_error, self.freed = True, "", False
+                FakeHostBuffer.made.append(self)
+
+            def free(self):
+                self.freed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "engram.gguf_file"
+            p.write_bytes(b"\xab" * offset + payload)
+            fake_cudart = SimpleNamespace(cudaHostRegister=Mock(return_value=SimpleNamespace(value=0)))
+            fake_torch_utils = types.ModuleType("vllm.utils.torch_utils")
+            fake_torch_utils.get_accelerator_view_from_cpu_tensor = lambda t: t
+            table = Qwen4HostEngramTable(str(p), offset, nbytes, "BF16", rows, dim)
+            with (
+                patch.dict(os.environ, {"KAILLM_QWEN4_ENGRAM_PIN": "auto"}),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "vllm": types.ModuleType("vllm"),
+                        "vllm.utils": types.ModuleType("vllm.utils"),
+                        "vllm.utils.torch_utils": fake_torch_utils,
+                    },
+                ),
+                patch.object(torch.version, "hip", "7.2.53211"),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "mem_get_info", return_value=(20 * (1 << 30), 24 * (1 << 30))),
+                patch.object(torch.cuda, "cudart", return_value=fake_cudart),
+                patch.object(q4_engram, "_RocmHostBuffer", FakeHostBuffer),
+                patch.object(q4_engram, "_is_pin_memory_available", return_value=True),
+                patch.object(q4_engram, "effective_host_mem_bytes", return_value=(64 * (1 << 30), 48 * (1 << 30))),
+            ):
+                self.assertTrue(table.maybe_register_uva(torch.device("cuda:0")))
+            fake_cudart.cudaHostRegister.assert_not_called()
+            self.assertEqual(len(FakeHostBuffer.made), 1)
+            self.assertEqual(FakeHostBuffer.made[0].tensor.numel(), nbytes)  # the exact size, not a power of two
+            self.assertIs(table._host_buffer, FakeHostBuffer.made[0])
+            self.assertIsNone(table._mmap)
+            self.assertEqual(bytes(table.packed.numpy().tobytes()), payload)
+            table._finalizer()
+            self.assertTrue(FakeHostBuffer.made[0].freed)
+
+    def test_engram_rocm_one_locked_attempt(self):
+        """When the locked load and the file-mapping registration both fail on ROCm, the locked load is not repeated
+        (it is the same pinned-RAM fallback that follows the registration on CUDA), and both errors are reported."""
+        from unittest.mock import Mock, patch
+        from vllm_gguf_plugin.qwen4 import engram as q4_engram
+
+        rows, dim = 8, 32
+        payload = np.arange(rows * dim, dtype=np.uint16).tobytes()
+        attempts = []
+
+        class NoHostBuffer:
+            def __init__(self, size):
+                attempts.append(size)
+                raise RuntimeError("hipHostMalloc failed with 2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "engram.gguf_file"
+            p.write_bytes(payload)
+            fake_cudart = SimpleNamespace(cudaHostRegister=Mock(return_value=SimpleNamespace(value=1)))
+            fake_torch_utils = types.ModuleType("vllm.utils.torch_utils")
+            fake_torch_utils.get_accelerator_view_from_cpu_tensor = lambda t: t
+            modules = {"vllm": types.ModuleType("vllm"), "vllm.utils": types.ModuleType("vllm.utils"),
+                       "vllm.utils.torch_utils": fake_torch_utils}
+            for policy in ("auto", "1"):
+                attempts.clear()
+                table = Qwen4HostEngramTable(str(p), 0, len(payload), "BF16", rows, dim)
+                with (
+                    patch.dict(os.environ, {"KAILLM_QWEN4_ENGRAM_PIN": policy}),
+                    patch.dict(sys.modules, modules),
+                    patch.object(torch.version, "hip", "7.2.53211"),
+                    patch.object(torch.cuda, "is_available", return_value=True),
+                    patch.object(torch.cuda, "mem_get_info", return_value=(20 * (1 << 30), 24 * (1 << 30))),
+                    patch.object(torch.cuda, "cudart", return_value=fake_cudart),
+                    patch.object(q4_engram, "_RocmHostBuffer", NoHostBuffer),
+                    patch.object(q4_engram, "_clear_cuda_last_error"),
+                    patch.object(q4_engram, "_is_pin_memory_available", return_value=True),
+                    patch.object(q4_engram, "effective_host_mem_bytes", return_value=(64 * (1 << 30), 48 * (1 << 30))),
+                ):
+                    if policy == "auto":
+                        self.assertFalse(table.maybe_register_uva(torch.device("cuda:0")))
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "locked host RAM failed .*hipHostMalloc.*registering the file mapping failed"
+                        ):
+                            table.maybe_register_uva(torch.device("cuda:0"))
+                self.assertEqual(attempts, [len(payload)])
 
     def test_downgrade_cudagraph_mode_for_eager_breaks(self):
         """Verify FULL* cudagraph modes downgrade to PIECEWISE/NONE when eager breaks are required."""
@@ -1666,7 +1773,7 @@ class TestQwen4GGUF(unittest.TestCase):
                 "vllm.models.qwen4_exp.nvidia.model": fake_model_mod,
                 "vllm.models.qwen4_exp.nvidia.mtp": fake_mtp_mod,
             },
-        ):
+        ), patch.object(torch.version, "hip", None):   # the faked modules are the NVIDIA implementation
             rp._patch_quant_embed_and_hc_dtype()
 
             # Standalone BF16 safetensors draft: no quant_config on ParallelLMHead, draft_mc used.

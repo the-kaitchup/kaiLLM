@@ -17,6 +17,7 @@ GPU = "NVIDIA GeForce RTX 5090"
 
 class FourSlotGate(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(torch.version, "hip", None))   # the CUDA rules, also on ROCm PyTorch
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(directory) / "Inkling-2-Mini-dondon-Q2_K_XS.gguf"
         data = b"fixture"

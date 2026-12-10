@@ -53,6 +53,11 @@ def serving_config(config, extra_modules=None):
 
 
 class DondonM5090(unittest.TestCase):
+    def setUp(self):
+        # the CUDA rules these tests check, also where they run on ROCm PyTorch (an AMD GPU is identified by its
+        # gfx target there, not by the mocked device name)
+        self.enterContext(patch.object(torch.version, "hip", None))
+
     def test_exact_target_and_packed_gate_formats(self):
         expected_m = {
             16: {1: (1, 16, 128, 4), 2048: (8, 64, 16, 4)},

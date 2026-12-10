@@ -115,6 +115,9 @@ class InklingDSparkForCausalLM(nn.Module):
             layer.inject(features, positions, slots)
 
     def compute_logits(self, h):
+        draft_head = getattr(self, '_draft_lm_head', None)
+        if draft_head is not None:
+            return draft_head(h)
         return self.logits_processor(self.lm_head, h)
 
     def map_draft_to_target(self, ids):

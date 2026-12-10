@@ -1528,7 +1528,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_mul_mat(
     return vec_dot_q6_K_q8_1_impl_mmq(&x_ql[index_x], &y_qs[index_y], sc, x_dmf[i * (WARP_SIZE_GGUF/QI6_K) + i/QI6_K], &y_df[index_y/QI8_1]);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(USE_ROCM)
 // The IQ2 XS/XXS codebook values (8, 25, 43) fit in signed bytes after sign application.
 static __device__ __forceinline__ int iq2_dot8(uint64_t grid, uint8_t signs, const int8_t * q8, int sum) {
     static_assert(alignof(block_q8_1) >= 4 && offsetof(block_q8_1, qs) % 4 == 0);
@@ -1555,7 +1555,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     int sumi = 0;
     for (int l = 0; l < 4; ++l) {
         const uint8_t  signs = ksigns_iq2xs[aux32 & 127];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(USE_ROCM)
         sumi = iq2_dot8(iq2xxs_grid[aux8[l]], signs, q8, sumi);
 #else
         const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
@@ -1582,7 +1582,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     int sumi1 = 0;
     for (int l = 0; l < 2; ++l) {
         const uint8_t  signs = ksigns_iq2xs[q2[l] >> 9];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(USE_ROCM)
         sumi1 = iq2_dot8(iq2xs_grid[(q2[l] & 511)], signs, q8, sumi1);
 #else
         const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (q2[l] & 511));
@@ -1595,7 +1595,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     int sumi2 = 0;
     for (int l = 2; l < 4; ++l) {
         const uint8_t  signs = ksigns_iq2xs[q2[l] >> 9];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(USE_ROCM)
         sumi2 = iq2_dot8(iq2xs_grid[(q2[l] & 511)], signs, q8, sumi2);
 #else
         const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (q2[l] & 511));

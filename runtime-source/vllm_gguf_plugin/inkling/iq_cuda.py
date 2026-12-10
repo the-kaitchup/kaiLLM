@@ -145,6 +145,11 @@ _AMPERE_3090_DP4A_MAX_R = {
     23: 96,   # IQ4_XS (1.18-1.27x for T<=12; v2 grouped wins T>=16)
 }
 
+# On AMD RDNA 3 (gfx11), native _C_gguf.ggml_moe_a8_vec uses hardware int8 dot4 (ROWS=4, MULTI=4)
+# and beats BF16-FMA decode GEMV on IQ/K-quant formats (toggle via KAILLM_GGUF_DP4A_DECODE=0), except IQ2_S (22),
+# where BF16-FMA stays faster on the 7900 XTX (71 vs 97 us per decode call).
+_ROCM_RDNA_DP4A_MAX_R = {k: v for k, v in _AMPERE_3090_DP4A_MAX_R.items() if k != 22}
+
 
 # Turing sm_75 (RTX 2060 30 SMs / GTX 1660 Super 22 SMs, 336 GB/s GDDR6, 1.5-3 MiB L2):
 # Empirically tuned across all 21 GGUF formats on RTX 2060 & GTX 1660 Super:
@@ -681,7 +686,11 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         dp4a_cap = (
             _TURING_DP4A_MAX_R.get(qt, 0)
             if is_turing
-            else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
+            else (
+                _ROCM_RDNA_DP4A_MAX_R.get(qt, 0)
+                if blackwell.is_rocm_rdna(dev)
+                else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
+            )
         )
         if (
             out is None

@@ -122,9 +122,13 @@ __device__ __forceinline__ void load8_f16(const __half* p, float (&v)[8]) {
 
 __device__ __forceinline__ void load8_bf16_cs(const __nv_bfloat16* p, float (&v)[8]) {
   uint4 raw;
+#if defined(__HIP_PLATFORM_AMD__)   // no streaming-load hint on AMD GPUs: a plain 16-byte load
+  raw = *reinterpret_cast<const uint4*>(p);
+#else
   asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
                : "l"(p));
+#endif
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -136,9 +140,13 @@ __device__ __forceinline__ void load8_bf16_cs(const __nv_bfloat16* p, float (&v)
 
 __device__ __forceinline__ void load8_f16_cs(const __half* p, float (&v)[8]) {
   uint4 raw;
+#if defined(__HIP_PLATFORM_AMD__)   // no streaming-load hint on AMD GPUs: a plain 16-byte load
+  raw = *reinterpret_cast<const uint4*>(p);
+#else
   asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
                : "l"(p));
+#endif
   const __half2* h = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -150,9 +158,13 @@ __device__ __forceinline__ void load8_f16_cs(const __half* p, float (&v)[8]) {
 
 __device__ __forceinline__ uint4 load_u4_cs(const void* p) {
   uint4 raw;
+#if defined(__HIP_PLATFORM_AMD__)   // no streaming-load hint on AMD GPUs: a plain 16-byte load
+  raw = *reinterpret_cast<const uint4*>(p);
+#else
   asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
                : "l"(p));
+#endif
   return raw;
 }
 

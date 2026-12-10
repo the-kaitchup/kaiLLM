@@ -68,10 +68,26 @@ def capture_family(capacity, spec_tokens, scheduler_tokens, tile=64):
 
 
 def discover_capability(logical_device=0):
-    """Query the CUDA driver without importing Torch or creating a context."""
+    """Query the CUDA driver without importing Torch or creating a context.
+
+    Without an NVIDIA driver, or with its library installed and no NVIDIA GPU behind it, an AMD GPU answers with its
+    gfx target (e.g. "gfx1100") from the amdgpu KFD topology.
+    """
     if type(logical_device) is not int or logical_device < 0:
         raise ValueError("Nonnegative logical CUDA device required")
-    driver = ctypes.CDLL("libcuda.so.1")
+
+    def rocm_target(error):
+        from .native import rocm
+
+        target = rocm.device_target(logical_device)
+        if target is None:
+            raise error
+        return target
+
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError as error:
+        return rocm_target(error)
     signatures = {
         "cuInit": [ctypes.c_uint],
         "cuCtxGetCurrent": [ctypes.POINTER(ctypes.c_void_p)],
@@ -91,7 +107,10 @@ def discover_capability(logical_device=0):
 
     before, after = ctypes.c_void_p(), ctypes.c_void_p()
     device, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
-    call("cuInit", 0)
+    try:
+        call("cuInit", 0)
+    except RuntimeError as error:   # the library without a usable NVIDIA GPU (CUDA_ERROR_NO_DEVICE, ...)
+        return rocm_target(error)
     call("cuCtxGetCurrent", ctypes.byref(before))
     call("cuDeviceGet", ctypes.byref(device), logical_device)
     call("cuDeviceComputeCapability", ctypes.byref(major), ctypes.byref(minor), device)
@@ -136,6 +155,10 @@ def load_target(catalog_path, capability, package_root, inherited_environment):
         from .native.spark import verify_runtime
 
         verify_runtime(root.parent)
+    elif capability.startswith("gfx"):
+        from .native import rocm
+
+        rocm.verify_runtime(root.parent, capability)
     assets = target.get("assets", {})
     if not isinstance(assets, dict) or not assets:
         raise ValueError("Selected target needs a nonempty native asset inventory")

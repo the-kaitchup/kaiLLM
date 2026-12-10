@@ -289,11 +289,16 @@ def extract_vocab_size_from_gguf(model_path: str | Path) -> int | None:
     if not check_gguf_file(model_path):
         return None
 
-    reader = gguf.GGUFReader(str(model_path))
+    from .weight_utils import open_gguf_reader
+
+    reader = open_gguf_reader(model_path)
     field = reader.get_field(Keys.Tokenizer.LIST)
     if field is None:
         logger.warning("Missing tokenizer token list in GGUF file: %s", model_path)
         return None
+    arr_len = getattr(field, "array_length", None)
+    if arr_len is not None:
+        return int(arr_len)
     return len(field.contents())
 
 
@@ -307,6 +312,7 @@ def extract_lm_head_from_gguf(model_path: str | Path) -> bool:
         read_gguf_header_full,
         resolve_qwen4_shards,
     )
+    from .serving_defaults import read_header
 
     if peek_gguf_architecture(model_path) == "qwen4exp":
         for path in resolve_qwen4_shards(model_path):
@@ -315,10 +321,19 @@ def extract_lm_head_from_gguf(model_path: str | Path) -> bool:
                 return True
         return False
 
-    from .yaqa_gguf import read_yaqa_profile
-
     for path in resolve_gguf_shards(model_path):
-        reader = gguf.GGUFReader(str(path))
+        try:
+            metadata, names = read_header(path, tensor_names=True)
+        except (OSError, ValueError):
+            metadata, names = None, None
+        if names is not None and "output.weight" in names:
+            return True
+        if metadata is not None and "yaqa.manifest" not in metadata:
+            continue
+        from .weight_utils import open_gguf_reader
+        from .yaqa_gguf import read_yaqa_profile
+
+        reader = open_gguf_reader(path)
         if any(tensor.name == "output.weight" for tensor in reader.tensors):
             return True
         profile = read_yaqa_profile(reader)

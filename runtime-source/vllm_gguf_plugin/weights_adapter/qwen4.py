@@ -687,6 +687,9 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
 
         text_config = self.config.get_text_config()
         hc_valid_rows = int(text_config.hc_lowrank) + int(text_config.hc_count)
+        indexer_packed_in_qkv = "indexer.index_qk_proj" in getattr(
+            model, "packed_modules_mapping", {}
+        ).get("qkv_proj", ())
 
         for mod_name, module in model.named_modules():
             # Zero-init the trailing 12 alignment padding rows on GatedResidual down+inject.
@@ -699,7 +702,13 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 with torch.no_grad():
                     module.weight.data[hc_valid_rows:].zero_()
             # Detect which QSA qkv_proj layers use GGUFLinearMethod (need .qweight/.qweight_type for shard 3).
-            if mod_name.endswith(".self_attn.qkv_proj") and hasattr(module, "qweight"):
+            # Only models that pack the indexer into qkv_proj have that shard (vLLM's NVIDIA implementation; its
+            # AMD one keeps `indexer.index_qk_proj` a linear of its own, loaded from the plain weight).
+            if (
+                mod_name.endswith(".self_attn.qkv_proj")
+                and hasattr(module, "qweight")
+                and indexer_packed_in_qkv
+            ):
                 prefix = mod_name.removesuffix(".qkv_proj")
                 self._quantized_qkv_layers.add(prefix)
                 if self.is_mtp and prefix.startswith("model."):
@@ -823,6 +832,9 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         pending_hc_types: dict[str, int] = {}
         pending_qtypes: dict[str, int] = {}
         exp_yields = 0
+        from ..qwen4 import hc_q8_0 as _hc_q8_0_mod
+
+        hc_q8_0 = _hc_q8_0_mod.enabled()
 
         for name, weight in gguf_quant_weights_iterator_multi(
             self.load_spec.weights_source,
@@ -848,6 +860,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     qtype_id = pending_hc_types.pop(base)
                     cols = self._hc_linear_cols[base]
                     dst_dtype = self._parameter_dtypes.get(base, target_default_dtype)
+                    if hc_q8_0 and not self.is_mtp:
+                        from ..qwen4 import hc_q8_0 as _hc_q8_0
+
+                        _hc_q8_0.stash(base, weight, qtype_id)   # AMD RDNA: the linear runs on these rows
                     weight = _dequantize_linear_weight(weight, qtype_id, cols, dst_dtype)
                     name = base
                 else:

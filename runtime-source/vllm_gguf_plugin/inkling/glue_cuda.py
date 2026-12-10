@@ -226,6 +226,17 @@ def _ctrl_use_bf16(device=None) -> bool:
     return blackwell.trust_me_bro_level() >= 2
 
 
+def _ctrl_fused_entry(dev):
+    """The fused controllers' entry point for this device: inkling_ctrl_fused, or its variant for AMD RDNA GPUs."""
+    from . import glue_rdna
+    return glue_rdna.ctrl_fused(dev) if glue_rdna.enabled(dev) else library(dev).inkling_ctrl_fused
+
+
+def _ctrl_use_rdna_prefill(dev, tokens: int) -> bool:
+    from . import glue_rdna
+    return glue_rdna.ctrl_prefill_enabled(dev, tokens)
+
+
 def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, eps: float = 1e-6) -> list[torch.Tensor]:
     """Fused q/k/v loop controllers (weight-reusing CUDA for T<=32, fast GEMM for T>32)."""
     T, D = inputs[0].shape
@@ -233,7 +244,7 @@ def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, ep
     use_bf16 = _ctrl_use_bf16(dev)
     _ensure_ctrl_weights(layer, use_bf16)
     suf = "_bf16" if use_bf16 else "_f32"
-    if T > 32:
+    if T > 32 and not _ctrl_use_rdna_prefill(dev, T):
         if not use_bf16 and inputs[0].data_ptr() == inputs[1].data_ptr() == inputs[2].data_ptr():
             c0 = inputs[0] if (inputs[0].dtype == torch.float32 and inputs[0].stride(-1) == 1) else inputs[0].float().contiguous()
             inv_c = _inv_rms_rows(c0, eps)
@@ -261,19 +272,19 @@ def ctrl_fused_qkv(inputs: list[torch.Tensor], messages: torch.Tensor, layer, ep
                               getattr(layer, f"_ctrl_{nm}_forget{suf}"), eps)
             for j, nm in enumerate(("q", "k", "v"))
         ]
-    c0 = inputs[0] if inputs[0].stride(-1) == 1 else inputs[0].contiguous()
-    c1 = inputs[1] if inputs[1].stride(-1) == 1 else inputs[1].contiguous()
-    c2 = inputs[2] if inputs[2].stride(-1) == 1 else inputs[2].contiguous()
-    msg = messages if messages.is_contiguous() else messages.contiguous()
+    c0 = inputs[0] if (inputs[0].dtype == torch.float32 and inputs[0].stride(-1) == 1) else inputs[0].float().contiguous()
+    c1 = inputs[1] if (inputs[1].dtype == torch.float32 and inputs[1].stride(-1) == 1) else inputs[1].float().contiguous()
+    c2 = inputs[2] if (inputs[2].dtype == torch.float32 and inputs[2].stride(-1) == 1) else inputs[2].float().contiguous()
+    msg = messages if (messages.dtype == torch.float32 and messages.is_contiguous()) else messages.float().contiguous()
     g_ws = _scratch(dev)["g_ws"]
     if g_ws.numel() < 3 * T * 64:
         g_ws = torch.empty(3 * T * 64, dtype=torch.float32, device=dev)
     o0 = torch.empty((T, D), dtype=torch.float32, device=dev)
     o1 = torch.empty((T, D), dtype=torch.float32, device=dev)
     o2 = torch.empty((T, D), dtype=torch.float32, device=dev)
-    lib = library(dev)
+    ctrl_fused = _ctrl_fused_entry(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    _check(lib.inkling_ctrl_fused(
+    _check(ctrl_fused(
         3, 1 if use_bf16 else 0,
         c0.data_ptr(), c1.data_ptr(), c2.data_ptr(), msg.data_ptr(),
         getattr(layer, f"_ctrl_q_down{suf}").data_ptr(),
@@ -298,20 +309,20 @@ def ctrl_fused_ffn(cur: torch.Tensor, messages: torch.Tensor, layer, eps: float 
     use_bf16 = _ctrl_use_bf16(dev)
     _ensure_ctrl_weights(layer, use_bf16)
     suf = "_bf16" if use_bf16 else "_f32"
-    if T > 32:
+    if T > 32 and not _ctrl_use_rdna_prefill(dev, T):
         return _ctrl_prefill_f32(cur, messages[:, 3],
                                  getattr(layer, f"_ctrl_ffn_down{suf}"),
                                  getattr(layer, f"_ctrl_ffn_gain{suf}"),
                                  getattr(layer, f"_ctrl_ffn_forget{suf}"), eps)
-    c0 = cur if cur.stride(-1) == 1 else cur.contiguous()
-    msg = messages if messages.is_contiguous() else messages.contiguous()
+    c0 = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
+    msg = messages if (messages.dtype == torch.float32 and messages.is_contiguous()) else messages.float().contiguous()
     g_ws = _scratch(dev)["g_ws"]
     if g_ws.numel() < T * 64:
         g_ws = torch.empty(T * 64, dtype=torch.float32, device=dev)
     out = torch.empty((T, D), dtype=torch.float32, device=dev)
-    lib = library(dev)
+    ctrl_fused = _ctrl_fused_entry(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    _check(lib.inkling_ctrl_fused(
+    _check(ctrl_fused(
         1, 1 if use_bf16 else 0,
         c0.data_ptr(), c0.data_ptr(), c0.data_ptr(), msg.data_ptr(),
         getattr(layer, f"_ctrl_ffn_down{suf}").data_ptr(), None, None,
@@ -325,6 +336,10 @@ def ctrl_fused_ffn(cur: torch.Tensor, messages: torch.Tensor, layer, eps: float 
 
 def mix_fused(blocks: list[torch.Tensor], cur: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
     """Single-launch depth mix for D=2304, S<=8, nq<=4."""
+    from . import decode_fused_rdna
+
+    if decode_fused_rdna.mix_enabled(cur.device):
+        return decode_fused_rdna.mix_rdna(blocks, cur, query)
     states = [b if (b.dtype == torch.float32 and b.stride(-1) == 1) else b.float().contiguous() for b in blocks]
     c = cur if (cur.dtype == torch.float32 and cur.stride(-1) == 1) else cur.float().contiguous()
     states.append(c)
@@ -354,10 +369,11 @@ def rms_pair_route(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
                    router: torch.Tensor, bias: torch.Tensor | None, w_scale: float,
                    k_eff: int = 8, prune_ratio: float = 0.0, k_min: int = 8,
                    h_f32: torch.Tensor | None = None,
-                   out_dtype: torch.dtype = torch.bfloat16):
+                   out_dtype: torch.dtype = torch.bfloat16, prep_stage=None):
     """Fused rms_pair + router GEMV + sigmoid + exact topk-8 (or CUDA-fused pruned top-k) for T<=32, D=2304, E=128.
     h_f32: optional [T, 2304] float32 output of the normed rows (the router's input; the Inkling compensators read
-    them); without it they go to a per-device scratch buffer."""
+    them); without it they go to a per-device scratch buffer.  prep_stage: the gate_up ITQ stage that will read the
+    16-bit rows; on AMD RDNA the norm launch also writes its decode input (itq_moe.offer_prepared_input)."""
     T, D = x.shape
     dev = x.device
     sc = _scratch(dev)
@@ -372,7 +388,33 @@ def rms_pair_route(x: torch.Tensor, norm_w: torch.Tensor, eps: float,
     weights = torch.empty((T, k_eff), dtype=torch.float32, device=dev)
     lib = library(dev)
     stream = torch.cuda.current_stream(dev).cuda_stream
-    if k_eff == 8 and prune_ratio <= 0.0:
+    from . import glue_rdna
+    if k_eff == 8 and prune_ratio <= 0.0 and glue_rdna.prep_fusable(dev, prep_stage, T):
+        from .itq_moe import offer_prepared_input
+
+        rlib = glue_rdna.library(dev)
+        xq = torch.empty(T * 2304 // 4, dtype=torch.int32, device=dev)
+        xs = torch.empty(T * 2304 // 32, dtype=torch.float32, device=dev)
+        pis = prep_stage.pis
+        fn = rlib.inkling_rms_pair_prep_route_rdna_f16 if is_f16 else rlib.inkling_rms_pair_prep_route_rdna
+        _check(fn(
+            xin.data_ptr(), nw.data_ptr(), xin.stride(0), float(eps),
+            rw.data_ptr(), None if bw is None else bw.data_ptr(), float(w_scale),
+            hf.data_ptr(), h_16.data_ptr(), sc["probs"].data_ptr(), sc["sel"].data_ptr(),
+            glue_rdna.route_done_counter(dev).data_ptr(), ids.data_ptr(), weights.data_ptr(), T,
+            None if pis is None else pis.data_ptr(), prep_stage.su.data_ptr(), xq.data_ptr(), xs.data_ptr(), stream,
+        ), "rms_pair_prep_route_rdna")
+        offer_prepared_input(h_16, prep_stage, xq, xs)
+    elif k_eff == 8 and prune_ratio <= 0.0 and glue_rdna.router_fused_enabled(dev):
+        rlib = glue_rdna.library(dev)
+        fn = rlib.inkling_rms_pair_route_rdna_f16 if is_f16 else rlib.inkling_rms_pair_route_rdna
+        _check(fn(
+            xin.data_ptr(), nw.data_ptr(), xin.stride(0), float(eps),
+            rw.data_ptr(), None if bw is None else bw.data_ptr(), float(w_scale),
+            hf.data_ptr(), h_16.data_ptr(), sc["probs"].data_ptr(), sc["sel"].data_ptr(),
+            glue_rdna.route_done_counter(dev).data_ptr(), ids.data_ptr(), weights.data_ptr(), T, stream,
+        ), "rms_pair_route_rdna")
+    elif k_eff == 8 and prune_ratio <= 0.0:
         fn = lib.inkling_rms_pair_route_f16 if is_f16 else lib.inkling_rms_pair_route
         _check(fn(
             xin.data_ptr(), nw.data_ptr(), xin.stride(0), float(eps),

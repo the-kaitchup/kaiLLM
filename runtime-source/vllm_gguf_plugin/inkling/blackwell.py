@@ -11,6 +11,10 @@ KAILLM_INKLING_BLACKWELL_FAST:
 The per-path switches (KAILLM_INKLING_FUSED_MIX, KAILLM_INKLING_FAST_IQ_MOE, ...) still turn one path off while this
 switch is on.  Code that checks enabled() takes main's code when it returns False.
 
+AMD GPUs (ROCm): on for RDNA 3 and later (gfx11xx / gfx12xx) in auto and 1, off with 0.  The native kernels are
+the same sources built with hipcc (native/hip_toolchain.py); an AMD GPU has no tensor cores for them
+(has_tensor_cores() is False), so the paths that need mma.sync stay off and the int8 dot-product and scalar ones run.
+
 Off as well, for every step of the process (singleton decode included), while a row-stable DSpark verifier mode is
 enabled: the chimachima XS verifier (KAILLM_INKLING_CHIMA_XS_ROW_STABLE_DS5=1, RTX 5090) or a DGX Spark DSpark5 row
 mode (KAILLM_SPARK_DSPARK5_ROW_* / MIXTURE_FMA4 / CHIMACHIMA_*=1).  Their verification rows reproduce main's singleton
@@ -124,7 +128,7 @@ def has_tensor_cores(t) -> bool:
         if v in ("1", "true", "yes", "on"):
             return True
     idx = _device_index(t)
-    if idx is None:
+    if idx is None or torch.version.hip:   # no mma.sync / wmma on AMD GPUs
         return False
     cap = _capability(idx)
     if cap is None:
@@ -135,6 +139,12 @@ def has_tensor_cores(t) -> bool:
         name = _device_name(idx)
         return not bool(_NO_TC_TURING_RE.search(name))
     return cap >= (7, 0)
+
+
+def triton_dot_tc(t) -> bool:
+    """Triton's tl.dot runs on matrix hardware here: tensor cores, or WMMA on AMD RDNA 3 and later.  The tile choices
+    of the Triton GEMMs follow this; the native kernels' mma.sync paths follow has_tensor_cores()."""
+    return has_tensor_cores(t) or is_rocm_rdna(t)
 
 
 def is_ampere(t) -> bool:
@@ -149,10 +159,28 @@ def is_ampere(t) -> bool:
 def is_gb10(t) -> bool:
     """True on DGX Spark / GB10 (sm_121: 48 SMs, 24 MiB L2, ~273 GB/s unified memory)."""
     idx = _device_index(t)
-    if idx is None:
+    if idx is None or torch.version.hip:   # ROCm: see enabled()
         return False
     cap = _capability(idx)
     return cap == (12, 1)
+
+
+@lru_cache(maxsize=None)
+def _rocm_rdna(index: int) -> bool:
+    if not torch.version.hip:
+        return False
+    try:
+        from ..native.cuda_architecture import is_rocm_target, rocm_device_target
+
+        return is_rocm_target(rocm_device_target(index))
+    except Exception:
+        return False
+
+
+def is_rocm_rdna(t) -> bool:
+    """An AMD RDNA 3+ GPU (gfx11xx / gfx12xx) under ROCm: the targets of the HIP builds of the native kernels."""
+    idx = _device_index(t)
+    return idx is not None and _rocm_rdna(idx)
 
 
 def trust_me_bro_level() -> int:
@@ -181,6 +209,12 @@ def enabled(t) -> bool:
     idx = _device_index(t)
     if idx is None:
         return False
+    if torch.version.hip:
+        # ROCm reports the GPU's gfx IP version as its compute capability (gfx1100: (11, 0); RDNA 4, gfx12xx:
+        # (12, 0), Blackwell's number), so the GPU is identified by its gfx target instead.
+        if os.environ.get(ENV, "auto").strip().lower() == "0" or verifier_rows():
+            return False
+        return is_rocm_rdna(t)
     mode = os.environ.get(ENV, "auto").strip().lower()
     if mode == "0" or verifier_rows():
         return False

@@ -16,9 +16,11 @@ from vllm_gguf_plugin import serve, serving_defaults, serving_policy as policy
 def prepare(args, inherited, executable=sys.executable):
     family = serving_defaults.inspect(args.model)
     capability = args.compute_capability or policy.discover_capability()
-    architecture = {"7.5": "sm75", "8.6": "sm86", "12.0": "sm120", "12.1": "sm121"}.get(capability)
+    architecture = {"7.5": "sm75", "8.6": "sm86", "12.0": "sm120", "12.1": "sm121",
+                    "gfx1100": "gfx1100"}.get(capability)
     if architecture is None:
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.6, 12.0 and 12.1")
+        raise ValueError("Supported GPUs are CUDA compute capabilities 7.5, 8.6, 12.0 and 12.1, "
+                         "and AMD gfx1100 under ROCm")
     if architecture == "sm121":
         if family["architecture"] != "inkling2_loop":
             raise ValueError("The DGX Spark target currently supports fixed-loop Inkling GGUFs")

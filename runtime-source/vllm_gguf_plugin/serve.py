@@ -245,6 +245,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
                 'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto',
                 'draft_sample_method': draft_sm,
                 'enable_adaptive_verification': adaptive_v}
+        # KAILLM_DSPARK_MAX_REQUESTS=N: draft only while at most N requests run (vLLM's per-batch-size schedule).
+        # A verified draft row costs the target a row of every layer, so drafts lose once several requests share
+        # the step.  1 by default on the ROCm target (7900 XTX, four requests at once: 180 tok/s with the cap, 164
+        # with one draft for every request); 0 (no cap) elsewhere.
+        rocm = selected.get('environment', {}).get('VLLM_TARGET_DEVICE') == 'rocm'
+        draft_requests = int(os.getenv('KAILLM_DSPARK_MAX_REQUESTS', '1' if rocm else '0'))
+        if 1 <= draft_requests < max_num_seqs:
+            spec['num_speculative_tokens_per_batch_size'] = [[1, draft_requests, tokens],
+                                                             [draft_requests + 1, max_num_seqs, 0]]
         rej_method = os.getenv('KAILLM_DSPARK_REJECTION_METHOD', 'block')
         if rej_method and rej_method != 'default' and not t2_lossy:
             spec['rejection_sample_method'] = rej_method
@@ -387,6 +396,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     command += chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
+    cache_base = Path(environment.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    inductor_dir = environment.get("TORCHINDUCTOR_CACHE_DIR", "")
+    if not inductor_dir or inductor_dir.startswith("/tmp/torchinductor_"):
+        environment["TORCHINDUCTOR_CACHE_DIR"] = str(cache_base / "kaillm/torchinductor")
+    if not environment.get("TRITON_CACHE_DIR", "").strip():
+        environment["TRITON_CACHE_DIR"] = str(cache_base / "kaillm/triton")
+    environment.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    environment.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:

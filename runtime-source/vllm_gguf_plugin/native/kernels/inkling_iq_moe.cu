@@ -21,6 +21,10 @@ namespace {
 
 // Register-only IQ4_NL signed codebook lookup via prmt.b32 (zero memory / zero replay)
 __device__ __forceinline__ float iq4nl_val_f(uint32_t nib) {
+#if defined(__HIP_PLATFORM_AMD__)   // the same 16 signed bytes, selected with shifts (prmt.b32 is NVIDIA PTX)
+    const uint64_t table = nib < 8 ? 0xf6eaddcfbfad9881ull : 0x7159453526190d01ull;
+    return (float)(int8_t)(table >> ((nib & 7) * 8));
+#else
     int32_t res;
     asm volatile(
         "{\n\t"
@@ -36,6 +40,7 @@ __device__ __forceinline__ float iq4nl_val_f(uint32_t nib) {
         : "=r"(res)
         : "r"(nib));
     return (float)res;
+#endif
 }
 
 __device__ __forceinline__ half load_unaligned_half(const uint8_t* p) {

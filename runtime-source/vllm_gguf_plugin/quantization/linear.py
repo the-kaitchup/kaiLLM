@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import weakref
+
 import gguf
 import torch
 from gguf import GGMLQuantizationType as WeightType
@@ -54,6 +57,54 @@ def _view_scalar_qweight(data: torch.Tensor, qweight_type: int) -> torch.Tensor:
     return data
 
 
+# AMD RDNA 3: rows from which a quantized projection is dequantized and multiplied by the BF16 GEMM instead of mmq
+_RDNA_DEQUANT_MIN_ROWS = int(os.getenv("KAILLM_GGUF_RDNA_DEQUANT_MIN_ROWS", "9"))
+
+# Activations declared by share_q8_1: id -> [weak reference, q8_1 quantization or None]
+_Q8_1_SHARED: dict = {}
+# AMD RDNA, decode sizes: Q8_0 weights times the 16-bit activations themselves (inkling/glue_rdna.py q8_0_gemv: float32
+# sums, no q8_1 rounding of the activations and no launch for it), as the dequantize + GEMM path already does from a
+# few rows up.  For every Q8_0 projection of the process or none, whether or not its input was declared to
+# share_q8_1 (a declaration must not change a result).  KAILLM_GGUF_Q8_0_DIRECT_RDNA=1 / 0 sets it; unset, a model
+# family turns it on at load (q8_0_direct_default: Qwen4, whose Q8_0 projections each quantize their input for one
+# product: +4.4 tok/s at one request; Inkling's share one quantization and are faster through it at four requests).
+_Q8_0_DIRECT_RDNA = os.environ.get("KAILLM_GGUF_Q8_0_DIRECT_RDNA", "") == "1"
+
+
+def share_q8_1(tensors, precomputed=None) -> None:
+    """Declare activations that GGUF projections read unchanged (the inputs of Inkling's attention projections and
+    o_proj).  When `precomputed` is given (fused RMSNorm / gate_attn q8_1 output), those quantizations are used
+    directly; otherwise each is computed once on first use and reused until the next call."""
+    _Q8_1_SHARED.clear()
+    if not torch.version.hip:
+        return
+    if precomputed is None:
+        for t in tensors:
+            if t.is_cuda and t.dim() == 2:
+                _Q8_1_SHARED[id(t)] = [weakref.ref(t), None]
+        return
+    for t, q in zip(tensors, precomputed, strict=True):
+        if t.is_cuda and t.dim() == 2:
+            _Q8_1_SHARED[id(t)] = [weakref.ref(t), q]
+
+
+def _shared_q8_1(x: torch.Tensor) -> torch.Tensor | None:
+    entry = _Q8_1_SHARED.get(id(x))
+    if entry is None or entry[0]() is not x:
+        return None
+    if entry[1] is None:
+        entry[1] = ops.ggml_quantize_q8_1(x)
+    return entry[1]
+
+
+def q8_0_direct_default(on: bool) -> None:
+    """A model family's default for the direct Q8_0 products (see _Q8_0_DIRECT_RDNA); the environment variable, when
+    set, decides."""
+    global _Q8_0_DIRECT_RDNA
+    if os.environ.get("KAILLM_GGUF_Q8_0_DIRECT_RDNA", "") == "":
+        _Q8_0_DIRECT_RDNA = bool(on)
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -61,6 +112,12 @@ def _fused_mul_mat_gguf(
         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
     else:
         mmvq_safe = 2 if qweight.shape[0] > 5120 else 6
+        if torch.version.hip and mmvq_safe < x.shape[0] < _RDNA_DEQUANT_MIN_ROWS and x.dtype == torch.bfloat16:
+            from ..inkling import blackwell
+            # AMD RDNA 3: the matvec kernel passes over the weights once for up to 4 vectors, and mmq loses to it at
+            # every row count below the dequantize + GEMM threshold (8 rows: 4 requests with a draft token each).
+            if blackwell.is_rocm_rdna(x.device):
+                mmvq_safe = _RDNA_DEQUANT_MIN_ROWS - 1
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     if qweight_type in UNQUANTIZED_TYPES:
@@ -89,17 +146,32 @@ def _fused_mul_mat_gguf(
                     return y
                 return torch.mm(xf, qweight.float().T).to(torch.float16)
         return x @ qweight.T
+    if (_Q8_0_DIRECT_RDNA and qweight_type == WeightType.Q8_0 and torch.version.hip and x.is_cuda and x.ndim == 2
+            and 1 <= x.shape[0] <= 16 and x.dtype in (torch.bfloat16, torch.float16) and x.shape[1] % 32 == 0
+            and (x.shape[1] >= 2048 or x.shape[1] in (32, 64, 128, 256, 512, 1024))
+            and qweight.dtype == torch.uint8 and qweight.ndim == 2 and qweight.shape[1] == x.shape[1] // 32 * 34):
+        from ..inkling import blackwell
+        if blackwell.is_rocm_rdna(x.device):
+            from ..inkling import glue_rdna
+            return glue_rdna.q8_0_gemv(x, qweight, qweight.shape[0])
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+        quant_x = _shared_q8_1(x) if _Q8_1_SHARED else None
+        y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0], quant_x)
     else:
-        skip_mmq_turing = False
+        skip_mmq = False
         if x.is_cuda and x.dtype == torch.float16 and qweight_type in MMQ_QUANT_TYPES:
             from ..inkling import blackwell
             if blackwell.is_turing(x.device):
                 # On Turing sm_75, dequant + cuBLAS HMMA (1.2-1.6ms @ 19.4 TF on RTX 2060) beats mmq (17-19.6ms)
                 # by 11-15x; on non-TC TU116, dequant(fp32) + SGEMM beats mmq at M>=32 while staying exact!
-                skip_mmq_turing = x.shape[0] >= (16 if blackwell.has_tensor_cores(x.device) else 32)
-        if qweight_type in MMQ_QUANT_TYPES and not skip_mmq_turing:
+                skip_mmq = x.shape[0] >= (16 if blackwell.has_tensor_cores(x.device) else 32)
+        elif (x.is_cuda and x.dtype == torch.bfloat16 and x.shape[0] >= _RDNA_DEQUANT_MIN_ROWS
+                and qweight_type in MMQ_QUANT_TYPES):
+            from ..inkling import blackwell
+            # On AMD RDNA 3 (ROCm), dequantize + the BF16 GEMM (hipBLASLt, WMMA) beats mmq from a few rows up, and
+            # multiplies the BF16 activations themselves instead of their q8_1 rounding.
+            skip_mmq = blackwell.is_rocm_rdna(x.device)
+        if qweight_type in MMQ_QUANT_TYPES and not skip_mmq:
             y = ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
         elif qweight_type in DEQUANT_TYPES or qweight_type in _NEW_TYPES:
             block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
@@ -185,6 +257,15 @@ except AttributeError as error:
 
 
 @register_weight_loader_v2_supported_method
+class _MergedGGUFPart(torch.nn.Module):
+    """Pre-coalesced contiguous shard slice of a mixed-type GGUF merged linear."""
+
+    def __init__(self, qweight: torch.Tensor, qtype: int):
+        super().__init__()
+        self.register_buffer("qweight", qweight)
+        self.qtype = int(qtype)
+
+
 class GGUFLinearMethod(LinearMethodBase):
     """Linear method for GGUF."""
 
@@ -250,7 +331,7 @@ class GGUFLinearMethod(LinearMethodBase):
         layer.register_parameter("qweight_type", qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
-        if hasattr(layer, "gguf_humming") and not hasattr(layer, "qweight"):
+        if (hasattr(layer, "gguf_humming") or hasattr(layer, "_gguf_merged_parts")) and not hasattr(layer, "qweight"):
             return
         self._materialize_gguf_parameters(layer)
         qweight_type = layer.qweight_type.weight_type
@@ -274,6 +355,41 @@ class GGUFLinearMethod(LinearMethodBase):
                         f"GGUF type {name} requires the Humming CUDA backend "
                         f"for layer {type(layer).__name__}."
                     )
+            self._prepare_merged_gguf_parts(layer)
+
+    def _prepare_merged_gguf_parts(self, layer: torch.nn.Module) -> None:
+        """Pre-slice and coalesce consecutive same-type shards of mixed-type merged GGUF linears at load time."""
+        if (
+            os.environ.get("KAILLM_GGUF_COALESCE_SHARDS", "1") == "0"
+            or getattr(layer, "_gguf_keep_embedding_weight", False)
+            or not hasattr(layer, "qweight")
+        ):
+            return
+        qweight = layer.qweight
+        shard_id = getattr(qweight, "shard_id", ())
+        shard_offset_map = getattr(qweight, "shard_offset_map", None)
+        if not shard_id or len(shard_id) <= 1 or not shard_offset_map:
+            return
+        ordered = ["q", "k", "v"] if ("q" in shard_id and len(shard_id) == 3) else list(shard_id)
+        fallback = layer.qweight_type.weight_type
+        shard_types = [
+            layer.qweight_type.shard_weight_type.get(idx, fallback) for idx in ordered
+        ]
+        if len(set(shard_types)) <= 1:
+            return
+        parts: list[tuple[torch.Tensor, int]] = []
+        for idx, wtype in zip(ordered, shard_types):
+            start, end, width = shard_offset_map[idx]
+            part = qweight[start:end, :width].contiguous()
+            if parts and parts[-1][1] == wtype and parts[-1][0].shape[1] == part.shape[1]:
+                parts[-1] = (torch.cat((parts[-1][0], part), dim=0).contiguous(), wtype)
+            else:
+                parts.append((part, wtype))
+        layer._gguf_merged_parts = torch.nn.ModuleList(
+            [_MergedGGUFPart(data, wtype) for data, wtype in parts]
+        )
+        layer._gguf_mmvq_part_count = sum(1 for _, wtype in parts if wtype in MMVQ_QUANT_TYPES)
+        del layer.qweight
 
     def _prepare_compact_weights(self, layer: torch.nn.Module) -> None:
         from .compact import PackedGGUFLinear
@@ -484,6 +600,28 @@ class GGUFLinearMethod(LinearMethodBase):
             return out if bias is None else out + bias
 
         from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
+
+        if hasattr(layer, "_gguf_merged_parts"):
+            parts = layer._gguf_merged_parts
+            share_local = (
+                bool(torch.version.hip)
+                and x.is_cuda
+                and x.dim() == 2
+                and x.shape[0] < _RDNA_DEQUANT_MIN_ROWS
+                and getattr(layer, "_gguf_mmvq_part_count", 0) >= 2
+                and id(x) not in _Q8_1_SHARED
+            )
+            if share_local:
+                _Q8_1_SHARED[id(x)] = [weakref.ref(x), None]
+            try:
+                result = [fused_mul_mat_gguf_op(x, part.qweight, part.qtype) for part in parts]
+            finally:
+                if share_local:
+                    _Q8_1_SHARED.pop(id(x), None)
+            out = result[0] if len(result) == 1 else torch.cat(result, dim=1)
+            if bias is not None:
+                out.add_(bias)
+            return out
 
         shard_id = layer.qweight.shard_id
         if shard_id:

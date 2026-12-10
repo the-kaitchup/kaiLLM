@@ -23,6 +23,9 @@ static int moe_vec_rows_per_block() {
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
       if ((major == 8 && minor == 6) || (major == 7 && minor == 5)) r = 4;
+#if defined(USE_ROCM)
+      if (major == 11) r = 4;
+#endif
     }
     rows[dev] = r;
   }
@@ -41,7 +44,8 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
 
-  if (row >= nrows) {
+  // a padding token: vLLM masks its expert ids with -1 (VLLM_MOE_SKIP_PADDING), and its rows stay as allocated (zero)
+  if (row >= nrows || expert < 0) {
     return;
   }
 
@@ -96,7 +100,7 @@ static __global__ void moe_vec_q_multi(const void* __restrict__ vx,
   const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * ROWS;
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
-  if (row0 >= nrows) {
+  if (row0 >= nrows || expert < 0) {   // expert -1: a padding token (see moe_vec_q)
     return;
   }
   const int blocks_per_row = ncols / qk;
@@ -142,6 +146,9 @@ static int moe_vec_multi_rows() {
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
       if ((major == 8 && minor == 6) || (major == 7 && minor == 5)) r = 4;
+#if defined(USE_ROCM)
+      if (major == 11) r = 4;
+#endif
     }
     rows[dev] = r;
   }
@@ -391,6 +398,12 @@ static void moe_vec_iq3_xxs_q8_1_cuda(const void* vx, const void* vy,
                                       const int ncols, const int nrows,
                                       const int token_stride,
                                       cudaStream_t stream) {
+#if defined(USE_ROCM)
+  // several rows per wave on AMD too (outputs bit-identical to moe_vec_q); NVIDIA GPUs keep the one-row kernel
+  if (launch_moe_vec_multi<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                                            nrows, token_stride, stream))
+    return;
+#endif
   const int mmv_y = moe_vec_rows_per_block();
   const int block_num_y = (nrows + mmv_y - 1) / mmv_y;
   const dim3 block_nums(block_num_y, 1, tokens * top_k);

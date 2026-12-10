@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 import sys
 from collections import OrderedDict
 from typing import Any, Literal, NamedTuple, TypeVar, Union
@@ -41,25 +42,155 @@ logger = logging.getLogger(__name__)
 READER_SUPPORTED_VERSIONS = [2, GGUF_VERSION]
 
 
-class ReaderField(NamedTuple):
-    # Offset to start of this field.
-    offset: int
+class ReaderField:
+    __slots__ = (
+        'offset', 'name', 'types',
+        '_parts', '_data', '_scalar_array', '_string_array', '_header_parts',
+    )
 
-    # Name of the field (not necessarily from file data).
-    name: str
+    def __init__(
+        self,
+        offset: int,
+        name: str,
+        parts: list[npt.NDArray[Any]] | None = None,
+        data: list[int] | None = None,
+        types: list[GGUFValueType] | None = None,
+        *,
+        _scalar_array: npt.NDArray[Any] | None = None,
+        _string_array: tuple[Any, ...] | None = None,
+        _header_parts: list[npt.NDArray[Any]] | None = None,
+    ) -> None:
+        self.offset = offset
+        self.name = name
+        self.types = [] if types is None else types
+        self._parts = ([] if parts is None else parts) if (_scalar_array is None and _string_array is None) else None
+        self._data = ([-1] if data is None else data) if (_scalar_array is None and _string_array is None) else None
+        self._scalar_array = _scalar_array
+        self._string_array = _string_array
+        self._header_parts = _header_parts
 
-    # Data parts. Some types have multiple components, such as strings
-    # that consist of a length followed by the string data.
-    parts: list[npt.NDArray[Any]] = []
+    def _materialize(self) -> None:
+        if self._parts is not None:
+            return
+        parts = list(self._header_parts or ())
+        base = len(parts)
+        if self._scalar_array is not None:
+            arr = self._scalar_array
+            n = len(arr)
+            parts.extend(arr[i:i + 1] for i in range(n))
+            self._data = list(range(base, base + n))
+            self._parts = parts
+        elif self._string_array is not None:
+            _mv, start_offs, count, u64_fmt, raw_data, byte_order = self._string_array
+            unpack_u64 = struct.Struct(u64_fmt).unpack_from
+            u64_dtype = np.dtype(np.uint64).newbyteorder(byte_order)
+            u8_dtype = np.dtype(np.uint8).newbyteorder(byte_order)
+            pos = start_offs
+            data_idxs: list[int] = []
+            for _ in range(count):
+                slen = unpack_u64(_mv, pos)[0]
+                parts.append(raw_data[pos:pos + 8].view(dtype=u64_dtype)[:1])
+                data_idxs.append(len(parts))
+                parts.append(raw_data[pos + 8:pos + 8 + slen].view(dtype=u8_dtype)[:slen])
+                pos += 8 + slen
+            self._data = data_idxs
+            self._parts = parts
+        else:
+            self._parts = parts
+            self._data = [-1]
 
-    # Indexes into parts that we can call the actual data. For example
-    # an array of strings will be populated with indexes to the actual
-    # string data.
-    data: list[int] = [-1]
+    @property
+    def parts(self) -> list[npt.NDArray[Any]]:
+        if self._parts is None:
+            self._materialize()
+        return self._parts  # type: ignore[return-value]
 
-    types: list[GGUFValueType] = []
+    @property
+    def data(self) -> list[int]:
+        if self._data is None:
+            self._materialize()
+        return self._data  # type: ignore[return-value]
+
+    @property
+    def array_length(self) -> int | None:
+        if not self.types or self.types[0] != GGUFValueType.ARRAY:
+            return None
+        if self._scalar_array is not None:
+            return len(self._scalar_array)
+        if self._string_array is not None:
+            return int(self._string_array[2])
+        return len(self.data)
+
+    def __len__(self) -> int:
+        return 5
+
+    def __iter__(self):
+        yield self.offset
+        yield self.name
+        yield self.parts
+        yield self.data
+        yield self.types
+
+    def __getitem__(self, index: int) -> Any:
+        return (self.offset, self.name, self.parts, self.data, self.types)[index]
+
+    def __repr__(self) -> str:
+        return f'ReaderField(offset={self.offset!r}, name={self.name!r}, types={self.types!r})'
 
     def contents(self, index_or_slice: int | slice = slice(None)) -> Any:
+        if self._scalar_array is not None:
+            if isinstance(index_or_slice, int):
+                return self._scalar_array[index_or_slice].item()
+            return self._scalar_array[index_or_slice].tolist()
+
+        if self._string_array is not None:
+            mv, start_offs, count, u64_fmt, _raw_data, _byte_order = self._string_array
+            unpack_u64 = struct.Struct(u64_fmt).unpack_from
+            if isinstance(index_or_slice, int):
+                idx = index_or_slice + count if index_or_slice < 0 else index_or_slice
+                if idx < 0 or idx >= count:
+                    raise IndexError('ReaderField string array index out of range')
+                pos = start_offs
+                for _ in range(idx):
+                    pos += 8 + unpack_u64(mv, pos)[0]
+                slen = unpack_u64(mv, pos)[0]
+                return bytes(mv[pos + 8:pos + 8 + slen]).decode('utf-8')
+            if index_or_slice == slice(None):
+                out: list[str] = []
+                append = out.append
+                pos = start_offs
+                for _ in range(count):
+                    slen = unpack_u64(mv, pos)[0]
+                    start = pos + 8
+                    pos = start + slen
+                    append(bytes(mv[start:pos]).decode('utf-8'))
+                return out
+            start_i, stop_i, step_i = index_or_slice.indices(count)
+            if step_i > 0:
+                if start_i >= stop_i:
+                    return []
+                out = []
+                append = out.append
+                pos = start_offs
+                for idx in range(stop_i):
+                    slen = unpack_u64(mv, pos)[0]
+                    s0 = pos + 8
+                    pos = s0 + slen
+                    if idx >= start_i and (idx - start_i) % step_i == 0:
+                        append(bytes(mv[s0:pos]).decode('utf-8'))
+                return out
+            # Negative step: decode needed prefix and slice with exact Python semantics.
+            limit = min(start_i + 1, count)
+            tmp: list[str] = []
+            append = tmp.append
+            pos = start_offs
+            for _ in range(limit):
+                slen = unpack_u64(mv, pos)[0]
+                s0 = pos + 8
+                pos = s0 + slen
+                append(bytes(mv[s0:pos]).decode('utf-8'))
+            return tmp[index_or_slice]
+
         if self.types:
             to_string = lambda x: str(x.tobytes(), encoding='utf-8') # noqa: E731
             main_type = self.types[0]
@@ -75,20 +206,6 @@ class ReaderField(NamedTuple):
                     else:
                         return [to_string(self.parts[idx]) for idx in indices] # type: ignore
                 else:
-                    # FIXME: When/if _get_field_parts() support multi-dimensional arrays, this must do so too
-
-                    # Check if it's unsafe to perform slice optimization on data
-                    # if any(True for idx in self.data if len(self.parts[idx]) != 1):
-                    #     optim_slice = slice(None)
-                    # else:
-                    #     optim_slice = index_or_slice
-                    #     index_or_slice = slice(None)
-
-                    # if isinstance(optim_slice, int):
-                    #     return self.parts[self.data[optim_slice]].tolist()[0]
-                    # else:
-                    #     return [pv for idx in self.data[optim_slice] for pv in self.parts[idx].tolist()][index_or_slice]
-
                     if isinstance(index_or_slice, int):
                         return self.parts[self.data[index_or_slice]].tolist()[0]
                     else:
@@ -203,14 +320,34 @@ class GGUFReader:
     def get_tensor(self, idx: int) -> ReaderTensor:
         return self.tensors[idx]
 
+    _scalar_itemsize: dict[Any, int] = {
+        np.uint8:   1,
+        np.int8:    1,
+        np.uint16:  2,
+        np.int16:   2,
+        np.float16: 2,
+        np.uint32:  4,
+        np.int32:   4,
+        np.float32: 4,
+        np.uint64:  8,
+        np.int64:   8,
+        np.float64: 8,
+        np.bool_:   1,
+    }
+
     def _get(
         self, offset: int, dtype: npt.DTypeLike, count: int = 1, override_order: None | Literal['I', 'S', '<'] = None,
     ) -> npt.NDArray[Any]:
         count = int(count)
-        itemsize = int(np.empty([], dtype = dtype).itemsize)
+        itemsize = self._scalar_itemsize.get(dtype)
+        if itemsize is None:
+            itemsize = int(np.dtype(dtype).itemsize)
         end_offs = offset + itemsize * count
         arr = self.data[offset:end_offs].view(dtype=dtype)[:count]
-        return arr.view(arr.dtype.newbyteorder(self.byte_order if override_order is None else override_order))
+        order = self.byte_order if override_order is None else override_order
+        if order == 'I':
+            return arr
+        return arr.view(arr.dtype.newbyteorder(order))
 
     def _push_field(self, field: ReaderField, skip_sum: bool = False) -> int:
         if field.name in self.fields:
@@ -304,19 +441,79 @@ class GGUFReader:
         )
 
     def _build_fields(self, offs: int, count: int) -> int:
+        mv = memoryview(self.data)
+        nbytes = self.data.nbytes
+        is_le = (self.endianess == GGUFEndian.LITTLE)
+        u64_fmt = '<Q' if is_le else '>Q'
+        unpack_u64 = struct.Struct(u64_fmt).unpack_from
         for _ in range(count):
             orig_offs = offs
             kv_klen, kv_kdata = self._get_str(offs)
             offs += int(kv_klen.nbytes + kv_kdata.nbytes)
             raw_kv_type = self._get(offs, np.uint32)
             offs += int(raw_kv_type.nbytes)
+            key_name = str(bytes(kv_kdata), encoding = 'utf-8')
+            kv_type_id = int(raw_kv_type[0])
+            if kv_type_id == GGUFValueType.ARRAY:
+                raw_itype = self._get(offs, np.uint32)
+                offs_after_itype = offs + int(raw_itype.nbytes)
+                alen = self._get(offs_after_itype, np.uint64)
+                arr_len = int(alen[0])
+                if arr_len > GGUF_MAX_ARRAY_ELEMENTS:
+                    raise ValueError(f'Array length {arr_len} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+                arr_start = offs_after_itype + int(alen.nbytes)
+                itype = GGUFValueType(int(raw_itype[0]))
+                nptype = self.gguf_scalar_to_np.get(itype)
+                if nptype is not None:
+                    itemsize = self._scalar_itemsize[nptype]
+                    arr_end = arr_start + itemsize * arr_len
+                    if arr_end > nbytes:
+                        raise ValueError(
+                            f'Array length {arr_len} exceeds remaining file size {nbytes - arr_start}'
+                        )
+                    arr = self._get(arr_start, nptype, arr_len)
+                    self._push_field(ReaderField(
+                        orig_offs,
+                        key_name,
+                        types = [GGUFValueType.ARRAY, itype],
+                        _scalar_array = arr,
+                        _header_parts = [kv_klen, kv_kdata, raw_kv_type, raw_itype, alen],
+                    ), skip_sum = True)
+                    offs = arr_end
+                    continue
+                if itype == GGUFValueType.STRING:
+                    pos = arr_start
+                    for _ in range(arr_len):
+                        if pos + 8 > nbytes:
+                            raise ValueError(
+                                f'String header at offset {pos} exceeds file size {nbytes}'
+                            )
+                        slen = unpack_u64(mv, pos)[0]
+                        if slen > GGUF_MAX_STRING_LENGTH:
+                            raise ValueError(
+                                f'String length {slen} exceeds maximum {GGUF_MAX_STRING_LENGTH}'
+                            )
+                        pos += 8 + slen
+                        if pos > nbytes:
+                            raise ValueError(
+                                f'String length {slen} exceeds remaining file size {nbytes - (pos - slen)}'
+                            )
+                    self._push_field(ReaderField(
+                        orig_offs,
+                        key_name,
+                        types = [GGUFValueType.ARRAY, GGUFValueType.STRING],
+                        _string_array = (mv, arr_start, arr_len, u64_fmt, self.data, self.byte_order),
+                        _header_parts = [kv_klen, kv_kdata, raw_kv_type, raw_itype, alen],
+                    ), skip_sum = True)
+                    offs = pos
+                    continue
             parts: list[npt.NDArray[Any]] = [kv_klen, kv_kdata, raw_kv_type]
             idxs_offs = len(parts)
             field_size, field_parts, field_idxs, field_types = self._get_field_parts(offs, raw_kv_type[0])
             parts += field_parts
             self._push_field(ReaderField(
                 orig_offs,
-                str(bytes(kv_kdata), encoding = 'utf-8'),
+                key_name,
                 parts,
                 [idx + idxs_offs for idx in field_idxs],
                 field_types,

@@ -32,8 +32,52 @@ from . import blackwell
 # routed rows up to which the GEMV path runs: every decode batch the server captures (32 sequences x 8 experts = 256
 # rows) and up to 64 sequences; above it (prefill) every expert is decoded once into the int8 workspace
 DECODE_ROWS = int(os.getenv("KAILLM_ITQ_MOE_DECODE_ROWS", "512"))
+
+# A stage's decode input prepared by the kernel that produced the activations (AMD RDNA: the ffn_norm launch writes the
+# gate_up experts' int8 input, glue_cuda.rms_pair_route): id(activations) -> (weak reference, stage, xq, xs).  One entry
+# at a time; run_raw_decode takes it when the activations and the stage match.
+_PREPARED: dict = {}
+
+
+def offer_prepared_input(x: torch.Tensor, stage, xq: torch.Tensor, xs: torch.Tensor) -> None:
+    import weakref
+
+    _PREPARED.clear()
+    _PREPARED[id(x)] = (weakref.ref(x), stage, xq, xs)
+
+
+# The MoE output's static conv + residual to run in the experts' combine launch (AMD RDNA, glue_rdna.post_combine_conv):
+# id(expert input) -> (weak reference, spec); the spec's "done" is set when it was applied.
+_POST_CONV: dict = {}
+
+
+def offer_post_conv(x: torch.Tensor, spec: dict) -> None:
+    import weakref
+
+    _POST_CONV.clear()
+    _POST_CONV[id(x)] = (weakref.ref(x), spec)
+
+
+def withdraw_post_conv() -> None:
+    _POST_CONV.clear()
+
+
+def _take_post_conv(x: torch.Tensor):
+    entry = _POST_CONV.pop(id(x), None)
+    if entry is None or entry[0]() is not x:
+        return None
+    return entry[1]
+
+
+def _take_prepared_input(x: torch.Tensor, stage):
+    entry = _PREPARED.pop(id(x), None)
+    if entry is None or entry[0]() is not x or entry[1] is not stage:
+        return None
+    return entry[2], entry[3]
 # decode GEMV: every format of a tensor in one launch (0: one launch per format code present, the earlier path)
 ONE_LAUNCH = os.getenv("KAILLM_ITQ_MOE_ONE_LAUNCH", "1") == "1"
+# AMD RDNA 3: routed rows from which the expert-grouped GEMV (rows of one expert share its decode) takes over
+RDNA_GROUPED_MIN_R = int(os.getenv("KAILLM_ITQ_GROUPED_MIN_R", "384"))
 # the stage epilogues' scale gathers / multiplies (and the hybrid NVFP4 merge) as one compiled glue kernel each
 # (inkling/glue.py, KAILLM_INKLING_COMPILE; bitwise equal to the eager ops): KAILLM_ITQ_GLUE=1 / 0, default on sm_86
 # (RTX 3060, chimachima 6.5 GB: decode B1 47.8 -> 48.9 tok/s, prefill 2,048 tokens 727 -> 806; card set bit-identical)
@@ -81,6 +125,9 @@ def _default_prefill_mode(dev: torch.device) -> str:
     # On Ampere sm_86 exact mode, BF16 ITQ prefill cuts per-layer numerical error 174x (0.007% vs 1.22%),
     # saves ~36 MiB peak VRAM (no int8 quant scratch), and stays within ~4% of int8_128 (1477 vs 1538 tok/s).
     if blackwell.is_ampere(dev) and blackwell.trust_me_bro_level() == 0:
+        return "bf16"
+    # On RDNA (ROCm), BF16 for the same exactness: the int8 and BF16 WMMA rates are equal there.
+    if blackwell.is_rocm_rdna(dev):
         return "bf16"
     return "int8_128"
 
@@ -165,11 +212,20 @@ class ITQExpertStage:
         dev = torch.device(device)
         self.device = dev
         self.components = components if dev.type == "cpu" else None       # CPU oracle path
+        from ..weight_utils import copy_to_device_fast
+
         stream = components["stream"].reshape(-1).view(torch.uint8)
         pad = (-stream.numel()) % 4
         if pad:
-            stream = torch.cat([stream, stream.new_zeros(pad)])
-        self.words = stream.view(torch.int32).to(dev)
+            if dev.type == "cuda":
+                words_u8 = torch.zeros(stream.numel() + pad, dtype=torch.uint8, device=dev)
+                words_u8[:stream.numel()].copy_(copy_to_device_fast(stream, dev))
+                self.words = words_u8.view(torch.int32)
+            else:
+                stream = torch.cat([stream, stream.new_zeros(pad)])
+                self.words = stream.view(torch.int32).to(dev)
+        else:
+            self.words = copy_to_device_fast(stream.view(torch.int32), dev)
         self.word_off_host = [o // 4 for o in offsets[:-1]]
         self.woff = torch.tensor(self.word_off_host, dtype=torch.int64, device=dev)
         # kernel format code per expert (itq_kernels.cu fmt_*); 0 = an NVFP4 expert (version 2), skipped by the kernels
@@ -190,6 +246,8 @@ class ITQExpertStage:
             from .moe import ExpertStage
             rb = yg.itq_moe_nvfp4_row_bytes(n)
             data = components["nvfp4"].reshape(-1).view(torch.uint8).reshape(len(self.nv_experts), m, rb)
+            if dev.type == "cuda":
+                data = copy_to_device_fast(data, dev)
             self.nv_stage = ExpertStage(NVFP4, data, m, n, None).to(dev)
             slot = torch.full((E,), -1, dtype=torch.int32)
             slot[torch.tensor(self.nv_experts)] = torch.arange(len(self.nv_experts), dtype=torch.int32)
@@ -315,6 +373,10 @@ class ITQExpertStage:
         y = torch.empty(R, self.m, dtype=torch.float32, device=dev) if out is None else out
         if ONE_LAUNCH:
             t4, t2 = self.tables.get(4), self.tables.get(2)
+            from . import itq_moe_rdna
+            if itq_moe_rdna.enabled(dev) and not 0 < RDNA_GROUPED_MIN_R <= R:   # AMD RDNA 3, below the grouped GEMV
+                itq_moe_rdna.decode_gemv(self, xq, xs, rows_act, ids32, R, act_div, y, stream)
+                return y
             if R <= 8 and os.getenv("KAILLM_ITQ_GEMV_SK2", "1") != "0":
                 from . import itq_moe_fast
                 flib = itq_moe_fast.library(dev)
@@ -375,16 +437,21 @@ class ITQExpertStage:
         lib = _lib(x.device)
         T, k = ids.shape
         R = T * k
-        xin, pis_ptr = self._prepared_input(x, ids, shared)
-        rows_act = xin.shape[0]
         dev = x.device
         stream = torch.cuda.current_stream(dev).cuda_stream
-        xq = torch.empty(rows_act * self.n // 4, dtype=torch.int32, device=dev)
-        xs = torch.empty(rows_act * self.n // 32, dtype=torch.float32, device=dev)
-        xin, x_code = _itq_x_dtype(xin)
-        _check(lib.itq_prep_rows_fast(xin.data_ptr(), x_code, pis_ptr, self.su.data_ptr(), xq.data_ptr(),
-                                      xs.data_ptr(), rows_act, self.n, xin.stride(0), self.block_in, rows_act,
-                                      stream), "prep_rows_fast")
+        prepared = _take_prepared_input(x, self) if (_PREPARED and shared) else None
+        if prepared is not None:
+            xq, xs = prepared
+            rows_act = x.shape[0]
+        else:
+            xin, pis_ptr = self._prepared_input(x, ids, shared)
+            rows_act = xin.shape[0]
+            xq = torch.empty(rows_act * self.n // 4, dtype=torch.int32, device=dev)
+            xs = torch.empty(rows_act * self.n // 32, dtype=torch.float32, device=dev)
+            xin, x_code = _itq_x_dtype(xin)
+            _check(lib.itq_prep_rows_fast(xin.data_ptr(), x_code, pis_ptr, self.su.data_ptr(), xq.data_ptr(),
+                                          xs.data_ptr(), rows_act, self.n, xin.stride(0), self.block_in, rows_act,
+                                          stream), "prep_rows_fast")
         if ids32 is None:
             ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if shared else 1, dev, stream, out=out)
@@ -393,11 +460,16 @@ class ITQExpertStage:
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
         from .itq_moe_prefill import moe_dense_bf16_fast, moe_dense_fp16_fast, moe_dense_i8_blk128
         dev = q_or_xr.device
+        if mode == "bf16" and w8 is None:
+            from . import itq_moe_rdna
+            y = itq_moe_rdna.prefill_wmma(self, q_or_xr, ids, shared)  # AMD RDNA 3: trellis decode + WMMA, one kernel
+            if y is not None:
+                return y
         stream = torch.cuda.current_stream(dev).cuda_stream
         T, k = ids.shape
         R = T * k
         route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
-        block_m = 64 if (R > 4096 or (not blackwell.has_tensor_cores(dev) and R >= 2048)) else 32
+        block_m = 64 if (R > 4096 or (not blackwell.triton_dot_tc(dev) and R >= 2048)) else 32
         if self.nv_experts or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned (-1) rows -> dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
             sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, self.E + 1)
@@ -900,6 +972,14 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
             dn.nv_stage.run(x_dn_nv, dn_nv_slots, False, out=y_dn)
             del x_dn_nv
 
+    post_conv = _take_post_conv(x) if _POST_CONV else None
+    if post_conv is not None and not use_hyb_comb and dn.m == 2304 and k == 8:
+        from . import glue_rdna
+
+        if glue_rdna.combine_conv_enabled(dev):
+            out = glue_rdna.post_combine_conv(y_dn, dn.sv, pos_dn_ptr, ids32, w32, post_conv, T)
+            post_conv["done"] = True
+            return out
     out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)
     if use_hyb_comb:
         _check(flib.itq_moe_hybrid_post_combine(

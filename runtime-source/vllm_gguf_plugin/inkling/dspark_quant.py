@@ -13,10 +13,10 @@ from torch import nn
 
 from ..quantization.humming import GGUFHummingLinear, humming_available
 
-try:
-    from triton.language.extra.cuda import libdevice as _libdevice
-except Exception:
+try:   # the backend-neutral module (the CUDA one's functions do not compile for AMD GPUs)
     from triton.language.extra import libdevice as _libdevice
+except Exception:
+    from triton.language.extra.cuda import libdevice as _libdevice
 
 
 @triton.jit
@@ -96,6 +96,245 @@ class HummingLinearAdapter(nn.Module):
         xin = x if x.dtype == self.humming.dtype else x.to(self.humming.dtype)
         y = self.humming(xin, self.bias)
         return (y, None) if self.return_tuple else y
+
+
+_GGUF_Q4_0 = 2
+_GGUF_Q8_0 = 8
+
+
+@torch.no_grad()
+def pack_gguf_q4_0_gpu(weight: torch.Tensor, *, chunk_rows: int = 8192) -> torch.Tensor:
+    """Pack dense [N, K] (K % 32 == 0) tensor on GPU into GGUF Q4_0 bytes [N, (K // 32) * 18]."""
+    N, K = weight.shape
+    if K % 32 != 0:
+        raise ValueError(f"K={K} must be divisible by 32 for GGUF Q4_0")
+    nb = K // 32
+    out = torch.empty((N, nb * 18), dtype=torch.uint8, device=weight.device)
+    for r0 in range(0, N, chunk_rows):
+        r1 = min(N, r0 + chunk_rows)
+        wg = weight[r0:r1].detach().float().reshape(r1 - r0, nb, 32)
+        idx = wg.abs().argmax(dim=-1, keepdim=True)
+        maxv = wg.gather(-1, idx).squeeze(-1)
+        d_h = (maxv / -8.0).to(torch.float16)
+        d_f = d_h.float()
+        inv_d = torch.where(d_f != 0.0, 1.0 / d_f, torch.zeros_like(d_f))
+        q = (torch.round(wg * inv_d.unsqueeze(-1)) + 8.0).clamp(0.0, 15.0).to(torch.uint8)
+        qs = q[..., :16] | (q[..., 16:] << 4)
+        d_bytes = d_h.contiguous().view(torch.uint8).reshape(r1 - r0, nb, 2)
+        out[r0:r1] = torch.cat([d_bytes, qs], dim=-1).reshape(r1 - r0, nb * 18)
+    return out
+
+
+@torch.no_grad()
+def pack_gguf_q8_0_gpu(weight: torch.Tensor, *, chunk_rows: int = 8192) -> torch.Tensor:
+    """Pack dense [N, K] (K % 32 == 0) tensor on GPU into GGUF Q8_0 bytes [N, (K // 32) * 34]."""
+    N, K = weight.shape
+    if K % 32 != 0:
+        raise ValueError(f"K={K} must be divisible by 32 for GGUF Q8_0")
+    nb = K // 32
+    out = torch.empty((N, nb * 34), dtype=torch.uint8, device=weight.device)
+    for r0 in range(0, N, chunk_rows):
+        r1 = min(N, r0 + chunk_rows)
+        wg = weight[r0:r1].detach().float().reshape(r1 - r0, nb, 32)
+        amax = wg.abs().amax(dim=-1)
+        d_h = (amax / 127.0).to(torch.float16)
+        d_f = d_h.float()
+        inv_d = torch.where(d_f > 0.0, 1.0 / d_f, torch.zeros_like(d_f))
+        q = torch.round(wg * inv_d.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+        d_bytes = d_h.contiguous().view(torch.uint8).reshape(r1 - r0, nb, 2)
+        q_bytes = q.contiguous().view(torch.uint8).reshape(r1 - r0, nb, 32)
+        out[r0:r1] = torch.cat([d_bytes, q_bytes], dim=-1).reshape(r1 - r0, nb * 34)
+    return out
+
+
+@torch.no_grad()
+def pack_q2_32_chunk_gpu(w_chunk: torch.Tensor, *, iters: int = 3) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack dense [C, K] (K % 32 == 0) tensor into 2-bit asymmetric per-32 (qs [C, nb*2] i32, dm [C, nb, 2] f16)."""
+    C, K = w_chunk.shape
+    if K % 32 != 0:
+        raise ValueError(f"K={K} must be divisible by 32 for Q2_32")
+    nb = K // 32
+    wg = w_chunk.detach().float().reshape(C, nb, 32)
+    mu = wg.mean(dim=-1)
+    sd = wg.std(dim=-1, unbiased=False).clamp_min(1e-8)
+    d = sd * 1.007
+    m = mu - 1.51 * sd
+    for _ in range(iters):
+        inv_d = torch.where(d.abs() > 1e-12, 1.0 / d, torch.zeros_like(d))
+        q = torch.round((wg - m.unsqueeze(-1)) * inv_d.unsqueeze(-1)).clamp(0.0, 3.0)
+        qb = q.mean(dim=-1)
+        dq = q - qb.unsqueeze(-1)
+        vq = (dq * dq).mean(dim=-1)
+        cov = (dq * (wg - mu.unsqueeze(-1))).mean(dim=-1)
+        d = torch.where(vq > 1e-8, cov / vq, torch.zeros_like(vq))
+        m = mu - d * qb
+    d_h = d.to(torch.float16)
+    m_h = m.to(torch.float16)
+    d_f = d_h.float()
+    m_f = m_h.float()
+    inv_d = torch.where(d_f.abs() > 1e-12, 1.0 / d_f, torch.zeros_like(d_f))
+    q = torch.round((wg - m_f.unsqueeze(-1)) * inv_d.unsqueeze(-1)).clamp(0.0, 3.0).to(torch.int32)
+    qg = q.reshape(C, nb, 2, 4, 4)
+    packed = (qg[..., 0, :] | (qg[..., 1, :] << 2) | (qg[..., 2, :] << 4) | (qg[..., 3, :] << 6)).to(torch.uint8)
+    qs = packed.contiguous().view(torch.int32).reshape(C, nb * 2)
+    dm = torch.stack([d_h, m_h], dim=-1).contiguous()
+    return qs, dm
+
+
+class GGUFDraftLinearAdapter(nn.Module):
+    """Drop-in replacement for draft nn.Linear / vLLM LinearBase backed by GGUF Q4_0/Q8_0 on ROCm."""
+
+    def __init__(self, qweight: torch.Tensor, qtype: int, out_features: int, *,
+                 dtype: torch.dtype = torch.bfloat16, return_tuple: bool = False,
+                 bias: torch.Tensor | None = None):
+        super().__init__()
+        self.register_buffer("qweight", qweight)
+        self.qtype = int(qtype)
+        self.out_features = int(out_features)
+        self.dtype = dtype
+        self.return_tuple = return_tuple
+        if bias is not None:
+            self.register_buffer("bias", bias)
+        else:
+            self.bias = None
+
+    def forward(self, x: torch.Tensor):
+        from ..quantization.linear import _fused_mul_mat_gguf
+
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1])
+        xin = x2d if (x2d.dtype == self.dtype and x2d.is_contiguous()) else x2d.to(self.dtype).contiguous()
+        y = _fused_mul_mat_gguf(xin, self.qweight, self.qtype)
+        if self.bias is not None:
+            y = y + self.bias
+        y = y.reshape(*orig_shape[:-1], self.out_features)
+        return (y, None) if self.return_tuple else y
+
+
+class Q2DraftLMHeadAdapter(nn.Module):
+    """Drafter-only 2-bit asymmetric per-32 LM head adapter using RDNA dp4a GEMV."""
+
+    def __init__(self, qs: torch.Tensor, dm: torch.Tensor, out_features: int, *,
+                 dtype: torch.dtype = torch.bfloat16, bias: torch.Tensor | None = None):
+        super().__init__()
+        self.register_buffer("qs", qs)
+        self.register_buffer("dm", dm)
+        self.out_features = int(out_features)
+        self.dtype = dtype
+        if bias is not None:
+            self.register_buffer("bias", bias)
+        else:
+            self.bias = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from . import glue_rdna
+
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1])
+        xin = x2d if (x2d.dtype == self.dtype and x2d.is_contiguous()) else x2d.to(self.dtype).contiguous()
+        y = glue_rdna.q2_32_gemv(self.qs, self.dm, xin)
+        if self.bias is not None:
+            y = y + self.bias
+        return y.reshape(*orig_shape[:-1], self.out_features)
+
+
+@torch.no_grad()
+def quantize_weight_to_gguf_draft(
+    weight: torch.Tensor,
+    *,
+    qfmt: str = "q4_0",
+    dtype: torch.dtype = torch.bfloat16,
+    return_tuple: bool = False,
+    bias: torch.Tensor | None = None,
+) -> GGUFDraftLinearAdapter | None:
+    """Quantize dense [N, K] weight on GPU into a GGUFDraftLinearAdapter (Q4_0 or Q8_0)."""
+    N, K = weight.shape
+    if K % 32 != 0:
+        return None
+    if qfmt == "q4_0":
+        qw = pack_gguf_q4_0_gpu(weight)
+        qtype = _GGUF_Q4_0
+    elif qfmt == "q8_0":
+        qw = pack_gguf_q8_0_gpu(weight)
+        qtype = _GGUF_Q8_0
+    else:
+        return None
+    b_dev = bias.detach().to(device=weight.device, dtype=dtype).contiguous() if bias is not None else None
+    return GGUFDraftLinearAdapter(qw, qtype, N, dtype=dtype, return_tuple=return_tuple, bias=b_dev)
+
+
+@torch.no_grad()
+def build_rocm_draft_lm_head(
+    lm_head,
+    *,
+    bits: int,
+    min_vocab: int,
+    dtype: torch.dtype,
+    chunk_rows: int = 8192,
+) -> nn.Module | None:
+    """Build a drafter-only 2-bit (Q2_32) or 4-bit (Q4_0) copy of lm_head without modifying target lm_head."""
+    if lm_head is None or bits not in (2, 4):
+        return None
+    import gguf
+    from .. import ops
+    from ..quantization.linear import _view_scalar_qweight
+    from ..quantization.utils import UNQUANTIZED_TYPES
+
+    w_dense = None
+    qweight = None
+    qtype = None
+    if hasattr(lm_head, "qweight") and hasattr(lm_head, "qweight_type"):
+        qweight = lm_head.qweight
+        qtype = int(lm_head.qweight_type.weight_type)
+        if qtype in UNQUANTIZED_TYPES:
+            w_dense = _view_scalar_qweight(qweight, qtype)
+            V, K = int(w_dense.shape[0]), int(w_dense.shape[1])
+            qweight = None
+        elif qtype in gguf.GGML_QUANT_SIZES:
+            block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+            V = int(qweight.shape[0])
+            K = int(qweight.shape[1]) // type_size * block_size
+        else:
+            return None
+    elif hasattr(lm_head, "weight") and lm_head.weight is not None:
+        w_dense = lm_head.weight.detach()
+        V, K = int(w_dense.shape[0]), int(w_dense.shape[1])
+    else:
+        return None
+
+    if K % 32 != 0 or V < min_vocab:
+        return None
+
+    dev = qweight.device if qweight is not None else w_dense.device
+    nb = K // 32
+    bias_raw = getattr(lm_head, "bias", None)
+    b_dev = bias_raw.detach().to(device=dev, dtype=dtype).contiguous() if bias_raw is not None else None
+
+    if bits == 2:
+        qs_out = torch.empty((V, nb * 2), dtype=torch.int32, device=dev)
+        dm_out = torch.empty((V, nb, 2), dtype=torch.float16, device=dev)
+        for r0 in range(0, V, chunk_rows):
+            r1 = min(V, r0 + chunk_rows)
+            if qweight is not None:
+                wc = ops.ggml_dequantize(qweight[r0:r1].contiguous(), qtype, r1 - r0, K, torch.float32)
+            else:
+                wc = w_dense[r0:r1].float()
+            qs_c, dm_c = pack_q2_32_chunk_gpu(wc)
+            qs_out[r0:r1] = qs_c
+            dm_out[r0:r1] = dm_c
+            del wc, qs_c, dm_c
+        return Q2DraftLMHeadAdapter(qs_out, dm_out, V, dtype=dtype, bias=b_dev)
+
+    qw_out = torch.empty((V, nb * 18), dtype=torch.uint8, device=dev)
+    for r0 in range(0, V, chunk_rows):
+        r1 = min(V, r0 + chunk_rows)
+        if qweight is not None:
+            wc = ops.ggml_dequantize(qweight[r0:r1].contiguous(), qtype, r1 - r0, K, torch.float32)
+        else:
+            wc = w_dense[r0:r1].float()
+        qw_out[r0:r1] = pack_gguf_q4_0_gpu(wc, chunk_rows=chunk_rows)
+        del wc
+    return GGUFDraftLinearAdapter(qw_out, _GGUF_Q4_0, V, dtype=dtype, return_tuple=False, bias=b_dev)
 
 
 def _pack_bits_gpu(codes: torch.Tensor, bits: int) -> torch.Tensor:
@@ -253,6 +492,9 @@ def optimize_dspark_model(model) -> None:
         and blackwell.has_tensor_cores(dev)
         and (not blackwell.is_turing(dev) or os.environ.get("KAILLM_TURING_HUMMING", "0") == "1")
     )
+    is_rocm_rdna = blackwell.is_rocm_rdna(dev)
+    rocm_quant = os.environ.get("KAILLM_DSPARK_ROCM_QUANT", "q4_0" if is_rocm_rdna else "off").lower()
+    use_rocm_gguf = is_rocm_rdna and not use_humming and rocm_quant in ("q4_0", "q8_0")
     use_i8 = os.environ.get("KAILLM_DSPARK_INT8", "1") != "0"
     a_quant = "int8" if use_i8 else None
 
@@ -307,6 +549,10 @@ def optimize_dspark_model(model) -> None:
             model.markov.topk_cand = markov_topk
         else:
             folded_lin = _try_humming(w_folded, bits=markov_bits, return_tuple=False)
+            if folded_lin is None and use_rocm_gguf:
+                folded_lin = quantize_weight_to_gguf_draft(
+                    w_folded, qfmt=rocm_quant, dtype=dtype, return_tuple=False,
+                )
             if folded_lin is None:
                 folded_lin = nn.Linear(rank, V, bias=False, device=dev, dtype=dtype)
                 folded_lin.weight.copy_(w_folded)
@@ -339,12 +585,20 @@ def optimize_dspark_model(model) -> None:
                 model.markov.output = folded_lin
                 if b_folded is not None:
                     model.markov.register_buffer("folded_bias", b_folded)
+        elif use_rocm_gguf:
+            folded_lin = quantize_weight_to_gguf_draft(
+                w_folded, qfmt=rocm_quant, dtype=dtype, return_tuple=False,
+            )
+            if folded_lin is not None:
+                model.markov.output = folded_lin
+                if b_folded is not None:
+                    model.markov.register_buffer("folded_bias", b_folded)
 
     # 1b. Exact algebraic split of Markov joint_proj (7x smaller L2-resident GEMV in sequential loop)
     if hasattr(model.markov, "split_joint_exact") and os.environ.get("KAILLM_DSPARK_SPLIT_JOINT", "1") != "0":
         model.markov.split_joint_exact()
 
-    # 2. Quantize all 3 DraftLayer linears from 16-bit (524 MB) to Humming (when Tensor Cores exist)
+    # 2. Quantize all 3 DraftLayer linears from 16-bit (524 MB) to Humming (NVIDIA) or GGUF Q4_0/Q8_0 (ROCm RDNA)
     default_draft_bits = "4" if tmb_level >= 3 else "5"
     draft_bits = int(os.environ.get("KAILLM_DSPARK_BITS", default_draft_bits))
     if use_humming and draft_bits in (4, 5, 8):
@@ -368,4 +622,40 @@ def optimize_dspark_model(model) -> None:
                     repl = _try_humming(mod.weight, bits=draft_bits, return_tuple=True, bias=b)
                     if repl is not None:
                         setattr(parent, attr, repl)
+    elif use_rocm_gguf:
+        for layer in model.model.layers:
+            if isinstance(layer.context_kv, nn.Linear):
+                repl = quantize_weight_to_gguf_draft(
+                    layer.context_kv.weight, qfmt=rocm_quant, dtype=dtype,
+                    return_tuple=False, bias=layer.context_kv.bias,
+                )
+                if repl is not None:
+                    layer.context_kv = repl
+            for parent, attr in (
+                (layer.self_attn, "qkv_proj"),
+                (layer.self_attn, "o_proj"),
+                (layer.mlp, "gate_up_proj"),
+                (layer.mlp, "down_proj"),
+            ):
+                mod = getattr(parent, attr)
+                if (hasattr(mod, "weight") and mod.weight is not None
+                        and not isinstance(mod, (HummingLinearAdapter, GGUFDraftLinearAdapter))):
+                    b = getattr(mod, "bias", None)
+                    repl = quantize_weight_to_gguf_draft(
+                        mod.weight, qfmt=rocm_quant, dtype=dtype, return_tuple=True, bias=b,
+                    )
+                    if repl is not None:
+                        setattr(parent, attr, repl)
+
+    # 3. Drafter-only low-bit LM head on ROCm RDNA (after Markov folding; leaves target lm_head untouched)
+    if is_rocm_rdna and model.lm_head is not None:
+        from . import glue_rdna
+        default_head_bits = "2" if glue_rdna.enabled(dev) else "4"
+        head_bits = int(os.environ.get("KAILLM_DSPARK_HEAD_BITS", default_head_bits))
+        if head_bits in (2, 4):
+            draft_head = build_rocm_draft_lm_head(
+                model.lm_head, bits=head_bits, min_vocab=int(c.unpadded_vocab_size), dtype=dtype,
+            )
+            if draft_head is not None:
+                model._draft_lm_head = draft_head
     torch.cuda.empty_cache()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the Inkling recurrent head with vLLM's draft sampler and target rejection sampler."""
 
+import copy
 import os
 
 import torch
@@ -30,6 +31,26 @@ class InklingDSparkSpeculator(DSparkSpeculator):
         self._capturing_query = False
         self._captured_markov = False
         self._graph_observer = None
+
+    def init_cudagraph_manager(self, cudagraph_mode):
+        # DFlashSpeculator.propose skips the query forward completely when num_speculative_tokens == 0
+        # (updating only context KV) and always dispatches query_cudagraph_manager with
+        # uniform_token_count = self.num_query_per_req (block_length). Hide any per-batch-size draft
+        # schedule from query_cudagraph_manager so it does not try to capture query_len = 1 graphs
+        # (which violate local_block_attention's block_length contract), while the target model's
+        # CudaGraphManager still sees the schedule and captures both plain (1) and verify (1 + N) graphs.
+        saved_vllm_config = self.vllm_config
+        spec = getattr(saved_vllm_config, 'speculative_config', None)
+        if spec is not None and getattr(spec, 'num_speculative_tokens_per_batch_size', None):
+            cfg = copy.copy(saved_vllm_config)
+            spec_copy = copy.copy(spec)
+            spec_copy.num_speculative_tokens_per_batch_size = None
+            cfg.speculative_config = spec_copy
+            self.vllm_config = cfg
+        try:
+            super().init_cudagraph_manager(cudagraph_mode)
+        finally:
+            self.vllm_config = saved_vllm_config
 
     def capture(self):
         if self._graph_observer is not None:

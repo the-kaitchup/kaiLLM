@@ -164,16 +164,23 @@ def inkling_generation_config(md: dict) -> dict:
 
 def prepare_inkling_metadata(model, cache_dir=None):
     """Write config and tokenizer files for a supported fixed-loop Inkling GGUF."""
+    from .qwen4_metadata import peek_gguf_architecture
+
     shards = resolve_gguf_shards(model)
+    arch = peek_gguf_architecture(shards[0])
+    if arch is not None and arch not in (ARCH, "inkling2"):
+        return None
+    key = hashlib.sha256(json.dumps([str(Path(shards[0]).resolve()), os.path.getsize(shards[0]),
+                                     INKLING_METADATA_VERSION]).encode()).hexdigest()[:20]
+    root = Path(cache_dir or os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "inkling-metadata" / key
+    if (root / "config.json").is_file():
+        return root
     reader = gguf.GGUFReader(str(shards[0]))
     md = read_gguf_metadata(reader)
     if md.get("general.architecture") == "inkling2" and "inkling2.num_loops" in md:
         md = legacy_loop_metadata(md)
     if md.get("general.architecture") != ARCH:
         return None
-    key = hashlib.sha256(json.dumps([str(Path(shards[0]).resolve()), os.path.getsize(shards[0]),
-                                     INKLING_METADATA_VERSION]).encode()).hexdigest()[:20]
-    root = Path(cache_dir or os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "inkling-metadata" / key
     with FileLock(str(root) + ".lock"):
         if (root / "config.json").is_file():
             return root

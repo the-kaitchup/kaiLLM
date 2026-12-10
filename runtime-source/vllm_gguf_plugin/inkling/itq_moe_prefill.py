@@ -296,7 +296,7 @@ def moe_dense_fp16_fast(
     """FP16 grouped GEMM for ITQ prefill: cuBLAS HMMA on RTX 20xx TC, Triton NO_TC IEEE on GTX 16xx (2.55 TF)."""
     from . import blackwell
     dev = x_fp16.device
-    no_tc = not blackwell.has_tensor_cores(dev)
+    no_tc = not blackwell.triton_dot_tc(dev)
     is_turing = blackwell.is_turing(dev)
     cublas_env = os.environ.get("KAILLM_MOE_CUBLAS")
     if cublas_env == "1" or (is_turing and not no_tc and cublas_env != "0"):
@@ -333,7 +333,7 @@ def moe_dense_bf16_fast(
 ) -> torch.Tensor:
     from . import blackwell
     dev = x_bf16.device
-    no_tc = not blackwell.has_tensor_cores(dev)
+    no_tc = not blackwell.triton_dot_tc(dev)
     is_turing = blackwell.is_turing(dev)
     cublas_env = os.environ.get("KAILLM_MOE_CUBLAS")
     if (no_tc and cublas_env == "1") or (is_turing and not no_tc and cublas_env != "0"):

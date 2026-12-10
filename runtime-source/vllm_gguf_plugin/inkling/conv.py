@@ -34,6 +34,7 @@ class InklingConvState(nn.Module):
         self.kv_cache = (torch.tensor([]),)
         config = get_current_vllm_config()
         self.num_spec_tokens = config.num_speculative_tokens
+        self.compilation_config = config.compilation_config
         ctx = config.compilation_config.static_forward_context
         if prefix in ctx:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -43,6 +44,36 @@ class InklingConvState(nn.Module):
         from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
         return MambaStateShapeCalculator.short_conv_state_shape(tp_world_size=1, intermediate_size=self.channels,
                                                                conv_kernel=self.n_conv, num_spec=self.num_spec_tokens)
+
+    def checkpoints(self) -> int:
+        """The prefill checkpoint blocks this state declares in align mode (prefix caching): 0, 1 or 2.
+
+        1: the state at a prompt's last cacheable block boundary is written inside the step (conv_checkpoint), so the
+        scheduler need not end a step there and run the prompt's tail as a second one.  2: a shared-prefix junction's
+        state as well (conv_reserved_states; kaiLLM's scheduler then does not end the step at the junction either).
+        Only where every step that can hold such a state runs eagerly: it needs a query longer than a block (16 tokens
+        or more), so either the graphs replay decode batches only or no captured graph is larger than 16 tokens.
+        KAILLM_INKLING_CONV_CHECKPOINTS = 0 / 1 / 2; by default 2 on AMD GPUs (ROCm) and 0 elsewhere."""
+        blocks = int(os.getenv("KAILLM_INKLING_CONV_CHECKPOINTS", "2" if torch.version.hip else "0"))
+        if blocks <= 0 or self.cache_config.mamba_cache_mode != "align":
+            return 0
+        compilation = self.compilation_config
+        mode = getattr(compilation.cudagraph_mode, "name", "NONE")
+        eager = mode in ("NONE", "FULL_DECODE_ONLY") or (mode == "FULL"
+                                                          and (compilation.max_cudagraph_capture_size or 0) <= 16)
+        return min(blocks, 2) if eager else 0
+
+    def get_prefill_checkpoint_alignment(self):
+        return 1 if self.checkpoints() else None
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        from dataclasses import replace
+        from vllm.v1.kv_cache_interface import MambaSpec
+        blocks = self.checkpoints()
+        if isinstance(spec, MambaSpec) and blocks:
+            return replace(spec, num_prefill_checkpoint_blocks=blocks, prefill_checkpoint_alignment=1)
+        return spec
 
     def get_state_dtype(self):
         from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
@@ -58,6 +89,9 @@ class InklingConvState(nn.Module):
         if os.getenv("KAILLM_INKLING_FULL_GRAPHS") == "1" or os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"):
             from .conv_graph import conv_graph_backend
             return conv_graph_backend()
+        if self.checkpoints():
+            from .conv_graph import conv_checkpoint_backend
+            return conv_checkpoint_backend()
         return super().get_attn_backend()
 
     def metadata(self):
@@ -70,6 +104,37 @@ class InklingConvState(nn.Module):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
         st = self.kv_cache[0]
         return st if is_conv_state_dim_first() else st.transpose(-1, -2)
+
+
+def write_checkpoints(state: InklingConvState, x: torch.Tensor, offset: int, md=None) -> None:
+    """Write the states this step must leave inside its queries for the convolution on channels [offset, offset + C)
+    (its input x): the prompt's prefill checkpoint, and with two checkpoint blocks declared every block vLLM
+    reserved in the step (a shared-prefix junction).  A reserved state that is not written would leave the prefix
+    cache a wrong state, so a batch this cannot serve raises."""
+    md = state.metadata() if md is None else md
+    if md is None:
+        return
+    if not hasattr(md, "checkpoint"):
+        # metadata from a builder that knows no checkpoints: only right if no checkpoint blocks were declared
+        if state.checkpoints() and int(getattr(md, "num_prefills", 1) or 0):
+            raise RuntimeError("Inkling convolution: the metadata of this step carries no prefill checkpoints")
+        return
+    checkpoint, columns = md.checkpoint, int(getattr(md, "reserved_columns", 0) or 0)
+    if checkpoint is None and not columns:
+        return
+    graph = hasattr(md, "offsets")                               # ConvGraphMetadata, else conv_checkpoint_backend's
+    starts = md.offsets if graph else getattr(md, "checkpoint_starts", None)
+    if starts is None or not x.is_cuda:
+        raise RuntimeError("Inkling convolution: this batch cannot write its in-step prefix-cache states")
+    from .triton_conv import conv_checkpoint, conv_reserved_states
+    if checkpoint is not None:
+        conv_checkpoint(state.states(), x, offset, checkpoint, starts)
+    if columns and state.checkpoints() >= 2:
+        if graph:
+            table, seq_lens, block_size = md.block_table, md.seq_lens, md.block_size
+        else:
+            table, seq_lens, block_size = md.reserved_block_table, md.reserved_seq_lens, md.reserved_block_size
+        conv_reserved_states(state.states(), x, offset, table, starts, seq_lens, block_size, columns)
 
 
 _CONV_CLS = None
@@ -243,6 +308,7 @@ def conv_step(state: InklingConvState, x: torch.Tensor, weight: torch.Tensor, of
             return torch.zeros_like(x, dtype=odt) if residual is None else residual.to(odt)
         hist = torch.zeros(state.n_conv - 1, C, dtype=torch.float32, device=x.device)
         r = convolve(x, weight, hist, dynamic, n_heads)[0].to(odt); return r if residual is None else (residual + r)
+    write_checkpoints(state, x, offset, md)
     from .conv_graph import ConvGraphMetadata, conv_mixed
     if isinstance(md, ConvGraphMetadata):
         if state.num_spec_tokens:

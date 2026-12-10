@@ -55,8 +55,12 @@ class ExtensionStep(unittest.TestCase):
     def test_gpu_query_failure_means_no_gpu(self):
         env = {k: v for k, v in os.environ.items() if k != "KAILLM_CUDA_CAPABILITY"}
         with patch.dict(os.environ, env, clear=True):
-            with patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")):
+            with (patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")),
+                  patch("kaillm.cli.query_rocm_gpu", side_effect=OSError("no AMD GPU"))):
                 self.assertIsNone(ext.gpu_capability())
+            with (patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")),
+                  patch("kaillm.cli.query_rocm_gpu", return_value={"compute_capability": "gfx1100"})):
+                self.assertEqual(ext.gpu_capability(), "gfx1100")
             completed = subprocess.CompletedProcess([], 0, stdout="8.6\n", stderr="")
             with patch.object(ext.subprocess, "run", return_value=completed):
                 self.assertEqual(ext.gpu_capability(), "8.6")
@@ -67,7 +71,8 @@ class ExtensionStep(unittest.TestCase):
             self.assertEqual(ext.gpu_capability(), "8.6")
             self.assertEqual(ext.decide(ext.gpu_capability(), self.toolkit, self.payload), ("build", None, False))
         with (patch.dict(os.environ, {"KAILLM_CUDA_CAPABILITY": "   "}),
-              patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi"))):
+              patch.object(ext.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")),
+              patch("kaillm.cli.query_rocm_gpu", side_effect=OSError("no AMD GPU"))):
             self.assertIsNone(ext.gpu_capability())
         lines = []
         with (patch.object(ext, "gpu_capability", side_effect=AssertionError("gpu_capability should not run")),

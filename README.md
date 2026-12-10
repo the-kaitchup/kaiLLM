@@ -147,6 +147,15 @@ Batch-one decode highlights (65,536 output tokens per request unless noted):
 | [RTX 3090](speed.md#gpu-3090-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose / code tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 79.2 / 192.9 |
 | [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XXS` | 4,096 prose tokens, exact, temperature 1.0 | 45.4 |
 | [DGX Spark](speed.md#gpu-dgx-spark-1-inkling-dec3) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | 4,096 prose tokens, `--trust-me-bro 3 --dspark --spec-tokens 6` | 61.4 |
+| [RX 7900 XTX](docs/rocm.md#results) | Qwen4-35B-A3B kaiPTQ `IQ2_XS` | raw completion, exact, temperature 1.0, plain (host Engram); 1 / 4 requests | 95.7 / 230.9 |
+| [RX 7900 XTX](docs/rocm.md#results) | Qwen4-35B-A3B Dondon `IQ2_XS` | raw completion, exact, temperature 1.0, plain (host Engram); 1 / 4 requests | 80.7 / 220.3 |
+| [RX 7900 XTX](docs/rocm.md#results) | Inkling 2 Mini kaiPTQ `Q2_K_XS` | raw completion, exact, temperature 1.0, plain; 1 / 4 requests | 96.7 / 222.8 |
+
+The RX 7900 XTX (ROCm) rows ran on a card set below stock: a 272 W power limit
+(the board's default is 303 W) and the core clock capped at 2,000 MHz. The host
+was a Ryzen 5 3600 with 32 GB of DDR4 on Ubuntu 26.04, with ROCm 7.2 PyTorch.
+Decode rates are tokens 40-340 of each answer. [docs/rocm.md](docs/rocm.md#results)
+has prompt times, speculative decoding and the other Qwen4 upload.
 
 ## Models
 
@@ -210,6 +219,22 @@ git clone --branch main https://github.com/the-kaitchup/kaiLLM.git
 cd kaiLLM
 bash install.sh
 ~/.local/share/kaillm/spark/bin/kaillm doctor
+```
+
+### AMD ROCm (RDNA 3)
+
+Qwen4 and Inkling 2 Mini GGUFs run on Radeon RX 7900-series GPUs (`gfx1100`)
+with ROCm 7.1 or newer. Use Linux x86-64, CPython 3.12, and a Python
+environment with ROCm PyTorch and vLLM built for the GPU from
+`f3871c3cbf8a608f7ee833ec4c2c5277f77bee41`. Run the installer in that
+environment. [docs/rocm.md](docs/rocm.md) has the environment recipe, how
+the port works and its results.
+
+```bash
+git clone --branch main https://github.com/the-kaitchup/kaiLLM.git
+cd kaiLLM
+bash install.sh
+~/.local/share/kaillm/rocm/bin/kaillm doctor
 ```
 
 ### CUDA host compiler on rolling Linux

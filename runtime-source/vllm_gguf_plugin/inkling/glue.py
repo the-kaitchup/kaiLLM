@@ -154,6 +154,59 @@ _REF = {"mix": R.mix, "control": R.control, "rms": R.rms, "rms_to": _rms_to, "rm
         "gate_attn": _gate_attn, "gate_up_epilogue": _gate_up_epilogue, "combine": _combine,
         "itq_scales": _itq_scales, "hybrid_merge": _hybrid_merge}
 _COMPILED: dict = {}
+_INDUCTOR_CONFIGURED = False
+
+
+def _configure_inductor() -> None:
+    """Persist TorchInductor cache across reboots and restore parallel compile threads.
+
+    vLLM's ``env_override.py`` forces ``TORCHINDUCTOR_COMPILE_THREADS=1`` at import time,
+    and PyTorch defaults ``TORCHINDUCTOR_CACHE_DIR`` to ``/tmp/torchinductor_<user>``
+    which is wiped on reboot. Persist the cache under ``~/.cache/kaillm/torchinductor``
+    and allow parallel worker compilation (override via ``KAILLM_INDUCTOR_COMPILE_THREADS``).
+    """
+    global _INDUCTOR_CONFIGURED
+    if _INDUCTOR_CONFIGURED:
+        return
+    _INDUCTOR_CONFIGURED = True
+    from pathlib import Path
+
+    explicit_dir = os.environ.get("KAILLM_INDUCTOR_CACHE_DIR", "").strip()
+    cur_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR", "").strip()
+    if explicit_dir:
+        target_dir = explicit_dir
+    elif not cur_dir or cur_dir.startswith("/tmp/torchinductor_"):
+        cache_base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        target_dir = str(cache_base / "kaillm/torchinductor")
+    else:
+        target_dir = cur_dir
+    try:
+        Path(target_dir).mkdir(parents=True, exist_ok=True)
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = target_dir
+    except OSError:
+        pass
+    if not os.environ.get("TRITON_CACHE_DIR", "").strip():
+        triton_dir = str(Path(target_dir).parent / "triton")
+        try:
+            Path(triton_dir).mkdir(parents=True, exist_ok=True)
+            os.environ["TRITON_CACHE_DIR"] = triton_dir
+        except OSError:
+            pass
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    try:
+        threads = int(os.environ.get("KAILLM_INDUCTOR_COMPILE_THREADS", str(min(os.cpu_count() or 4, 8))))
+    except ValueError:
+        threads = 1
+    if threads >= 1:
+        os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = str(threads)
+        try:
+            import torch._inductor.config as inductor_cfg
+
+            inductor_cfg.compile_threads = threads
+            inductor_cfg.fx_graph_cache = True
+        except Exception:
+            pass
 
 
 def _fn(name: str, x: torch.Tensor):
@@ -161,6 +214,7 @@ def _fn(name: str, x: torch.Tensor):
         return _REF[name]
     f = _COMPILED.get(name)
     if f is None:
+        _configure_inductor()
         # one graph per list length (depth mixes see 2-6 states) and per 0/1-specialised token count: room for all
         import torch._dynamo
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
@@ -178,6 +232,11 @@ def _mix_rows_ok(blocks, cur) -> bool:
 
 
 def mix(blocks, cur, query):
+    if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)
+            and cur.dim() == 2 and cur.shape[1] == 2304 and query.dim() == 2 and 1 <= query.shape[0] <= 4):
+        from . import decode_fused_rdna
+        if decode_fused_rdna.mix_enabled(cur.device):
+            return decode_fused_rdna.mix_rdna(blocks, cur, query)
     if (MIX_KERNEL and cur.is_cuda and R.DT == torch.float32 and _mix_rows_ok(blocks, cur)
             and cur.shape[0] <= MIX_MAX_T):
         from .triton_glue import mix_fused

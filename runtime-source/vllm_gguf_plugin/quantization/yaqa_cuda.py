@@ -40,6 +40,10 @@ def _sha256(path):
 def build_cuda_library(source, contract, stem, architecture=None):
     """Build a source-identified optional CUDA library without using the GPU."""
     target = architecture_identity(architecture)
+    if "offload_arch" in target:   # an AMD GPU: the same source through hipcc (native/hip_toolchain.py)
+        from ..native.hip_toolchain import build_hip_library
+
+        return build_hip_library(source, contract, stem, target)
     # kaiLLM deployment: reuse qualified native bytes without rewriting identity.
     native_assets = os.getenv("KAILLM_NATIVE_ASSETS")
     if native_assets:

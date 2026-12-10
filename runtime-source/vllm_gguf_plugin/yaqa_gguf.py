@@ -258,12 +258,14 @@ def read_yaqa_manifest(reader_or_path):
     return {} if profile is None else profile["tensors"]
 
 
-def load_yaqa_components(reader, descriptor):
+def load_yaqa_components(reader, descriptor, *, tensor_map=None, copy_bytes=True):
     """Copy a logical matrix's packed components into CPU Torch tensors."""
     import numpy as np
     import torch
 
-    tensors = {tensor.name: tensor for tensor in reader.tensors}
+    from .weight_utils import _numpy_to_tensor_zerocopy
+
+    tensors = tensor_map if tensor_map is not None else {tensor.name: tensor for tensor in reader.tensors}
     validate_yaqa_descriptor(descriptor, tensors)
     dtypes = {
         0: torch.float32,
@@ -275,13 +277,18 @@ def load_yaqa_components(reader, descriptor):
         28: torch.float64,
         30: torch.bfloat16,
     }
+    byte_swapped = getattr(reader, "byte_order", "I") == "S"
     result = {}
     for field, name in descriptor["components"].items():
         tensor = tensors[name]
         if int(tensor.tensor_type) not in dtypes:
             raise ValueError("YAQA components require ordinary scalar GGUF types")
-        raw = np.array(tensor.data, copy=True).view(np.uint8)
-        value = torch.from_numpy(raw.reshape(-1)).view(dtypes[int(tensor.tensor_type)])
+        if not copy_bytes and not byte_swapped and tensor.data.flags.c_contiguous:
+            raw = np.asarray(tensor.data).view(np.uint8).reshape(-1)
+            value = _numpy_to_tensor_zerocopy(raw).view(dtypes[int(tensor.tensor_type)])
+        else:
+            raw = np.array(tensor.data, copy=True).view(np.uint8)
+            value = torch.from_numpy(raw.reshape(-1)).view(dtypes[int(tensor.tensor_type)])
         result[field] = value.reshape(tuple(reversed(tensor.shape.tolist())))
     if descriptor["codec"] == "itq-moe":
         return check_itq_moe_components(descriptor, result)

@@ -1402,9 +1402,14 @@ def _rel_attention_prefill_cublas_fp32(
 
 
 def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float, window, extent: int,
-                         k_contig=None, v_contig=None, quest_kmin=None, quest_kmax=None):
-    """q [T, H, D], rel [T, H, n_rel], sink [T, H], bias [extent, n_rel]; cache [B, Hkv, bs, 2D] -> [T, H, D] f32."""
+                         k_contig=None, v_contig=None, quest_kmin=None, quest_kmax=None, gate=None):
+    """q [T, H, D], rel [T, H, n_rel], sink [T, H], bias [extent, n_rel]; cache [B, Hkv, bs, 2D] -> [T, H, D] f32.
+    gate (the attention gate's logits [T, H * D], 16-bit): where the path taken can apply it and quantize the gated
+    output in its own launch (attn_cuda.flash_verify_g3 on AMD RDNA), the result is that pair instead."""
     T, H, D = q.shape
+    if cache.shape[2] != 16:                 # a larger block size: the kernels written for 16-token pages still apply
+        from .attention import pages16
+        cache, md = pages16(cache, md)
     Hkv = cache.shape[1]
     G = H // Hkv
     fp8 = cache.dtype in (torch.uint8, torch.float8_e4m3fn)
@@ -1440,6 +1445,12 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
     quest_sink_cfg = int(os.environ.get("KAILLM_QUEST_SINK_PAGES", default_q_sink))
     quest_local_cfg = int(os.environ.get("KAILLM_QUEST_LOCAL_PAGES", default_q_local))
     no_tc = not blackwell.has_tensor_cores(q.device)
+    # the Triton kernels' tl.dot: BF16 on matrix hardware (tensor cores, WMMA on AMD RDNA 3), else IEEE float32
+    dot_f32 = not blackwell.triton_dot_tc(q.device) or os.getenv("KAILLM_INKLING_ATTN_DOT_F32") == "1"
+    # one pipeline stage: with float32 dots, and on AMD RDNA 3, where a second stage doubles a tile's shared memory
+    # and halves the speed of every kernel here
+    rdna = blackwell.is_rocm_rdna(q.device)
+    one_stage = dot_f32 or rdna
     is_turing = blackwell.is_turing(q.device)
     cuda_g3_ok = (
         blackwell.enabled(q) and H == 24 and Hkv == 8 and D == 128 and extent == 1024
@@ -1476,7 +1487,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             # Triton BF16 Tensor Cores win on long full-attention verify on Ampere/Blackwell.
             max_seq = int(getattr(md, "max_seq_len", 0) or 0)
             if no_tc or is_turing or win_i > 0 or (0 < max_seq <= 1536):
-                return flash_verify_g3(q, rel, sink, bias, cache, md, float(scale), window, extent, width)
+                return flash_verify_g3(q, rel, sink, bias, cache, md, float(scale), window, extent, width, gate=gate)
 
     qdt = (torch.float16 if is_turing else torch.bfloat16) if fp8 and not FP8_QUERIES else (torch.float8_e4m3fn if fp8 else cache.dtype)
     q = q.contiguous()
@@ -1501,8 +1512,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     q.stride(0), q.stride(1), quest_kmin.stride(0), quest_kmin.stride(1),
                     bt.stride(0), scores.stride(0), scores.stride(1), bt.shape[1],
                     SINK_P=sink_p, LOCAL_P=local_p, G=G, D=D, PAGE=16, S=score_s,
-                    BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_P=64, NO_TC=no_tc,
-                    num_warps=4, num_stages=1 if no_tc else 2)
+                    BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_P=64, NO_TC=dot_f32,
+                    num_warps=4, num_stages=1 if one_stage else 2)
                 sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
                 S = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 ml = torch.empty(requests, H, S, 2, dtype=torch.float32, device=q.device)
@@ -1514,7 +1525,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=64,
-                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                    NO_TC=dot_f32, num_warps=4, num_stages=1 if one_stage else 2)
                 _decode_exp2_reduce[(requests, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, num_warps=4)
@@ -1533,7 +1544,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=bn,
-                NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                NO_TC=dot_f32, num_warps=4, num_stages=1 if one_stage else 2)
             _decode_exp2_reduce[(requests, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, num_warps=4)
@@ -1556,8 +1567,8 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     q.stride(0), q.stride(1), quest_kmin.stride(0), quest_kmin.stride(1),
                     bt.stride(0), scores.stride(0), scores.stride(1), bt.shape[1],
                     SINK_P=sink_p, LOCAL_P=local_p, G=G, D=D, PAGE=16, S=score_s,
-                    WIDTH=width, BLOCK_M=bm_v, BLOCK_P=64, NO_TC=no_tc,
-                    num_warps=4, num_stages=1 if no_tc else 2)
+                    WIDTH=width, BLOCK_M=bm_v, BLOCK_P=64, NO_TC=dot_f32,
+                    num_warps=4, num_stages=1 if one_stage else 2)
                 sel_pages = torch.topk(scores, k=budget, dim=-1, sorted=False).indices.to(torch.int32)
                 S = 16 if requests <= 2 else (8 if requests <= 8 else 4)
                 ml = torch.empty(T, H, S, 2, dtype=torch.float32, device=q.device)
@@ -1569,7 +1580,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=64,
-                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                    NO_TC=dot_f32, num_warps=4, num_stages=1 if one_stage else 2)
                 _verify_fused_exp2_reduce[(requests * width, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1600,7 +1611,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=bn_v,
-                NO_TC=no_tc, num_warps=nw_v, num_stages=1 if no_tc else 2)
+                NO_TC=dot_f32, num_warps=nw_v, num_stages=1 if one_stage else 2)
             _verify_fused_exp2_reduce[(requests * width, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1624,24 +1635,29 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             float(scale), win_i, int(extent),
             H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=block_m, BLOCK_N=BLOCK_N, WIDTH=width,
-            FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+            FP8_SOFT=soft, NO_TC=dot_f32, num_warps=4, num_stages=1 if one_stage else 2)
         _rel_attn_split_reduce[(requests * width, H)](ml, acc, md.query_start_loc, out, out.stride(0), out.stride(1),
                                                       H=H, D=D, S=S, WIDTH=width, num_warps=4)
         return out
 
-    if ((no_tc or is_turing) and not decode and not serial_attention and not fp8 and T >= 16
+    if ((dot_f32 or is_turing) and not decode and not serial_attention and not fp8 and T >= 16
             and cache.dtype in (torch.bfloat16, torch.float16) and not chima_verifier.active()
             and not torch.cuda.is_current_stream_capturing()
             and os.getenv("KAILLM_INKLING_TURING_CUBLAS_ATTN", os.getenv("KAILLM_INKLING_NOTC_CUBLAS_ATTN", "1")) != "0"):
         return _rel_attention_prefill_cublas_fp32(
             q, rel, sink, bias, cache, md, float(scale), window, int(extent),
-            k_contig, v_contig, out, use_fp16_tc=(not no_tc),
+            k_contig, v_contig, out, use_fp16_tc=(not dot_f32),
         )
 
     # Fast prefill path (Blackwell/Ampere/Turing: contiguous zero-ctx or paged ctx > 0, FP16 P + exp2 + Phase-1 skip bias)
     # RTX 3090 (sm_86, 99 KB SMEM) & Turing (sm_75, 64 KB SMEM): BM=32 BN=64 w4 fits SMEM cleanly
-    pf_bm, pf_bn, pf_nw = (32, 64, 4) if (ampere_3090 or is_turing) else (BLOCK_M, 128, 8)
-    pf_stages = 1 if no_tc else 2
+    # AMD RDNA 3 (64 KB of shared memory per workgroup): BM=64 BN=32 w4 in one stage, the fastest of the tiles that fit
+    small_smem = ampere_3090 or is_turing
+    pf_bm, pf_bn, pf_nw = (64, 32, 4) if rdna else (32, 64, 4) if small_smem else (BLOCK_M, 128, 8)
+    pf_stages = 1 if one_stage else 2
+    pf_env = os.getenv("KAILLM_INKLING_PREFILL_ATTN_TILE")       # "block_m,block_n,warps,stages", for tuning
+    if pf_env:
+        pf_bm, pf_bn, pf_nw, pf_stages = (int(v) for v in pf_env.split(","))
     tiles = tiles_for(md, G, T)
     block_m = max(16, triton.next_power_of_2(G)) if serial_attention else (32 if is_turing else BLOCK_M)
     if (blackwell.enabled(q) and fast_ok and not decode and not serial_attention
@@ -1668,7 +1684,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     v_contig.stride(0), v_contig.stride(1), sink_c.stride(0), out.stride(0), out.stride(1),
                     float(scale) * LOG2E, win_i, int(extent), first,
                     BIAS_HEADS=count * G, G=G, D=D, BLOCK_M=pf_bm, BLOCK_N=pf_bn,
-                    NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
+                    NO_TC=dot_f32, num_warps=pf_nw, num_stages=pf_stages)
             else:
                 _prefill_paged_exp2_kernel[(tiles.shape[0], count)](
                     q, sink_c, P, cache, bt, md.seq_lens, md.query_start_loc, tiles, out,
@@ -1676,7 +1692,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0), out.stride(0), out.stride(1),
                     float(scale) * LOG2E, win_i, int(extent), first,
                     BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=pf_bm, BLOCK_N=pf_bn,
-                    NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
+                    NO_TC=dot_f32, num_warps=pf_nw, num_stages=pf_stages)
             del P
         return out
     if block_m != BLOCK_M and not serial_attention:
@@ -1692,6 +1708,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             q.stride(0), q.stride(1), cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             out.stride(0), out.stride(1), float(scale), win_i, int(extent), first,
             BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=block_m, BLOCK_N=BLOCK_N,
-            FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+            FP8_SOFT=soft, NO_TC=dot_f32, num_warps=4,
+            num_stages=int(os.getenv("KAILLM_INKLING_REL_ATTN_STAGES", "1" if one_stage else "2")))
         del P  # The next GEMM can reuse this group's workspace on the same CUDA stream.
     return out

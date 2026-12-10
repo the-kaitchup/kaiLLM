@@ -184,7 +184,17 @@ def prepare_hy4_metadata(model, cache_dir=None):
     """Write config.json, tokenizer files and the Engram vocabulary map for a hy_v4_flash GGUF.
 
     Returns the directory, or None when `model` is not a hy_v4_flash GGUF."""
+    from .qwen4_metadata import peek_gguf_architecture
+
     shards = resolve_gguf_shards(model)
+    arch = peek_gguf_architecture(shards[0])
+    if arch is not None and arch != ARCH:
+        return None
+    key = hashlib.sha256(json.dumps([str(Path(shards[0]).resolve()), os.path.getsize(shards[0]),
+                                     HY4_METADATA_VERSION]).encode()).hexdigest()[:20]
+    root = Path(cache_dir or os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "hy4-metadata" / key
+    if (root / "config.json").is_file():
+        return root
     reader = gguf.GGUFReader(str(shards[0]))
     md = read_gguf_metadata(reader)
     if md.get("general.architecture") != ARCH:
@@ -192,9 +202,6 @@ def prepare_hy4_metadata(model, cache_dir=None):
     names = {t.name for t in reader.tensors}
     for s in shards[1:]:
         names.update(t.name for t in gguf.GGUFReader(str(s)).tensors)
-    key = hashlib.sha256(json.dumps([str(Path(shards[0]).resolve()), os.path.getsize(shards[0]),
-                                     HY4_METADATA_VERSION]).encode()).hexdigest()[:20]
-    root = Path(cache_dir or os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "hy4-metadata" / key
     with FileLock(str(root) + ".lock"):
         if (root / "config.json").is_file():
             return root

@@ -36,10 +36,14 @@ def _qwen4_itq_gemv(
     stream: int,
 ) -> torch.Tensor:
     """Tuned ITQ GEMV dispatcher for Qwen4-Exp shapes."""
-    from ..inkling import itq_moe_fast
+    from ..inkling import itq_moe_fast, itq_moe_rdna
+
+    y = torch.empty((R, st.m), dtype=torch.float32, device=dev)
+    if itq_moe_rdna.enabled(dev):
+        itq_moe_rdna.decode_gemv(st, xq, xs, rows_act, ids32, R, act_div, y, stream)
+        return y
 
     flib = itq_moe_fast.library(dev)
-    y = torch.empty((R, st.m), dtype=torch.float32, device=dev)
     t4, t2 = st.tables.get(4), st.tables.get(2)
     t4p = None if t4 is None else t4.data_ptr()
     t2p = None if t2 is None else t2.data_ptr()
@@ -102,6 +106,13 @@ def _qwen4_itq_prefill(
     mode: str,
 ) -> torch.Tensor:
     """L2-aware chunked prefill (e_chunk=32 on >=64 MiB L2 GPUs, 16 on smaller GPUs)."""
+    if mode == "bf16":
+        from ..inkling import itq_moe_rdna
+
+        y = itq_moe_rdna.prefill_wmma(st, q_or_xr, ids, shared)
+        if y is not None:
+            return y
+
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
     from ..inkling.itq_moe_prefill import moe_dense_bf16_fast, moe_dense_i8_blk128
 
@@ -323,6 +334,12 @@ class Qwen4ITQExperts(nn.Module):
         self.comp = None
 
     def _route_logits(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (torch.version.hip and logits.is_cuda and logits.ndim == 2 and self.E == 256 and self.top_k == 8
+                and logits.shape[1] == 256 and logits.shape[0] <= 64):
+            from ..inkling import glue_rdna
+
+            if glue_rdna.topk_rdna_enabled(logits.device):   # AMD RDNA: one workgroup a token, one pass
+                return glue_rdna.topk8_softmax_256(logits, self.renormalize)
         if (
             logits.is_cuda
             and logits.ndim == 2
@@ -357,7 +374,12 @@ class Qwen4ITQExperts(nn.Module):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        keep_float32: bool = False,
+        shexp: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """[T, D] in hidden_states' dtype (keep_float32: the float32 result before that rounding).  shexp (the
+        shared expert's gate logit and output, BF16; with keep_float32): where the compensators' kernel can finish
+        the MoE block's output itself (AMD RDNA, one token: inkling/comp_rdna.py), the result is that BF16 output."""
         if hidden_states.shape[0] == 0:
             return torch.empty_like(hidden_states)
         if router_logits is None:
@@ -384,7 +406,17 @@ class Qwen4ITQExperts(nn.Module):
             y = dn.run(act, topk_ids, shared=False)
             out = (y.view(T, self.top_k, self.D) * topk_weights.unsqueeze(-1)).sum(dim=1)
         if self.comp is not None:
+            if (shexp is not None and keep_float32 and out.shape[0] == 1 and out.dtype == torch.float32
+                    and hidden_states.dtype == torch.bfloat16):
+                from ..inkling import comp_rdna
+
+                if comp_rdna.enabled(out.device):
+                    final = comp_rdna.fused_shexp(self.comp, out, hidden_states, 0, *shexp)
+                    if final is not None:
+                        return final
             out = self.comp(out, hidden_states.float(), 0)
+        if keep_float32:
+            return out.float()
         return out.to(hidden_states.dtype)
 
 

@@ -30,11 +30,12 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_gguf_plugin.inkling import glue as G
 from vllm_gguf_plugin.inkling import ref as R
-from vllm_gguf_plugin.inkling.attention import attend, attend_prepped, make_kv_cache
-from vllm_gguf_plugin.inkling.conv import conv_step, make_conv_state
+from vllm_gguf_plugin.inkling.attention import attend, attend_prepped, make_kv_cache, pages16
+from vllm_gguf_plugin.inkling.conv import conv_step, make_conv_state, write_checkpoints
 from vllm_gguf_plugin.inkling.moe import InklingExperts, route
 from vllm_gguf_plugin.inkling import chima_verifier, fused_proj, projection_streams, spark_verify_router
-from vllm_gguf_plugin.inkling import attn_cuda, blackwell, decode_fused, glue_cuda
+from vllm_gguf_plugin.inkling import attn_cuda, blackwell, decode_fused, decode_fused_rdna, glue_cuda, glue_rdna
+from vllm_gguf_plugin.quantization.linear import share_q8_1
 
 CTRL = ("q", "k", "v", "ffn")
 ROW_DYNAMIC_CONV = os.getenv("KAILLM_SPARK_DSPARK5_ROW_DYNAMIC_CONV") == "1"
@@ -144,16 +145,36 @@ class InklingLayer(nn.Module):
                                     getattr(self, f"ctrl_{CTRL[j]}_gain"), getattr(self, f"ctrl_{CTRL[j]}_forget"))
                           for j in range(3)]
         dt, f32 = self.act_dtype, torch.float32
+        q8_ready = False
         if (x.is_cuda and T >= 1 and D == 2304 and dt in (torch.bfloat16, torch.float16)
                 and (T <= 16 or os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0")
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_FUSED_ATTN_RMS", "1") != "0"):
+            fuse_q8 = T <= 16 and decode_fused_rdna.enabled(x.device)
             if self.swa:
                 if messages is not None:
-                    inputs = decode_fused.attn_rms_3(inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps, out_dtype=dt)
+                    if fuse_q8:
+                        inputs, q8s = decode_fused_rdna.attn_rms_3_q8_1(
+                            inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps, out_dtype=dt)
+                        share_q8_1(inputs, q8s)
+                        q8_ready = True
+                    else:
+                        inputs = decode_fused.attn_rms_3(inputs, (self.attn_norm, self.attn_norm, self.attn_norm), self.eps, out_dtype=dt)
                 else:
-                    inputs = [decode_fused.attn_rms_1(inputs[0], self.attn_norm, self.eps, out_dtype=dt)] * 3
+                    if fuse_q8:
+                        o0, q0 = decode_fused_rdna.attn_rms_1_q8_1(inputs[0], self.attn_norm, self.eps, out_dtype=dt)
+                        inputs = [o0, o0, o0]
+                        share_q8_1((o0,), (q0,))
+                        q8_ready = True
+                    else:
+                        inputs = [decode_fused.attn_rms_1(inputs[0], self.attn_norm, self.eps, out_dtype=dt)] * 3
             else:
-                inputs = decode_fused.attn_rms_3(inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps, out_dtype=dt)
+                if fuse_q8:
+                    inputs, q8s = decode_fused_rdna.attn_rms_3_q8_1(
+                        inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps, out_dtype=dt)
+                    share_q8_1(inputs, q8s)
+                    q8_ready = True
+                else:
+                    inputs = decode_fused.attn_rms_3(inputs, (self.q_norm, self.k_norm, self.v_norm), self.eps, out_dtype=dt)
         elif self.swa:
             if messages is not None:
                 inputs = [G.attention_rms(t, self.attn_norm, self.eps, dt, chima_rows=j < 2)
@@ -183,6 +204,10 @@ class InklingLayer(nn.Module):
             q, kp, vp = take('q_proj'), take('k_proj'), take('v_proj')
             dk, dv = take('k_conv_proj', None), take('v_conv_proj', None)
         else:
+            # one stream: the projections of one input (q / gate / rel / sink, k / k_conv, v / v_conv) share its
+            # quantization for the GGUF matvec kernels
+            if not q8_ready:
+                share_q8_1(inputs if T <= 16 else ())
             q = self._lin(a.q_proj, inputs[0])
             kp = self._lin(a.k_proj, inputs[1])
             vp = self._lin(a.v_proj, inputs[2])
@@ -205,6 +230,8 @@ class InklingLayer(nn.Module):
         kv_md = kv.metadata() if (conv_info is not None or verify_info is not None) else None
         kv_cache = (kv.kv_cache if (kv_md is not None and isinstance(kv.kv_cache, torch.Tensor)
                                     and kv.kv_cache.numel() > 0) else None)
+        if kv_cache is not None and kv_cache.ndim == 4 and kv_cache.shape[2] != 16:
+            kv_cache, kv_md = pages16(kv_cache, kv_md)   # the fused kernels below address 16-token pages
         can_pre_attn = (
             conv_info is not None and kv_cache is not None
             and getattr(kv_md, "tiles", None) is not None
@@ -220,6 +247,7 @@ class InklingLayer(nn.Module):
             and kv_md.slot_mapping.dtype == torch.int64 and self.extent == 1024
             and os.getenv("KAILLM_INKLING_FUSED_VERIFY_ATTN", "1") != "0"
         )
+        gate = gated = None
         if can_pre_attn:
             st_conv, sidx_conv = conv_info
             rel = take('rel_proj') if use_precomputed else self._lin(a.rel_proj, query_input)
@@ -239,11 +267,22 @@ class InklingLayer(nn.Module):
                 att = attend_prepped(kv, q, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd),
                                      self.window, self.extent)
             else:
-                att = attn_cuda.flash_decode_g3(q, rel, sink, a.rel_bias, kv_cache, kv_md,
-                                                1.0 / math.sqrt(self.hd), self.window, self.extent)
+                if (T <= 16 and dt in (torch.bfloat16, torch.float16) and not chima_verifier.active()
+                        and os.getenv("KAILLM_INKLING_CUDA_GATE_ATTN", "1") != "0"
+                        and glue_rdna.fused_q8_1_enabled(q.device)
+                        and attn_cuda.gate_reduce_splits(q.device, kv_md.tiles.shape[0], self.window)):
+                    # AMD: the attention gate and the gated output's q8_1 in the attention's split reduce
+                    gate = take('gate_proj') if use_precomputed else self._lin(a.gate_proj, query_input)
+                    gated = attn_cuda.flash_decode_g3_gate(q, rel, sink, a.rel_bias, kv_cache, kv_md,
+                                                           1.0 / math.sqrt(self.hd), self.window, self.extent, gate)
+                if gated is None:
+                    att = attn_cuda.flash_decode_g3(q, rel, sink, a.rel_bias, kv_cache, kv_md,
+                                                    1.0 / math.sqrt(self.hd), self.window, self.extent)
             if release:
                 del q, rel, sink
         elif can_verify_pre_attn:
+            write_checkpoints(conv, kp, 0)                 # a prefill chunk's in-step prefix-cache checkpoints
+            write_checkpoints(conv, vp, self.kvd)
             rel = take('rel_proj') if use_precomputed else self._lin(a.rel_proj, query_input)
             q, rel = decode_fused.verify_pre_attn_fused(
                 q, kp, vp, rel, dk, dv, a.k_conv, a.v_conv, a.q_clip, a.rel_clip, tau,
@@ -256,8 +295,16 @@ class InklingLayer(nn.Module):
                 sink = torch.cat([self._lin(a.sink_proj, row) for row in query_input.split(1, dim=0)], dim=0)
             else:
                 sink = take('sink_proj') if use_precomputed else self._lin(a.sink_proj, query_input)
+            if (T <= 16 and dt in (torch.bfloat16, torch.float16) and not chima_verifier.active()
+                    and os.getenv("KAILLM_INKLING_CUDA_GATE_ATTN", "1") != "0"
+                    and glue_rdna.fused_q8_1_enabled(q.device) and attn_cuda.gate_reduce_enabled(q.device)):
+                # AMD: the gate goes to the attention, whose split reduce applies it where that path is taken
+                gate = take('gate_proj') if use_precomputed else self._lin(a.gate_proj, query_input)
             att = attend_prepped(kv, q, rel, sink, a.rel_bias, positions, 1.0 / math.sqrt(self.hd),
-                                 self.window, self.extent)
+                                 self.window, self.extent,
+                                 gate=gate if (gate is not None and gate.shape[-1] == 3072) else None)
+            if isinstance(att, tuple):
+                gated = att
             if release:
                 del q, rel, sink
         else:
@@ -278,11 +325,19 @@ class InklingLayer(nn.Module):
                          self.extent)
             if release:
                 del q, k, v, rel, sink
-        gate = take('gate_proj') if use_precomputed else self._lin(a.gate_proj, query_input)
-        if (att.is_cuda and T >= 1 and dt in (torch.bfloat16, torch.float16) and gate.shape[-1] == 3072
+        if gate is None:
+            gate = take('gate_proj') if use_precomputed else self._lin(a.gate_proj, query_input)
+        if gated is not None:
+            att, att_q8 = gated
+            share_q8_1((att,), (att_q8,))
+        elif (att.is_cuda and T >= 1 and dt in (torch.bfloat16, torch.float16) and gate.shape[-1] == 3072
                 and (T <= 16 or os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0")
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_CUDA_GATE_ATTN", "1") != "0"):
-            att = glue_cuda.gate_attn_cuda(att, gate)
+            if T <= 16 and glue_rdna.fused_q8_1_enabled(att.device):
+                att, att_q8 = glue_rdna.gate_attn_q8_1(att, gate)
+                share_q8_1((att,), (att_q8,))
+            else:
+                att = glue_cuda.gate_attn_cuda(att, gate)
         else:
             att = G.gate_attn(att, gate, dt)
         if release:
@@ -296,6 +351,7 @@ class InklingLayer(nn.Module):
             else:
                 x = decode_fused.conv_add_2304(o_out, a.post_conv, st_conv, sidx_conv, 2 * self.kvd, inp_sa)
         elif verify_info is not None and os.getenv("KAILLM_INKLING_FUSED_CONV_ADD", "1") != "0":
+            write_checkpoints(conv, o_out, 2 * self.kvd)
             if self.layer % self.block == 0:
                 blocks.append(inp_sa)
                 x = decode_fused.verify_conv_add_2304(o_out, a.post_conv, *verify_info, 2 * self.kvd, None)
@@ -350,7 +406,8 @@ class InklingLayer(nn.Module):
             h_dt, ids, w = glue_cuda.rms_pair_route(h, self.ffn_norm, self.eps, self.router, self.router_bias,
                                                     self.experts.w_scale,
                                                     k_eff=k_eff, prune_ratio=prune_ratio, k_min=k_min,
-                                                    h_f32=hn, out_dtype=dt)
+                                                    h_f32=hn, out_dtype=dt,
+                                                    prep_stage=getattr(self.experts, "itq_gate_up", None))
         elif (h.is_cuda and T > 24 and D == 2304 and dt in (torch.bfloat16, torch.float16)
                 and self.router.shape[0] == 128 and self.experts.k == 8
                 and not chima_verifier.active() and os.getenv("KAILLM_INKLING_PREFILL_GLUE", "1") != "0"
@@ -365,13 +422,28 @@ class InklingLayer(nn.Module):
             ids, w = G.route(h, self.router, self.router_bias, k_eff, self.experts.w_scale,
                              prune_ratio=prune_ratio, k_min=k_min)
             hn = h
-        y = self.experts(h_dt, ids, w, pass_index, f32)
+        post_conv = None
+        if (conv_info is not None and self.comp is None and h_dt.is_cuda and torch.version.hip
+                and os.getenv("KAILLM_INKLING_FUSED_CONV_ADD", "1") != "0"):
+            # AMD RDNA: the experts' combine launch also runs ffn_post_conv + the residual (itq_moe.offer_post_conv)
+            from vllm_gguf_plugin.inkling import itq_moe as _itq_moe
+            post_conv = {"w": self.ffn_post_conv, "st": conv_info[0], "sidx": conv_info[1],
+                         "offset": 2 * self.kvd + D, "res": ffn_inp, "done": False}
+            _itq_moe.offer_post_conv(h_dt, post_conv)
+        try:
+            y = self.experts(h_dt, ids, w, pass_index, f32)
+        finally:
+            if post_conv is not None:                    # never leave the offer behind (an error in the experts)
+                _itq_moe.withdraw_post_conv()
+        if post_conv is not None and post_conv["done"]:
+            return y
         if self.comp is not None:            # y += B silu(A h) + PB_p (PA_p h): float32, before ffn_post_conv
             y = self.comp(y, hn, pass_index)
         if conv_info is not None and os.getenv("KAILLM_INKLING_FUSED_CONV_ADD", "1") != "0":
             st_conv, sidx_conv = conv_info
             return decode_fused.conv_add_2304(y, self.ffn_post_conv, st_conv, sidx_conv, 2 * self.kvd + D, ffn_inp)
         if verify_info is not None and os.getenv("KAILLM_INKLING_FUSED_CONV_ADD", "1") != "0":
+            write_checkpoints(conv, y, 2 * self.kvd + D)
             return decode_fused.verify_conv_add_2304(y, self.ffn_post_conv, *verify_info, 2 * self.kvd + D, ffn_inp)
         return conv_step(conv, y, self.ffn_post_conv, 2 * self.kvd + D, None, 1, f32, residual=ffn_inp)
 

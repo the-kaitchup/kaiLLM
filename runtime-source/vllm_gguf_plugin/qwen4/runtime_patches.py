@@ -2,7 +2,8 @@
 """Runtime hooks for `compatible-vllm`'s `qwen4_exp` model family.
 
 Keeps `vllm-overrides` untouched by applying minimal, idempotent patches at plugin
-registration time:
+registration time. vLLM ships the family twice, `qwen4_exp.nvidia` and `qwen4_exp.amd` (chosen by
+the platform); the hooks patch the one this platform runs:
 1. Intercepts `Qwen4ExpNGramEmbedding.__init__` when `config.qwen4_engram_table` is
    set, replacing the 40.96 GB BF16 allocation with `Qwen4GGUFHostNGramEmbedding`
    (0 MiB VRAM host-mmap lookup, UVA-pinned or demand-paged CPU mmap) and loading
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import importlib
+import inspect
 import logging
 import os
 import re
@@ -86,6 +89,13 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
     return True
 
 
+def _platform_module(name: str):
+    """`vllm.models.qwen4_exp.<amd|nvidia>.<name>`: the implementation vLLM selects on this platform."""
+    return importlib.import_module(
+        f"vllm.models.qwen4_exp.{'amd' if torch.version.hip else 'nvidia'}.{name}"
+    )
+
+
 def _is_gguf_quant_config(quant_config) -> bool:
     if quant_config is None:
         return False
@@ -94,44 +104,36 @@ def _is_gguf_quant_config(quant_config) -> bool:
 
 
 def _patch_ngram_embedding() -> None:
-    from vllm.models.qwen4_exp.nvidia import ngram_embedding as mod
+    # NVIDIA: nvidia/ngram_embedding.py; AMD: amd/ple_layer.py, whose constructor also takes the owning layer's
+    # name (positional, after `prefix`) for its lookup ops. Arguments are bound by name, so one wrapper fits both.
+    mod = _platform_module("ple_layer" if torch.version.hip else "ngram_embedding")
 
     cls = mod.Qwen4ExpNGramEmbedding
     if getattr(cls, "_kaillm_gguf_patched", False):
         return
     orig_init = cls.__init__
+    signature = inspect.signature(orig_init)
 
     @wraps(orig_init)
-    def __init__(
-        self,
-        config,
-        embedding_dim: int,
-        ple_dense_layer_id: int,
-        max_total_tokens: int,
-        *,
-        data_parallel_rank: int,
-        prefix: str,
-        quant_config=None,
-        params_dtype: torch.dtype | None = None,
-        use_sequence_parallel: bool = False,
-    ) -> None:
+    def __init__(self, *args, **kwargs) -> None:
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+        config = arguments["config"]
         table = Qwen4HostEngramTable.from_config(config)
         if table is None:
-            orig_init(
-                self,
-                config,
-                embedding_dim,
-                ple_dense_layer_id,
-                max_total_tokens,
-                data_parallel_rank=data_parallel_rank,
-                prefix=prefix,
-                quant_config=quant_config,
-                params_dtype=params_dtype,
-                use_sequence_parallel=use_sequence_parallel,
-            )
+            orig_init(self, *args, **kwargs)
             return
+        embedding_dim = arguments["embedding_dim"]
+        ple_dense_layer_id = arguments["ple_dense_layer_id"]
+        max_total_tokens = arguments["max_total_tokens"]
+        prefix = arguments["prefix"]
+        params_dtype = arguments.get("params_dtype")
+        use_sequence_parallel = arguments.get("use_sequence_parallel", False)
 
         torch.nn.Module.__init__(self)
+        if "layer_name" in arguments:
+            self.layer_name = arguments["layer_name"]
         self.use_sequence_parallel = use_sequence_parallel
         self.embedding_dim = int(embedding_dim)
         self.ngram_size = int(config.ngram_size)
@@ -242,8 +244,8 @@ def _resolve_standalone_mtp_vllm_config(vllm_config):
 
 
 def _patch_quant_embed_and_hc_dtype() -> None:
-    from vllm.models.qwen4_exp.nvidia import model as model_mod
-    from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
+    model_mod = _platform_module("model")
+    mtp_mod = _platform_module("mtp")
 
     if not getattr(model_mod, "_kaillm_gguf_patched", False):
         orig_model_init = model_mod.Qwen4ExpModel.__init__
@@ -342,6 +344,15 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     n_itq,
                     n_comp,
                 )
+            from . import hc_q8_0
+
+            if torch.version.hip:   # a Qwen4 model is loading: its Q8_0 projections on the activations themselves
+                from ..quantization import linear as _gguf_linear
+
+                _gguf_linear.q8_0_direct_default(True)
+            n_hc = hc_q8_0.attach(self)
+            if n_hc:
+                logger.info("Qwen4 hyper-connection linears on their decode path (GGUF Q8_0 rows or 16-bit GEMV): %d", n_hc)
             if any(getattr(p, "_kaillm_cpu_offload", False) for p in self.parameters()):
                 _downgrade_cudagraph_mode_for_eager_breaks(
                     getattr(self, "_kaillm_vllm_config", None),
@@ -530,6 +541,52 @@ def _bind_qsa_prefill_args(
         block_indices,
         max_seq_len,
     )
+
+
+def _patch_qsa_rocm() -> None:
+    """ROCm: construct the AMD QSA attention past vLLM's FlashAttention check.
+
+    `amd.qsa.Qwen4ExpQSAFlashAttentionImpl` and its metadata builder derive from vLLM's FlashAttention backend and
+    refuse to construct without the CUDA FlashAttention package, but QSA attention runs its own Triton kernels and
+    never calls FlashAttention (as on sm_75, `_patch_qsa_sm75`).  The check reports FlashAttention 2 only while
+    those two constructors run.
+    """
+    from vllm.v1.attention.backends import flash_attn as fa_mod
+
+    qsa_mod = _platform_module("qsa")
+    if getattr(qsa_mod, "_kaillm_rocm_patched", False):
+        return
+
+    def _run_with_fa_bypass(fn, *args, **kwargs):
+        orig_fa_check = qsa_mod.is_flash_attn_varlen_func_available
+        orig_fa_ver = getattr(fa_mod, "get_flash_attn_version", None)
+        orig_fa_avail = getattr(fa_mod, "is_flash_attn_varlen_func_available", None)
+        qsa_mod.is_flash_attn_varlen_func_available = lambda: True
+        if orig_fa_ver is not None:
+            fa_mod.get_flash_attn_version = lambda *a, **kw: 2
+        if orig_fa_avail is not None:
+            fa_mod.is_flash_attn_varlen_func_available = lambda: True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            qsa_mod.is_flash_attn_varlen_func_available = orig_fa_check
+            if orig_fa_ver is not None:
+                fa_mod.get_flash_attn_version = orig_fa_ver
+            if orig_fa_avail is not None:
+                fa_mod.is_flash_attn_varlen_func_available = orig_fa_avail
+
+    for cls in (qsa_mod.Qwen4ExpQSAFlashAttentionImpl, qsa_mod.Qwen4ExpQSAMetadataBuilder):
+        orig_init = cls.__init__
+
+        def _make_init(orig):
+            @wraps(orig)
+            def __init__(self, *args, **kwargs):
+                return _run_with_fa_bypass(orig, self, *args, **kwargs)
+
+            return __init__
+
+        cls.__init__ = _make_init(orig_init)
+    qsa_mod._kaillm_rocm_patched = True
 
 
 def _patch_qsa_sm75() -> None:
@@ -1004,6 +1061,124 @@ def _patch_gdn_sm75() -> None:
         pass
 
 
+def _patch_hc_silu_rocm() -> None:
+    """AMD: a hyper-connection whose down linear applies the mix's silu itself (qwen4/hc_q8_0.py, lin.hc_silu) skips
+    the separate hc_silu launch; the rest of mix / combine_and_mix as the model has it."""
+    mod = _platform_module("hyperconnection")
+    cls = mod.GatedResidual
+    if getattr(cls, "_kaillm_silu_patched", False):
+        return
+    orig_mix, orig_combine_and_mix = cls.mix, cls.combine_and_mix
+
+    def _down(self):
+        return self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+
+    def _tail(self, hidden_states, xn, lin):
+        if self.use_combine:
+            lowrank, injection, _ = lin(xn).split([self.hc_lowrank, self.hc_count, self.pad_size], dim=-1)
+        else:
+            lowrank, injection = lin(xn), None
+        up = self.input_mix_weight_up
+        q = getattr(up, "hc_qweight", None)
+        dense = getattr(up, "hc_dense", False)
+        if (q is not None or dense) and self.hc_count == 4 and lowrank.dim() == 2 and xn.dim() == 2:
+            from ..inkling import glue_rdna
+
+            if glue_rdna.up_gate_mix_enabled(xn.device):   # the gate GEMV and the streams' gated mix in one launch
+                mixed = (glue_rdna.q8_0_up_gate_mix(lowrank, q, xn) if q is not None
+                         else glue_rdna.gemv_16_up_gate_mix(lowrank, up.weight, xn))
+                if mixed is not None:
+                    return hidden_states, mixed, injection
+        gate = up(lowrank)
+        return hidden_states, mod.hc_gate_mix(xn, gate, self.hc_count), injection
+
+    def mix(self, hidden_states):
+        lin = _down(self)
+        if getattr(lin, "hc_silu", None) is None:
+            return orig_mix(self, hidden_states)
+        xn = mod.grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight, self.config.rms_norm_eps, self.hc_count)
+        return _tail(self, hidden_states, xn, lin)
+
+    def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        lin = _down(self)
+        if getattr(lin, "hc_silu", None) is None:
+            return orig_combine_and_mix(self, hidden_states, prev_block_output, prev_injection)
+        hidden_states, xn = mod.hc_combine_norm(hidden_states, prev_block_output, prev_injection,
+                                                self.hc_norm.weight, self.config.rms_norm_eps, self.hc_count)
+        return _tail(self, hidden_states, xn, lin)
+
+    cls.mix, cls.combine_and_mix = mix, combine_and_mix
+    cls._kaillm_silu_patched = True
+
+
+def _stacked_gate_logits(block, se, x):
+    """The router's logits [T, E] and the shared expert's gate [T, 1] from one unquantized GEMM over their stacked
+    BF16 weights (KAILLM_QWEN4_STACK_GATES=0: two), or None when the two are not plain BF16 linears."""
+    if os.environ.get("KAILLM_QWEN4_STACK_GATES", "1") == "0":
+        return None
+    w = getattr(block, "_kaillm_stacked_gates", None)
+    if w is None:
+        g = getattr(block.experts, "gate", None)
+        eg = getattr(se, "expert_gate", None)
+        gw, ew = getattr(g, "weight", None), getattr(eg, "weight", None)
+        if (gw is None or ew is None or gw.dtype != torch.bfloat16 or ew.dtype != torch.bfloat16 or gw.dim() != 2
+                or ew.dim() != 2 or gw.shape[1] != ew.shape[1] or getattr(g, "bias", None) is not None
+                or getattr(eg, "bias", None) is not None):
+            block._kaillm_stacked_gates = False
+            return None
+        w = torch.cat([gw.detach(), ew.detach()], dim=0).contiguous()
+        block._kaillm_stacked_gates = w
+    if w is False:
+        return None
+    if x.dim() == 2 and x.shape[0] <= 16 and x.shape[1] == 2048 == w.shape[1] and x.dtype == w.dtype:
+        from ..inkling import glue_rdna
+
+        if glue_rdna.gate_gemv_enabled(x.device):   # AMD RDNA, decode sizes: one workgroup a row
+            return glue_rdna.gemv_16_2048(x, w)
+    from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
+
+    return dispatch_unquantized_gemm()(block.experts.gate, x, w, None)
+
+
+def _patch_moe_shexp_epilogue_rocm() -> None:
+    """AMD RDNA: Qwen4's MoE block output (the routed experts' float32 result rounded to BF16, plus the shared
+    expert's output times the sigmoid of its gate) in one launch (glue_rdna.moe_shexp_epilogue) instead of four
+    elementwise ones; the same BF16 roundings in the same order."""
+    model_mod = _platform_module("model")
+    cls = model_mod.Qwen4ExpSparseMoeBlock
+    if getattr(cls, "_kaillm_shexp_patched", False):
+        return
+    orig_forward = cls.forward
+
+    def forward(self, hidden_states, already_sequence_parallel: bool = False):
+        se = getattr(self, "shared_expert", None)
+        if (hidden_states.is_cuda and hidden_states.dim() == 2 and hidden_states.dtype == torch.bfloat16
+                and not self.is_sequence_parallel and getattr(self, "replicate_shared_expert", False)
+                and se is not None and getattr(se, "expert_gate", None) is not None
+                and type(self.experts).__name__ == "Qwen4ITQExperts" and hidden_states.shape[0] > 0):
+            from ..inkling import glue_rdna
+
+            if glue_rdna.shexp_epilogue_enabled(hidden_states.device):
+                gate_up, _ = se.gate_up_proj(hidden_states)
+                down, _ = se.down_proj(se.act_fn(gate_up))
+                logits = _stacked_gate_logits(self, se, hidden_states)
+                if logits is not None:   # the router's and the shared expert's gates in one GEMM
+                    gate = logits[:, -1:]
+                    routed = self.experts(hidden_states=hidden_states, router_logits=logits[:, :-1],
+                                          keep_float32=True, shexp=(gate, down))
+                else:
+                    gate = se.expert_gate(hidden_states)[0]
+                    routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states,
+                                          keep_float32=True, shexp=(gate, down))
+                if routed.dtype == torch.bfloat16:   # the compensators' kernel wrote the block's output
+                    return routed
+                return glue_rdna.moe_shexp_epilogue(routed, gate, down)
+        return orig_forward(self, hidden_states, already_sequence_parallel)
+
+    cls.forward = forward
+    cls._kaillm_shexp_patched = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1012,8 +1187,13 @@ def install() -> None:
     try:
         _patch_ngram_embedding()
         _patch_quant_embed_and_hc_dtype()
-        _patch_qsa_sm75()
-        _patch_gdn_sm75()
+        if torch.version.hip:
+            _patch_qsa_rocm()
+            _patch_moe_shexp_epilogue_rocm()
+            _patch_hc_silu_rocm()
+        else:
+            _patch_qsa_sm75()
+            _patch_gdn_sm75()
     except ImportError:
         # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).
         return

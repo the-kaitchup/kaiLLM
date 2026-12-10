@@ -117,12 +117,13 @@ class InklingGGUFAdapter(BaseGGUFWeightsAdapter):
 
     def prepare_loading(self, model_path, model_config):
         from ..inkling_metadata import inkling_config_dict
+        from ..weight_utils import open_gguf_reader
         from ..yaqa_gguf import read_yaqa_manifest
         paths = resolve_gguf_shards(model_path)
         tensors, manifest = {}, {}
         legacy_config = None
         for p in paths:
-            reader = gguf.GGUFReader(str(p))
+            reader = open_gguf_reader(p)
             if p == paths[0] and reader.fields["general.architecture"].contents() == "inkling2":
                 legacy_config = inkling_config_dict({k: v.contents() for k, v in reader.fields.items()
                                                      if k == "general.architecture" or k.startswith("inkling2.")})
@@ -166,16 +167,18 @@ class InklingGGUFAdapter(BaseGGUFWeightsAdapter):
         from ..inkling.ggml_types import NEW_TYPES, dequantize as dq_new
         for name, data in self.message_queries.items():
             yield name, torch.from_numpy(data)
-        for path in self.load_spec.weights_source:
-            for t in gguf.GGUFReader(str(path)).tensors:
-                if t.name in self.dequant_names:
-                    if int(t.tensor_type) in NEW_TYPES:
-                        arr = dq_new(torch.from_numpy(np.array(t.data, copy=True)), int(t.tensor_type)).numpy()
-                    else:
-                        from gguf.quants import dequantize
-                        arr = dequantize(t.data, t.tensor_type)
-                    shape = tuple(reversed([int(x) for x in t.shape]))
-                    yield self.dequant_names[t.name], torch.from_numpy(
-                        np.ascontiguousarray(arr, dtype=np.float32).reshape(shape))
+        if self.dequant_names:
+            from ..weight_utils import open_gguf_reader
+            for path in self.load_spec.weights_source:
+                for t in open_gguf_reader(path).tensors:
+                    if t.name in self.dequant_names:
+                        if int(t.tensor_type) in NEW_TYPES:
+                            arr = dq_new(torch.from_numpy(np.array(t.data, copy=True)), int(t.tensor_type)).numpy()
+                        else:
+                            from gguf.quants import dequantize
+                            arr = dequantize(t.data, t.tensor_type)
+                        shape = tuple(reversed([int(x) for x in t.shape]))
+                        yield self.dequant_names[t.name], torch.from_numpy(
+                            np.ascontiguousarray(arr, dtype=np.float32).reshape(shape))
         yield from gguf_quant_weights_iterator_multi(self.load_spec.weights_source,
                                                      self.load_spec.gguf_to_hf_name_map)
