@@ -13,6 +13,12 @@ from . import __version__
 from ._platform import IS_WINDOWS, exec_or_run
 from .cuda_host_compiler import check_host_compiler
 from .models import resolve_model, resolve_ple
+from .trust_me_bro import (
+    MAX_TRUST_ME_BRO_LEVEL,
+    estimate_qwen4_kv_factor,
+    normalize_kv_mode,
+    resolve_qwen4_level,
+)
 
 _MIB = 2**20
 _GIB = 2**30
@@ -427,14 +433,23 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
     return (min_kv, target_kv), arch
 
 
-def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stages: int,
-                         forwarded: list[str], base_kv: int) -> tuple[int, bool]:
+def _auto_kv_cache_bytes(
+    model: str,
+    max_model_len: int,
+    gpu: dict | None,
+    stages: int,
+    forwarded: list[str],
+    base_kv: int,
+    *,
+    trust_me_bro: int | None = None,
+    capability: str | None = None,
+) -> tuple[int, bool]:
     """Automatically size KV cache from available GPU VRAM by default across GGUF and Humming checkpoints.
 
     Scales UP on large GPUs (e.g. 24/32/48/96 GiB) so available VRAM is used for concurrency and
     prefix caching, and scales DOWN safely on tight or partially-occupied GPUs (using live
-    `free_memory_MiB` when reported) so startup avoids OOM. Honors `--cpu-fit` and explicit
-    `--gpu-memory-utilization`.
+    `free_memory_MiB` when reported) so startup avoids OOM. Honors `--cpu-fit`, `--trust-me-bro`,
+    quantized QSA KV modes, and explicit `--gpu-memory-utilization`.
     """
     if _has_flag(forwarded, "--cpu-fit"):
         return base_kv, False
@@ -458,8 +473,36 @@ def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stage
     else:
         return base_kv, False
 
+    eff_cap = capability or (gpu.get("compute_capability") if gpu else None)
     kv_dtype = (_flag_value(forwarded, "--kv-cache-dtype") or "auto").lower()
     compressed = kv_dtype not in ("auto", "bfloat16", "bf16", "float16", "fp16", "half")
+
+    tmb_level = trust_me_bro
+    if tmb_level is None:
+        raw_tmb = _flag_value(forwarded, "--trust-me-bro")
+        if raw_tmb is not None and raw_tmb.isdigit():
+            tmb_level = int(raw_tmb)
+        elif _has_flag(forwarded, "--trust-me-bro"):
+            tmb_level = 1
+
+    if arch == "qwen4exp":
+        if compressed:
+            kv_mode = normalize_kv_mode(kv_dtype, capability=eff_cap)
+        elif tmb_level is not None:
+            kv_mode = resolve_qwen4_level(tmb_level, capability=eff_cap).kv_mode
+        elif os.environ.get("KAILLM_QWEN4_KV_MODE"):
+            kv_mode = normalize_kv_mode(os.environ.get("KAILLM_QWEN4_KV_MODE"), capability=eff_cap)
+        else:
+            kv_mode = "bf16"
+        if kv_mode != "bf16":
+            compressed = True
+            if estimate is not None:
+                kv_factor = estimate_qwen4_kv_factor(kv_mode, capability=eff_cap)
+                min_kv, target_kv = estimate
+                fixed_kv = 384 * _MIB
+                scaled_min = _align_up(int(max(0, min_kv - fixed_kv) * kv_factor) + fixed_kv, 64 * _MIB)
+                scaled_target = _align_up(int(scaled_min * 1.20), 64 * _MIB)
+                estimate = (scaled_min, scaled_target)
 
     if gpu is not None and gpu.get("total_memory_MiB") is not None:
         total_per_gpu = gpu["total_memory_MiB"] * _MIB
@@ -604,6 +647,25 @@ def parser():
     serve.add_argument("--loop-breaker", dest="loop_breaker", default=None,
                        help="Zero-overhead reasoning hesitation loop-breaker via lm_head output bias "
                             "(off, hmm3, mild, strong, hmm3:<lam>, or ids:<id1,id2,...>:<lam>)")
+    serve.add_argument("--trust-me-bro", dest="trust_me_bro", type=int,
+                       choices=tuple(range(0, MAX_TRUST_ME_BRO_LEVEL + 1)), default=None, metavar="LEVEL",
+                       help="10-level opt-in speed ladder (0 = exact baseline, 1..10 = progressive speed levels; "
+                            "bare flag defaults to 1; Inkling 1..3 backward compatible)")
+    serve.add_argument("--autotune", action="store_true",
+                       help="Discover/evaluate optimal --trust-me-bro level (L0..L10) for this (model, GPU) pair, "
+                            "cache the Pareto profile, and print comparison tables")
+    serve.add_argument("--autotune-apply", action="store_true",
+                       help="With --autotune, automatically select and launch the fastest level meeting quality bounds")
+    serve.add_argument("--autotune-budget", type=float, default=None, metavar="MAX_KLD",
+                       help="Maximum allowed delta-KL@10 budget for --autotune selection (e.g. 0.02)")
+    serve.add_argument("--autotune-min-ear", type=float, default=None, metavar="MIN_EAR",
+                       help="Minimum allowed EAR@10 threshold for --autotune selection (e.g. 0.95)")
+    serve.add_argument("--autotune-levels", default=None, metavar="LIST",
+                       help="Comma-separated candidate levels for --autotune (default: 0..10)")
+    serve.add_argument("--autotune-mode", choices=("quick", "full"), default="quick",
+                       help="Autotune evaluation depth: quick (probe + Stage 1/2) or full (8k->64k B=1,2,4,8 + Stage 1/2)")
+    serve.add_argument("--autotune-out", default=None, metavar="DIR",
+                       help="Directory to write autotune Markdown/CSV tables and JSON profiles")
     serve.add_argument("--max-num-seqs", type=int, default=8)
     serve.add_argument("--max-model-len", type=int, default=8192)
     serve.add_argument("--kv-cache-memory-bytes", type=int,
@@ -619,6 +681,40 @@ def parser():
                        help="Number of GPUs to shard model weights across")
     serve.add_argument("--dry-run", action="store_true", help="Prepare a command without starting the runtime")
     serve.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
+
+    tune = commands.add_parser(
+        "autotune",
+        help="Auto-explore --trust-me-bro levels 0..10 for any (model, GPU) pair and generate Pareto tables",
+    )
+    tune.add_argument("model", help="Local GGUF/Humming checkpoint or Hugging Face owner/repository:filename.gguf")
+    tune.add_argument("--filename", help="GGUF filename when model is a Hugging Face repository")
+    tune.add_argument("--revision", default="main", help="Hugging Face model revision")
+    tune.add_argument("--ple", metavar="ENGRAM_FILE", help="External Qwen4 PLE/Engram table")
+    tune.add_argument("--tokenizer", help="Optional tokenizer override")
+    tune.add_argument("--device", default="0", help="CUDA device ID")
+    tune.add_argument("--host", default="127.0.0.1")
+    tune.add_argument("--port", type=int, default=8000)
+    tune.add_argument("--max-model-len", type=int, default=73728, help="Target context length (default: 73728 = 8k+64k)")
+    tune.add_argument("--levels", default="0-10", help="Candidate levels, e.g. '0-10' or '0,1,2,3,5,7,10'")
+    tune.add_argument("--batches", default="1,2,4,8", help="Comma-separated batch sizes to benchmark (default: 1,2,4,8)")
+    tune.add_argument("--budget", "--max-kld", dest="budget", type=float, default=None,
+                      help="Maximum allowed delta-KL@10 for selecting the recommended level")
+    tune.add_argument("--min-ear", type=float, default=None,
+                      help="Minimum allowed EAR@10 for selecting the recommended level")
+    tune.add_argument("--min-acc", type=float, default=None,
+                      help="Minimum Stage-2 accuracy retention fraction vs L0 (e.g. 0.90)")
+    tune.add_argument("--target-batch", type=int, default=1, help="Batch size to optimize throughput for (default: 1)")
+    tune.add_argument("--mode", choices=("quick", "full"), default="quick",
+                      help="quick = fast probe + Stage 1/2 validation; full = full 8k-in/64k-out B=1,2,4,8 matrix")
+    tune.add_argument("--apply", action="store_true",
+                      help="Launch `kaillm serve` with the winning level after autotune (or using cached profile)")
+    tune.add_argument("--force", action="store_true", help="Ignore cached profile and re-run exploration")
+    tune.add_argument("--fast-val-data", default=None, help="Path to fast-val dataset directory (hc2/hc2-L/voxel-dev)")
+    tune.add_argument("--out", default=None, help="Directory to export Markdown/CSV Pareto tables and JSON report")
+    tune.add_argument("--cache-dir", default=None, help="Override autotune profile cache directory")
+    tune.add_argument("--render-only", action="store_true", help="Render cached profile tables without benchmarking")
+    tune.add_argument("--dry-run", action="store_true", help="Inspect hardware/model + candidate ladder without running GPU benchmarks")
+    tune.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
     return result
 
 
@@ -671,7 +767,16 @@ def prepare_serve(args, forwarded):
         if small_dspine:
             kv = base_kv
         else:
-            kv, auto_sized_kv = _auto_kv_cache_bytes(model, args.max_model_len, gpu, world_size, forwarded, base_kv)
+            kv, auto_sized_kv = _auto_kv_cache_bytes(
+                model,
+                args.max_model_len,
+                gpu,
+                world_size,
+                forwarded,
+                base_kv,
+                trust_me_bro=getattr(args, "trust_me_bro", None),
+                capability=capability,
+            )
     if auto_sized_kv and not args.dry_run:
         avail_note = ""
         if gpu is not None and gpu.get("total_memory_MiB") is not None:
@@ -695,6 +800,8 @@ def prepare_serve(args, forwarded):
         command.extend(["--activation-quant", args.activation_quant])
     if getattr(args, "loop_breaker", None) is not None and not _has_flag(forwarded, "--loop-breaker"):
         command.extend(["--loop-breaker", args.loop_breaker])
+    if getattr(args, "trust_me_bro", None) is not None and not _has_flag(forwarded, "--trust-me-bro"):
+        command.extend(["--trust-me-bro", str(args.trust_me_bro)])
     if ple is not None:
         command.extend(["--ple", ple])
     if stages > 1:
@@ -735,9 +842,33 @@ def prepare_serve(args, forwarded):
     return command, environment
 
 
+def _normalize_cli_argv(argv):
+    """Normalize bare `--trust-me-bro` to `--trust-me-bro=1` before argparse."""
+    if argv is None:
+        return None
+    items = list(argv)
+    out = []
+    i = 0
+    valid_tmb = {str(x) for x in range(0, MAX_TRUST_ME_BRO_LEVEL + 1)}
+    while i < len(items):
+        tok = items[i]
+        if tok == "--trust-me-bro":
+            if i + 1 < len(items) and items[i + 1] in valid_tmb:
+                out.append(f"--trust-me-bro={items[i + 1]}")
+                i += 2
+            else:
+                out.append("--trust-me-bro=1")
+                i += 1
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def main(argv=None):
     arguments = parser()
-    args, forwarded = arguments.parse_known_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    args, forwarded = arguments.parse_known_args(_normalize_cli_argv(raw_argv))
     try:
         if args.command == "doctor":
             if forwarded:
@@ -763,6 +894,17 @@ def main(argv=None):
                 status["CUDA_host_compiler"] = compiler
             print(json.dumps(status, indent=2))
             return 0 if status["runtime_payload_present"] and "GPU" in status else 1
+        if args.command == "autotune":
+            from . import autotune
+
+            return autotune.run_autotune_cli(args, forwarded)
+        if getattr(args, "autotune", False):
+            from . import autotune
+
+            chosen = autotune.handle_serve_autotune(args, forwarded)
+            if not getattr(args, "autotune_apply", False):
+                return 0
+            args.trust_me_bro = chosen
         command, environment = prepare_serve(args, forwarded)
         return exec_or_run(command, environment)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:

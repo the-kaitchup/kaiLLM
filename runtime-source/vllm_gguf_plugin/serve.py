@@ -14,6 +14,23 @@ from .native.platform_compat import IS_WINDOWS, exec_or_run
 logger = logging.getLogger(__name__)
 
 
+def _load_trust_me_bro():
+    """Import `kaillm.trust_me_bro` from installed package or repo checkout."""
+    try:
+        from kaillm import trust_me_bro
+
+        return trust_me_bro
+    except ImportError:
+        repo_root = Path(__file__).resolve().parents[2]
+        if (repo_root / "kaillm" / "trust_me_bro.py").is_file():
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from kaillm import trust_me_bro
+
+            return trust_me_bro
+        raise
+
+
 def positive(value):
     number = int(value)
     if number < 1:
@@ -69,7 +86,12 @@ def parser():
     )
     result.add_argument(
         "--kv-cache-dtype", default="auto",
-        help="KV-cache dtype (vLLM names, e.g. turboquant_k8v4 / turboquant_4bit_nc: changes outputs, opt-in only)",
+        help="KV-cache dtype (vLLM names e.g. fp8 / turboquant_k8v4 / turboquant_4bit_nc, "
+             "or Qwen4 QSA modes: bf16, fp8, k8v8, k8v4, tq4, tq35, tq3, k4v2, tq25)",
+    )
+    result.add_argument(
+        "--mamba-cache-dtype", default=None, choices=("auto", "float32", "bfloat16", "float16"),
+        help="GDN/Mamba recurrent state dtype (default: auto/FP32; Qwen4 --trust-me-bro 10 uses guarded bfloat16)",
     )
     result.add_argument(
         "--kv-cache-dtype-skip-layers", metavar="LIST",
@@ -105,11 +127,13 @@ def parser():
         help="Explicit target for a CPU-only dry run, for example 12.0",
     )
     result.add_argument(
-        "--trust-me-bro", nargs="?", const=1, default=0, type=int, choices=(1, 2, 3), metavar="LEVEL",
-        help="Enable opt-in approximate optimizations (levels 1, 2, 3; bare flag defaults to 1; exact BF16 KV cache only): "
-             "1 = balanced (Quest256 BF16 sparse global attention, FP8 prefill MoE, W4A8/W5A8 dense & lm_head, exact spec verify); "
-             "2 = aggressive (tighter Quest112, CUDA-fused dynamic MoE expert pruning, W4A8 lm_head, calibrated anti-looping lossy spec); "
-             "3 = wild / max speed (Quest64, aggressive MoE expert pruning, W4A8 drafter + wild anti-looping lossy spec)",
+        "--trust-me-bro", nargs="?", const=1, default=None, type=int, choices=tuple(range(0, 11)), metavar="LEVEL",
+        help="Enable opt-in speed optimization ladder (0 = exact baseline, 1..10 = progressive speed levels; "
+             "bare flag defaults to 1). On Qwen4: L0 exact, L1 lossless MTP K=3, L2 safe MoE act, "
+             "L3 8-bit KV (fp8/k8v8), L4 asymmetric k8v4 + MTP K=4, L5 TurboQuant 4-bit + full safe act, "
+             "L6 TQ3.5 (QJL) + QSA1536, L7 K4V2 + decode top-k 7 + MTP K=5, L8 K4V2 + QSA512 + decode top-k 6 + mild lossy spec + hmm3, "
+             "L9 TQ2.5 + QSA256 + decode top-k 5 + medium spec, L10 max TMB (QSA128, top-k 4, BF16 GDN, aggressive spec, strong loop-breaker). "
+             "On Inkling 2 Mini: levels 1, 2, 3 preserve exact legacy behavior.",
     )
     result.add_argument(
         "--consensus", nargs="?", const=5, default=0, type=nonnegative, metavar="N",
@@ -255,16 +279,32 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         raise ValueError("--consensus-top-logprobs must be between 0 and 20")
     max_num_seqs = max(args.max_num_seqs, consensus_streams)
     family = family or {}
+    arch = family.get("architecture")
     speculation = family.get("speculation", "ngram")
+    cap_hint = getattr(args, "compute_capability", None)
+    if not cap_hint:
+        arch_env = selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH", "")
+        cap_hint = {
+            "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
+            "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
+        }.get(arch_env)
+    tmb_arg = getattr(args, "trust_me_bro", None)
+    tmb_mod = _load_trust_me_bro()
+    tmb_spec = (
+        tmb_mod.resolve_trust_me_bro(tmb_arg, family=family, capability=cap_hint)
+        if tmb_arg is not None
+        else None
+    )
+    is_qwen4_tmb = tmb_spec is not None and arch == "qwen4exp"
+
     if getattr(args, 'dspark', None):
         if getattr(args, 'dspine', None) or getattr(args, 'speculative_config', None):
             raise ValueError('Select one speculative decoding method')
-        if family.get('architecture') not in ('inkling2_loop', 'inkling2'):
+        if arch not in ('inkling2_loop', 'inkling2'):
             raise ValueError('--dspark requires a fixed-loop Inkling GGUF target')
         from .inkling.dspark_weights import prepare
         directory, config = prepare(args.dspark, args.model, materialize=not getattr(args, 'dry_run', False))
-        tmb_raw = getattr(args, 'trust_me_bro', 0)
-        tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
+        tmb_level = min(3, int(tmb_arg)) if isinstance(tmb_arg, (bool, int)) else 0
         default_lossy = '1' if tmb_level >= 2 else '0'
         t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', default_lossy) == '1'
         default_tokens = min(6 if tmb_level >= 3 else 5, config['block_size'] - 1)
@@ -290,6 +330,29 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         family = {**family, 'cudagraph_mode': dspark_cg_mode, 'environment': dspark_env}
     elif getattr(args, "dspine", None):
         spec, tokens = dspine_speculative_config(args)
+    elif is_qwen4_tmb and args.spec_tokens is None and not getattr(args, "speculative_config", None):
+        if tmb_spec.spec_tokens == 0:
+            tokens, spec = 0, None
+        elif speculation == "mtp":
+            tokens = tmb_spec.spec_tokens
+            spec = policy.mtp_config(tokens)
+        elif speculation == "none" and tmb_spec.spec_fallback == "ngram":
+            fb = os.getenv("KAILLM_QWEN4_NGRAM_FALLBACK", "").strip().lower()
+            if fb in ("1", "true", "on", "ngram"):
+                tokens = min(tmb_spec.spec_tokens, 4)
+                spec = {
+                    "method": "ngram",
+                    "num_speculative_tokens": tokens,
+                    "prompt_lookup_min": args.lookup_min,
+                    "prompt_lookup_max": args.lookup_max,
+                }
+            elif fb == "suffix":
+                tokens = min(tmb_spec.spec_tokens, 4)
+                spec = {"method": "suffix", "num_speculative_tokens": tokens}
+            else:
+                tokens, spec = 0, None
+        else:
+            tokens, spec = 0, None
     elif speculation == "mtp":
         tokens = policy.choose_mtp_tokens(max_num_seqs)
         if args.spec_tokens is not None:
@@ -389,23 +452,28 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     from .act_quant import resolve_serving_plan
     from .loop_breaker import resolve_loop_breaker
 
-    cap_hint = getattr(args, "compute_capability", None)
-    if not cap_hint:
-        arch_env = selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH", "")
-        cap_hint = {
-            "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
-            "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
-        }.get(arch_env)
+    raw_act = getattr(args, "activation_quant", None)
+    raw_plan = getattr(args, "plan", None)
+    eff_act_arg = raw_act
+    if is_qwen4_tmb and raw_act is None and raw_plan is None:
+        eff_act_arg = tmb_spec.activation_quant
     act_quant_info = resolve_serving_plan(
-        getattr(args, "plan", None),
-        activation_quant=getattr(args, "activation_quant", None),
+        raw_plan,
+        activation_quant=eff_act_arg,
         family=family,
         capability=cap_hint,
         model_path=args.model,
         dry_run=bool(getattr(args, "dry_run", False)),
     )
+    if is_qwen4_tmb and raw_plan is None and raw_act is None:
+        act_quant_info["plan"] = f"trust-me-bro-{tmb_spec.level}"
+
+    raw_lb = getattr(args, "loop_breaker", None)
+    eff_lb_arg = raw_lb if raw_lb is not None else (
+        tmb_spec.loop_breaker if (is_qwen4_tmb and tmb_spec.loop_breaker != "off") else None
+    )
     loop_breaker_info = resolve_loop_breaker(
-        getattr(args, "loop_breaker", None),
+        eff_lb_arg,
         family=family,
     )
     if act_quant_info.get("fallback_reason") and not getattr(args, "dry_run", False):
@@ -425,13 +493,34 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             humming_extra_flags.extend(["--engram-config", json.dumps({"cpu_offload": True, "dp_shared_memory": False})])
         if "--trust-remote-code" not in overrides:
             humming_extra_flags.append("--trust-remote-code")
+
+    raw_kv_dtype = getattr(args, "kv_cache_dtype", "auto") or "auto"
+    qwen4_kv_mode = None
+    if arch == "qwen4exp":
+        if raw_kv_dtype != "auto":
+            qwen4_kv_mode = tmb_mod.normalize_kv_mode(raw_kv_dtype, capability=cap_hint)
+        elif is_qwen4_tmb:
+            qwen4_kv_mode = tmb_spec.kv_mode
+        else:
+            qwen4_kv_mode = tmb_mod.normalize_kv_mode(
+                os.environ.get("KAILLM_QWEN4_KV_MODE", "bf16"), capability=cap_hint
+            )
+        # Keep vLLM top-level --kv-cache-dtype auto for Qwen4Exp; qsa_kv_quant.py handles
+        # KAILLM_QWEN4_KV_MODE internally on Qwen4ExpQSAAttention without touching BF16 indexers.
+        vllm_kv_cache_dtype = "auto"
+    else:
+        vllm_kv_cache_dtype = raw_kv_dtype
+
+    eff_mamba_dtype = getattr(args, "mamba_cache_dtype", None) or (
+        tmb_spec.mamba_cache_dtype if is_qwen4_tmb else "auto"
+    )
     command = [
         executable, "-m", "vllm.entrypoints.cli.main", "serve", effective_model,
         "--host", args.host, "--port", str(args.port),
         *format_flags, *dtype_flags, *humming_extra_flags,
         *(() if skip_triton_attn
           else ("--attention-config", json.dumps({"backend": "TRITON_ATTN"}))),   # packed KV: vLLM picks its backend
-        "--kv-cache-dtype", getattr(args, "kv_cache_dtype", "auto") or "auto", "--mamba-cache-dtype", "auto",
+        "--kv-cache-dtype", vllm_kv_cache_dtype, "--mamba-cache-dtype", eff_mamba_dtype,
         "--max-num-seqs", str(max_num_seqs),
         "--max-num-batched-tokens", str(args.max_num_batched_tokens),
         "--async-scheduling", "--long-prefill-token-threshold", "0",
@@ -462,6 +551,12 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     environment.update(family.get("environment", {}))
     environment.update(act_quant_info["environment"])
     environment.update(loop_breaker_info["environment"])
+    if tmb_spec is not None:
+        environment.update(tmb_spec.environment)
+        if is_qwen4_tmb and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
+            environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
+    elif arch == "qwen4exp" and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
+        environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:
@@ -503,12 +598,17 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["KAILLM_QWEN4_PLE"] = (
             os.path.abspath(ple_path) if ple_path.is_file() else str(args.ple)
         )
-    tmb_raw = getattr(args, "trust_me_bro", 0)
-    tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
-    if tmb_level == 0 and act_quant_info.get("trust_me_bro_default", 0) > 0:
-        tmb_level = int(act_quant_info["trust_me_bro_default"])
-    if tmb_level >= 1:
-        environment["KAILLM_TRUST_ME_BRO"] = str(min(tmb_level, 3))
+    if tmb_spec is not None:
+        if tmb_spec.legacy_tmb_level >= 1:
+            environment["KAILLM_TRUST_ME_BRO"] = str(tmb_spec.legacy_tmb_level)
+        else:
+            environment.pop("KAILLM_TRUST_ME_BRO", None)
+        resolved_tmb_level = tmb_spec.level
+    else:
+        default_tmb = int(act_quant_info.get("trust_me_bro_default", 0) or 0)
+        if default_tmb >= 1:
+            environment["KAILLM_TRUST_ME_BRO"] = str(min(default_tmb, 3))
+        resolved_tmb_level = default_tmb
     if consensus_streams >= 2:
         environment["KAILLM_CONSENSUS_STREAMS"] = str(consensus_streams)
         environment["KAILLM_CONSENSUS_STRATEGY"] = str(getattr(args, "consensus_strategy", "auto"))
@@ -520,12 +620,18 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,
         "speculative_method": spec["method"] if spec else None,
-        "model_architecture": family.get("architecture"),
+        "model_architecture": arch,
         "model_format": family.get("format", "gguf"),
         "plan": act_quant_info["plan"],
         "activation_quant": act_quant_info["resolved"],
         "loop_breaker": loop_breaker_info["resolved"],
         "consensus_streams": consensus_streams,
+        "trust_me_bro_level": resolved_tmb_level,
+        "trust_me_bro_name": tmb_spec.name if tmb_spec is not None else None,
+        "qwen4_kv_mode": qwen4_kv_mode,
+        "qsa_budget": tmb_spec.qsa_budget if is_qwen4_tmb else (2048 if arch == "qwen4exp" else None),
+        "moe_topk": tmb_spec.moe_topk if is_qwen4_tmb else (8 if arch == "qwen4exp" else None),
+        "mamba_cache_dtype": eff_mamba_dtype,
     }
 
 
@@ -535,10 +641,11 @@ def _normalize_argv(argv):
     items = list(argv)
     out = []
     i = 0
+    valid_tmb = {str(x) for x in range(0, 11)}
     while i < len(items):
         tok = items[i]
         if tok == "--trust-me-bro":
-            if i + 1 < len(items) and items[i + 1] in ("1", "2", "3"):
+            if i + 1 < len(items) and items[i + 1] in valid_tmb:
                 out.append(f"--trust-me-bro={items[i + 1]}")
                 i += 2
             else:

@@ -1,0 +1,631 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit & numerical fidelity tests for Qwen4-Exp QSA KV quantization, budget, and MoE top-k."""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / "runtime-source"
+for p in (str(ROOT), str(RUNTIME), str(RUNTIME / "gguf-reader")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+
+def _install_vllm_stubs_if_missing() -> None:
+    if "vllm" in sys.modules:
+        return
+    try:
+        import vllm  # noqa: F401
+        return
+    except ImportError:
+        pass
+    vllm_mod = types.ModuleType("vllm")
+    logger_mod = types.ModuleType("vllm.logger")
+    logger_mod.init_logger = lambda name: logging.getLogger(name)
+    vllm_mod.logger = logger_mod
+    sys.modules["vllm"] = vllm_mod
+    sys.modules["vllm.logger"] = logger_mod
+
+
+_install_vllm_stubs_if_missing()
+
+from vllm_gguf_plugin.qwen4 import qsa_kv_quant as qkv  # noqa: E402
+from vllm_gguf_plugin.qwen4 import runtime_patches as rp  # noqa: E402
+
+
+def _exact_bf16_qsa_attention(
+    query: torch.Tensor,
+    keys_all: torch.Tensor,
+    values_all: torch.Tensor,
+    logical_indices: torch.Tensor,
+    token_to_req: torch.Tensor,
+    req_offsets: list[int],
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact BF16 sparse GQA reference matching stock Qwen4Exp QSA (with BF16 round before sigmoid gate)."""
+    num_rows, num_q_heads, head_dim = query.shape
+    num_kv_heads = keys_all.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    selection_width = logical_indices.shape[1] - 1
+    scale = head_dim ** -0.5
+
+    out = torch.zeros_like(query, dtype=torch.float32)
+    for r in range(num_rows):
+        req = int(token_to_req[r].item())
+        vc = min(int(logical_indices[r, selection_width].item()), selection_width)
+        if req < 0 or vc <= 0:
+            continue
+        ltok = logical_indices[r, :vc]
+        ltok = ltok[ltok >= 0]
+        if ltok.numel() == 0:
+            continue
+        g_idx = ltok.long() + req_offsets[req]
+        k = keys_all[g_idx].to(torch.bfloat16).to(torch.float32)  # [K, H_kv, D]
+        v = values_all[g_idx].to(torch.bfloat16).to(torch.float32)
+        q = query[r].to(torch.bfloat16).to(torch.float32)  # [H_q, D]
+        for kv_h in range(num_kv_heads):
+            h0 = kv_h * group_size
+            h1 = h0 + group_size
+            scores = torch.matmul(q[h0:h1], k[:, kv_h].T) * scale
+            probs = torch.softmax(scores, dim=-1)
+            out[r, h0:h1] = torch.matmul(probs, v[:, kv_h])
+
+    out_bf16 = out.to(query.dtype)
+    if output_gate is not None:
+        gate_f32 = output_gate.view_as(query).to(torch.float32)
+        out_bf16 = (out_bf16.to(torch.float32) * torch.sigmoid(gate_f32)).to(query.dtype)
+    return out_bf16
+
+
+def _naive_unrotated_int4_attention(
+    query: torch.Tensor,
+    keys_all: torch.Tensor,
+    values_all: torch.Tensor,
+    logical_indices: torch.Tensor,
+    token_to_req: torch.Tensor,
+    req_offsets: list[int],
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Naive unrotated per-token symmetric INT4 K/V quantization baseline."""
+
+    def _quant_i4(x: torch.Tensor) -> torch.Tensor:
+        xf = x.to(torch.float32)
+        amax = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        scale = amax / 7.0
+        q = torch.round(xf / scale).clamp(-7.0, 7.0)
+        return (q * scale).to(x.dtype)
+
+    k_q = _quant_i4(keys_all)
+    v_q = _quant_i4(values_all)
+    return _exact_bf16_qsa_attention(query, k_q, v_q, logical_indices, token_to_req, req_offsets, output_gate)
+
+
+def _make_outlier_kv(shape: tuple[int, ...], seed: int) -> torch.Tensor:
+    """Generate realistic Qwen4-like K/V tensors with RoPE/attention outlier channels."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    x = torch.randn(shape, generator=gen, dtype=torch.float32)
+    # Inject 4 strong channel outliers (15x magnitude) as seen in real LLM K/V caches.
+    outlier_dims = [3, 19, 64, 141]
+    for d in outlier_dims:
+        if d < shape[-1]:
+            x[..., d] *= 15.0
+    return x.to(torch.bfloat16)
+
+
+class TestQSAKVQuantConfigAndMath(unittest.TestCase):
+    """Verify mode table, byte footprints, orthogonality, and bit-packing math."""
+
+    def test_canonical_modes_and_slot_bytes(self):
+        expected = {
+            "bf16": 1024,
+            "fp8": 512,
+            "k8v8": 528,
+            "k8v4": 400,
+            "tq4": 272,
+            "tq35": 240,
+            "tq3": 208,
+            "k4v2": 208,
+            "tq25": 176,
+        }
+        for mode, expected_bytes in expected.items():
+            cfg = qkv.build_qsa_kv_config(mode, head_dim=256, sink_tokens=0, recent_tokens=0)
+            self.assertEqual(cfg.mode, mode)
+            self.assertEqual(cfg.slot_bytes, expected_bytes, f"mode={mode}")
+            self.assertEqual(cfg.slot_bytes % 16, 0, f"16B alignment violated for {mode}")
+            self.assertEqual(qkv.qsa_kv_slot_bytes(mode, 256), expected_bytes)
+
+        # Verify aliases normalize cleanly
+        self.assertEqual(qkv.normalize_qsa_kv_mode("auto"), "bf16")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("fp8_e4m3"), "fp8")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("turboquant_k8v4"), "k8v4")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("turboquant_4bit_nc"), "tq4")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("turbo35"), "tq35")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("turboquant_3bit_nc"), "tq3")
+        self.assertEqual(qkv.normalize_qsa_kv_mode("k3v2"), "tq25")
+        with self.assertRaises(ValueError):
+            qkv.normalize_qsa_kv_mode("invalid_kv_mode")
+
+    def test_fwht_256_exact_orthogonal_self_inverse(self):
+        eye = torch.eye(256, dtype=torch.float32)
+        H = qkv.fwht_ortho_torch(eye)
+        self.assertLess((H - H.T).abs().max().item(), 1e-6)
+        self.assertLess((H @ H - eye).abs().max().item(), 1e-5)
+
+        gen = torch.Generator().manual_seed(42)
+        x = torch.randn((17, 256), generator=gen)
+        s = qkv.make_rademacher_signs(256, 12345)
+        y = qkv.fwht_ortho_torch(x * s)
+        # Norm preservation & exact inverse
+        self.assertLess((y.norm(dim=-1) - x.norm(dim=-1)).abs().max().item(), 1e-4)
+        x_back = qkv.fwht_ortho_torch(y) * s
+        self.assertLess((x_back - x).abs().max().item(), 1e-5)
+
+    def test_bitplane_and_vector_pack_unpack_roundtrip(self):
+        gen = torch.Generator().manual_seed(7)
+        x = torch.randn((11, 2, 256), generator=gen)
+        for bits in (8, 4, 3, 2):
+            packed, scale, recon = qkv._pack_vector_torch(x, bits)
+            unpacked = qkv._unpack_vector_torch(packed, bits, 256) * scale.unsqueeze(-1)
+            self.assertLess(
+                (unpacked - recon).abs().max().item(),
+                1e-5,
+                f"pack/unpack mismatch for {bits}-bit",
+            )
+
+    def test_qjl_inner_product_estimator_is_unbiased(self):
+        """Verify TurboQuant_prod (tq35 & tq25) FJLT QJL residual inner-product estimator is unbiased."""
+        gen = torch.Generator().manual_seed(2026)
+        n_pairs = 2000
+        d = 256
+        q = torch.randn((n_pairs, d), generator=gen)
+        k = torch.randn((n_pairs, d), generator=gen)
+        true_ip = (q * k).sum(dim=-1)
+
+        for mode, max_rel_bias, min_corr in (("tq35", 0.025, 0.988), ("tq25", 0.035, 0.960)):
+            cfg = qkv.build_qsa_kv_config(mode, head_dim=d, sink_tokens=0, recent_tokens=0)
+            s_rot = qkv.make_rademacher_signs(d, 1001)
+            s_qjl = qkv.make_rademacher_signs(d, 2002)
+
+            k_rot = qkv.fwht_ortho_torch(k * s_rot)
+            q_rot = qkv.fwht_ortho_torch(q * s_rot)
+            q_qjl = qkv.fwht_ortho_torch(q_rot * s_qjl)
+
+            k_packed, k_scale, k_recon = qkv._pack_vector_torch(k_rot, cfg.k_bits)
+            res = k_rot - k_recon
+            res_norm = torch.linalg.vector_norm(res, dim=-1)
+            qjl_scale = res_norm * math.sqrt(math.pi / (2.0 * d))
+            z = qkv.fwht_ortho_torch(res * s_qjl)
+            qjl_bits = qkv._pack_bitplane_torch(z >= 0.0)
+            qjl_sign = qkv._unpack_bitplane_torch(qjl_bits).to(torch.float32) * 2.0 - 1.0
+
+            ip_mse_only = (q_rot * (qkv._unpack_vector_torch(k_packed, cfg.k_bits, d) * k_scale.unsqueeze(-1))).sum(-1)
+            ip_qjl = ip_mse_only + (q_qjl * qjl_sign).sum(-1) * qjl_scale
+
+            # Check bias of (ip_qjl - true_ip) relative to true_ip std
+            err = ip_qjl - true_ip
+            rel_bias = abs(err.mean().item()) / true_ip.std().item()
+            self.assertLess(rel_bias, max_rel_bias, f"{mode}: bias={rel_bias:.4f}")
+
+            # Check correlation (matches theoretical 1/sqrt(1 + (pi/2 - 1)*mse_b)) & MSE reduction
+            corr = torch.corrcoef(torch.stack((true_ip, ip_qjl)))[0, 1].item()
+            self.assertGreater(corr, min_corr, f"{mode}: corr={corr:.4f}")
+            self.assertLess(
+                err.square().mean().item(),
+                (ip_mse_only - true_ip).square().mean().item(),
+                f"{mode}: QJL failed to reduce inner-product MSE vs MSE-only",
+            )
+
+            # Check aligned-query shrinkage bias elimination (q_aligned = 0.5*k + noise)
+            q_al = 0.5 * k + q
+            true_al = (q_al * k).sum(-1)
+            q_al_rot = qkv.fwht_ortho_torch(q_al * s_rot)
+            q_al_qjl = qkv.fwht_ortho_torch(q_al_rot * s_qjl)
+            ip_al_mse = (q_al_rot * k_recon).sum(-1)
+            ip_al_qjl = ip_al_mse + (q_al_qjl * qjl_sign).sum(-1) * qjl_scale
+            mse_al_bias = abs((ip_al_mse - true_al).mean().item())
+            qjl_al_bias = abs((ip_al_qjl - true_al).mean().item())
+            self.assertLess(qjl_al_bias, mse_al_bias * 0.15, f"{mode}: aligned bias {qjl_al_bias:.3f} vs {mse_al_bias:.3f}")
+            self.assertLess(
+                (ip_al_qjl - true_al).square().mean().item(),
+                (ip_al_mse - true_al).square().mean().item() * 0.30,
+            )
+
+
+class TestQSAKVQuantEndToEndAttention(unittest.TestCase):
+    """Verify full paged store + sparse GQA attention fidelity across all modes."""
+
+    def _run_paged_scenario(
+        self,
+        mode: str,
+        *,
+        sink_tokens: int = 0,
+        recent_tokens: int = 0,
+        outlier_kv: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run a 2-request paged QSA scenario (H_q=16, H_kv=2, D=256, page_size=16) and return outputs."""
+        head_dim = 256
+        num_q_heads = 16
+        num_kv_heads = 2
+        page_size = 16
+        seq_lens_list = [80, 64]
+        total_kv = sum(seq_lens_list)
+        req_offsets = [0, seq_lens_list[0]]
+
+        if outlier_kv:
+            keys_all = _make_outlier_kv((total_kv, num_kv_heads, head_dim), seed=11)
+            vals_all = _make_outlier_kv((total_kv, num_kv_heads, head_dim), seed=22)
+        else:
+            gen = torch.Generator().manual_seed(33)
+            keys_all = torch.randn((total_kv, num_kv_heads, head_dim), generator=gen).to(torch.bfloat16)
+            vals_all = torch.randn((total_kv, num_kv_heads, head_dim), generator=gen).to(torch.bfloat16)
+
+        gen_q = torch.Generator().manual_seed(44)
+        # 3 query rows: 2 from req 0, 1 from req 1
+        query = torch.randn((3, num_q_heads, head_dim), generator=gen_q).to(torch.bfloat16)
+        gate = torch.randn((3, num_q_heads, head_dim), generator=gen_q).to(torch.bfloat16)
+        token_to_req = torch.tensor([0, 0, 1], dtype=torch.int32)
+
+        # Build non-contiguous physical page assignments (scrambled block IDs!)
+        num_blocks = 12
+        block_table = torch.full((2, 6), -1, dtype=torch.int32)
+        block_table[0, :5] = torch.tensor([9, 2, 7, 1, 5], dtype=torch.int32)  # 80 tokens = 5 pages
+        block_table[1, :4] = torch.tensor([11, 4, 8, 3], dtype=torch.int32)    # 64 tokens = 4 pages
+
+        slot_mapping = []
+        logical_positions = []
+        store_t2r = []
+        for req_id, slen in enumerate(seq_lens_list):
+            for pos in range(slen):
+                pb = int(block_table[req_id, pos // page_size].item())
+                slot_mapping.append(pb * page_size + (pos % page_size))
+                logical_positions.append(pos)
+                store_t2r.append(req_id)
+
+        slot_mapping_t = torch.tensor(slot_mapping, dtype=torch.int64)
+        lpos_t = torch.tensor(logical_positions, dtype=torch.int64)
+        store_t2r_t = torch.tensor(store_t2r, dtype=torch.int32)
+        seq_lens_t = torch.tensor(seq_lens_list, dtype=torch.int32)
+
+        # Packed selection buffer [3, selection_width + 1] with trailing valid_count column
+        sel_width = 80
+        logical_indices = torch.full((3, sel_width + 1), -1, dtype=torch.int32)
+        # Row 0: all 80 tokens of req 0
+        logical_indices[0, :80] = torch.arange(80, dtype=torch.int32)
+        logical_indices[0, sel_width] = 80
+        # Row 1: sparse subset (sinks + middle + recent) of req 0
+        sub = torch.tensor(list(range(8)) + list(range(20, 44, 2)) + list(range(64, 80)), dtype=torch.int32)
+        logical_indices[1, : sub.numel()] = sub
+        logical_indices[1, sel_width] = sub.numel()
+        # Row 2: all 64 tokens of req 1
+        logical_indices[2, :64] = torch.arange(64, dtype=torch.int32)
+        logical_indices[2, sel_width] = 64
+
+        cfg = qkv.build_qsa_kv_config(
+            mode, head_dim=head_dim, sink_tokens=sink_tokens, recent_tokens=recent_tokens
+        )
+        state = qkv.QSAKVLayerState(cfg, layer_id=3, num_kv_heads=num_kv_heads, max_num_seqs=4, device="cpu")
+        kv_cache = torch.zeros((num_blocks, num_kv_heads, page_size, cfg.slot_bytes), dtype=torch.uint8)
+
+        qkv.qsa_kv_quant_store(
+            keys_all,
+            vals_all,
+            kv_cache,
+            slot_mapping_t,
+            state,
+            logical_positions=lpos_t,
+            token_to_req=store_t2r_t,
+            seq_lens=seq_lens_t,
+        )
+        out_q = torch.empty_like(query)
+        qkv.qsa_kv_quant_attention(
+            query,
+            kv_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            False,
+            state,
+            output=out_q,
+            output_gate=gate,
+        )
+
+        out_exact = _exact_bf16_qsa_attention(query, keys_all, vals_all, logical_indices, token_to_req, req_offsets, gate)
+        out_naive_i4 = _naive_unrotated_int4_attention(
+            query, keys_all, vals_all, logical_indices, token_to_req, req_offsets, gate
+        )
+        return out_q, out_exact, out_naive_i4, kv_cache
+
+    def test_all_custom_modes_fidelity_and_beat_naive_int4(self):
+        """All 7 custom modes run cleanly; k8v4, tq4, and tq35 decisively beat naive unrotated INT4."""
+        cos_scores: dict[str, float] = {}
+        rel_mses: dict[str, float] = {}
+        naive_mse = None
+        naive_cos = None
+
+        for mode in ("k8v8", "k8v4", "tq4", "tq35", "tq3", "k4v2", "tq25"):
+            out_q, out_exact, out_naive, _ = self._run_paged_scenario(mode, outlier_kv=True)
+            self.assertEqual(out_q.shape, out_exact.shape)
+            self.assertEqual(out_q.dtype, out_exact.dtype)
+            self.assertTrue(torch.isfinite(out_q).all(), f"{mode} produced non-finite output")
+
+            qf = out_q.float().reshape(-1)
+            ef = out_exact.float().reshape(-1)
+            nf = out_naive.float().reshape(-1)
+            cos = F.cosine_similarity(qf.unsqueeze(0), ef.unsqueeze(0)).item()
+            rel_mse = (qf - ef).square().mean().item() / ef.square().mean().item()
+            cos_scores[mode] = cos
+            rel_mses[mode] = rel_mse
+            if naive_mse is None:
+                naive_mse = (nf - ef).square().mean().item() / ef.square().mean().item()
+                naive_cos = F.cosine_similarity(nf.unsqueeze(0), ef.unsqueeze(0)).item()
+
+        # Near-lossless KV8
+        self.assertGreater(cos_scores["k8v8"], 0.9995, f"k8v8 cos={cos_scores['k8v8']:.5f}")
+        # Asymmetric K8V4 beats naive unrotated INT4 dramatically on outlier K/V!
+        self.assertGreater(cos_scores["k8v4"], 0.995, f"k8v4 cos={cos_scores['k8v4']:.5f}")
+        self.assertLess(rel_mses["k8v4"], naive_mse * 0.25, f"k8v4={rel_mses['k8v4']:.5f} vs naive={naive_mse:.5f}")
+        # TurboQuant 4-bit and 3.5-bit beat naive unrotated INT4 on outlier K/V!
+        self.assertLess(rel_mses["tq4"], naive_mse * 0.30, f"tq4={rel_mses['tq4']:.5f} vs naive={naive_mse:.5f}")
+        self.assertLess(rel_mses["tq35"], naive_mse * 0.60, f"tq35={rel_mses['tq35']:.5f} vs naive={naive_mse:.5f}")
+        self.assertGreater(cos_scores["tq35"], naive_cos, f"tq35={cos_scores['tq35']:.4f} vs naive={naive_cos:.4f}")
+        # All compressed modes retain strong positive fidelity
+        self.assertGreater(cos_scores["tq3"], 0.90)
+        self.assertGreater(cos_scores["k4v2"], 0.90)
+        self.assertGreater(cos_scores["tq25"], 0.80)
+
+    def test_shadow_sink_and_recent_exact_protection_and_invalidation(self):
+        """Sink + recent shadow cache gives near-exact BF16 attention even on tq25, and invalidates safely."""
+        # Full coverage of req 1 (64 tokens) via sink=16 + recent=48 -> EVERY token in req 1 is shadow-exact!
+        out_q, out_exact, _, _ = self._run_paged_scenario(
+            "tq25", sink_tokens=16, recent_tokens=48, outlier_kv=True
+        )
+        # Row 2 attends to req 1 (64 tokens, all covered by sink=16 + recent=48)
+        row2_q = out_q[2].float()
+        row2_e = out_exact[2].float()
+        cos_row2 = F.cosine_similarity(row2_q.reshape(1, -1), row2_e.reshape(1, -1)).item()
+        self.assertGreater(cos_row2, 0.9998, f"Shadow-covered row cos={cos_row2:.6f} should be exact BF16")
+
+        # Now verify stale-tag invalidation when a physical slot is overwritten by a non-protected token!
+        cfg = qkv.build_qsa_kv_config("tq25", head_dim=256, sink_tokens=4, recent_tokens=4)
+        state = qkv.QSAKVLayerState(cfg, layer_id=1, num_kv_heads=2, max_num_seqs=2, device="cpu")
+        kv_cache = torch.zeros((2, 2, 16, cfg.slot_bytes), dtype=torch.uint8)
+        k1 = _make_outlier_kv((1, 2, 256), seed=101)
+        v1 = _make_outlier_kv((1, 2, 256), seed=102)
+        slot = torch.tensor([5], dtype=torch.int64)
+        # 1. Write slot 5 as a sink token (logical_pos=0) -> populates shadow sink entry
+        qkv.qsa_kv_quant_store(
+            k1, v1, kv_cache, slot, state,
+            logical_positions=torch.tensor([0], dtype=torch.int64),
+            token_to_req=torch.tensor([0], dtype=torch.int32),
+            seq_lens=torch.tensor([100], dtype=torch.int32),
+        )
+        assert state.shadow is not None
+        bucket = 5 & (state.shadow.sink_cap - 1)
+        self.assertEqual(int(state.shadow.slot_tags[0, bucket].item()), 5)
+
+        # 2. Reuse physical slot 5 for a middle non-protected token (logical_pos=40 of seq_len=100)
+        k2 = _make_outlier_kv((1, 2, 256), seed=201)
+        v2 = _make_outlier_kv((1, 2, 256), seed=202)
+        qkv.qsa_kv_quant_store(
+            k2, v2, kv_cache, slot, state,
+            logical_positions=torch.tensor([40], dtype=torch.int64),
+            token_to_req=torch.tensor([0], dtype=torch.int32),
+            seq_lens=torch.tensor([100], dtype=torch.int32),
+        )
+        # Shadow tag for slot 5 MUST be invalidated (-1), never serving stale k1/v1!
+        self.assertEqual(int(state.shadow.slot_tags[0, bucket].item()), -1)
+
+    def test_cudagraph_padding_and_empty_batch_safety(self):
+        """Padded key/value, PAD_SLOT_ID=-1, num_tokens=0, and valid_count=0 must never crash."""
+        cfg = qkv.build_qsa_kv_config("tq35", head_dim=256, sink_tokens=8, recent_tokens=16)
+        state = qkv.QSAKVLayerState(cfg, layer_id=0, num_kv_heads=2, max_num_seqs=2, device="cpu")
+        kv_cache = torch.zeros((2, 2, 16, cfg.slot_bytes), dtype=torch.uint8)
+
+        # Padded key/value (len 8) with shorter slot_mapping (len 4) containing PAD_SLOT_ID=-1
+        k_pad = torch.randn((8, 2, 256), dtype=torch.bfloat16)
+        v_pad = torch.randn((8, 2, 256), dtype=torch.bfloat16)
+        slots = torch.tensor([0, -1, 3, -1], dtype=torch.int64)
+        qkv.qsa_kv_quant_store(k_pad, v_pad, kv_cache, slots, state)
+
+        # Empty store (0 tokens)
+        qkv.qsa_kv_quant_store(k_pad[:0], v_pad[:0], kv_cache, slots[:0], state)
+
+        # Zero valid_count attention -> outputs exact zeros
+        q = torch.randn((2, 16, 256), dtype=torch.bfloat16)
+        gate = torch.randn((2, 16, 256), dtype=torch.bfloat16)
+        indices = torch.full((2, 17), -1, dtype=torch.int32)
+        indices[:, 16] = 0
+        block_table = torch.tensor([[0, 1]], dtype=torch.int32)
+        t2r = torch.tensor([0, 0], dtype=torch.int32)
+        out = torch.ones_like(q)
+        qkv.qsa_kv_quant_attention(q, kv_cache, indices, block_table, t2r, False, state, output=out, output_gate=gate)
+        self.assertEqual(out.abs().max().item(), 0.0)
+
+
+class TestQwen4RuntimeHooksBudgetAndMoETopK(unittest.TestCase):
+    """Verify QSA budget override, pass-aware MoE top-k, and QSA indexer BF16 invariant."""
+
+    def test_qsa_budget_override_resolution(self):
+        cfg = SimpleNamespace(indexer_budget=2048, indexer_compress_ratio=4)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KAILLM_QWEN4_QSA_BUDGET", None)
+            self.assertIsNone(rp._resolve_qsa_budget_override(cfg))
+
+        for val, expected in (
+            ("2048", 2048),
+            ("1536", 1536),
+            ("1024", 1024),
+            ("512", 512),
+            ("256", 256),
+            ("128", 128),
+            ("130", 128),   # aligned down to multiple of 4
+            ("4096", 2048), # clamped to model config budget
+        ):
+            with mock.patch.dict(os.environ, {"KAILLM_QWEN4_QSA_BUDGET": val}):
+                self.assertEqual(rp._resolve_qsa_budget_override(cfg), expected)
+
+        with mock.patch.dict(os.environ, {"KAILLM_QWEN4_QSA_BUDGET": "0"}):
+            with self.assertRaises(ValueError):
+                rp._resolve_qsa_budget_override(cfg)
+
+    def test_moe_topk_edge_protection_and_mtp_protection(self):
+        cfg = SimpleNamespace(num_experts_per_tok=8, num_hidden_layers=40)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_TOPK": "4",
+                "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "2",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "0",
+            },
+        ):
+            # Protected leading & trailing edge layers stay at 8
+            for idx in (0, 1, 38, 39):
+                self.assertEqual(rp._parse_moe_topk_config(cfg, f"model.layers.{idx}.mlp"), (8, 8, 0))
+                self.assertEqual(
+                    rp._parse_moe_topk_config(cfg, f"language_model.model.layers.{idx}.mlp"), (8, 8, 0)
+                )
+            # MTP always stays at 8
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "mtp.layers.40.mlp"), (8, 8, 0))
+            # Middle layers drop to 4
+            for idx in (2, 15, 37):
+                self.assertEqual(rp._parse_moe_topk_config(cfg, f"model.layers.{idx}.mlp"), (8, 4, 0))
+
+    def test_pass_aware_decode_only_moe_topk_router_hook(self):
+        """When KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS=32, prefill keeps top-8 and decode prunes+renorms to top-4."""
+
+        class _DummyRouter:
+            def select_experts(self, hidden_states, router_logits, topk_indices_dtype=None, *, input_ids=None):
+                probs = torch.softmax(router_logits, dim=-1)
+                w, idx = torch.topk(probs, 8, dim=-1)
+                w = w / w.sum(dim=-1, keepdim=True)
+                return w, idx.to(torch.int32)
+
+        experts = SimpleNamespace(router=_DummyRouter())
+        rp._attach_decode_only_moe_topk(experts, full_k=8, low_k=4, decode_max_tokens=32, renormalize=True)
+
+        # Prefill chunk (64 tokens > 32) -> keeps all 8 experts!
+        h_prefill = torch.randn((64, 16))
+        logits_prefill = torch.randn((64, 32))
+        w_p, id_p = experts.router.select_experts(h_prefill, logits_prefill)
+        self.assertEqual(w_p.shape, (64, 8))
+        self.assertEqual(id_p.shape, (64, 8))
+
+        # Decode batch (8 tokens <= 32) -> pruned to top-4 and renormalized to sum == 1.0!
+        h_decode = torch.randn((8, 16))
+        logits_decode = torch.randn((8, 32))
+        w_d, id_d = experts.router.select_experts(h_decode, logits_decode)
+        self.assertEqual(w_d.shape, (8, 4))
+        self.assertEqual(id_d.shape, (8, 4))
+        self.assertLess((w_d.sum(dim=-1) - 1.0).abs().max().item(), 1e-5)
+
+    def test_qsa_kv_quant_spec_and_bf16_indexer_invariant(self):
+        """Verify FullAttentionSpec allocates packed uint8 bytes while QSA indexer caches remain BF16."""
+        try:
+            from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+        except ImportError:
+            self.skipTest("vllm not installed in this Python env")
+
+        for mode, expected_bytes in (("k8v8", 528), ("k8v4", 400), ("tq35", 240), ("tq25", 176)):
+            cfg = qkv.build_qsa_kv_config(mode, head_dim=256)
+            spec = FullAttentionSpec(
+                block_size=16,
+                num_kv_heads=2,
+                head_size=256,
+                head_size_v=256,
+                dtype=torch.uint8,
+                state_content_bytes=cfg.slot_bytes,
+                kv_quant_mode=getattr(KVQuantMode, "CUSTOM", KVQuantMode.NONE),
+            )
+            self.assertEqual(spec.state_content_size_bytes, expected_bytes)
+            self.assertEqual(spec.page_size_bytes, 2 * 16 * expected_bytes)
+            self.assertEqual(spec.page_size_bytes % 4, 0)
+
+    def test_triton_kernels_defined_when_triton_available(self):
+        if qkv.HAS_TRITON:
+            self.assertTrue(hasattr(qkv, "_qsa_kv_quant_store_kernel"))
+            self.assertTrue(hasattr(qkv, "_qsa_kv_quant_gqa_splitk_kernel"))
+            self.assertTrue(hasattr(qkv, "_qsa_kv_quant_merge_splitk_kernel"))
+
+    def test_warmup_initializes_all_layer_states_and_bucket_locks(self):
+        """Verify warmup_qsa_kv_quant calls ensure_device on ALL QSA layers and allocates bucket_locks."""
+        cfg = qkv.build_qsa_kv_config("tq35", head_dim=256, sink_tokens=16, recent_tokens=64)
+        states = [qkv.QSAKVLayerState(cfg, layer_id=i, num_kv_heads=2, max_num_seqs=8) for i in range(10)]
+        for st in states:
+            self.assertIsNone(st.s_rot)
+            self.assertIsNone(st.shadow)
+        kv_cache = torch.zeros((2, 2, 16, cfg.slot_bytes), dtype=torch.uint8)
+        block_table = torch.zeros((2, 4), dtype=torch.int32)
+        qkv.warmup_qsa_kv_quant(kv_cache, block_table, states, num_query_heads=16, selection_width=2051)
+        for st in states:
+            self.assertIsNotNone(st.s_rot)
+            self.assertIsNotNone(st.s_qjl)
+            self.assertIsNotNone(st.shadow)
+            assert st.shadow is not None
+            self.assertEqual(st.shadow.bucket_locks.shape, (2, st.shadow.total_cap))
+            self.assertEqual(int(st.shadow.bucket_locks.abs().sum().item()), 0)
+
+    def test_qsa_topk_compat_handles_all_sub_2048_budgets(self):
+        """Verify _qsa_topk_compat refines persistent_topk(512) cleanly for 1536/1024/768/512/256/128."""
+
+        def _fake_persistent_topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, workspace):
+            del workspace
+            k = token_topk // compress_ratio
+            if k not in (512, 1024, 2048):
+                raise RuntimeError(f"persistent_topk supports k=512, 1024, or 2048, got k={k}")
+            rows, ncols = logits.shape
+            for r in range(rows):
+                vis = min(int(visible_blocks[r].item()), ncols)
+                if vis <= k:
+                    block_indices[r, :vis] = torch.arange(vis, dtype=torch.int32)
+                    block_indices[r, vis:] = -1
+                else:
+                    top_idx = torch.topk(logits[r, :vis], k, sorted=False).indices.to(torch.int32)
+                    block_indices[r] = top_idx
+
+        gen = torch.Generator().manual_seed(99)
+        ncols = 800
+        # Mixed batch covering vis=0, vis<block_topk, vis==block_topk, block_topk<vis<512, vis>512
+        vis_cases = [0, 12, 32, 80, 300, 650]
+        logits = torch.randn((len(vis_cases), ncols), generator=gen)
+        visible_blocks = torch.tensor(vis_cases, dtype=torch.int32)
+        ws = torch.empty((1,), dtype=torch.uint8)
+
+        for budget in (2048, 1536, 1024, 768, 512, 256, 128):
+            block_topk = budget // 4
+            out = torch.full((len(vis_cases), block_topk), -99, dtype=torch.int32)
+            rp._qsa_topk_compat(_fake_persistent_topk, logits, visible_blocks, budget, 4, out, ws)
+            for r, vis in enumerate(vis_cases):
+                row = out[r]
+                if vis <= block_topk:
+                    # Must preserve exact leading-column packed [0..vis-1, -1..-1]
+                    self.assertTrue(torch.equal(row[:vis], torch.arange(vis, dtype=torch.int32)), f"budget={budget} vis={vis}")
+                    if vis < block_topk:
+                        self.assertTrue(bool((row[vis:] == -1).all()), f"budget={budget} vis={vis}")
+                else:
+                    # Must contain exact top block_topk distinct valid indices in [0, vis)
+                    self.assertTrue(bool(((row >= 0) & (row < vis)).all()), f"budget={budget} vis={vis}")
+                    self.assertEqual(len(set(row.tolist())), block_topk, f"duplicate indices for budget={budget}")
+                    expected_set = set(torch.topk(logits[r, :vis], block_topk).indices.tolist())
+                    self.assertEqual(set(row.tolist()), expected_set, f"top-k mismatch for budget={budget} vis={vis}")
+
+        # Edge case: ncols == 0 -> all -1 without error
+        empty_logits = torch.empty((2, 0), dtype=torch.float32)
+        out_empty = torch.zeros((2, 32), dtype=torch.int32)
+        rp._qsa_topk_compat(_fake_persistent_topk, empty_logits, torch.zeros((2,), dtype=torch.int32), 128, 4, out_empty, ws)
+        self.assertTrue(bool((out_empty == -1).all()))
+
+
+if __name__ == "__main__":
+    unittest.main()

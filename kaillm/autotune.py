@@ -1,0 +1,1280 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Automated 10-level `--trust-me-bro` discovery, Pareto profiling, and cache for kaiLLM.
+
+Works repeatably for ANY `(model, GPU)` pair:
+  1. Auto-detects GPU architecture (`sm_120`, `sm_86`, etc.), VRAM, peak bandwidth,
+     and checkpoint format (`itq`, `gguf`, `humming`), weight footprint, MTP & Engram.
+  2. Estimates VRAM feasibility across candidate `--trust-me-bro` levels (`0..10`)
+     for target context length (default 73,728 = 8k in + 64k out) and batch sizes
+     (`1, 2, 4, 8`).
+  3. Evaluates candidate levels live (measuring B=1/2/4/8 throughput, PP8k, peak
+     VRAM, `num_preemptions_total`, Stage-1 paired ΔKL@10 / EAR@10 + long-context
+     fidelity, and Stage-2 agentic accuracy + Token Efficiency).
+  4. Computes the non-dominated Pareto frontier on `(effective_tok_s, ΔKL)`, caches
+     a machine-readable profile at `~/.cache/kaillm/autotune/<gpu>__<model>.json`,
+     prints Markdown + CSV Pareto tables, and supports `--autotune --apply` with
+     `--autotune-budget <max_kld>` / `--autotune-min-ear <min_ear>`.
+"""
+from __future__ import annotations
+
+import csv
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+from . import cli
+from .models import resolve_model, resolve_ple
+from .trust_me_bro import (
+    MAX_TRUST_ME_BRO_LEVEL,
+    MIN_TRUST_ME_BRO_LEVEL,
+    TrustMeBroLevelSpec,
+    resolve_trust_me_bro,
+    supports_fp8_capability,
+)
+
+SCHEMA_VERSION = "kaillm-autotune-v1"
+_MIB = 2**20
+_GIB = 2**30
+
+# Reference peak memory bandwidth (GB/s) for roofline/Amdahl diagnostics.
+_GPU_BANDWIDTH_GBPS: tuple[tuple[str, float], ...] = (
+    ("B200", 8000.0),
+    ("H200", 4800.0),
+    ("GH200", 4000.0),
+    ("H100", 3350.0),
+    ("A100", 2039.0),
+    ("RTX PRO 6000", 1792.0),
+    ("RTX 5090", 1792.0),
+    ("RTX 4090", 1008.0),
+    ("RTX 5080", 960.0),
+    ("RTX 3090", 936.0),
+    ("RTX 5070 Ti", 896.0),
+    ("L40S", 864.0),
+    ("RTX 3080 Ti", 912.0),
+    ("RTX 3080", 760.0),
+    ("RTX 5070", 672.0),
+    ("RTX 4080", 717.0),
+    ("RTX 3060", 360.0),
+    ("GB10", 273.0),
+)
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+    return slug or "unknown"
+
+
+def estimate_gpu_bandwidth_gbps(gpu_name: str | None) -> float | None:
+    if not gpu_name:
+        return None
+    upper = gpu_name.upper()
+    for token, gbps in _GPU_BANDWIDTH_GBPS:
+        if token.upper() in upper:
+            return gbps
+    return None
+
+
+def detect_available_host_ram_gib(
+    *,
+    cgroup_v2_max: Path = Path("/sys/fs/cgroup/memory.max"),
+    cgroup_v2_cur: Path = Path("/sys/fs/cgroup/memory.current"),
+    cgroup_v1_max: Path = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    cgroup_v1_cur: Path = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    proc_meminfo: Path = Path("/proc/meminfo"),
+) -> float | None:
+    """Detect available host RAM in GiB, respecting cgroup v2/v1 container limits."""
+    candidates: list[float] = []
+    # Check cgroup v2 first, then cgroup v1 (containers like Vast.ai often expose
+    # host /proc/meminfo while enforcing a smaller cgroup RAM ceiling).
+    for lim_p, cur_p in ((cgroup_v2_max, cgroup_v2_cur), (cgroup_v1_max, cgroup_v1_cur)):
+        try:
+            raw_lim = lim_p.read_text(encoding="utf-8").strip()
+            if raw_lim.isdigit():
+                lim_b = int(raw_lim)
+                # Ignore kernel sentinel "unlimited" values (>= 1 PiB)
+                if 0 < lim_b < (1 << 50):
+                    cur_b = 0
+                    if cur_p.is_file():
+                        raw_cur = cur_p.read_text(encoding="utf-8").strip()
+                        if raw_cur.isdigit():
+                            cur_b = int(raw_cur)
+                    candidates.append(max(0, lim_b - cur_b) / _GIB)
+        except OSError:
+            pass
+
+    try:
+        for line in proc_meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    candidates.append((int(parts[1]) * 1024) / _GIB)
+                    break
+    except OSError:
+        pass
+
+    return round(min(candidates), 2) if candidates else None
+
+
+def recommended_engram_pin(
+    available_ram_gib: float | None,
+    *,
+    threshold_gib: float = 110.0,
+) -> str:
+    """Return '1' (UVA-pinned FULL_DECODE_ONLY CUDA graphs) when host RAM >= threshold_gib, else '0'."""
+    if available_ram_gib is None:
+        return "1"
+    return "1" if available_ram_gib >= threshold_gib else "0"
+
+
+def parse_levels(spec: str | None) -> list[int]:
+    """Parse level specification like '0-10', '0,1,2,5,8-10', or None -> [0..10]."""
+    if not spec or str(spec).strip().lower() in ("all", "*"):
+        return list(range(MIN_TRUST_ME_BRO_LEVEL, MAX_TRUST_ME_BRO_LEVEL + 1))
+    levels: list[int] = []
+    for part in str(spec).split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo > hi:
+                raise ValueError(f"Invalid level range {tok!r}: start > end")
+            levels.extend(range(lo, hi + 1))
+        else:
+            levels.append(int(tok))
+    out = sorted(set(levels))
+    if not out:
+        raise ValueError("At least one candidate level is required")
+    for lvl in out:
+        if not (MIN_TRUST_ME_BRO_LEVEL <= lvl <= MAX_TRUST_ME_BRO_LEVEL):
+            raise ValueError(
+                f"Candidate level {lvl} out of range {MIN_TRUST_ME_BRO_LEVEL}..{MAX_TRUST_ME_BRO_LEVEL}"
+            )
+    return out
+
+
+def parse_batches(spec: str | None) -> list[int]:
+    if not spec:
+        return [1, 2, 4, 8]
+    out = sorted({int(x.strip()) for x in str(spec).split(",") if x.strip()})
+    if not out or any(b < 1 for b in out):
+        raise ValueError(f"Invalid --batches value: {spec!r}")
+    return out
+
+
+@dataclass(frozen=True)
+class GPUProfile:
+    name: str
+    compute_capability: str
+    total_memory_mib: int | None
+    free_memory_mib: int | None
+    estimated_bandwidth_gbps: float | None
+    supports_fp8: bool
+    supports_int8_tc: bool
+    slug: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    path: str
+    name: str
+    slug: str
+    architecture: str
+    checkpoint_format: str  # "itq" | "gguf" | "humming"
+    vram_weight_bytes: int
+    has_mtp: bool
+    mtp_layers: int
+    has_engram: bool
+    ple_path: str | None
+    language_model_only: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def as_family(self) -> dict[str, Any]:
+        return {
+            "architecture": self.architecture,
+            "format": "humming" if self.checkpoint_format == "humming" else "gguf",
+            "humming": self.checkpoint_format == "humming",
+            "itq": self.checkpoint_format == "itq",
+            "mtp_layers": self.mtp_layers,
+            "speculation": "mtp" if self.has_mtp else "none",
+            "has_engram": self.has_engram,
+            "language_model_only": self.language_model_only,
+        }
+
+
+def detect_gpu_profile(
+    device: str = "0",
+    *,
+    capability: str | None = None,
+    gpu_override: dict[str, Any] | None = None,
+) -> GPUProfile:
+    """Detect live GPU inventory via nvidia-smi or synthesize a dry-run target."""
+    if gpu_override is not None:
+        info = dict(gpu_override)
+    elif capability is not None:
+        default_mem = {
+            "12.0": (32768, "Simulated Blackwell sm_120 (32GB)"),
+            "8.6": (24576, "Simulated Ampere sm_86 (24GB)"),
+            "8.9": (24576, "Simulated Ada sm_89 (24GB)"),
+            "9.0": (81920, "Simulated Hopper sm_90 (80GB)"),
+            "10.0": (98304, "Simulated Blackwell sm_100 (96GB)"),
+            "12.1": (None, "Simulated GB10 sm_121"),
+            "8.0": (40960, "Simulated Ampere sm_80 (40GB)"),
+            "7.5": (16384, "Simulated Turing sm_75 (16GB)"),
+        }
+        mem_mib, name = default_mem.get(capability, (24576, f"Simulated GPU sm_{capability.replace('.', '')}"))
+        info = {
+            "compute_capability": capability,
+            "total_memory_MiB": mem_mib,
+            "free_memory_MiB": mem_mib,
+            "name": name,
+        }
+    else:
+        info = cli.query_gpu(device)
+
+    cap = str(info["compute_capability"])
+    name = str(info.get("name") or f"GPU_{cap}")
+    cap_slug = "sm" + cap.replace(".", "")
+    total_mib = info.get("total_memory_MiB")
+    free_mib = info.get("free_memory_MiB")
+    bw = estimate_gpu_bandwidth_gbps(name)
+    if bw is None and cap == "12.0":
+        bw = 1792.0
+    elif bw is None and cap == "8.6":
+        bw = 936.0
+    return GPUProfile(
+        name=name,
+        compute_capability=cap,
+        total_memory_mib=int(total_mib) if total_mib is not None else None,
+        free_memory_mib=int(free_mib) if free_mib is not None else None,
+        estimated_bandwidth_gbps=bw,
+        supports_fp8=supports_fp8_capability(cap),
+        supports_int8_tc=True,
+        slug=_slugify(f"{name}_{cap_slug}"),
+    )
+
+
+def _inspect_gguf_has_itq_and_mtp(path: Path) -> tuple[bool, int]:
+    """Read GGUF tensor names quickly (without reading tensor payloads) to detect ITQ & MTP."""
+    try:
+        from vllm_gguf_plugin import serving_defaults as sd
+    except ImportError:
+        runtime_src = Path(__file__).resolve().parents[1] / "runtime-source"
+        if runtime_src.is_dir() and str(runtime_src) not in sys.path:
+            sys.path.insert(0, str(runtime_src))
+        try:
+            from vllm_gguf_plugin import serving_defaults as sd
+        except ImportError:
+            sd = None
+    if sd is not None:
+        try:
+            fam = sd.inspect(str(path))
+            return bool(fam.get("itq")), int(fam.get("mtp_layers", 0) or 0)
+        except (OSError, ValueError):
+            pass
+    md = cli._read_gguf_kv_header(path)
+    arch = str(md.get("general.architecture") or "")
+    nextn = int(md.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    is_itq = "chimachima" in path.name.lower() or "kaiptq" in path.name.lower() or "itq" in path.name.lower()
+    return is_itq, nextn
+
+
+def detect_model_profile(model_path: str | Path, *, ple: str | None = None) -> ModelProfile:
+    """Inspect a GGUF file or Humming directory without loading any weights."""
+    p = Path(str(model_path)).expanduser()
+    name = p.name or str(model_path)
+
+    if p.is_dir() and (p / "config.json").is_file():
+        cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
+        tc = cfg.get("text_config") or cfg
+        model_type = str(cfg.get("model_type") or tc.get("model_type") or "").lower()
+        archs = [str(a) for a in (cfg.get("architectures") or [])]
+        if "qwen4_exp" in model_type or any("Qwen4Exp" in a for a in archs):
+            arch = "qwen4exp"
+        elif "qwen3_5" in model_type or "qwen35" in model_type:
+            arch = "qwen35"
+        else:
+            arch = model_type or "humming"
+
+        nextn = int(tc.get("num_nextn_predict_layers", 0) or cfg.get("num_nextn_predict_layers", 0) or 0)
+        has_mtp_weights = False
+        has_engram = bool(ple)
+        index_path = p / "model.safetensors.index.json"
+        if index_path.is_file():
+            try:
+                wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+                has_mtp_weights = any(".mtp." in k or k.startswith("mtp.") for k in wmap)
+                if not has_engram:
+                    has_engram = any("ple_embedding" in k or "ngram_embedding" in k for k in wmap)
+            except (OSError, ValueError):
+                pass
+        eff_mtp = nextn if has_mtp_weights else 0
+        weight_bytes = cli._safetensors_vram_weight_bytes(p)
+        return ModelProfile(
+            path=str(p.resolve()),
+            name=name,
+            slug=_slugify(name),
+            architecture=arch,
+            checkpoint_format="humming",
+            vram_weight_bytes=weight_bytes,
+            has_mtp=eff_mtp > 0,
+            mtp_layers=eff_mtp,
+            has_engram=has_engram,
+            ple_path=str(Path(ple).expanduser()) if ple else None,
+            language_model_only=arch == "qwen4exp" and any("ConditionalGeneration" in a for a in archs),
+        )
+
+    if p.is_file():
+        md = cli._read_gguf_kv_header(p)
+        arch = str(md.get("general.architecture") or "qwen4exp")
+        hidden_size = cli._first_int(md, "qwen4exp.embedding_length", 0) or None
+        weight_bytes = cli._gguf_vram_weight_bytes(p, arch, hidden_size=hidden_size, language_model_only=True)
+        is_itq, mtp_layers = _inspect_gguf_has_itq_and_mtp(p)
+        has_engram = bool(ple) or any(
+            cli._is_host_engram_only_shard(s) for s in cli._gguf_shards(p) if s.is_file()
+        )
+        return ModelProfile(
+            path=str(p.resolve()),
+            name=name,
+            slug=_slugify(p.stem),
+            architecture=arch,
+            checkpoint_format="itq" if is_itq else "gguf",
+            vram_weight_bytes=weight_bytes,
+            has_mtp=mtp_layers > 0,
+            mtp_layers=mtp_layers,
+            has_engram=has_engram,
+            ple_path=str(Path(ple).expanduser()) if ple else None,
+            language_model_only=arch == "qwen4exp",
+        )
+
+    # Dry-run fallback for non-existent / remote HF references
+    lower = str(model_path).lower()
+    if "dokidoki" in lower or "humming" in lower:
+        fmt = "humming"
+        est_w = int(20.0 * _GIB)
+        has_mtp = False
+    elif "chimachima" in lower or "kaiptq" in lower or "itq" in lower:
+        fmt = "itq"
+        est_w = int(12.9 * _GIB)
+        has_mtp = True
+    else:
+        fmt = "gguf"
+        est_w = int(14.5 * _GIB)
+        has_mtp = True
+    return ModelProfile(
+        path=str(model_path),
+        name=name,
+        slug=_slugify(name),
+        architecture="qwen4exp",
+        checkpoint_format=fmt,
+        vram_weight_bytes=est_w,
+        has_mtp=has_mtp,
+        mtp_layers=1 if has_mtp else 0,
+        has_engram=bool(ple),
+        ple_path=str(ple) if ple else None,
+        language_model_only=True,
+    )
+
+
+def estimate_level_feasibility(
+    spec: TrustMeBroLevelSpec,
+    gpu: GPUProfile,
+    model: ModelProfile,
+    *,
+    max_model_len: int = 73728,
+    max_num_seqs: int = 8,
+) -> dict[str, Any]:
+    """Estimate VRAM feasibility & maximum preemption-free batch size for a level."""
+    if gpu.total_memory_mib is None:
+        return {
+            "feasible": True,
+            "est_weights_gib": round(model.vram_weight_bytes / _GIB, 2),
+            "est_kv_1seq_gib": None,
+            "est_gdn_gib": None,
+            "est_available_kv_gib": None,
+            "max_feasible_batch": max_num_seqs,
+            "reason": None,
+        }
+
+    total_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
+    weights_bytes = int(model.vram_weight_bytes * 1.08)
+    # Runtime scratch + CUDA graphs + PyTorch allocator overhead
+    overhead_bytes = int(1.8 * _GIB) if total_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(total_bytes * 0.075))
+
+    # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes)
+    gdn_elem_bytes = 2 if spec.mamba_cache_dtype == "bfloat16" else 4
+    eff_spec_k = spec.spec_tokens if model.has_mtp else 0
+    gdn_per_seq = 30 * 32 * 128 * 128 * gdn_elem_bytes * (1 + eff_spec_k) if model.architecture == "qwen4exp" else 0
+
+    # QSA KV bytes per token across all full-attention layers (10 backbone + optional 1 MTP)
+    n_qsa = 10 + (1 if (model.has_mtp and eff_spec_k > 0) else 0)
+    per_tok_bf16 = n_qsa * (2048 + 320) if model.architecture == "qwen4exp" else 16 * 2048
+    kv_1seq_bytes = int(max_model_len * per_tok_bf16 * spec.kv_bytes_factor)
+    sink_recent_bytes = (
+        max_num_seqs * (spec.kv_sink_tokens + spec.kv_recent_tokens) * n_qsa * 2048
+        if spec.kv_mode != "bf16"
+        else 0
+    )
+
+    avail_for_kv_and_gdn = total_bytes - weights_bytes - overhead_bytes - sink_recent_bytes
+    gdn_total = gdn_per_seq * max_num_seqs
+    avail_kv = avail_for_kv_and_gdn - gdn_total
+
+    # Compute largest batch B in [1..max_num_seqs] whose full max_model_len KV + GDN fits without preemption
+    max_b = 0
+    for b in range(1, max_num_seqs + 1):
+        need = b * (kv_1seq_bytes + gdn_per_seq)
+        if need <= avail_for_kv_and_gdn:
+            max_b = b
+
+    feasible = avail_for_kv_and_gdn >= (kv_1seq_bytes + gdn_per_seq)
+    reason = None
+    if not feasible:
+        reason = (
+            f"Estimated {model.name} ({weights_bytes / _GIB:.1f} GiB) + 1x{max_model_len} KV "
+            f"({kv_1seq_bytes / _GIB:.2f} GiB, {spec.kv_mode}) exceeds "
+            f"{total_bytes / _GIB:.1f} GiB VRAM"
+        )
+
+    return {
+        "feasible": feasible,
+        "est_weights_gib": round(weights_bytes / _GIB, 2),
+        "est_kv_1seq_gib": round(kv_1seq_bytes / _GIB, 2),
+        "est_gdn_gib": round(gdn_total / _GIB, 2),
+        "est_available_kv_gib": round(max(avail_kv, 0) / _GIB, 2),
+        "max_feasible_batch": max_b,
+        "reason": reason,
+    }
+
+
+def default_cache_dir(override: str | Path | None = None) -> Path:
+    if override:
+        return Path(override).expanduser()
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "kaillm" / "autotune"
+
+
+def profile_cache_path(
+    gpu: GPUProfile,
+    model: ModelProfile,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    return default_cache_dir(cache_dir) / f"{gpu.slug}__{model.slug}.json"
+
+
+def save_profile(profile: dict[str, Any], path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(profile, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_profile(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _entry_kld(entry: dict[str, Any]) -> float:
+    vals = [v for v in (entry.get("kld_short"), entry.get("kld_long")) if v is not None]
+    return max(vals) if vals else 0.0
+
+
+def _entry_ear(entry: dict[str, Any]) -> float | None:
+    vals = [v for v in (entry.get("ear_short"), entry.get("ear_long")) if v is not None]
+    return min(vals) if vals else None
+
+
+def _entry_batch_tok_s(entry: dict[str, Any], batch: int, *, effective: bool = True) -> float | None:
+    key = str(batch)
+    if effective:
+        eff_map = entry.get("batch_effective_tok_s") or {}
+        if key in eff_map and eff_map[key] is not None:
+            return float(eff_map[key])
+    raw_map = entry.get("batch_tok_s") or {}
+    val = raw_map.get(key)
+    if val is None:
+        return None
+    eff = float(entry.get("token_efficiency") or 1.0) if effective else 1.0
+    return float(val) * eff
+
+
+def annotate_pareto_and_derived(
+    entries: list[dict[str, Any]],
+    *,
+    target_batch: int = 1,
+) -> list[dict[str, Any]]:
+    """Compute token-efficiency adjusted throughput, speedups vs L0, and 2D Pareto frontier."""
+    by_level = {int(e["level"]): e for e in entries}
+    base = by_level.get(0)
+    base_b1 = _entry_batch_tok_s(base, 1, effective=False) if base else None
+    base_b8 = _entry_batch_tok_s(base, 8, effective=False) if base else None
+    base_acc = base.get("val_acc") if base else None
+    base_tokens = base.get("val_total_tokens") if base else None
+
+    for e in entries:
+        # Compute token efficiency = L0_tokens / level_tokens when raw token counts exist.
+        tok_eff = e.get("token_efficiency")
+        if tok_eff is None:
+            lvl_toks = e.get("val_total_tokens")
+            if base_tokens and lvl_toks and float(lvl_toks) > 0:
+                tok_eff = float(base_tokens) / float(lvl_toks)
+            else:
+                tok_eff = 1.0
+        e["token_efficiency"] = round(float(tok_eff), 4)
+
+        raw_batches = e.get("batch_tok_s") or {}
+        e["batch_effective_tok_s"] = {
+            str(b): round(float(v) * e["token_efficiency"], 2)
+            for b, v in raw_batches.items()
+            if v is not None
+        }
+
+        eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
+        eff_b8 = _entry_batch_tok_s(e, 8, effective=True)
+        e["speedup_b1"] = round(eff_b1 / base_b1, 3) if (eff_b1 and base_b1) else None
+        e["speedup_b8"] = round(eff_b8 / base_b8, 3) if (eff_b8 and base_b8) else None
+
+        acc = e.get("val_acc")
+        if acc is not None and base_acc is not None and float(base_acc) > 0:
+            e["val_acc_retention"] = round(float(acc) / float(base_acc), 4)
+        elif acc is not None:
+            e["val_acc_retention"] = 1.0 if int(e["level"]) == 0 else None
+        else:
+            e["val_acc_retention"] = None
+        e["pareto_optimal"] = False
+
+    # Pareto frontier on (maximize effective_tok_s[target_batch], minimize effective_kld)
+    valid = [
+        e for e in entries
+        if e.get("status") == "ok"
+        and int(e.get("preemptions") or 0) == 0
+        and _entry_batch_tok_s(e, target_batch, effective=True) is not None
+    ]
+    for a in valid:
+        a_spd = _entry_batch_tok_s(a, target_batch, effective=True)
+        a_kl = _entry_kld(a)
+        dominated = False
+        for b in valid:
+            if b is a:
+                continue
+            b_spd = _entry_batch_tok_s(b, target_batch, effective=True)
+            b_kl = _entry_kld(b)
+            if b_spd >= a_spd and b_kl <= a_kl and (b_spd > a_spd or b_kl < a_kl):
+                dominated = True
+                break
+        a["pareto_optimal"] = not dominated
+    return entries
+
+
+def select_best_level(
+    profile: dict[str, Any],
+    *,
+    max_kld: float | None = None,
+    min_ear: float | None = None,
+    min_acc_retention: float | None = None,
+    target_batch: int = 1,
+    require_zero_preemptions: bool = True,
+) -> dict[str, Any]:
+    """Select the fastest valid level satisfying quality/preemption constraints."""
+    entries = list(profile.get("levels") or [])
+    eligible: list[dict[str, Any]] = []
+    for e in entries:
+        if e.get("status") != "ok":
+            continue
+        if require_zero_preemptions and int(e.get("preemptions") or 0) > 0:
+            continue
+        spd = _entry_batch_tok_s(e, target_batch, effective=True)
+        if spd is None or spd <= 0:
+            continue
+        kl = _entry_kld(e)
+        ear = _entry_ear(e)
+        ret = e.get("val_acc_retention")
+        if max_kld is not None and kl > max_kld + 1e-12:
+            continue
+        if min_ear is not None and ear is not None and ear < min_ear - 1e-12:
+            continue
+        if min_acc_retention is not None and ret is not None and float(ret) < min_acc_retention - 1e-12:
+            continue
+        eligible.append(e)
+
+    if not eligible:
+        fallback = next((e for e in entries if int(e["level"]) == 0), entries[0] if entries else None)
+        return {
+            "level": int(fallback["level"]) if fallback else 0,
+            "reason": "No measured level satisfied all constraints; falling back to L0 exact baseline.",
+            "entry": fallback,
+        }
+
+    eligible.sort(
+        key=lambda e: (
+            -(_entry_batch_tok_s(e, target_batch, effective=True) or 0.0),
+            _entry_kld(e),
+            int(e["level"]),
+        )
+    )
+    winner = eligible[0]
+    spd = _entry_batch_tok_s(winner, target_batch, effective=True)
+    return {
+        "level": int(winner["level"]),
+        "reason": (
+            f"L{winner['level']} ({winner['name']}): effective B={target_batch} "
+            f"{spd:.1f} tok/s, max ΔKL={_entry_kld(winner):.4f}, "
+            f"tok_eff={winner.get('token_efficiency', 1.0):.3f}x"
+        ),
+        "entry": winner,
+    }
+
+
+def compute_recommended_tiers(profile: dict[str, Any], *, target_batch: int = 1) -> dict[str, int]:
+    """Compute canonical operating points (including consensus-ready high-speed tier)."""
+    return {
+        "exact": 0,
+        "near_lossless_kl005": select_best_level(
+            profile, max_kld=0.005, min_ear=0.98, min_acc_retention=0.98, target_batch=target_batch
+        )["level"],
+        "balanced_kl02": select_best_level(
+            profile, max_kld=0.02, min_ear=0.95, min_acc_retention=0.95, target_batch=target_batch
+        )["level"],
+        "fast_kl05": select_best_level(
+            profile, max_kld=0.05, min_ear=0.90, min_acc_retention=0.90, target_batch=target_batch
+        )["level"],
+        "consensus_ready": select_best_level(
+            profile, max_kld=None, min_ear=None, min_acc_retention=0.75, target_batch=target_batch
+        )["level"],
+        "max_speed": select_best_level(
+            profile, max_kld=None, min_ear=None, min_acc_retention=None, target_batch=target_batch
+        )["level"],
+    }
+
+
+def _fmt_num(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
+    if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+        return "-"
+    return f"{val:{fmt}}{suffix}"
+
+
+def render_markdown_table(profile: dict[str, Any]) -> str:
+    """Render a clean Markdown Pareto table across all evaluated levels."""
+    gpu = profile.get("gpu") or {}
+    model = profile.get("model") or {}
+    header = [
+        f"### kaiLLM Autotune Pareto Table — `{model.get('name', '?')}` on `{gpu.get('name', '?')}` (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
+        "",
+        f"- **Format**: `{model.get('checkpoint_format', '?')}` | **Weights**: `{model.get('vram_weight_bytes', 0) / _GIB:.2f} GiB` | "
+        f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
+        "",
+        "| Lvl | Name | Act / KV / QSA / TopK / Spec | Status | B=1 | B=2 | B=4 | B=8 | TokEff | Eff B=1 | PP8k | EAR@10 | ΔKL@10 | LongKL | Needle | ValAcc | VRAM GiB | Preempt | Pareto |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+    ]
+    rows = []
+    for e in profile.get("levels") or []:
+        sp = e.get("spec") or {}
+        cfg_str = (
+            f"`{sp.get('activation_quant', '-')}` / `{sp.get('kv_mode', '-')}` / "
+            f"{sp.get('qsa_budget', '-')} / k{sp.get('moe_topk', '-')} / "
+            f"{'off' if not sp.get('spec_tokens') else 'K' + str(sp.get('spec_tokens'))}"
+        )
+        raw_b = e.get("batch_tok_s") or {}
+        eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
+        vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
+        ear_val = _entry_ear(e)
+        status_str = str(e.get("status", "?"))
+        if status_str == "planned":
+            feas = e.get("feasibility") or {}
+            if feas.get("feasible") is False:
+                status_str = "planned (OOM)"
+            elif feas.get("max_feasible_batch"):
+                status_str = f"planned (<=B{feas['max_feasible_batch']})"
+        rows.append(
+            f"| L{e['level']} | `{e['name']}` | {cfg_str} | {status_str} | "
+            f"{_fmt_num(raw_b.get('1'))} | {_fmt_num(raw_b.get('2'))} | "
+            f"{_fmt_num(raw_b.get('4'))} | {_fmt_num(raw_b.get('8'))} | "
+            f"{_fmt_num(e.get('token_efficiency'), '.3f', 'x')} | {_fmt_num(eff_b1)} | "
+            f"{_fmt_num(e.get('pp8k_tok_s'), '.0f')} | {_fmt_num(ear_val, '.4f')} | "
+            f"{_fmt_num(e.get('kld_short'), '.4f')} | {_fmt_num(e.get('kld_long'), '.4f')} | "
+            f"{_fmt_num(e.get('needle_acc'), '.2f')} | {_fmt_num(e.get('val_acc'), '.3f')} | "
+            f"{_fmt_num(vram_gib, '.2f')} | {e.get('preemptions', 0)} | "
+            f"{'★' if e.get('pareto_optimal') else ''} |"
+        )
+    recs = profile.get("recommended_levels") or {}
+    footer = []
+    if recs:
+        rec_items = ", ".join(f"`{k}` → **L{v}**" for k, v in recs.items())
+        footer = ["", f"**Recommended operating points**: {rec_items}"]
+    return "\n".join(header + rows + footer) + "\n"
+
+
+def render_csv_table(profile: dict[str, Any]) -> str:
+    """Render a machine-readable CSV table of all evaluated levels."""
+    buf = io.StringIO()
+    cols = [
+        "gpu", "compute_capability", "model", "format", "level", "name", "risk_tier",
+        "activation_quant", "kv_mode", "qsa_budget", "moe_topk", "spec_mode", "spec_tokens",
+        "loop_breaker", "status", "b1_tok_s", "b2_tok_s", "b4_tok_s", "b8_tok_s",
+        "token_efficiency", "eff_b1_tok_s", "eff_b8_tok_s", "speedup_b1", "speedup_b8",
+        "pp8k_tok_s", "mtp_accept_rate", "ear_short", "kld_short", "ear_long", "kld_long",
+        "needle_acc", "val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
+        "preemptions", "pareto_optimal",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=cols)
+    writer.writeheader()
+    gpu = profile.get("gpu") or {}
+    model = profile.get("model") or {}
+    for e in profile.get("levels") or []:
+        sp = e.get("spec") or {}
+        raw_b = e.get("batch_tok_s") or {}
+        eff_b = e.get("batch_effective_tok_s") or {}
+        writer.writerow({
+            "gpu": gpu.get("name", ""),
+            "compute_capability": gpu.get("compute_capability", ""),
+            "model": model.get("name", ""),
+            "format": model.get("checkpoint_format", ""),
+            "level": e.get("level"),
+            "name": e.get("name"),
+            "risk_tier": sp.get("risk_tier", ""),
+            "activation_quant": sp.get("activation_quant", ""),
+            "kv_mode": sp.get("kv_mode", ""),
+            "qsa_budget": sp.get("qsa_budget", ""),
+            "moe_topk": sp.get("moe_topk", ""),
+            "spec_mode": sp.get("spec_mode", ""),
+            "spec_tokens": sp.get("spec_tokens", ""),
+            "loop_breaker": sp.get("loop_breaker", ""),
+            "status": e.get("status", ""),
+            "b1_tok_s": raw_b.get("1", ""),
+            "b2_tok_s": raw_b.get("2", ""),
+            "b4_tok_s": raw_b.get("4", ""),
+            "b8_tok_s": raw_b.get("8", ""),
+            "token_efficiency": e.get("token_efficiency", ""),
+            "eff_b1_tok_s": eff_b.get("1", ""),
+            "eff_b8_tok_s": eff_b.get("8", ""),
+            "speedup_b1": e.get("speedup_b1", ""),
+            "speedup_b8": e.get("speedup_b8", ""),
+            "pp8k_tok_s": e.get("pp8k_tok_s", ""),
+            "mtp_accept_rate": e.get("mtp_accept_rate", ""),
+            "ear_short": e.get("ear_short", ""),
+            "kld_short": e.get("kld_short", ""),
+            "ear_long": e.get("ear_long", ""),
+            "kld_long": e.get("kld_long", ""),
+            "needle_acc": e.get("needle_acc", ""),
+            "val_acc": e.get("val_acc", ""),
+            "val_acc_retention": e.get("val_acc_retention", ""),
+            "loop_rate": e.get("loop_rate", ""),
+            "peak_vram_mib": e.get("peak_vram_mib", ""),
+            "preemptions": e.get("preemptions", 0),
+            "pareto_optimal": e.get("pareto_optimal", False),
+        })
+    return buf.getvalue()
+
+
+def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 420.0) -> tuple[bool, str | None]:
+    deadline = time.monotonic() + timeout_s
+    health_url = f"{base_url}/health"
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            return False, f"Server exited early with code {rc}"
+        try:
+            with urllib.request.urlopen(health_url, timeout=3.0) as resp:
+                if resp.status == 200:
+                    return True, None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(2.0)
+    return False, f"Server health check timed out after {timeout_s:.0f}s"
+
+
+def _stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=20.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+        proc.wait(timeout=5.0)
+
+
+def _scrape_metrics(base_url: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    try:
+        with urllib.request.urlopen(f"{base_url}/metrics", timeout=5.0) as resp:
+            text = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return out
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.rsplit(" ", 1)
+        if len(parts) != 2:
+            continue
+        key_raw, val_s = parts
+        try:
+            val = float(val_s)
+        except ValueError:
+            continue
+        name = key_raw.split("{", 1)[0]
+        if any(
+            tok in name
+            for tok in (
+                "num_preemptions_total",
+                "spec_decode_num_draft_tokens_total",
+                "spec_decode_num_accepted_tokens_total",
+                "spec_decode_num_drafts_total",
+            )
+        ):
+            out[name] = out.get(name, 0.0) + val
+    return out
+
+
+def _query_gpu_used_mib(device: str = "0") -> float | None:
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits", "-i", device],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        vals = [float(x.strip()) for x in res.stdout.splitlines() if x.strip()]
+        return max(vals) if vals else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _builtin_probe_benchmark(
+    base_url: str,
+    *,
+    served_model: str,
+    batches: list[int],
+    prompt_tokens: int = 512,
+    decode_tokens: int = 128,
+) -> dict[str, Any]:
+    """Zero-dependency OpenAI HTTP fallback probe when external harness scripts aren't present."""
+    import concurrent.futures
+
+    prompt_unit = "Explain sparse attention, KV cache compression, and speculative decoding carefully. "
+    prompt = prompt_unit * max(1, prompt_tokens // 14)
+
+    def _one_req(idx: int) -> tuple[int, float]:
+        payload = json.dumps({
+            "model": served_model,
+            "prompt": f"[req {idx}] {prompt}",
+            "max_tokens": decode_tokens,
+            "temperature": 0.0,
+            "ignore_eos": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/v1/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=300.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        dt = max(time.monotonic() - t0, 1e-6)
+        usage = body.get("usage") or {}
+        comp = int(usage.get("completion_tokens") or decode_tokens)
+        return comp, dt
+
+    batch_tok_s: dict[str, float] = {}
+    for b in batches:
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=b) as pool:
+            futs = [pool.submit(_one_req, i) for i in range(b)]
+            results = [f.result() for f in futs]
+        wall = max(time.monotonic() - t0, 1e-6)
+        total_comp = sum(r[0] for r in results)
+        batch_tok_s[str(b)] = round(total_comp / wall, 2)
+    return {"batch_tok_s": batch_tok_s, "pp8k_tok_s": None}
+
+
+def _find_external_scripts() -> tuple[Path | None, Path | None]:
+    candidates = [
+        Path("/home/ubuntu/kaillm-tmb10-runs/scripts"),
+        Path(__file__).resolve().parents[1] / "scripts",
+    ]
+    for root in candidates:
+        sm = root / "run_speed_matrix.py"
+        fv = root / "run_fast_val.py"
+        if sm.is_file() or fv.is_file():
+            return (sm if sm.is_file() else None, fv if fv.is_file() else None)
+    return None, None
+
+
+def run_autotune(
+    model_arg: str,
+    *,
+    filename: str | None = None,
+    revision: str = "main",
+    ple: str | None = None,
+    tokenizer: str | None = None,
+    device: str = "0",
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    max_model_len: int = 73728,
+    levels: list[int] | None = None,
+    batches: list[int] | None = None,
+    mode: str = "quick",
+    fast_val_data: str | None = None,
+    cache_dir: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    force: bool = False,
+    render_only: bool = False,
+    dry_run: bool = False,
+    capability: str | None = None,
+    gpu_override: dict[str, Any] | None = None,
+    target_batch: int = 1,
+    extra_serve_args: list[str] | None = None,
+) -> tuple[dict[str, Any], Path]:
+    """Execute or load an autotune campaign for `(model, GPU)` and return `(profile, cache_path)`."""
+    resolved_model = resolve_model(model_arg, filename=filename, revision=revision, dry_run=dry_run)
+    resolved_ple = resolve_ple(ple, revision=revision, dry_run=dry_run) if ple else None
+    gpu = detect_gpu_profile(device=device, capability=capability if dry_run else None, gpu_override=gpu_override)
+    model = detect_model_profile(resolved_model, ple=resolved_ple)
+    host_ram_gib = detect_available_host_ram_gib()
+    engram_pin_rec = recommended_engram_pin(host_ram_gib)
+    cpath = profile_cache_path(gpu, model, cache_dir=cache_dir)
+
+    cand_levels = levels if levels is not None else list(range(MIN_TRUST_ME_BRO_LEVEL, MAX_TRUST_ME_BRO_LEVEL + 1))
+    cand_batches = batches if batches is not None else [1, 2, 4, 8]
+
+    if render_only or (not force and not dry_run and cpath.is_file()):
+        cached = load_profile(cpath)
+        if cached is not None:
+            annotate_pareto_and_derived(cached.get("levels") or [], target_batch=target_batch)
+            cached["recommended_levels"] = compute_recommended_tiers(cached, target_batch=target_batch)
+            return cached, cpath
+        if render_only:
+            raise FileNotFoundError(f"No cached autotune profile found at {cpath}")
+
+    family = model.as_family()
+    entries: list[dict[str, Any]] = []
+    speed_script, val_script = _find_external_scripts()
+
+    for lvl in cand_levels:
+        spec = resolve_trust_me_bro(lvl, family=family, capability=gpu.compute_capability)
+        feas = estimate_level_feasibility(
+            spec, gpu, model, max_model_len=max_model_len, max_num_seqs=max(cand_batches)
+        )
+        entry: dict[str, Any] = {
+            "level": lvl,
+            "name": spec.name,
+            "label": spec.label,
+            "risk_tier": spec.risk_tier,
+            "spec": spec.to_dict(),
+            "feasibility": feas,
+            "status": "planned" if dry_run else "pending",
+            "error": None,
+            "peak_vram_mib": None,
+            "preemptions": 0,
+            "pp8k_tok_s": None,
+            "batch_tok_s": {},
+            "batch_per_req_tok_s": {},
+            "batch_effective_tok_s": {},
+            "mtp_accept_rate": None,
+            "mtp_mean_accept_len": None,
+            "kld_short": None,
+            "ear_short": None,
+            "kld_long": None,
+            "ear_long": None,
+            "needle_acc": None,
+            "val_acc": None,
+            "val_total_tokens": None,
+            "val_acc_retention": None,
+            "token_efficiency": 1.0,
+            "loop_rate": None,
+            "pareto_optimal": False,
+        }
+        if dry_run:
+            entries.append(entry)
+            continue
+
+        if not feas["feasible"]:
+            entry["status"] = "oom"
+            entry["error"] = feas["reason"]
+            entries.append(entry)
+            continue
+
+        # Launch isolated `kaillm serve` for this candidate level.
+        serve_argv = [
+            sys.executable, "-m", "kaillm.cli", "serve", resolved_model,
+            "--trust-me-bro", str(lvl),
+            "--max-model-len", str(max_model_len),
+            "--max-num-seqs", str(max(cand_batches)),
+            "--host", host, "--port", str(port),
+            "--device", device,
+            "--served-model-name", "kaillm",
+        ]
+        if resolved_ple:
+            serve_argv.extend(["--ple", resolved_ple])
+        if tokenizer:
+            serve_argv.extend(["--tokenizer", tokenizer])
+        if extra_serve_args:
+            serve_argv.extend(extra_serve_args)
+
+        log_dir = Path(out_dir).expanduser() / "logs" if out_dir else default_cache_dir(cache_dir) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{model.slug}_L{lvl}.log"
+        base_url = f"http://{host}:{port}"
+
+        with open(log_path, "w", encoding="utf-8") as logf:
+            child_env = dict(os.environ)
+            if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
+                child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
+            proc = subprocess.Popen(
+                serve_argv,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                env=child_env,
+                start_new_session=True,
+            )
+            try:
+                ok, err = _wait_for_health(base_url, proc)
+                if not ok:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    is_oom = "out of memory" in tail.lower() or "cuda error: out of memory" in tail.lower()
+                    entry["status"] = "oom" if is_oom else "failed"
+                    entry["error"] = err
+                    entries.append(entry)
+                    continue
+
+                m_before = _scrape_metrics(base_url)
+                peak_vram = _query_gpu_used_mib(device) or 0.0
+
+                # Speed matrix measurement
+                if speed_script is not None:
+                    speed_out = log_dir / f"{model.slug}_L{lvl}_speed.json"
+                    sm_cmd = [
+                        sys.executable, str(speed_script),
+                        "--base-url", base_url,
+                        "--model", "kaillm",
+                        "--batches", ",".join(map(str, cand_batches)),
+                        "--prompt-tokens", "8192" if mode == "full" else "2048",
+                        "--decode-tokens", "65536" if mode == "full" else "512",
+                        "--out", str(speed_out),
+                    ]
+                    sm_res = subprocess.run(sm_cmd, capture_output=True, text=True)
+                    if sm_res.returncode == 0 and speed_out.is_file():
+                        sdata = json.loads(speed_out.read_text(encoding="utf-8"))
+                        entry["batch_tok_s"] = sdata.get("batch_tok_s") or {}
+                        entry["batch_per_req_tok_s"] = sdata.get("batch_per_req_tok_s") or {}
+                        entry["pp8k_tok_s"] = sdata.get("pp8k_tok_s")
+                        if sdata.get("peak_vram_mib"):
+                            peak_vram = max(peak_vram, float(sdata["peak_vram_mib"]))
+                    else:
+                        entry["error"] = f"speed matrix failed: {sm_res.stderr[-300:]}"
+                else:
+                    pdata = _builtin_probe_benchmark(
+                        base_url,
+                        served_model="kaillm",
+                        batches=cand_batches,
+                        prompt_tokens=2048 if mode == "full" else 512,
+                        decode_tokens=512 if mode == "full" else 128,
+                    )
+                    entry["batch_tok_s"] = pdata["batch_tok_s"]
+                    entry["pp8k_tok_s"] = pdata["pp8k_tok_s"]
+
+                vram_after_speed = _query_gpu_used_mib(device) or 0.0
+                peak_vram = max(peak_vram, vram_after_speed)
+
+                # Stage 1 + Stage 2 fast validation
+                if val_script is not None:
+                    val_out = log_dir / f"{model.slug}_L{lvl}_val.json"
+                    l0_val = log_dir / f"{model.slug}_L0_val.json"
+                    fv_cmd = [
+                        sys.executable, str(val_script),
+                        "--base-url", base_url,
+                        "--model", "kaillm",
+                        "--out", str(val_out),
+                    ]
+                    if fast_val_data:
+                        fv_cmd.extend(["--data-dir", fast_val_data])
+                    if lvl > 0 and l0_val.is_file():
+                        fv_cmd.extend(["--baseline-json", str(l0_val)])
+                    fv_res = subprocess.run(fv_cmd, capture_output=True, text=True)
+                    if fv_res.returncode == 0 and val_out.is_file():
+                        vdata = json.loads(val_out.read_text(encoding="utf-8"))
+                        entry["kld_short"] = vdata.get("kld_short")
+                        entry["ear_short"] = vdata.get("ear_short")
+                        entry["kld_long"] = vdata.get("kld_long")
+                        entry["ear_long"] = vdata.get("ear_long")
+                        entry["needle_acc"] = vdata.get("needle_acc")
+                        entry["val_acc"] = vdata.get("val_acc")
+                        entry["val_total_tokens"] = vdata.get("val_total_tokens")
+                        entry["loop_rate"] = vdata.get("loop_rate")
+
+                m_after = _scrape_metrics(base_url)
+                preempt_delta = 0
+                draft_tok_delta = 0.0
+                acc_tok_delta = 0.0
+                drafts_delta = 0.0
+                for k, v in m_after.items():
+                    dv = max(0.0, v - m_before.get(k, 0.0))
+                    if "num_preemptions_total" in k:
+                        preempt_delta += int(round(dv))
+                    elif "spec_decode_num_draft_tokens_total" in k:
+                        draft_tok_delta += dv
+                    elif "spec_decode_num_accepted_tokens_total" in k:
+                        acc_tok_delta += dv
+                    elif "spec_decode_num_drafts_total" in k:
+                        drafts_delta += dv
+
+                entry["peak_vram_mib"] = round(peak_vram, 1) if peak_vram > 0 else None
+                entry["preemptions"] = preempt_delta
+                if draft_tok_delta > 0:
+                    entry["mtp_accept_rate"] = round(acc_tok_delta / draft_tok_delta, 4)
+                if drafts_delta > 0:
+                    entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
+                entry["status"] = "preemption" if preempt_delta > 0 else ("ok" if entry["batch_tok_s"] else "failed")
+            finally:
+                _stop_server(proc)
+                time.sleep(3.0)
+        entries.append(entry)
+
+    annotate_pareto_and_derived(entries, target_batch=target_batch)
+    profile: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "mode": mode,
+        "max_model_len": max_model_len,
+        "batches": cand_batches,
+        "gpu": gpu.to_dict(),
+        "host": {
+            "available_ram_gib": host_ram_gib,
+            "recommended_engram_pin": engram_pin_rec,
+        },
+        "model": model.to_dict(),
+        "levels": entries,
+    }
+    profile["recommended_levels"] = compute_recommended_tiers(profile, target_batch=target_batch)
+
+    if not dry_run:
+        save_profile(profile, cpath)
+
+    if out_dir:
+        od = Path(out_dir).expanduser()
+        od.mkdir(parents=True, exist_ok=True)
+        save_profile(profile, od / f"{gpu.slug}__{model.slug}.json")
+        (od / f"{gpu.slug}__{model.slug}_pareto.md").write_text(render_markdown_table(profile), encoding="utf-8")
+        (od / f"{gpu.slug}__{model.slug}_pareto.csv").write_text(render_csv_table(profile), encoding="utf-8")
+
+    return profile, cpath
+
+
+def handle_serve_autotune(args: Any, forwarded: list[str]) -> int:
+    """Entrypoint called by `kaillm serve --autotune [...]`; returns selected TMB level."""
+    levels = parse_levels(getattr(args, "autotune_levels", None))
+    profile, cpath = run_autotune(
+        args.model,
+        filename=getattr(args, "filename", None),
+        revision=getattr(args, "revision", "main"),
+        ple=getattr(args, "ple", None),
+        tokenizer=getattr(args, "tokenizer", None),
+        device=getattr(args, "device", None) or "0",
+        host=getattr(args, "host", "127.0.0.1"),
+        port=getattr(args, "port", 8000),
+        max_model_len=getattr(args, "max_model_len", 8192),
+        levels=levels,
+        mode=getattr(args, "autotune_mode", "quick"),
+        out_dir=getattr(args, "autotune_out", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        capability=getattr(args, "compute_capability", None),
+        extra_serve_args=forwarded,
+    )
+    print(render_markdown_table(profile))
+    sel = select_best_level(
+        profile,
+        max_kld=getattr(args, "autotune_budget", None),
+        min_ear=getattr(args, "autotune_min_ear", None),
+    )
+    print(f"kaiLLM autotune cache: {cpath}", file=sys.stderr)
+    print(f"kaiLLM autotune selected: {sel['reason']}", file=sys.stderr)
+    return int(sel["level"])
+
+
+def run_autotune_cli(args: Any, forwarded: list[str]) -> int:
+    """Entrypoint for `kaillm autotune <model> [...]`."""
+    levels = parse_levels(getattr(args, "levels", "0-10"))
+    batches = parse_batches(getattr(args, "batches", "1,2,4,8"))
+    profile, cpath = run_autotune(
+        args.model,
+        filename=getattr(args, "filename", None),
+        revision=getattr(args, "revision", "main"),
+        ple=getattr(args, "ple", None),
+        tokenizer=getattr(args, "tokenizer", None),
+        device=getattr(args, "device", "0") or "0",
+        host=getattr(args, "host", "127.0.0.1"),
+        port=getattr(args, "port", 8000),
+        max_model_len=getattr(args, "max_model_len", 73728),
+        levels=levels,
+        batches=batches,
+        mode=getattr(args, "mode", "quick"),
+        fast_val_data=getattr(args, "fast_val_data", None),
+        cache_dir=getattr(args, "cache_dir", None),
+        out_dir=getattr(args, "out", None),
+        force=bool(getattr(args, "force", False)),
+        render_only=bool(getattr(args, "render_only", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        capability=getattr(args, "compute_capability", None),
+        target_batch=int(getattr(args, "target_batch", 1) or 1),
+        extra_serve_args=forwarded,
+    )
+    print(render_markdown_table(profile))
+    sel = select_best_level(
+        profile,
+        max_kld=getattr(args, "budget", None),
+        min_ear=getattr(args, "min_ear", None),
+        min_acc_retention=getattr(args, "min_acc", None),
+        target_batch=int(getattr(args, "target_batch", 1) or 1),
+    )
+    print(f"Profile cache: {cpath}")
+    print(f"Selected level: L{sel['level']} ({sel['reason']})")
+
+    if getattr(args, "apply", False) and not getattr(args, "dry_run", False):
+        serve_argv = [
+            "serve", args.model,
+            "--trust-me-bro", str(sel["level"]),
+            "--max-model-len", str(args.max_model_len),
+            "--host", args.host, "--port", str(args.port),
+            "--device", args.device,
+        ]
+        if args.filename:
+            serve_argv.extend(["--filename", args.filename])
+        if args.ple:
+            serve_argv.extend(["--ple", args.ple])
+        if args.tokenizer:
+            serve_argv.extend(["--tokenizer", args.tokenizer])
+        serve_argv.extend(forwarded)
+        return cli.main(serve_argv)
+    return 0

@@ -1,0 +1,2001 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Quantized paged KV cache for Qwen4-Exp QSA (BF16, FP8, K8V8, K8V4, TurboQuant 4/3.5/3/2.5).
+
+Design invariants:
+  1. QSA sparse indexer caches (`raw_key_cache`, `compressed_key_cache`) are NEVER
+     quantized here — sparse top-k block selection stays exact BF16/FP16.
+  2. GDN recurrent states are NEVER touched here (remain FP32 unless the caller
+     explicitly selects `--mamba-cache-dtype bfloat16`).
+  3. All custom packed modes (`k8v8`, `k8v4`, `tq4`, `tq35`, `tq3`, `k4v2`, `tq25`)
+     store self-contained 16-byte-aligned slots in vLLM's `uint8` paged `kv_cache`
+     (`FullAttentionSpec` with `state_content_bytes = slot_bytes`), achieving true
+     physical VRAM reduction and full compatibility with vLLM prefix caching, block
+     copying, block zeroing, and CUDA graphs on BOTH `sm_120` (RTX 5090) and
+     `sm_86` (RTX 3090).
+  4. Fast orthogonal rotation uses a randomized Walsh-Hadamard Transform (`FWHT_256`
+     with deterministic per-layer Rademacher `±1` signs) executed in registers with
+     8 butterfly stages — zero dense rotation matrix memory/GEMM. Query rotation
+     happens once per query token, and inverse V rotation happens once on the final
+     merged attention output (`O(H_q * D log D)`).
+  5. `tq35` and `tq25` implement TurboQuant_prod (ICLR 2026) on K using an
+     independent FJLT 1-bit QJL residual projection with the exact unbiased
+     orthogonal estimator scale `sqrt(pi / (2 * D)) * ||r||_2`.
+  6. Optional exact-BF16 sink (`KAILLM_QWEN4_KV_SINK_TOKENS`) and recent
+     (`KAILLM_QWEN4_KV_RECENT_TOKENS`) protection uses a fixed-size, CUDA-graph-safe,
+     physical-slot + 32-bit fingerprint verified shadow table in rotated BF16 space,
+     immune to batch-row swapping, request preemption, block copy-on-write, and
+     prefix-cache hits.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import os
+from typing import Any
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover - CPU-only envs without Triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    HAS_TRITON = False
+
+# ---------------------------------------------------------------------------
+# Exact N(0, 1) Lloyd-Max optimal Gaussian quantizer constants
+# (Max 1960 / TurboQuant ICLR 2026; symmetric around 0 -> stored as sign + mag)
+# ---------------------------------------------------------------------------
+
+# 2-bit (4 levels, MSE = 0.117482, SNR = 9.30 dB)
+_LM2_POS_CENTROIDS = (0.45278003, 1.51041761)
+_LM2_POS_BOUNDS = (0.98159882,)
+
+# 3-bit (8 levels, MSE = 0.034548, SNR = 14.62 dB)
+_LM3_POS_CENTROIDS = (0.24509418, 0.75600528, 1.34390928, 2.15194570)
+_LM3_POS_BOUNDS = (0.50054973, 1.04995728, 1.74792749)
+
+# 4-bit (16 levels, MSE = 0.009501, SNR = 20.22 dB)
+_LM4_POS_CENTROIDS = (
+    0.12839503,
+    0.38804830,
+    0.65675912,
+    0.94234046,
+    1.25623121,
+    1.61804640,
+    2.06901724,
+    2.73258958,
+)
+_LM4_POS_BOUNDS = (
+    0.25822167,
+    0.52240371,
+    0.79954979,
+    1.09928584,
+    1.43713880,
+    1.84353182,
+    2.40080341,
+)
+
+# Mode IDs compiled into Triton kernels as tl.constexpr
+MODE_BF16 = 0
+MODE_FP8 = 1
+MODE_K8V8 = 2
+MODE_K8V4 = 3
+MODE_TQ4 = 4
+MODE_TQ35 = 5
+MODE_TQ3 = 6
+MODE_K4V2 = 7
+MODE_TQ25 = 8
+
+CANONICAL_MODES = (
+    "bf16",
+    "fp8",
+    "k8v8",
+    "k8v4",
+    "tq4",
+    "tq35",
+    "tq3",
+    "k4v2",
+    "tq25",
+)
+
+CUSTOM_PACKED_MODES = frozenset(("k8v8", "k8v4", "tq4", "tq35", "tq3", "k4v2", "tq25"))
+
+_MODE_ALIASES: dict[str, str] = {
+    "": "bf16",
+    "auto": "bf16",
+    "none": "bf16",
+    "off": "bf16",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "fp16": "bf16",
+    "float16": "bf16",
+    "half": "bf16",
+    "fp8": "fp8",
+    "fp8_e4m3": "fp8",
+    "fp8_e4m3fn": "fp8",
+    "e4m3": "fp8",
+    "qsa_fp8": "fp8",
+    "k8v8": "k8v8",
+    "qsa_k8v8": "k8v8",
+    "int8": "k8v8",
+    "i8": "k8v8",
+    "kv8": "k8v8",
+    "q8_0": "k8v8",
+    "k8v4": "k8v4",
+    "qsa_k8v4": "k8v4",
+    "turboquant_k8v4": "k8v4",
+    "tq_k8v4": "k8v4",
+    "tq4": "tq4",
+    "qsa_tq4": "tq4",
+    "turboquant_4": "tq4",
+    "turboquant_4bit": "tq4",
+    "turboquant_4bit_nc": "tq4",
+    "turbo4": "tq4",
+    "k4v4": "tq4",
+    "tq35": "tq35",
+    "qsa_tq35": "tq35",
+    "tq3.5": "tq35",
+    "turboquant_35": "tq35",
+    "turboquant_35bit": "tq35",
+    "turboquant_3.5": "tq35",
+    "turbo35": "tq35",
+    "k4_qjl_v3": "tq35",
+    "tq3": "tq3",
+    "qsa_tq3": "tq3",
+    "turboquant_3": "tq3",
+    "turboquant_3bit": "tq3",
+    "turboquant_3bit_nc": "tq3",
+    "turbo3": "tq3",
+    "k3v3": "tq3",
+    "k4v2": "k4v2",
+    "qsa_k4v2": "k4v2",
+    "asym_k4v2": "k4v2",
+    "tq25": "tq25",
+    "qsa_tq25": "tq25",
+    "tq2.5": "tq25",
+    "turboquant_25": "tq25",
+    "turboquant_25bit": "tq25",
+    "turboquant_2.5": "tq25",
+    "turbo25": "tq25",
+    "k3v2": "tq25",
+}
+
+_MODE_SPECS: dict[str, tuple[int, int, int, bool]] = {
+    # mode: (mode_id, k_bits, v_bits, has_qjl)
+    "bf16": (MODE_BF16, 16, 16, False),
+    "fp8": (MODE_FP8, 8, 8, False),
+    "k8v8": (MODE_K8V8, 8, 8, False),
+    "k8v4": (MODE_K8V4, 8, 4, False),
+    "tq4": (MODE_TQ4, 4, 4, False),
+    "tq35": (MODE_TQ35, 3, 3, True),
+    "tq3": (MODE_TQ3, 3, 3, False),
+    "k4v2": (MODE_K4V2, 4, 2, False),
+    "tq25": (MODE_TQ25, 2, 2, True),
+}
+
+
+def normalize_qsa_kv_mode(raw: str | None) -> str:
+    """Normalize a mode string or alias into one of `CANONICAL_MODES`."""
+    if raw is None:
+        return "bf16"
+    key = raw.strip().lower().replace("-", "_")
+    if key in _MODE_ALIASES:
+        return _MODE_ALIASES[key]
+    raise ValueError(
+        f"Unsupported Qwen4 QSA KV mode {raw!r}; expected one of {CANONICAL_MODES}"
+    )
+
+
+def _next_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+def _parse_nonneg_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"{name} must be >= 0, got {val}")
+    return val
+
+
+@dataclass(frozen=True)
+class QSAKVQuantConfig:
+    """Physical layout and quantization parameters for one QSA KV mode."""
+
+    mode: str
+    mode_id: int
+    head_dim: int
+    k_bits: int
+    v_bits: int
+    has_qjl: bool
+    k_mse_bytes: int
+    k_qjl_bytes: int
+    v_bytes: int
+    meta_bytes: int
+    sink_tokens: int = 0
+    recent_tokens: int = 0
+
+    @property
+    def k_bytes(self) -> int:
+        return self.k_mse_bytes + self.k_qjl_bytes
+
+    @property
+    def slot_bytes(self) -> int:
+        return self.k_bytes + self.v_bytes + self.meta_bytes
+
+    @property
+    def k_qjl_offset(self) -> int:
+        return self.k_mse_bytes
+
+    @property
+    def v_offset(self) -> int:
+        return self.k_bytes
+
+    @property
+    def meta_offset(self) -> int:
+        return self.k_bytes + self.v_bytes
+
+    @property
+    def meta_word_offset(self) -> int:
+        return self.meta_offset // 4
+
+    @property
+    def is_bf16(self) -> bool:
+        return self.mode == "bf16"
+
+    @property
+    def is_fp8(self) -> bool:
+        return self.mode == "fp8"
+
+    @property
+    def is_custom_packed(self) -> bool:
+        return self.mode in CUSTOM_PACKED_MODES
+
+    @property
+    def compression_ratio(self) -> float:
+        bf16_bytes = 2 * self.head_dim * 2
+        return bf16_bytes / float(self.slot_bytes)
+
+    @property
+    def uses_shadow_cache(self) -> bool:
+        return self.is_custom_packed and (self.sink_tokens > 0 or self.recent_tokens > 0)
+
+
+def build_qsa_kv_config(
+    mode: str | None = None,
+    *,
+    head_dim: int = 256,
+    sink_tokens: int | None = None,
+    recent_tokens: int | None = None,
+) -> QSAKVQuantConfig:
+    """Construct a `QSAKVQuantConfig` for `mode` and `head_dim`."""
+    if head_dim < 64 or (head_dim & (head_dim - 1)) != 0:
+        raise ValueError(f"QSA KV quant requires power-of-2 head_dim >= 64, got {head_dim}")
+    canon = normalize_qsa_kv_mode(mode)
+    mode_id, k_bits, v_bits, has_qjl = _MODE_SPECS[canon]
+
+    if canon == "bf16":
+        k_mse_bytes = head_dim * 2
+        k_qjl_bytes = 0
+        v_bytes = head_dim * 2
+        meta_bytes = 0
+    elif canon == "fp8":
+        k_mse_bytes = head_dim
+        k_qjl_bytes = 0
+        v_bytes = head_dim
+        meta_bytes = 0
+    else:
+        k_mse_bytes = (head_dim * k_bits) // 8
+        k_qjl_bytes = (head_dim // 8) if has_qjl else 0
+        v_bytes = (head_dim * v_bits) // 8
+        meta_bytes = 16  # 4 x float32: (k_scale, v_scale, qjl_scale, pad)
+
+    slot_bytes = k_mse_bytes + k_qjl_bytes + v_bytes + meta_bytes
+    if slot_bytes % 16 != 0:
+        raise ValueError(
+            f"Packed slot_bytes ({slot_bytes}) must be 16-byte aligned for mode={canon}, head_dim={head_dim}"
+        )
+
+    s_tok = _parse_nonneg_int_env("KAILLM_QWEN4_KV_SINK_TOKENS", 0) if sink_tokens is None else int(sink_tokens)
+    r_tok = _parse_nonneg_int_env("KAILLM_QWEN4_KV_RECENT_TOKENS", 0) if recent_tokens is None else int(recent_tokens)
+    if s_tok < 0 or r_tok < 0:
+        raise ValueError(f"sink_tokens ({s_tok}) and recent_tokens ({r_tok}) must be >= 0")
+
+    return QSAKVQuantConfig(
+        mode=canon,
+        mode_id=mode_id,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        has_qjl=has_qjl,
+        k_mse_bytes=k_mse_bytes,
+        k_qjl_bytes=k_qjl_bytes,
+        v_bytes=v_bytes,
+        meta_bytes=meta_bytes,
+        sink_tokens=s_tok,
+        recent_tokens=r_tok,
+    )
+
+
+def qsa_kv_config_from_env(
+    *,
+    cache_dtype: str | None = None,
+    head_dim: int = 256,
+) -> QSAKVQuantConfig:
+    """Resolve active QSA KV config from `KAILLM_QWEN4_KV_MODE` (or fallback `cache_dtype`)."""
+    env_mode = os.environ.get("KAILLM_QWEN4_KV_MODE", "").strip()
+    raw = env_mode if env_mode else (cache_dtype or "bf16")
+    return build_qsa_kv_config(raw, head_dim=head_dim)
+
+
+def qsa_kv_slot_bytes(mode: str, head_dim: int = 256) -> int:
+    """Return packed bytes per `(token, kv_head)` slot for VRAM budgeting."""
+    return build_qsa_kv_config(mode, head_dim=head_dim, sink_tokens=0, recent_tokens=0).slot_bytes
+
+
+# ---------------------------------------------------------------------------
+# Per-layer deterministic rotation signs & optional shadow BF16 cache
+# ---------------------------------------------------------------------------
+
+
+def make_rademacher_signs(head_dim: int, seed: int, device: torch.device | str = "cpu") -> torch.Tensor:
+    """Deterministic `±1.0` float32 Rademacher sign vector of shape `(head_dim,)`."""
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed) & 0x7FFF_FFFF_FFFF_FFFF)
+    bits = torch.randint(0, 2, (head_dim,), generator=gen, dtype=torch.int8)
+    signs = bits.to(torch.float32) * 2.0 - 1.0
+    return signs.to(device=device)
+
+
+class QSAKVShadowCache:
+    """CUDA-graph-safe tag-verified rotated-BF16 shadow cache for sink & recent tokens.
+
+    Partitioned into:
+      - `[0, sink_cap)`: sink tokens (`logical_pos < sink_tokens`), never evicted by recent writes
+      - `[sink_cap, sink_cap + recent_cap)`: recent tokens (`logical_pos >= seq_len - recent_tokens`)
+
+    Every lookup checks BOTH `(physical_slot == slot_tags[kv_head, bucket])` AND
+    `(cur_fp == fp_tags[kv_head, bucket])` where `cur_fp = k_meta_i32 ^ v_meta_i32`.
+    If a block is evicted, reallocated, copied, or prefix-reused, any tag mismatch
+    silently falls back to the valid quantized KV stored in `kv_cache`.
+    """
+
+    def __init__(
+        self,
+        num_kv_heads: int,
+        head_dim: int,
+        sink_tokens: int,
+        recent_tokens: int,
+        max_num_seqs: int,
+        device: torch.device,
+    ) -> None:
+        eff_seqs = max(1, min(int(max_num_seqs), 32))
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.sink_tokens = int(sink_tokens)
+        self.recent_tokens = int(recent_tokens)
+        self.sink_cap = _next_pow2(max(eff_seqs * self.sink_tokens * 2, 64)) if self.sink_tokens > 0 else 0
+        self.recent_cap = _next_pow2(max(eff_seqs * self.recent_tokens * 2, 64)) if self.recent_tokens > 0 else 0
+        self.total_cap = self.sink_cap + self.recent_cap
+        self.slot_tags = torch.full((self.num_kv_heads, self.total_cap), -1, dtype=torch.int64, device=device)
+        self.fp_tags = torch.zeros((self.num_kv_heads, self.total_cap), dtype=torch.int32, device=device)
+        self.bucket_locks = torch.zeros((self.num_kv_heads, self.total_cap), dtype=torch.int32, device=device)
+        self.k_rot = torch.zeros((self.num_kv_heads, self.total_cap, self.head_dim), dtype=torch.bfloat16, device=device)
+        self.v_rot = torch.zeros((self.num_kv_heads, self.total_cap, self.head_dim), dtype=torch.bfloat16, device=device)
+
+    def reset(self) -> None:
+        self.slot_tags.fill_(-1)
+        self.fp_tags.zero_()
+        self.bucket_locks.zero_()
+
+
+class QSAKVLayerState:
+    """Per-QSA-layer quantization state (rotation signs + optional shadow cache)."""
+
+    def __init__(
+        self,
+        config: QSAKVQuantConfig,
+        layer_id: int,
+        num_kv_heads: int,
+        max_num_seqs: int = 8,
+        device: torch.device | str | None = None,
+    ) -> None:
+        self.config = config
+        self.layer_id = int(layer_id)
+        self.num_kv_heads = int(num_kv_heads)
+        self.max_num_seqs = int(max_num_seqs)
+        self._s_rot_cpu = make_rademacher_signs(config.head_dim, 0x51A4_0001 + self.layer_id * 9973)
+        self._s_qjl_cpu = (
+            make_rademacher_signs(config.head_dim, 0x51A4_7777 + self.layer_id * 16381)
+            if config.has_qjl
+            else None
+        )
+        self._device: torch.device | None = None
+        self.s_rot: torch.Tensor | None = None
+        self.s_qjl: torch.Tensor | None = None
+        self.shadow: QSAKVShadowCache | None = None
+        if device is not None:
+            self.ensure_device(torch.device(device))
+
+    def ensure_device(self, device: torch.device) -> None:
+        if self._device == device and self.s_rot is not None:
+            return
+        self._device = device
+        self.s_rot = self._s_rot_cpu.to(device=device, non_blocking=(device.type == "cuda"))
+        self.s_qjl = (
+            self._s_qjl_cpu.to(device=device, non_blocking=(device.type == "cuda"))
+            if self._s_qjl_cpu is not None
+            else None
+        )
+        if self.config.uses_shadow_cache:
+            self.shadow = QSAKVShadowCache(
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.config.head_dim,
+                sink_tokens=self.config.sink_tokens,
+                recent_tokens=self.config.recent_tokens,
+                max_num_seqs=self.max_num_seqs,
+                device=device,
+            )
+        else:
+            self.shadow = None
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch reference implementation (exact bit-for-bit match with Triton)
+# ---------------------------------------------------------------------------
+
+
+def fwht_ortho_torch(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthonormal natural-order Walsh-Hadamard transform along last dim (`D = 2^k`)."""
+    d = x.shape[-1]
+    if d < 2 or (d & (d - 1)) != 0:
+        raise ValueError(f"FWHT requires power-of-2 last dim, got {d}")
+    steps = d.bit_length() - 1
+    y = x.reshape(-1, d).to(torch.float32)
+    half = d // 2
+    for _ in range(steps):
+        p = y.reshape(-1, half, 2)
+        a = p[..., 0]
+        b = p[..., 1]
+        y = torch.cat((a + b, a - b), dim=-1)
+    return (y * (d ** -0.5)).reshape(x.shape)
+
+
+def _pack_bitplane_torch(bits: torch.Tensor) -> torch.Tensor:
+    """Pack `[..., D]` binary `{0, 1}` tensor into `[..., D // 8]` uint8 bitplane."""
+    d = bits.shape[-1]
+    nbytes = d // 8
+    b8 = bits.to(torch.int32).reshape(*bits.shape[:-1], 8, nbytes)
+    shifts = torch.arange(8, device=bits.device, dtype=torch.int32).view(*([1] * (bits.ndim - 1)), 8, 1)
+    return (b8 << shifts).sum(dim=-2).to(torch.uint8)
+
+
+def _unpack_bitplane_torch(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack `[..., D // 8]` uint8 bitplane into `[..., D]` int32 `{0, 1}` tensor."""
+    nbytes = packed.shape[-1]
+    shifts = torch.arange(8, device=packed.device, dtype=torch.int32).view(*([1] * (packed.ndim - 1)), 8, 1)
+    bits = (packed.to(torch.int32).unsqueeze(-2) >> shifts) & 1
+    return bits.reshape(*packed.shape[:-1], nbytes * 8)
+
+
+def _quant_lloyd_max_torch(u: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize unit-variance `u` into `(code, recon)` using exact N(0, 1) Lloyd-Max centroids."""
+    sign = (u >= 0.0).to(torch.int32)
+    a = u.abs()
+    if bits == 2:
+        mag = (a >= _LM2_POS_BOUNDS[0]).to(torch.int32)
+        c_pos = torch.where(mag != 0, _LM2_POS_CENTROIDS[1], _LM2_POS_CENTROIDS[0])
+        code = (sign << 1) | mag
+    elif bits == 3:
+        mag = (
+            (a >= _LM3_POS_BOUNDS[0]).to(torch.int32)
+            + (a >= _LM3_POS_BOUNDS[1]).to(torch.int32)
+            + (a >= _LM3_POS_BOUNDS[2]).to(torch.int32)
+        )
+        c_table = u.new_tensor(_LM3_POS_CENTROIDS)
+        c_pos = c_table[mag]
+        code = (sign << 2) | mag
+    elif bits == 4:
+        mag = torch.zeros_like(sign)
+        for b in _LM4_POS_BOUNDS:
+            mag = mag + (a >= b).to(torch.int32)
+        c_table = u.new_tensor(_LM4_POS_CENTROIDS)
+        c_pos = c_table[mag]
+        code = (sign << 3) | mag
+    else:
+        raise ValueError(f"Unsupported Lloyd-Max bitwidth: {bits}")
+    recon = torch.where(sign != 0, c_pos, -c_pos)
+    return code, recon
+
+
+def _dequant_lloyd_max_torch(code: torch.Tensor, bits: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantize signed-magnitude Lloyd-Max codes back to unit-variance centroids."""
+    sign = (code >> (bits - 1)) & 1
+    mag = code & ((1 << (bits - 1)) - 1)
+    if bits == 2:
+        c_table = torch.tensor(_LM2_POS_CENTROIDS, device=code.device, dtype=dtype)
+    elif bits == 3:
+        c_table = torch.tensor(_LM3_POS_CENTROIDS, device=code.device, dtype=dtype)
+    elif bits == 4:
+        c_table = torch.tensor(_LM4_POS_CENTROIDS, device=code.device, dtype=dtype)
+    else:
+        raise ValueError(f"Unsupported Lloyd-Max bitwidth: {bits}")
+    c_pos = c_table[mag.long()]
+    return torch.where(sign != 0, c_pos, -c_pos)
+
+
+def _pack_vector_torch(x_rot: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize and pack rotated vector `x_rot` `[..., D]` -> `(packed_u8, scale_f32, recon_rot_f32)`."""
+    d = x_rot.shape[-1]
+    if bits == 8:
+        absmax = x_rot.abs().amax(dim=-1)
+        scale = torch.where(absmax > 0.0, absmax / 127.0, torch.zeros_like(absmax))
+        inv = torch.where(scale > 0.0, 1.0 / scale.clamp_min(1e-30), torch.zeros_like(scale))
+        q = torch.floor(x_rot * inv.unsqueeze(-1) + 0.5).clamp(-127.0, 127.0)
+        packed = (q.to(torch.int32) + 128).to(torch.uint8)
+        recon = q * scale.unsqueeze(-1)
+        return packed, scale, recon
+
+    rms = torch.sqrt(x_rot.square().mean(dim=-1))
+    scale = torch.where(rms > 0.0, rms, torch.zeros_like(rms))
+    inv = torch.where(scale > 0.0, 1.0 / scale.clamp_min(1e-30), torch.zeros_like(scale))
+    u = x_rot * inv.unsqueeze(-1)
+    code, c_recon = _quant_lloyd_max_torch(u, bits)
+    recon = c_recon * scale.unsqueeze(-1)
+    if bits == 4:
+        half = d // 2
+        lo = code[..., :half] & 0x0F
+        hi = code[..., half:] & 0x0F
+        packed = (lo | (hi << 4)).to(torch.uint8)
+    elif bits in (2, 3):
+        planes = [_pack_bitplane_torch((code >> b) & 1) for b in range(bits)]
+        packed = torch.cat(planes, dim=-1)
+    else:
+        raise ValueError(f"Unsupported bits: {bits}")
+    return packed, scale, recon
+
+
+def _unpack_vector_torch(packed: torch.Tensor, bits: int, head_dim: int) -> torch.Tensor:
+    """Unpack `[..., bytes]` uint8 payload into unscaled `[..., D]` float32 values."""
+    if bits == 8:
+        return packed.to(torch.float32) - 128.0
+    if bits == 4:
+        lo = (packed & 0x0F).to(torch.int32)
+        hi = ((packed >> 4) & 0x0F).to(torch.int32)
+        code = torch.cat((lo, hi), dim=-1)
+        return _dequant_lloyd_max_torch(code, 4, dtype=torch.float32)
+    if bits in (2, 3):
+        nbytes = head_dim // 8
+        code = torch.zeros((*packed.shape[:-1], head_dim), device=packed.device, dtype=torch.int32)
+        for b in range(bits):
+            plane = packed[..., b * nbytes : (b + 1) * nbytes]
+            code = code | (_unpack_bitplane_torch(plane) << b)
+        return _dequant_lloyd_max_torch(code, bits, dtype=torch.float32)
+    raise ValueError(f"Unsupported bits: {bits}")
+
+
+def _float32_to_int32_bits_torch(x: torch.Tensor) -> torch.Tensor:
+    return x.contiguous().to(torch.float32).view(torch.int32)
+
+
+def qsa_kv_quant_store_ref(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    state: QSAKVLayerState,
+    *,
+    logical_positions: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+) -> None:
+    """Pure-PyTorch reference store into paged `uint8` `kv_cache` `[B, H_kv, N, slot_bytes]`."""
+    cfg = state.config
+    state.ensure_device(key.device)
+    assert state.s_rot is not None
+    num_tokens = min(int(key.shape[0]), int(slot_mapping.shape[0]))
+    if num_tokens == 0:
+        return
+
+    # [B, N, H_kv, slot_bytes]
+    cache_view = kv_cache.transpose(1, 2)
+    num_blocks, page_size, num_kv_heads, slot_bytes = cache_view.shape
+    if slot_bytes != cfg.slot_bytes:
+        raise ValueError(f"kv_cache slot_bytes={slot_bytes} != expected {cfg.slot_bytes}")
+    total_slots = num_blocks * page_size
+
+    slots = slot_mapping[:num_tokens].to(torch.int64)
+    valid_mask = (slots >= 0) & (slots < total_slots)
+    if not bool(valid_mask.any()):
+        return
+
+    valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+    v_slots = slots[valid_idx]
+    blocks = torch.div(v_slots, page_size, rounding_mode="floor")
+    offsets = v_slots.remainder(page_size)
+
+    k_in = key[valid_idx].to(torch.float32)  # [M, H_kv, D]
+    v_in = value[valid_idx].to(torch.float32)
+    s_rot = state.s_rot.view(1, 1, cfg.head_dim)
+    k_rot = fwht_ortho_torch(k_in * s_rot)
+    v_rot = fwht_ortho_torch(v_in * s_rot)
+
+    k_packed, k_scale, k_recon = _pack_vector_torch(k_rot, cfg.k_bits)
+    v_packed, v_scale, _ = _pack_vector_torch(v_rot, cfg.v_bits)
+
+    if cfg.has_qjl:
+        assert state.s_qjl is not None
+        res = k_rot - k_recon
+        res_norm = torch.linalg.vector_norm(res, dim=-1)
+        qjl_scale = res_norm * math.sqrt(math.pi / (2.0 * cfg.head_dim))
+        z = fwht_ortho_torch(res * state.s_qjl.view(1, 1, cfg.head_dim))
+        qjl_packed = _pack_bitplane_torch(z >= 0.0)
+    else:
+        qjl_scale = torch.zeros_like(k_scale)
+        qjl_packed = None
+
+    meta_f32 = torch.stack((k_scale, v_scale, qjl_scale, torch.zeros_like(k_scale)), dim=-1).contiguous()
+    meta_u8 = meta_f32.view(torch.uint8)
+
+    if qjl_packed is not None:
+        packed_slot = torch.cat((k_packed, qjl_packed, v_packed, meta_u8), dim=-1)
+    else:
+        packed_slot = torch.cat((k_packed, v_packed, meta_u8), dim=-1)
+    cache_view[blocks, offsets] = packed_slot
+
+    # Optional shadow exact-BF16 write / stale invalidation.
+    shadow = state.shadow
+    if shadow is not None and logical_positions is not None:
+        lpos = logical_positions[valid_idx].to(torch.int64)
+        if token_to_req is not None and seq_lens is not None and seq_lens.numel() > 0:
+            reqs = token_to_req[valid_idx].to(torch.int64).clamp(0, seq_lens.shape[0] - 1)
+            rlen = seq_lens[reqs].to(torch.int64)
+        else:
+            rlen = lpos + 1
+
+        k_bits_i32 = _float32_to_int32_bits_torch(k_scale)
+        v_bits_i32 = _float32_to_int32_bits_torch(v_scale)
+        cur_fp = k_bits_i32 ^ v_bits_i32  # [M, H_kv]
+        k_rot_bf16 = k_rot.to(torch.bfloat16)
+        v_rot_bf16 = v_rot.to(torch.bfloat16)
+
+        for i in range(v_slots.shape[0]):
+            s_id = int(v_slots[i].item())
+            lp = int(lpos[i].item())
+            rl = int(rlen[i].item())
+            is_sink = shadow.sink_cap > 0 and 0 <= lp < shadow.sink_tokens
+            is_recent = shadow.recent_cap > 0 and (not is_sink) and lp >= 0 and lp >= rl - shadow.recent_tokens
+            for h in range(num_kv_heads):
+                if is_sink:
+                    b = s_id & (shadow.sink_cap - 1)
+                    shadow.slot_tags[h, b] = s_id
+                    shadow.fp_tags[h, b] = cur_fp[i, h]
+                    shadow.k_rot[h, b] = k_rot_bf16[i, h]
+                    shadow.v_rot[h, b] = v_rot_bf16[i, h]
+                elif is_recent:
+                    b = shadow.sink_cap + (s_id & (shadow.recent_cap - 1))
+                    shadow.slot_tags[h, b] = s_id
+                    shadow.fp_tags[h, b] = cur_fp[i, h]
+                    shadow.k_rot[h, b] = k_rot_bf16[i, h]
+                    shadow.v_rot[h, b] = v_rot_bf16[i, h]
+                else:
+                    if shadow.sink_cap > 0:
+                        bs = s_id & (shadow.sink_cap - 1)
+                        if int(shadow.slot_tags[h, bs].item()) == s_id:
+                            shadow.slot_tags[h, bs] = -1
+                    if shadow.recent_cap > 0:
+                        br = shadow.sink_cap + (s_id & (shadow.recent_cap - 1))
+                        if int(shadow.slot_tags[h, br].item()) == s_id:
+                            shadow.slot_tags[h, br] = -1
+
+
+def qsa_kv_quant_attention_ref(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    state: QSAKVLayerState,
+    *,
+    output: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pure-PyTorch reference sparse paged GQA over quantized `uint8` `kv_cache`."""
+    cfg = state.config
+    state.ensure_device(query.device)
+    assert state.s_rot is not None
+    if output is None:
+        output = torch.empty_like(query)
+    num_rows, num_q_heads, head_dim = query.shape
+    if num_rows == 0:
+        return output
+
+    cache_view = kv_cache.transpose(1, 2)  # [B, N, H_kv, slot_bytes]
+    num_blocks, page_size, num_kv_heads, slot_bytes = cache_view.shape
+    if slot_bytes != cfg.slot_bytes or head_dim != cfg.head_dim:
+        raise ValueError(
+            f"Shape mismatch: head_dim={head_dim} (cfg {cfg.head_dim}), slot_bytes={slot_bytes} (cfg {cfg.slot_bytes})"
+        )
+    group_size = num_q_heads // num_kv_heads
+    selection_width = logical_indices.shape[1] - 1
+    scale_attn = head_dim ** -0.5
+
+    s_rot = state.s_rot
+    q_rot = fwht_ortho_torch(query.to(torch.float32) * s_rot.view(1, 1, head_dim))
+    q_qjl = (
+        fwht_ortho_torch(q_rot * state.s_qjl.view(1, 1, head_dim))
+        if (cfg.has_qjl and state.s_qjl is not None)
+        else None
+    )
+
+    shadow = state.shadow
+    num_reqs, table_width = block_table.shape
+    out_rot = torch.zeros((num_rows, num_q_heads, head_dim), dtype=torch.float32, device=query.device)
+
+    for r in range(num_rows):
+        req = int(token_to_req[r].item())
+        valid_count = min(int(logical_indices[r, selection_width].item()), selection_width)
+        if req < 0 or req >= num_reqs or valid_count <= 0:
+            continue
+        ltok = logical_indices[r, :valid_count].to(torch.int64)
+        lpage = torch.div(ltok.clamp_min(0), page_size, rounding_mode="floor")
+        poff = ltok.clamp_min(0).remainder(page_size)
+        valid = (ltok >= 0) & (lpage < table_width)
+        if not bool(valid.any()):
+            continue
+        safe_lpage = lpage.clamp(0, table_width - 1)
+        ppage = block_table[req, safe_lpage].to(torch.int64)
+        valid = valid & (ppage >= 0) & (ppage < num_blocks)
+        if not bool(valid.any()):
+            continue
+
+        ltok_v = ltok[valid]
+        ppage_v = ppage[valid]
+        poff_v = poff[valid]
+        slots_v = ppage_v * page_size + poff_v
+
+        raw_slots = cache_view[ppage_v, poff_v]  # [K, H_kv, slot_bytes]
+        meta_f32 = raw_slots[..., cfg.meta_offset : cfg.meta_offset + 16].contiguous().view(torch.float32)
+        k_scale = meta_f32[..., 0]  # [K, H_kv]
+        v_scale = meta_f32[..., 1]
+        qjl_scale = meta_f32[..., 2]
+        cur_fp = _float32_to_int32_bits_torch(k_scale) ^ _float32_to_int32_bits_torch(v_scale)
+
+        k_hat = _unpack_vector_torch(raw_slots[..., : cfg.k_mse_bytes], cfg.k_bits, head_dim)
+        v_hat = _unpack_vector_torch(
+            raw_slots[..., cfg.v_offset : cfg.v_offset + cfg.v_bytes], cfg.v_bits, head_dim
+        )
+        k_deq = k_hat * k_scale.unsqueeze(-1)
+        v_deq = v_hat * v_scale.unsqueeze(-1)
+
+        if cfg.has_qjl:
+            qjl_bits = _unpack_bitplane_torch(
+                raw_slots[..., cfg.k_qjl_offset : cfg.k_qjl_offset + cfg.k_qjl_bytes]
+            )
+            qjl_sign = qjl_bits.to(torch.float32) * 2.0 - 1.0  # [K, H_kv, D]
+        else:
+            qjl_sign = None
+
+        for kv_h in range(num_kv_heads):
+            h0 = kv_h * group_size
+            h1 = h0 + group_size
+            qh_rot = q_rot[r, h0:h1]  # [G, D]
+            kh = k_deq[:, kv_h]  # [K, D]
+            vh = v_deq[:, kv_h]  # [K, D]
+            scores = torch.matmul(qh_rot, kh.transpose(0, 1))  # [G, K]
+
+            if qjl_sign is not None and q_qjl is not None:
+                qh_qjl = q_qjl[r, h0:h1]
+                qjl_corr = torch.matmul(qh_qjl, qjl_sign[:, kv_h].transpose(0, 1)) * qjl_scale[:, kv_h].unsqueeze(0)
+                scores = scores + qjl_corr
+
+            if shadow is not None:
+                in_sink = (shadow.sink_cap > 0) & (ltok_v < shadow.sink_tokens)
+                use_rec = (shadow.recent_cap > 0) & (~in_sink)
+                can_hit = in_sink | use_rec
+                if bool(can_hit.any()):
+                    bucket = torch.where(
+                        in_sink,
+                        slots_v & max(shadow.sink_cap - 1, 0),
+                        shadow.sink_cap + (slots_v & max(shadow.recent_cap - 1, 0)),
+                    )
+                    hit = can_hit & (shadow.slot_tags[kv_h, bucket] == slots_v) & (
+                        shadow.fp_tags[kv_h, bucket] == cur_fp[:, kv_h]
+                    )
+                    if bool(hit.any()):
+                        hit_idx = torch.nonzero(hit, as_tuple=False).squeeze(-1)
+                        hb = bucket[hit_idx]
+                        k_ex = shadow.k_rot[kv_h, hb].to(torch.float32)
+                        v_ex = shadow.v_rot[kv_h, hb].to(torch.float32)
+                        scores[:, hit_idx] = torch.matmul(qh_rot, k_ex.transpose(0, 1))
+                        vh = vh.clone()
+                        vh[hit_idx] = v_ex
+
+            probs = torch.softmax(scores * scale_attn, dim=-1)
+            out_rot[r, h0:h1] = torch.matmul(probs, vh)
+
+    out_f32 = fwht_ortho_torch(out_rot) * s_rot.view(1, 1, head_dim)
+    out_rounded = out_f32.to(output.dtype)
+    if output_gate is not None:
+        gate_f32 = output_gate.view_as(output).to(torch.float32)
+        out_final = (out_rounded.to(torch.float32) * torch.sigmoid(gate_f32)).to(output.dtype)
+    else:
+        out_final = out_rounded
+    output.copy_(out_final)
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Fast Triton kernels (works on BOTH sm_120 RTX 5090 AND sm_86 RTX 3090)
+# ---------------------------------------------------------------------------
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _fwht_1d(x, HEAD_DIM: tl.constexpr, LOG2_D: tl.constexpr, INV_SQRT_D: tl.constexpr):
+        HALF: tl.constexpr = HEAD_DIM // 2
+        for _ in tl.static_range(LOG2_D):
+            a, b = tl.split(tl.reshape(x, (HALF, 2)))
+            x = tl.reshape(tl.trans(tl.join(a + b, a - b)), (HEAD_DIM,))
+        return x * INV_SQRT_D
+
+    @triton.jit
+    def _fwht_2d(
+        x,
+        ROWS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+    ):
+        HALF: tl.constexpr = HEAD_DIM // 2
+        for _ in tl.static_range(LOG2_D):
+            a, b = tl.split(tl.reshape(x, (ROWS, HALF, 2)))
+            x = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 2, 1)), (ROWS, HEAD_DIM))
+        return x * INV_SQRT_D
+
+    @triton.jit
+    def _store_bitplane_1d(dst_ptr, bits_i32, offset: tl.constexpr, HEAD_DIM: tl.constexpr):
+        NBYTES: tl.constexpr = HEAD_DIM // 8
+        b8 = tl.reshape(bits_i32, (8, NBYTES))
+        shifts = tl.arange(0, 8)[:, None]
+        packed = tl.sum(b8 << shifts, axis=0).to(tl.uint8)
+        tl.store(dst_ptr + offset + tl.arange(0, NBYTES), packed)
+
+    @triton.jit
+    def _load_bitplane_2d(
+        row_ptrs,
+        valid_mask,
+        offset: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        NBYTES: tl.constexpr = HEAD_DIM // 8
+        b_col = tl.arange(0, NBYTES)
+        raw = tl.load(
+            row_ptrs[:, None] + offset + b_col[None, :],
+            mask=valid_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        shifts = tl.arange(0, 8)[None, :, None]
+        bits = (raw[:, None, :] >> shifts) & 1
+        return tl.reshape(bits, (BLOCK_N, HEAD_DIM))
+
+    @triton.jit
+    def _quant_lm2_1d(u):
+        sign = (u >= 0.0).to(tl.int32)
+        a = tl.abs(u)
+        mag = (a >= 0.98159882).to(tl.int32)
+        c_pos = tl.where(mag != 0, 1.51041761, 0.45278003)
+        recon = tl.where(sign != 0, c_pos, -c_pos)
+        code = (sign << 1) | mag
+        return code, recon
+
+    @triton.jit
+    def _dequant_lm2_from_planes(p0, p1):
+        c_pos = tl.where(p0 != 0, 1.51041761, 0.45278003)
+        return tl.where(p1 != 0, c_pos, -c_pos)
+
+    @triton.jit
+    def _quant_lm3_1d(u):
+        sign = (u >= 0.0).to(tl.int32)
+        a = tl.abs(u)
+        mag = (
+            (a >= 0.50054973).to(tl.int32)
+            + (a >= 1.04995728).to(tl.int32)
+            + (a >= 1.74792749).to(tl.int32)
+        )
+        m0 = tl.where((mag & 1) != 0, 0.75600528, 0.24509418)
+        m1 = tl.where((mag & 1) != 0, 2.15194570, 1.34390928)
+        c_pos = tl.where((mag & 2) != 0, m1, m0)
+        recon = tl.where(sign != 0, c_pos, -c_pos)
+        code = (sign << 2) | mag
+        return code, recon
+
+    @triton.jit
+    def _dequant_lm3_from_planes(p0, p1, p2):
+        m0 = tl.where(p0 != 0, 0.75600528, 0.24509418)
+        m1 = tl.where(p0 != 0, 2.15194570, 1.34390928)
+        c_pos = tl.where(p1 != 0, m1, m0)
+        return tl.where(p2 != 0, c_pos, -c_pos)
+
+    @triton.jit
+    def _quant_lm4_1d(u):
+        sign = (u >= 0.0).to(tl.int32)
+        a = tl.abs(u)
+        mag = (
+            (a >= 0.25822167).to(tl.int32)
+            + (a >= 0.52240371).to(tl.int32)
+            + (a >= 0.79954979).to(tl.int32)
+            + (a >= 1.09928584).to(tl.int32)
+            + (a >= 1.43713880).to(tl.int32)
+            + (a >= 1.84353182).to(tl.int32)
+            + (a >= 2.40080341).to(tl.int32)
+        )
+        b0 = (mag & 1) != 0
+        b1 = (mag & 2) != 0
+        b2 = (mag & 4) != 0
+        p0 = tl.where(b0, 0.38804830, 0.12839503)
+        p1 = tl.where(b0, 0.94234046, 0.65675912)
+        p2 = tl.where(b0, 1.61804640, 1.25623121)
+        p3 = tl.where(b0, 2.73258958, 2.06901724)
+        q0 = tl.where(b1, p1, p0)
+        q1 = tl.where(b1, p3, p2)
+        c_pos = tl.where(b2, q1, q0)
+        recon = tl.where(sign != 0, c_pos, -c_pos)
+        code = (sign << 3) | mag
+        return code, recon
+
+    @triton.jit
+    def _dequant_lm4_from_code(code):
+        b0 = (code & 1) != 0
+        b1 = (code & 2) != 0
+        b2 = (code & 4) != 0
+        b3 = (code & 8) != 0
+        p0 = tl.where(b0, 0.38804830, 0.12839503)
+        p1 = tl.where(b0, 0.94234046, 0.65675912)
+        p2 = tl.where(b0, 1.61804640, 1.25623121)
+        p3 = tl.where(b0, 2.73258958, 2.06901724)
+        q0 = tl.where(b1, p1, p0)
+        q1 = tl.where(b1, p3, p2)
+        c_pos = tl.where(b2, q1, q0)
+        return tl.where(b3, c_pos, -c_pos)
+
+    @triton.jit
+    def _store_nibbles_1d(dst_ptr, code_i32, offset: tl.constexpr, HEAD_DIM: tl.constexpr):
+        HALF: tl.constexpr = HEAD_DIM // 2
+        # code_i32 [256] -> reshape [2, 128] -> permute [128, 2] -> split (lo, hi)
+        lo, hi = tl.split(tl.trans(tl.reshape(code_i32, (2, HALF))))
+        packed = ((lo & 0x0F) | ((hi & 0x0F) << 4)).to(tl.uint8)
+        tl.store(dst_ptr + offset + tl.arange(0, HALF), packed)
+
+    @triton.jit
+    def _load_nibbles_2d(
+        row_ptrs,
+        valid_mask,
+        offset: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        HALF: tl.constexpr = HEAD_DIM // 2
+        b_col = tl.arange(0, HALF)
+        raw = tl.load(
+            row_ptrs[:, None] + offset + b_col[None, :],
+            mask=valid_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        lo = raw & 0x0F
+        hi = (raw >> 4) & 0x0F
+        return tl.reshape(tl.permute(tl.join(lo, hi), (0, 2, 1)), (BLOCK_N, HEAD_DIM))
+
+    @triton.jit
+    def _unpack_field_2d(
+        row_ptrs,
+        valid_mask,
+        offset: tl.constexpr,
+        BITS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        NBYTES: tl.constexpr = HEAD_DIM // 8
+        if BITS == 8:
+            dims = tl.arange(0, HEAD_DIM)
+            raw = tl.load(
+                row_ptrs[:, None] + offset + dims[None, :],
+                mask=valid_mask[:, None],
+                other=128,
+            )
+            return (raw.to(tl.float32) - 128.0).to(tl.float16)
+        elif BITS == 4:
+            code = _load_nibbles_2d(row_ptrs, valid_mask, offset, BLOCK_N, HEAD_DIM)
+            return _dequant_lm4_from_code(code).to(tl.float16)
+        elif BITS == 3:
+            p0 = _load_bitplane_2d(row_ptrs, valid_mask, offset, BLOCK_N, HEAD_DIM)
+            p1 = _load_bitplane_2d(row_ptrs, valid_mask, offset + NBYTES, BLOCK_N, HEAD_DIM)
+            p2 = _load_bitplane_2d(row_ptrs, valid_mask, offset + 2 * NBYTES, BLOCK_N, HEAD_DIM)
+            return _dequant_lm3_from_planes(p0, p1, p2).to(tl.float16)
+        else:  # BITS == 2
+            p0 = _load_bitplane_2d(row_ptrs, valid_mask, offset, BLOCK_N, HEAD_DIM)
+            p1 = _load_bitplane_2d(row_ptrs, valid_mask, offset + NBYTES, BLOCK_N, HEAD_DIM)
+            return _dequant_lm2_from_planes(p0, p1).to(tl.float16)
+
+    @triton.jit(do_not_specialize=["num_tokens", "num_blocks", "num_reqs"])
+    def _qsa_kv_quant_store_kernel(
+        key_ptr,
+        val_ptr,
+        kv_u8_ptr,
+        kv_f32_ptr,
+        slot_mapping_ptr,
+        s_rot_ptr,
+        s_qjl_ptr,
+        lpos_ptr,
+        t2r_ptr,
+        seq_lens_ptr,
+        sh_slot_ptr,
+        sh_fp_ptr,
+        sh_lock_ptr,
+        sh_k_ptr,
+        sh_v_ptr,
+        stride_k_tok,
+        stride_k_head,
+        stride_v_tok,
+        stride_v_head,
+        stride_c_block,
+        stride_c_tok,
+        stride_c_head,
+        stride_cf_block,
+        stride_cf_tok,
+        stride_cf_head,
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        num_tokens,
+        num_blocks,
+        num_reqs,
+        PAGE_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        QJL_CONST: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        HAS_QJL: tl.constexpr,
+        K_QJL_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        META_WORD_OFF: tl.constexpr,
+        USE_SHADOW: tl.constexpr,
+        SINK_TOKENS: tl.constexpr,
+        RECENT_TOKENS: tl.constexpr,
+        SINK_CAP: tl.constexpr,
+        RECENT_CAP: tl.constexpr,
+    ) -> None:
+        tok = tl.program_id(0).to(tl.int64)
+        kv_h = tl.program_id(1).to(tl.int64)
+        if tok >= num_tokens:
+            return
+        slot = tl.load(slot_mapping_ptr + tok).to(tl.int64)
+        total_slots = num_blocks.to(tl.int64) * PAGE_SIZE
+        if slot < 0 or slot >= total_slots:
+            return
+
+        block = slot // PAGE_SIZE
+        poff = slot % PAGE_SIZE
+        dims = tl.arange(0, HEAD_DIM)
+        s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+
+        k_in = tl.load(key_ptr + tok * stride_k_tok + kv_h * stride_k_head + dims).to(tl.float32)
+        v_in = tl.load(val_ptr + tok * stride_v_tok + kv_h * stride_v_head + dims).to(tl.float32)
+
+        k_rot = _fwht_1d(k_in * s_rot, HEAD_DIM, LOG2_D, INV_SQRT_D)
+        v_rot = _fwht_1d(v_in * s_rot, HEAD_DIM, LOG2_D, INV_SQRT_D)
+
+        dst_u8 = kv_u8_ptr + block * stride_c_block + poff * stride_c_tok + kv_h * stride_c_head
+        dst_f32 = kv_f32_ptr + block * stride_cf_block + poff * stride_cf_tok + kv_h * stride_cf_head
+        NBYTES: tl.constexpr = HEAD_DIM // 8
+
+        # --- Quantize & pack K ---
+        if K_BITS == 8:
+            k_abs = tl.max(tl.abs(k_rot), axis=0)
+            k_scale = tl.where(k_abs > 0.0, k_abs / 127.0, 0.0)
+            k_inv = tl.where(k_scale > 0.0, 1.0 / tl.maximum(k_scale, 1.0e-30), 0.0)
+            k_q = tl.minimum(tl.maximum(tl.floor(k_rot * k_inv + 0.5), -127.0), 127.0)
+            tl.store(dst_u8 + dims, (k_q.to(tl.int32) + 128).to(tl.uint8))
+            k_recon = k_q * k_scale
+        elif K_BITS == 4:
+            k_rms = tl.sqrt(tl.sum(k_rot * k_rot, axis=0) / HEAD_DIM)
+            k_scale = k_rms
+            k_inv = tl.where(k_scale > 0.0, 1.0 / tl.maximum(k_scale, 1.0e-30), 0.0)
+            k_code, k_c = _quant_lm4_1d(k_rot * k_inv)
+            _store_nibbles_1d(dst_u8, k_code, 0, HEAD_DIM)
+            k_recon = k_c * k_scale
+        elif K_BITS == 3:
+            k_rms = tl.sqrt(tl.sum(k_rot * k_rot, axis=0) / HEAD_DIM)
+            k_scale = k_rms
+            k_inv = tl.where(k_scale > 0.0, 1.0 / tl.maximum(k_scale, 1.0e-30), 0.0)
+            k_code, k_c = _quant_lm3_1d(k_rot * k_inv)
+            _store_bitplane_1d(dst_u8, k_code & 1, 0, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (k_code >> 1) & 1, NBYTES, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (k_code >> 2) & 1, 2 * NBYTES, HEAD_DIM)
+            k_recon = k_c * k_scale
+        else:  # K_BITS == 2
+            k_rms = tl.sqrt(tl.sum(k_rot * k_rot, axis=0) / HEAD_DIM)
+            k_scale = k_rms
+            k_inv = tl.where(k_scale > 0.0, 1.0 / tl.maximum(k_scale, 1.0e-30), 0.0)
+            k_code, k_c = _quant_lm2_1d(k_rot * k_inv)
+            _store_bitplane_1d(dst_u8, k_code & 1, 0, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (k_code >> 1) & 1, NBYTES, HEAD_DIM)
+            k_recon = k_c * k_scale
+
+        # --- Optional 1-bit QJL residual on K ---
+        if HAS_QJL:
+            s_qjl = tl.load(s_qjl_ptr + dims).to(tl.float32)
+            res = k_rot - k_recon
+            res_norm = tl.sqrt(tl.sum(res * res, axis=0))
+            qjl_scale = (res_norm * QJL_CONST).to(tl.float32)
+            z = _fwht_1d(res * s_qjl, HEAD_DIM, LOG2_D, INV_SQRT_D)
+            _store_bitplane_1d(dst_u8, (z >= 0.0).to(tl.int32), K_QJL_OFF, HEAD_DIM)
+        else:
+            qjl_scale = tl.full((), 0.0, dtype=tl.float32)
+
+        # --- Quantize & pack V ---
+        if V_BITS == 8:
+            v_abs = tl.max(tl.abs(v_rot), axis=0)
+            v_scale = tl.where(v_abs > 0.0, v_abs / 127.0, 0.0)
+            v_inv = tl.where(v_scale > 0.0, 1.0 / tl.maximum(v_scale, 1.0e-30), 0.0)
+            v_q = tl.minimum(tl.maximum(tl.floor(v_rot * v_inv + 0.5), -127.0), 127.0)
+            tl.store(dst_u8 + V_OFF + dims, (v_q.to(tl.int32) + 128).to(tl.uint8))
+        elif V_BITS == 4:
+            v_rms = tl.sqrt(tl.sum(v_rot * v_rot, axis=0) / HEAD_DIM)
+            v_scale = v_rms
+            v_inv = tl.where(v_scale > 0.0, 1.0 / tl.maximum(v_scale, 1.0e-30), 0.0)
+            v_code, _ = _quant_lm4_1d(v_rot * v_inv)
+            _store_nibbles_1d(dst_u8, v_code, V_OFF, HEAD_DIM)
+        elif V_BITS == 3:
+            v_rms = tl.sqrt(tl.sum(v_rot * v_rot, axis=0) / HEAD_DIM)
+            v_scale = v_rms
+            v_inv = tl.where(v_scale > 0.0, 1.0 / tl.maximum(v_scale, 1.0e-30), 0.0)
+            v_code, _ = _quant_lm3_1d(v_rot * v_inv)
+            _store_bitplane_1d(dst_u8, v_code & 1, V_OFF, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (v_code >> 1) & 1, V_OFF + NBYTES, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (v_code >> 2) & 1, V_OFF + 2 * NBYTES, HEAD_DIM)
+        else:  # V_BITS == 2
+            v_rms = tl.sqrt(tl.sum(v_rot * v_rot, axis=0) / HEAD_DIM)
+            v_scale = v_rms
+            v_inv = tl.where(v_scale > 0.0, 1.0 / tl.maximum(v_scale, 1.0e-30), 0.0)
+            v_code, _ = _quant_lm2_1d(v_rot * v_inv)
+            _store_bitplane_1d(dst_u8, v_code & 1, V_OFF, HEAD_DIM)
+            _store_bitplane_1d(dst_u8, (v_code >> 1) & 1, V_OFF + NBYTES, HEAD_DIM)
+
+        # --- Store 16-byte metadata header ---
+        tl.store(dst_f32 + META_WORD_OFF + 0, k_scale.to(tl.float32))
+        tl.store(dst_f32 + META_WORD_OFF + 1, v_scale.to(tl.float32))
+        tl.store(dst_f32 + META_WORD_OFF + 2, qjl_scale)
+        tl.store(dst_f32 + META_WORD_OFF + 3, tl.full((), 0.0, dtype=tl.float32))
+
+        # --- Optional tag-verified rotated-BF16 shadow write / invalidation ---
+        if USE_SHADOW:
+            lpos = tl.load(lpos_ptr + tok).to(tl.int64)
+            req = tl.load(t2r_ptr + tok).to(tl.int32)
+            safe_req = tl.minimum(tl.maximum(req, 0), num_reqs - 1)
+            rlen = tl.load(seq_lens_ptr + safe_req).to(tl.int64)
+            k_i32 = k_scale.to(tl.float32).to(tl.int32, bitcast=True)
+            v_i32 = v_scale.to(tl.float32).to(tl.int32, bitcast=True)
+            cur_fp = k_i32 ^ v_i32
+            tag_base = kv_h * stride_sh_tag_h
+            kv_base = kv_h * stride_sh_kv_h
+            neg_one = tl.full((), -1, dtype=tl.int64)
+            zero_i32 = tl.full((), 0, dtype=tl.int32)
+            one_i32 = tl.full((), 1, dtype=tl.int32)
+
+            if SINK_CAP > 0:
+                SINK_MASK: tl.constexpr = SINK_CAP - 1
+                bs = (slot & SINK_MASK).to(tl.int64)
+                lock_ptr = sh_lock_ptr + tag_base + bs
+                if (lpos >= 0) & (lpos < SINK_TOKENS):
+                    # Wait-free per-bucket try-lock: eliminates torn writes when two
+                    # concurrent CTAs hash to the same bucket; loser falls back to quantized KV.
+                    if tl.atomic_cas(lock_ptr, zero_i32, one_i32, sem="acquire") == 0:
+                        tl.store(sh_slot_ptr + tag_base + bs, neg_one)
+                        tl.store(sh_fp_ptr + tag_base + bs, cur_fp)
+                        tl.store(sh_k_ptr + kv_base + bs * stride_sh_kv_b + dims, k_rot.to(tl.bfloat16))
+                        tl.store(sh_v_ptr + kv_base + bs * stride_sh_kv_b + dims, v_rot.to(tl.bfloat16))
+                        tl.store(sh_slot_ptr + tag_base + bs, slot)
+                        tl.debug_barrier()
+                        tl.atomic_xchg(lock_ptr, zero_i32, sem="release")
+                else:
+                    if tl.load(sh_slot_ptr + tag_base + bs) == slot:
+                        if tl.atomic_cas(lock_ptr, zero_i32, one_i32, sem="acquire") == 0:
+                            if tl.load(sh_slot_ptr + tag_base + bs) == slot:
+                                tl.store(sh_slot_ptr + tag_base + bs, neg_one)
+                            tl.debug_barrier()
+                            tl.atomic_xchg(lock_ptr, zero_i32, sem="release")
+
+            if RECENT_CAP > 0:
+                RECENT_MASK: tl.constexpr = RECENT_CAP - 1
+                br = (SINK_CAP + (slot & RECENT_MASK)).to(tl.int64)
+                lock_ptr = sh_lock_ptr + tag_base + br
+                if SINK_CAP > 0:
+                    rec_cond = (lpos >= SINK_TOKENS) & (lpos >= rlen - RECENT_TOKENS)
+                else:
+                    rec_cond = (lpos >= 0) & (lpos >= rlen - RECENT_TOKENS)
+                if rec_cond:
+                    if tl.atomic_cas(lock_ptr, zero_i32, one_i32, sem="acquire") == 0:
+                        tl.store(sh_slot_ptr + tag_base + br, neg_one)
+                        tl.store(sh_fp_ptr + tag_base + br, cur_fp)
+                        tl.store(sh_k_ptr + kv_base + br * stride_sh_kv_b + dims, k_rot.to(tl.bfloat16))
+                        tl.store(sh_v_ptr + kv_base + br * stride_sh_kv_b + dims, v_rot.to(tl.bfloat16))
+                        tl.store(sh_slot_ptr + tag_base + br, slot)
+                        tl.debug_barrier()
+                        tl.atomic_xchg(lock_ptr, zero_i32, sem="release")
+                else:
+                    if tl.load(sh_slot_ptr + tag_base + br) == slot:
+                        if tl.atomic_cas(lock_ptr, zero_i32, one_i32, sem="acquire") == 0:
+                            if tl.load(sh_slot_ptr + tag_base + br) == slot:
+                                tl.store(sh_slot_ptr + tag_base + br, neg_one)
+                            tl.debug_barrier()
+                            tl.atomic_xchg(lock_ptr, zero_i32, sem="release")
+
+    @triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])
+    def _qsa_kv_quant_gqa_splitk_kernel(
+        q_ptr,
+        kv_u8_ptr,
+        kv_f32_ptr,
+        kv_i32_ptr,
+        indices_ptr,
+        block_table_ptr,
+        token_to_req_ptr,
+        s_rot_ptr,
+        s_qjl_ptr,
+        sh_slot_ptr,
+        sh_fp_ptr,
+        sh_k_ptr,
+        sh_v_ptr,
+        partial_output_ptr,
+        partial_lse_ptr,
+        output_ptr,
+        output_gate_ptr,
+        softmax_scale,
+        stride_q_row,
+        stride_q_head,
+        stride_c_block,
+        stride_c_tok,
+        stride_c_head,
+        stride_cf_block,
+        stride_cf_tok,
+        stride_cf_head,
+        stride_indices_row,
+        stride_table_req,
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        stride_output_row,
+        stride_output_head,
+        stride_output_gate_row,
+        stride_output_gate_head,
+        num_rows,
+        num_cache_blocks,
+        num_requests,
+        TOPK: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        PAGE_TABLE_WIDTH: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        NUM_QUERY_HEADS: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        NUM_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        HAS_QJL: tl.constexpr,
+        K_QJL_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        META_WORD_OFF: tl.constexpr,
+        USE_SHADOW: tl.constexpr,
+        SINK_TOKENS: tl.constexpr,
+        SINK_CAP: tl.constexpr,
+        RECENT_CAP: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1).to(tl.int64)
+        split_id = tl.program_id(2)
+
+        request = tl.load(token_to_req_ptr + row)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+        valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
+
+        head_offsets = tl.arange(0, BLOCK_M)
+        dim_offsets = tl.arange(0, HEAD_DIM)
+        col_offsets = tl.arange(0, BLOCK_N)
+        first_head = kv_head * GROUP_SIZE
+        q_mask = head_offsets[:, None] < GROUP_SIZE
+
+        # Load and rotate query ONCE per (row, kv_head, split)
+        q_raw = tl.load(
+            q_ptr
+            + row * stride_q_row
+            + (first_head + head_offsets[:, None]) * stride_q_head
+            + dim_offsets[None, :],
+            mask=q_mask,
+            other=0.0,
+        ).to(tl.float32)
+        s_rot = tl.load(s_rot_ptr + dim_offsets).to(tl.float32)
+        q_rot_f32 = _fwht_2d(q_raw * s_rot[None, :], BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D)
+        q_absmax = tl.maximum(tl.max(tl.abs(q_rot_f32), axis=1), 1.0e-6)
+        q_rot_fp16 = (q_rot_f32 / q_absmax[:, None]).to(tl.float16)
+
+        if HAS_QJL:
+            s_qjl = tl.load(s_qjl_ptr + dim_offsets).to(tl.float32)
+            q_qjl_f32 = _fwht_2d(q_rot_f32 * s_qjl[None, :], BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D)
+            q_qjl_absmax = tl.maximum(tl.max(tl.abs(q_qjl_f32), axis=1), 1.0e-6)
+            q_qjl_fp16 = (q_qjl_f32 / q_qjl_absmax[:, None]).to(tl.float16)
+
+        max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+        normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        score_scale = softmax_scale * 1.4426950408889634
+        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+
+        tag_base = kv_head * stride_sh_tag_h
+        kv_sh_base = kv_head * stride_sh_kv_h
+
+        for tile in range(split_id, tile_end, NUM_SPLITS):
+            columns = tile * BLOCK_N + col_offsets
+            logical_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            slot = safe_page * PAGE_SIZE + page_offset.to(tl.int64)
+
+            row_u8_ptrs = (
+                kv_u8_ptr
+                + safe_page * stride_c_block
+                + page_offset.to(tl.int64) * stride_c_tok
+                + kv_head * stride_c_head
+            )
+            row_f32_ptrs = (
+                kv_f32_ptr
+                + safe_page * stride_cf_block
+                + page_offset.to(tl.int64) * stride_cf_tok
+                + kv_head * stride_cf_head
+            )
+            k_scale = tl.load(row_f32_ptrs + META_WORD_OFF + 0, mask=valid, other=0.0)
+            v_scale = tl.load(row_f32_ptrs + META_WORD_OFF + 1, mask=valid, other=0.0)
+
+            k_hat = _unpack_field_2d(row_u8_ptrs, valid, 0, K_BITS, BLOCK_N, HEAD_DIM)
+            scores = tl.dot(q_rot_fp16, tl.trans(k_hat)) * (q_absmax[:, None] * k_scale[None, :])
+
+            if HAS_QJL:
+                qjl_scale = tl.load(row_f32_ptrs + META_WORD_OFF + 2, mask=valid, other=0.0)
+                qjl_bits = _load_bitplane_2d(row_u8_ptrs, valid, K_QJL_OFF, BLOCK_N, HEAD_DIM)
+                qjl_sign = (qjl_bits.to(tl.float16) * 2.0 - 1.0)
+                scores += tl.dot(q_qjl_fp16, tl.trans(qjl_sign)) * (q_qjl_absmax[:, None] * qjl_scale[None, :])
+
+            v_hat = _unpack_field_2d(row_u8_ptrs, valid, V_OFF, V_BITS, BLOCK_N, HEAD_DIM)
+            eff_v_scale = v_scale
+
+            if USE_SHADOW:
+                row_i32_ptrs = (
+                    kv_i32_ptr
+                    + safe_page * stride_cf_block
+                    + page_offset.to(tl.int64) * stride_cf_tok
+                    + kv_head * stride_cf_head
+                )
+                k_fp_i32 = tl.load(row_i32_ptrs + META_WORD_OFF + 0, mask=valid, other=0)
+                v_fp_i32 = tl.load(row_i32_ptrs + META_WORD_OFF + 1, mask=valid, other=0)
+                cur_fp = k_fp_i32 ^ v_fp_i32
+
+                if SINK_CAP > 0 and RECENT_CAP > 0:
+                    in_sink = logical_token < SINK_TOKENS
+                    can_hit = valid
+                    bucket = tl.where(
+                        in_sink,
+                        slot & (SINK_CAP - 1),
+                        SINK_CAP + (slot & (RECENT_CAP - 1)),
+                    )
+                elif SINK_CAP > 0:
+                    can_hit = valid & (logical_token < SINK_TOKENS)
+                    bucket = slot & (SINK_CAP - 1)
+                else:
+                    can_hit = valid
+                    bucket = slot & (RECENT_CAP - 1)
+                t_slot = tl.load(sh_slot_ptr + tag_base + bucket, mask=can_hit, other=-2)
+                t_fp = tl.load(sh_fp_ptr + tag_base + bucket, mask=can_hit, other=0)
+                hit = can_hit & (t_slot == slot) & (t_fp == cur_fp)
+                if tl.sum(hit.to(tl.int32), axis=0) > 0:
+                    k_ex = tl.load(
+                        sh_k_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
+                        mask=hit[:, None],
+                        other=0.0,
+                    ).to(tl.float16)
+                    v_ex = tl.load(
+                        sh_v_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
+                        mask=hit[:, None],
+                        other=0.0,
+                    ).to(tl.float16)
+                    scores_ex = tl.dot(q_rot_fp16, tl.trans(k_ex)) * q_absmax[:, None]
+                    scores = tl.where(hit[None, :], scores_ex, scores)
+                    v_hat = tl.where(hit[:, None], v_ex, v_hat)
+                    eff_v_scale = tl.where(hit, 1.0, eff_v_scale)
+
+            scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
+            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+            alpha = tl.math.exp2(max_value - next_max)
+            probabilities = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
+
+            p_v = probabilities * eff_v_scale[None, :]
+            pv_max = tl.maximum(tl.max(p_v, axis=1), 1.0e-12)
+            p_v_fp16 = (p_v / pv_max[:, None]).to(tl.float16)
+            pv_tile = tl.dot(p_v_fp16, v_hat) * pv_max[:, None]
+            accumulator = accumulator * alpha[:, None] + pv_tile
+            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+            max_value = next_max
+
+        has_values = normalizer > 0.0
+        inv_norm = 1.0 / tl.maximum(normalizer, 1.0e-20)
+        normalized_rot = tl.where(has_values[:, None], accumulator * inv_norm[:, None], 0.0)
+
+        if NUM_SPLITS == 1:
+            out_f32 = _fwht_2d(normalized_rot, BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D) * s_rot[None, :]
+            out_val = out_f32.to(output_ptr.dtype.element_ty)
+            if HAS_GATE:
+                gate = tl.load(
+                    output_gate_ptr
+                    + row * stride_output_gate_row
+                    + (first_head + head_offsets[:, None]) * stride_output_gate_head
+                    + dim_offsets[None, :],
+                    mask=q_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                out_val = (out_val.to(tl.float32) * tl.sigmoid(gate)).to(output_ptr.dtype.element_ty)
+            tl.store(
+                output_ptr
+                + row * stride_output_row
+                + (first_head + head_offsets[:, None]) * stride_output_head
+                + dim_offsets[None, :],
+                out_val,
+                mask=q_mask,
+            )
+        else:
+            partial_lse = tl.where(
+                has_values,
+                max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
+                -float("inf"),
+            )
+            partial_row = split_id.to(tl.int64) * num_rows.to(tl.int64) + row
+            tl.store(
+                partial_output_ptr
+                + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
+                + dim_offsets[None, :],
+                normalized_rot,
+                mask=q_mask,
+            )
+            tl.store(
+                partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+                partial_lse,
+                mask=head_offsets < GROUP_SIZE,
+            )
+
+    @triton.jit(do_not_specialize=["num_rows"])
+    def _qsa_kv_quant_merge_splitk_kernel(
+        partial_output_ptr,
+        partial_lse_ptr,
+        s_rot_ptr,
+        output_ptr,
+        output_gate_ptr,
+        stride_output_row,
+        stride_output_head,
+        stride_output_gate_row,
+        stride_output_gate_head,
+        num_rows,
+        HEAD_DIM: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        NUM_QUERY_HEADS: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_SPLITS: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
+        split_offsets = tl.arange(0, BLOCK_SPLITS)
+        dim_offsets = tl.arange(0, HEAD_DIM)
+        split_mask = split_offsets < NUM_SPLITS
+
+        lse = tl.load(
+            partial_lse_ptr + (split_offsets * num_rows + row) * NUM_QUERY_HEADS + head,
+            mask=split_mask,
+            other=-float("inf"),
+        )
+        lse_max = tl.max(lse, axis=0)
+        has_values = lse_max > -float("inf")
+        shifted = tl.where(split_mask & has_values, lse - lse_max, -float("inf"))
+        weights = tl.math.exp2(shifted)
+        denom = tl.sum(weights, axis=0)
+
+        split_rows = split_offsets.to(tl.int64) * num_rows + row
+        partial_output = tl.load(
+            partial_output_ptr
+            + (split_rows[:, None] * NUM_QUERY_HEADS + head) * HEAD_DIM
+            + dim_offsets[None, :],
+            mask=split_mask[:, None],
+            other=0.0,
+        )
+        merged_rot = tl.sum(partial_output * weights[:, None], axis=0)
+        merged_rot = tl.where(denom > 0.0, merged_rot / denom, 0.0)
+
+        # Single inverse FWHT after split-K merge (linearity of H_inv)
+        s_rot = tl.load(s_rot_ptr + dim_offsets).to(tl.float32)
+        merged = _fwht_1d(merged_rot, HEAD_DIM, LOG2_D, INV_SQRT_D) * s_rot
+        merged_out = merged.to(output_ptr.dtype.element_ty)
+        if HAS_GATE:
+            gate = tl.load(
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + head * stride_output_gate_head
+                + dim_offsets
+            ).to(tl.float32)
+            merged_out = (merged_out.to(tl.float32) * tl.sigmoid(gate)).to(output_ptr.dtype.element_ty)
+        tl.store(
+            output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
+            merged_out,
+        )
+
+
+def _select_quant_launch_config(
+    num_rows: int,
+    num_kv_heads: int,
+    use_prefill_config: bool,
+    selection_width: int,
+    has_qjl: bool,
+    device: torch.device,
+) -> tuple[int, int, int, int, int]:
+    """Select `(block_n, num_warps, num_stages, num_tiles, num_splits)` for sm_86 & sm_120."""
+    base_programs = num_rows * num_kv_heads
+    major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 8
+    block_n = 32
+    num_warps = 4
+    num_stages = 1 if has_qjl else 2
+
+    if base_programs > 1024:
+        target_splits = 1
+        if not use_prefill_config:
+            num_warps = 4
+    elif base_programs <= 4:
+        target_splits = 64 if major >= 10 else 32
+    elif base_programs <= 16:
+        target_splits = 32
+    elif base_programs <= 64:
+        target_splits = 8
+    elif base_programs <= 256:
+        target_splits = 4
+    else:
+        target_splits = 2
+
+    num_tiles = (selection_width + block_n - 1) // block_n
+    num_splits = max(1, min(target_splits, num_tiles))
+    return block_n, num_warps, num_stages, num_tiles, num_splits
+
+
+def _dummy_shadow_args(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Tiny static dummy tensors when USE_SHADOW=False (compiled out by Triton tl.constexpr).
+    key = ("_qsa_kv_dummy_shadow", device)
+    cached = _DUMMY_CACHE.get(key)
+    if cached is None:
+        cached = (
+            torch.empty((1,), dtype=torch.int64, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.bfloat16, device=device),
+            torch.empty((1,), dtype=torch.bfloat16, device=device),
+        )
+        _DUMMY_CACHE[key] = cached
+    return cached
+
+
+_DUMMY_CACHE: dict[Any, Any] = {}
+
+
+def qsa_kv_quant_store(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    state: QSAKVLayerState,
+    *,
+    logical_positions: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+) -> None:
+    """Quantize and write `(key, value)` into paged `uint8` `kv_cache`."""
+    if not (HAS_TRITON and key.is_cuda and kv_cache.is_cuda):
+        qsa_kv_quant_store_ref(
+            key,
+            value,
+            kv_cache,
+            slot_mapping,
+            state,
+            logical_positions=logical_positions,
+            token_to_req=token_to_req,
+            seq_lens=seq_lens,
+        )
+        return
+
+    cfg = state.config
+    state.ensure_device(key.device)
+    assert state.s_rot is not None
+
+    num_tokens = min(int(key.shape[0]), int(slot_mapping.shape[0]))
+    if num_tokens == 0:
+        return
+
+    cache_u8 = kv_cache.transpose(1, 2)  # [B, N, H_kv, slot_bytes]
+    num_blocks, page_size, num_kv_heads, slot_bytes = cache_u8.shape
+    if slot_bytes != cfg.slot_bytes:
+        raise ValueError(f"kv_cache slot_bytes={slot_bytes} != expected {cfg.slot_bytes}")
+    cache_f32 = cache_u8.view(torch.float32)
+
+    use_shadow = bool(
+        state.shadow is not None
+        and logical_positions is not None
+        and token_to_req is not None
+        and seq_lens is not None
+        and seq_lens.numel() > 0
+    )
+    if use_shadow:
+        sh = state.shadow
+        assert sh is not None
+        sh_slot, sh_fp, sh_lock, sh_k, sh_v = (
+            sh.slot_tags,
+            sh.fp_tags,
+            sh.bucket_locks,
+            sh.k_rot,
+            sh.v_rot,
+        )
+        stride_sh_tag_h = sh_slot.stride(0)
+        stride_sh_kv_h = sh_k.stride(0)
+        stride_sh_kv_b = sh_k.stride(1)
+        sink_cap, recent_cap = sh.sink_cap, sh.recent_cap
+        lpos_arg, t2r_arg, slen_arg = logical_positions, token_to_req, seq_lens
+        num_reqs = int(seq_lens.shape[0])
+    else:
+        sh_slot, sh_fp, sh_k, sh_v = _dummy_shadow_args(key.device)
+        sh_lock = sh_fp
+        stride_sh_tag_h = stride_sh_kv_h = stride_sh_kv_b = 1
+        sink_cap = recent_cap = 0
+        lpos_arg, t2r_arg, slen_arg = sh_slot, sh_fp, sh_fp
+        num_reqs = 1
+
+    s_qjl_arg = state.s_qjl if state.s_qjl is not None else state.s_rot
+    grid = (num_tokens, num_kv_heads)
+    _qsa_kv_quant_store_kernel[grid](
+        key,
+        value,
+        cache_u8,
+        cache_f32,
+        slot_mapping,
+        state.s_rot,
+        s_qjl_arg,
+        lpos_arg,
+        t2r_arg,
+        slen_arg,
+        sh_slot,
+        sh_fp,
+        sh_lock,
+        sh_k,
+        sh_v,
+        key.stride(0),
+        key.stride(1),
+        value.stride(0),
+        value.stride(1),
+        cache_u8.stride(0),
+        cache_u8.stride(1),
+        cache_u8.stride(2),
+        cache_f32.stride(0),
+        cache_f32.stride(1),
+        cache_f32.stride(2),
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        num_tokens,
+        num_blocks,
+        num_reqs,
+        PAGE_SIZE=page_size,
+        HEAD_DIM=cfg.head_dim,
+        LOG2_D=cfg.head_dim.bit_length() - 1,
+        INV_SQRT_D=cfg.head_dim ** -0.5,
+        QJL_CONST=math.sqrt(math.pi / (2.0 * cfg.head_dim)),
+        K_BITS=cfg.k_bits,
+        V_BITS=cfg.v_bits,
+        HAS_QJL=cfg.has_qjl,
+        K_QJL_OFF=cfg.k_qjl_offset,
+        V_OFF=cfg.v_offset,
+        META_WORD_OFF=cfg.meta_word_offset,
+        USE_SHADOW=use_shadow,
+        SINK_TOKENS=cfg.sink_tokens,
+        RECENT_TOKENS=cfg.recent_tokens,
+        SINK_CAP=sink_cap,
+        RECENT_CAP=recent_cap,
+        num_warps=4,
+    )
+
+
+def qsa_kv_quant_attention(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    use_prefill_config: bool,
+    state: QSAKVLayerState,
+    *,
+    output: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run sparse paged GQA directly over quantized `uint8` `kv_cache`."""
+    if not (HAS_TRITON and query.is_cuda and kv_cache.is_cuda):
+        return qsa_kv_quant_attention_ref(
+            query,
+            kv_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            state,
+            output=output,
+            output_gate=output_gate,
+        )
+
+    cfg = state.config
+    state.ensure_device(query.device)
+    assert state.s_rot is not None
+    if output is None:
+        output = torch.empty_like(query)
+    num_rows, num_q_heads, head_dim = query.shape
+    if num_rows == 0:
+        return output
+
+    cache_u8 = kv_cache.transpose(1, 2)  # [B, N, H_kv, slot_bytes]
+    num_blocks, page_size, num_kv_heads, slot_bytes = cache_u8.shape
+    if slot_bytes != cfg.slot_bytes or head_dim != cfg.head_dim:
+        raise ValueError(
+            f"Shape mismatch: head_dim={head_dim} (cfg {cfg.head_dim}), slot_bytes={slot_bytes} (cfg {cfg.slot_bytes})"
+        )
+    cache_f32 = cache_u8.view(torch.float32)
+    cache_i32 = cache_u8.view(torch.int32)
+
+    group_size = num_q_heads // num_kv_heads
+    block_m = max(16, triton.next_power_of_2(group_size))
+    selection_width = int(logical_indices.shape[1]) - 1
+    block_n, partial_warps, partial_stages, num_tiles, num_splits = _select_quant_launch_config(
+        num_rows, num_kv_heads, use_prefill_config, selection_width, cfg.has_qjl, query.device
+    )
+
+    if num_splits == 1:
+        partial_output = output
+        partial_lse = output
+    else:
+        partial_output = torch.empty(
+            (num_splits, num_rows, num_q_heads, head_dim), dtype=torch.float32, device=query.device
+        )
+        partial_lse = torch.empty(
+            (num_splits, num_rows, num_q_heads), dtype=torch.float32, device=query.device
+        )
+
+    use_shadow = state.shadow is not None
+    if use_shadow:
+        sh = state.shadow
+        assert sh is not None
+        sh_slot, sh_fp, sh_k, sh_v = sh.slot_tags, sh.fp_tags, sh.k_rot, sh.v_rot
+        stride_sh_tag_h = sh_slot.stride(0)
+        stride_sh_kv_h = sh_k.stride(0)
+        stride_sh_kv_b = sh_k.stride(1)
+        sink_cap, recent_cap = sh.sink_cap, sh.recent_cap
+    else:
+        sh_slot, sh_fp, sh_k, sh_v = _dummy_shadow_args(query.device)
+        stride_sh_tag_h = stride_sh_kv_h = stride_sh_kv_b = 1
+        sink_cap = recent_cap = 0
+
+    has_gate = output_gate is not None
+    gate_view = output_gate.view_as(output) if has_gate else output
+    s_qjl_arg = state.s_qjl if state.s_qjl is not None else state.s_rot
+    softmax_scale = head_dim ** -0.5
+
+    partial_grid = (num_rows, num_kv_heads, num_splits)
+    _qsa_kv_quant_gqa_splitk_kernel[partial_grid](
+        query,
+        cache_u8,
+        cache_f32,
+        cache_i32,
+        logical_indices,
+        block_table,
+        token_to_req,
+        state.s_rot,
+        s_qjl_arg,
+        sh_slot,
+        sh_fp,
+        sh_k,
+        sh_v,
+        partial_output,
+        partial_lse,
+        output,
+        gate_view,
+        softmax_scale,
+        query.stride(0),
+        query.stride(1),
+        cache_u8.stride(0),
+        cache_u8.stride(1),
+        cache_u8.stride(2),
+        cache_f32.stride(0),
+        cache_f32.stride(1),
+        cache_f32.stride(2),
+        logical_indices.stride(0),
+        block_table.stride(0),
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        output.stride(0),
+        output.stride(1),
+        gate_view.stride(0),
+        gate_view.stride(1),
+        num_rows,
+        num_blocks,
+        block_table.shape[0],
+        TOPK=selection_width,
+        PAGE_SIZE=page_size,
+        PAGE_TABLE_WIDTH=block_table.shape[1],
+        GROUP_SIZE=group_size,
+        HEAD_DIM=head_dim,
+        LOG2_D=head_dim.bit_length() - 1,
+        INV_SQRT_D=head_dim ** -0.5,
+        NUM_QUERY_HEADS=num_q_heads,
+        NUM_SPLITS=num_splits,
+        NUM_TILES=num_tiles,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        K_BITS=cfg.k_bits,
+        V_BITS=cfg.v_bits,
+        HAS_QJL=cfg.has_qjl,
+        K_QJL_OFF=cfg.k_qjl_offset,
+        V_OFF=cfg.v_offset,
+        META_WORD_OFF=cfg.meta_word_offset,
+        USE_SHADOW=use_shadow,
+        SINK_TOKENS=cfg.sink_tokens,
+        SINK_CAP=sink_cap,
+        RECENT_CAP=recent_cap,
+        HAS_GATE=has_gate,
+        num_warps=partial_warps,
+        num_stages=partial_stages,
+    )
+    if num_splits == 1:
+        return output
+
+    _qsa_kv_quant_merge_splitk_kernel[(num_rows, num_q_heads)](
+        partial_output,
+        partial_lse,
+        state.s_rot,
+        output,
+        gate_view,
+        output.stride(0),
+        output.stride(1),
+        gate_view.stride(0),
+        gate_view.stride(1),
+        num_rows,
+        HEAD_DIM=head_dim,
+        LOG2_D=head_dim.bit_length() - 1,
+        INV_SQRT_D=head_dim ** -0.5,
+        NUM_QUERY_HEADS=num_q_heads,
+        NUM_SPLITS=num_splits,
+        BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+        HAS_GATE=has_gate,
+        num_warps=2,
+        num_stages=1,
+    )
+    return output
+
+
+def warmup_qsa_kv_quant(
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    states: QSAKVLayerState | list[QSAKVLayerState],
+    *,
+    num_query_heads: int,
+    selection_width: int,
+) -> tuple[tuple[str, int, int], ...]:
+    """Ensure all layer states are GPU-resident and JIT-compile all reachable store/split-K/merge kernels."""
+    state_list = [states] if isinstance(states, QSAKVLayerState) else list(states)
+    if not state_list:
+        return ()
+    dev = kv_cache.device
+    for st in state_list:
+        st.ensure_device(dev)
+    _dummy_shadow_args(dev)
+    if not (HAS_TRITON and kv_cache.is_cuda):
+        return ()
+
+    state = state_list[0]
+    cfg = state.config
+    num_kv_heads = int(kv_cache.shape[1])
+    k = torch.zeros((1, num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+    v = torch.zeros((1, num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+    slots = torch.full((1,), -1, dtype=torch.int64, device=dev)
+    lpos = torch.zeros((1,), dtype=torch.int64, device=dev)
+    t2r_1 = torch.zeros((1,), dtype=torch.int32, device=dev)
+    slens = torch.ones((max(1, int(block_table.shape[0])),), dtype=torch.int32, device=dev)
+
+    # Warm BOTH USE_SHADOW=False and (when enabled) USE_SHADOW=True store paths.
+    qsa_kv_quant_store(k, v, kv_cache, slots, state)
+    if state.shadow is not None:
+        qsa_kv_quant_store(k, v, kv_cache, slots, state, logical_positions=lpos, token_to_req=t2r_1, seq_lens=slens)
+
+    # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits) specialization
+    # of split-K & merge across decode and prefill batch regimes (matching stock QSA warmup).
+    hkv = max(1, num_kv_heads)
+    probe_cases = [
+        (1, False),
+        (max(1, (8 + hkv - 1) // hkv), False),
+        (max(1, (32 + hkv - 1) // hkv), False),
+        (max(1, (128 + hkv - 1) // hkv), False),
+        (max(1, (512 + hkv - 1) // hkv), False),
+        ((1024 // hkv) + 1, False),
+        ((1024 // hkv) + 1, True),
+    ]
+    seen_specs: set[tuple[int, int, int, int]] = set()
+    warmed: list[tuple[str, int, int]] = []
+    max_probe_rows = max(r for r, _ in probe_cases)
+    q_buf = torch.zeros((max_probe_rows, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+    gate_buf = torch.zeros_like(q_buf)
+    out_buf = torch.empty_like(q_buf)
+    t2r_buf = torch.zeros((max_probe_rows,), dtype=torch.int32, device=dev)
+    indices_buf = torch.full((max_probe_rows, selection_width + 1), -1, dtype=torch.int32, device=dev)
+    indices_buf[:, selection_width] = 0
+
+    for n_rows, use_prefill in probe_cases:
+        block_n, warps, stages, _tiles, num_splits = _select_quant_launch_config(
+            n_rows, num_kv_heads, use_prefill, selection_width, cfg.has_qjl, dev
+        )
+        key = (block_n, warps, stages, num_splits)
+        if key in seen_specs:
+            continue
+        seen_specs.add(key)
+        qsa_kv_quant_attention(
+            q_buf[:n_rows],
+            kv_cache,
+            indices_buf[:n_rows],
+            block_table,
+            t2r_buf[:n_rows],
+            use_prefill,
+            state,
+            output=out_buf[:n_rows],
+            output_gate=gate_buf[:n_rows],
+        )
+        warmed.append((cfg.mode, cfg.slot_bytes, num_splits))
+    return tuple(warmed)

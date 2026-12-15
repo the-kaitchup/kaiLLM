@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for `kaillm.autotune`, Pareto frontier selection, profile cache,
+and unified benchmark/validation/table-rendering scripts."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path("/home/ubuntu/kaillm-tmb10-runs/scripts")
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from kaillm import autotune, cli, trust_me_bro as tmb
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _synthetic_profile() -> dict:
+    gpu = autotune.detect_gpu_profile(
+        gpu_override={"compute_capability": "12.0", "total_memory_MiB": 32768, "free_memory_MiB": 32500, "name": "RTX 5090"}
+    )
+    model = autotune.ModelProfile(
+        path="/tmp/chimachima.gguf",
+        name="Qwen4-35B-A3B-chimachima-Q2_K_S.gguf",
+        slug="qwen4_chimachima",
+        architecture="qwen4exp",
+        checkpoint_format="itq",
+        vram_weight_bytes=13 * 2**30,
+        has_mtp=True,
+        mtp_layers=1,
+        has_engram=True,
+        ple_path=None,
+        language_model_only=True,
+    )
+    fam = model.as_family()
+    # Craft 6 illustrative levels:
+    #   L0: exact baseline 100 tok/s, KL=0.0, EAR=1.0, tokens=10000
+    #   L1: lossless MTP 170 tok/s, KL=0.0002, EAR=0.999, tokens=10000 -> Pareto!
+    #   L3: FP8 KV + prenorm 210 tok/s, KL=0.004, EAR=0.985, tokens=10000 -> Pareto!
+    #   L5: TQ4 235 tok/s, KL=0.015, EAR=0.96, tokens=10000 -> Pareto!
+    #   L7: raw 260 tok/s, BUT verbose bloat (tokens=15000 -> tok_eff=0.667 -> eff=173.3 tok/s), KL=0.035 -> DOMINATED by L3!
+    #   L8: raw 275 tok/s, hmm3 cuts bloat (tokens=9000 -> tok_eff=1.111 -> eff=305.6 tok/s), KL=0.045 -> Pareto!
+    #   L9: preemptions=2 -> EXCLUDED from Pareto & selection!
+    raw_rows = [
+        (0, "ok", {"1": 100.0, "2": 180.0, "4": 310.0, "8": 520.0}, 0.0, 1.0, 0.0, 1.0, 0.94, 10000, 0),
+        (1, "ok", {"1": 170.0, "2": 290.0, "4": 480.0, "8": 710.0}, 0.0002, 0.999, 0.0002, 1.0, 0.94, 10000, 0),
+        (3, "ok", {"1": 210.0, "2": 370.0, "4": 640.0, "8": 1020.0}, 0.004, 0.985, 0.005, 1.0, 0.94, 10000, 0),
+        (5, "ok", {"1": 235.0, "2": 420.0, "4": 740.0, "8": 1210.0}, 0.015, 0.960, 0.014, 0.97, 0.91, 10000, 0),
+        (7, "ok", {"1": 260.0, "2": 440.0, "4": 760.0, "8": 1240.0}, 0.035, 0.920, 0.038, 0.92, 0.88, 15000, 0),
+        (8, "ok", {"1": 275.0, "2": 480.0, "4": 830.0, "8": 1350.0}, 0.045, 0.910, 0.042, 0.92, 0.88, 9000, 0),
+        (9, "preemption", {"1": 295.0, "2": 500.0, "4": 860.0, "8": 1400.0}, 0.060, 0.880, 0.065, 0.85, 0.82, 9500, 2),
+    ]
+    entries = []
+    for lvl, status, b_map, kl_s, ear_s, kl_l, needle, acc, toks, preempt in raw_rows:
+        spec = tmb.resolve_trust_me_bro(lvl, family=fam, capability="12.0")
+        entries.append({
+            "level": lvl,
+            "name": spec.name,
+            "label": spec.label,
+            "risk_tier": spec.risk_tier,
+            "spec": spec.to_dict(),
+            "status": status,
+            "peak_vram_mib": 21500.0,
+            "preemptions": preempt,
+            "pp8k_tok_s": 5000.0 + lvl * 250.0,
+            "batch_tok_s": b_map,
+            "kld_short": kl_s,
+            "ear_short": ear_s,
+            "kld_long": kl_l,
+            "ear_long": ear_s,
+            "needle_acc": needle,
+            "val_acc": acc,
+            "val_total_tokens": toks,
+            "token_efficiency": None,
+        })
+    autotune.annotate_pareto_and_derived(entries, target_batch=1)
+    profile = {
+        "schema_version": autotune.SCHEMA_VERSION,
+        "generated_at": "2026-12-15T22:00:00+00:00",
+        "mode": "full",
+        "max_model_len": 73728,
+        "batches": [1, 2, 4, 8],
+        "gpu": gpu.to_dict(),
+        "model": model.to_dict(),
+        "levels": entries,
+    }
+    profile["recommended_levels"] = autotune.compute_recommended_tiers(profile, target_batch=1)
+    return profile
+
+
+class AutotuneTests(unittest.TestCase):
+    def test_parse_levels_and_batches(self):
+        self.assertEqual(autotune.parse_levels("0-10"), list(range(11)))
+        self.assertEqual(autotune.parse_levels("0,1,3-5,10"), [0, 1, 3, 4, 5, 10])
+        self.assertEqual(autotune.parse_batches("1,2,4,8"), [1, 2, 4, 8])
+        with self.assertRaises(ValueError):
+            autotune.parse_levels("11")
+        with self.assertRaises(ValueError):
+            autotune.parse_levels("5-2")
+
+    def test_feasibility_shows_vram_relief_from_kv_compression(self):
+        gpu_3090 = autotune.detect_gpu_profile(
+            gpu_override={"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24300, "name": "RTX 3090"}
+        )
+        doki = autotune.ModelProfile(
+            path="/tmp/doki",
+            name="Qwen4-35B-A3B-dokidoki-20GB",
+            slug="doki20",
+            architecture="qwen4exp",
+            checkpoint_format="humming",
+            vram_weight_bytes=int(19.5 * 2**30),
+            has_mtp=False,
+            mtp_layers=0,
+            has_engram=True,
+            ple_path=None,
+            language_model_only=True,
+        )
+        fam = doki.as_family()
+        f0 = autotune.estimate_level_feasibility(
+            tmb.resolve_trust_me_bro(0, family=fam, capability="8.6"), gpu_3090, doki, max_model_len=73728, max_num_seqs=8
+        )
+        f5 = autotune.estimate_level_feasibility(
+            tmb.resolve_trust_me_bro(5, family=fam, capability="8.6"), gpu_3090, doki, max_model_len=73728, max_num_seqs=8
+        )
+        # TQ4 at L5 drops 1-seq 73k KV bytes by >2.5x vs BF16 L0!
+        self.assertLess(f5["est_kv_1seq_gib"], f0["est_kv_1seq_gib"] * 0.45)
+
+    def test_pareto_frontier_token_efficiency_and_budget_selection(self):
+        prof = _synthetic_profile()
+        by_lvl = {e["level"]: e for e in prof["levels"]}
+
+        # L7 has raw 260 tok/s, but 15k tokens vs 10k baseline -> tok_eff = 0.6667 -> eff = 173.33 tok/s
+        # L3 has eff = 210.0 tok/s AND lower KL (0.005 vs 0.038), so L7 MUST be dominated!
+        self.assertAlmostEqual(by_lvl[7]["token_efficiency"], 10000 / 15000, places=3)
+        self.assertFalse(by_lvl[7]["pareto_optimal"])
+        # L9 had preemptions=2 -> excluded from Pareto!
+        self.assertFalse(by_lvl[9]["pareto_optimal"])
+        # L0, L1, L3, L5, L8 are all Pareto-optimal!
+        for lvl in (0, 1, 3, 5, 8):
+            self.assertTrue(by_lvl[lvl]["pareto_optimal"], f"Expected L{lvl} Pareto-optimal")
+
+        # L8 loop-breaker reduced tokens 10k -> 9k -> tok_eff = 1.1111x -> eff B=1 = 305.56 tok/s
+        self.assertGreater(by_lvl[8]["token_efficiency"], 1.10)
+        self.assertGreater(by_lvl[8]["batch_effective_tok_s"]["1"], 300.0)
+
+        # Budget-constrained selection
+        self.assertEqual(autotune.select_best_level(prof, max_kld=0.001)["level"], 1)
+        self.assertEqual(autotune.select_best_level(prof, max_kld=0.006)["level"], 3)
+        self.assertEqual(autotune.select_best_level(prof, max_kld=0.02)["level"], 5)
+        self.assertEqual(autotune.select_best_level(prof, max_kld=0.05)["level"], 8)
+        # Unconstrained still rejects preempted L9 and selects L8!
+        self.assertEqual(autotune.select_best_level(prof)["level"], 8)
+
+    def test_cache_roundtrip_and_table_rendering(self):
+        prof = _synthetic_profile()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cache" / "rtx5090__chima.json"
+            autotune.save_profile(prof, p)
+            loaded = autotune.load_profile(p)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["schema_version"], autotune.SCHEMA_VERSION)
+            self.assertEqual(loaded["recommended_levels"]["balanced_kl02"], 5)
+
+            md = autotune.render_markdown_table(loaded)
+            csv_txt = autotune.render_csv_table(loaded)
+            self.assertIn("| L5 |", md)
+            self.assertIn("★", md)
+            self.assertIn("token_efficiency", csv_txt)
+            self.assertIn("tq4_full_act", csv_txt)
+
+    def test_cli_autotune_dry_run_and_render_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = cli.main([
+                "autotune",
+                "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ:Qwen4-35B-A3B-chimachima-kaiPTQ-Q2_K_S.gguf",
+                "--compute-capability", "8.6",
+                "--levels", "0,1,3,5,10",
+                "--out", tmp,
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            out_files = list(Path(tmp).glob("*.md"))
+            self.assertEqual(len(out_files), 1)
+            self.assertIn("L10", out_files[0].read_text(encoding="utf-8"))
+
+    def test_fast_val_fp64_metrics_and_bootstrap(self):
+        fv = _load_module("run_fast_val", SCRIPTS_DIR / "run_fast_val.py")
+        # Identical distributions -> EAR = 1.0, KLD = 0.0
+        ids = [10, 20, 30]
+        lps = [-0.5, -1.2, -2.5]
+        ear, kld = fv.fp64_ear_kld_from_logprobs(ids, lps, {10: -0.5, 20: -1.2, 30: -2.5})
+        self.assertAlmostEqual(ear, 1.0, places=6)
+        self.assertAlmostEqual(kld, 0.0, places=6)
+
+        # Shifted distribution -> EAR < 1.0, KLD > 0.0
+        ear2, kld2 = fv.fp64_ear_kld_from_logprobs(ids, lps, {10: -2.0, 20: -0.4, 30: -2.5})
+        self.assertLess(ear2, 0.9)
+        self.assertGreater(kld2, 0.1)
+
+        # Paired bootstrap CI
+        ci = fv.paired_bootstrap_ci([0.02, 0.03, 0.04, 0.05], [0.01, 0.01, 0.01, 0.01])
+        self.assertAlmostEqual(ci["mean_delta"], 0.025, places=4)
+        self.assertGreater(ci["ci95_lo"], 0.0)
+        self.assertLessEqual(ci["ci95_lo"], ci["ci95_hi"])
+        # _server_root strips trailing /v1 for /tokenize & /detokenize
+        self.assertEqual(fv._server_root("http://127.0.0.1:8000/v1/"), "http://127.0.0.1:8000")
+        self.assertEqual(fv._server_root("http://127.0.0.1:8000"), "http://127.0.0.1:8000")
+
+    def test_speed_matrix_disjoint_prompts_across_batches(self):
+        sm = _load_module("run_speed_matrix", SCRIPTS_DIR / "run_speed_matrix.py")
+        self.assertEqual(sm._server_root("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000")
+        # Offline fallback path (server unreachable -> disjoint char slices + unique batch_tag/nonce)
+        p_b1 = sm.build_distinct_prompts("http://127.0.0.1:1", "kaillm", 1, 256, batch_tag="B1", offset_seed=1)
+        p_b2 = sm.build_distinct_prompts("http://127.0.0.1:1", "kaillm", 2, 256, batch_tag="B2", offset_seed=2)
+        all_prefixes = [p[0][:120] for p in p_b1 + p_b2]
+        self.assertEqual(len(set(all_prefixes)), 3)
+
+    def test_host_ram_cgroup_detection_and_engram_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v2_max = root / "memory.max"
+            v2_cur = root / "memory.current"
+            meminfo = root / "meminfo"
+            # Host reports 512 GiB free, but cgroup v2 caps container at 98 GiB (2 GiB used -> 96 GiB avail)
+            meminfo.write_text("MemTotal:       536870912 kB\nMemAvailable:   524288000 kB\n", encoding="utf-8")
+            v2_max.write_text(str(98 * 2**30), encoding="utf-8")
+            v2_cur.write_text(str(2 * 2**30), encoding="utf-8")
+            ram_tight = autotune.detect_available_host_ram_gib(
+                cgroup_v2_max=v2_max, cgroup_v2_cur=v2_cur,
+                cgroup_v1_max=root / "none1", cgroup_v1_cur=root / "none2",
+                proc_meminfo=meminfo,
+            )
+            self.assertAlmostEqual(ram_tight, 96.0, places=1)
+            self.assertEqual(autotune.recommended_engram_pin(ram_tight), "0")
+
+            # Unlimited cgroup ("max") falls back cleanly to MemAvailable (500 GiB >= 110 GiB -> pin=1)
+            v2_max.write_text("max\n", encoding="utf-8")
+            ram_big = autotune.detect_available_host_ram_gib(
+                cgroup_v2_max=v2_max, cgroup_v2_cur=v2_cur,
+                cgroup_v1_max=root / "none1", cgroup_v1_cur=root / "none2",
+                proc_meminfo=meminfo,
+            )
+            self.assertAlmostEqual(ram_big, 500.0, places=1)
+            self.assertEqual(autotune.recommended_engram_pin(ram_big), "1")
+
+    def test_render_tables_end_to_end_md_csv_html(self):
+        rt = _load_module("render_tables", SCRIPTS_DIR / "render_tables.py")
+        prof = _synthetic_profile()
+        with tempfile.TemporaryDirectory() as tmp:
+            res_dir = Path(tmp) / "results"
+            out_dir = Path(tmp) / "tables"
+            res_dir.mkdir()
+            autotune.save_profile(prof, res_dir / "rtx5090__chima.json")
+            rc = rt.main(["--results-dir", str(res_dir), "--out-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "all_tables.md").is_file())
+            self.assertTrue((out_dir / "all_results.csv").is_file())
+            self.assertTrue((out_dir / "all_tables.html").is_file())
+            html_txt = (out_dir / "all_tables.html").read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", html_txt)
+            self.assertIn("★ Pareto", html_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

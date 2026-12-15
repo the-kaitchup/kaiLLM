@@ -330,6 +330,91 @@ def _load_qwen4_residual_perm_tensors(
     )
 
 
+def _parse_moe_topk_config(config, prefix: str) -> tuple[int, int, int]:
+    """Return `(full_top_k, effective_top_k, decode_max_tokens)` for a Qwen4 MoE layer.
+
+    Controlled by:
+      - `KAILLM_QWEN4_MOE_TOPK`: target routed expert count (`1..full_top_k`, e.g. `7, 6, 5, 4`)
+      - `KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES`: number of leading & trailing backbone layers kept
+        at full `top_k` (default `2`, i.e. layers `0, 1, N-2, N-1` + MTP always stay full)
+      - `KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS`: when `> 0` (e.g. `32`), apply reduced
+        `top_k` only on decode/verify steps (`num_tokens <= threshold`) while keeping full
+        `top_k` on prefill chunks (`0` = apply to all tokens).
+    """
+    full_k = int(getattr(config, "num_experts_per_tok", 8))
+    raw_k = os.environ.get("KAILLM_QWEN4_MOE_TOPK", "").strip()
+    if not raw_k:
+        return full_k, full_k, 0
+    req_k = int(raw_k)
+    if req_k < 1:
+        raise ValueError(f"KAILLM_QWEN4_MOE_TOPK must be >= 1, got {req_k}")
+    if req_k >= full_k:
+        return full_k, full_k, 0
+    if prefix.startswith("mtp.") or ".mtp." in prefix:
+        return full_k, full_k, 0
+    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
+    if m is None:
+        return full_k, full_k, 0
+    layer_idx = int(m.group(1))
+    raw_edges = os.environ.get("KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES", "2").strip()
+    keep_edges = max(0, int(raw_edges)) if raw_edges else 2
+    num_layers = int(getattr(config, "num_hidden_layers", 40))
+    if layer_idx < keep_edges or layer_idx >= num_layers - keep_edges:
+        return full_k, full_k, 0
+    raw_dec = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "0").strip()
+    decode_max_tokens = max(0, int(raw_dec)) if raw_dec else 0
+    return full_k, req_k, decode_max_tokens
+
+
+def _attach_decode_only_moe_topk(
+    experts_mod,
+    *,
+    full_k: int,
+    low_k: int,
+    decode_max_tokens: int,
+    renormalize: bool,
+) -> None:
+    """Wrap `Qwen4ITQExperts` or stock `MoERunner.router` for pass-aware decode-only top-k."""
+    if low_k >= full_k or decode_max_tokens <= 0:
+        return
+    if type(experts_mod).__name__ == "Qwen4ITQExperts":
+        if getattr(experts_mod, "_kaillm_decode_topk_wrapped", False):
+            return
+        orig_fwd = experts_mod.forward
+
+        @wraps(orig_fwd)
+        def _itq_forward_decode_topk(hidden_states: torch.Tensor, *args, **kwargs):
+            experts_mod.top_k = low_k if hidden_states.shape[0] <= decode_max_tokens else full_k
+            return orig_fwd(hidden_states, *args, **kwargs)
+
+        experts_mod.forward = _itq_forward_decode_topk
+        experts_mod._kaillm_decode_topk_wrapped = True
+        return
+
+    router = getattr(experts_mod, "router", None)
+    if router is None or getattr(router, "_kaillm_decode_topk_wrapped", False):
+        return
+    orig_select = getattr(router, "select_experts", None)
+    if not callable(orig_select):
+        return
+
+    @wraps(orig_select)
+    def _select_experts_decode_topk(hidden_states: torch.Tensor, *args, **kwargs):
+        topk_weights, topk_ids = orig_select(hidden_states, *args, **kwargs)
+        if hidden_states.shape[0] <= decode_max_tokens and topk_weights.shape[-1] > low_k:
+            topk_weights, sel = torch.topk(topk_weights, low_k, dim=-1)
+            topk_ids = topk_ids.gather(-1, sel).contiguous()
+            if renormalize:
+                denom = topk_weights.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+                topk_weights = (topk_weights / denom).contiguous()
+            else:
+                topk_weights = topk_weights.contiguous()
+        return topk_weights, topk_ids
+
+    router.select_experts = _select_experts_decode_topk
+    router._kaillm_decode_topk_wrapped = True
+
+
 def _patch_quant_embed_and_hc_dtype() -> None:
     from vllm.models.qwen4_exp.nvidia import model as model_mod
     from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
@@ -346,6 +431,8 @@ def _patch_quant_embed_and_hc_dtype() -> None:
         def moe_init(self, vllm_config, prefix="", reduce_results=True):
             quant_config = vllm_config.quant_config
             config = vllm_config.model_config.hf_text_config
+            full_k, eff_k, decode_max_tokens = _parse_moe_topk_config(config, prefix)
+            renormalize = bool(getattr(config, "norm_topk_prob", True))
             use_itq = False
             if (
                 _is_gguf_quant_config(quant_config)
@@ -396,18 +483,48 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     disable_tp=True,
                     prefix=f"{prefix}.shared_expert",
                 )
+                init_k = full_k if decode_max_tokens > 0 else eff_k
                 self.experts = Qwen4ITQExperts(
                     num_experts=config.num_experts,
-                    top_k=config.num_experts_per_tok,
+                    top_k=init_k,
                     hidden_size=config.hidden_size,
                     intermediate_size=config.moe_intermediate_size,
-                    renormalize=getattr(config, "norm_topk_prob", True),
+                    renormalize=renormalize,
                     gate=self.gate,
                     prefix=f"{prefix}.experts",
                 )
+                if eff_k < full_k and decode_max_tokens > 0:
+                    _attach_decode_only_moe_topk(
+                        self.experts,
+                        full_k=full_k,
+                        low_k=eff_k,
+                        decode_max_tokens=decode_max_tokens,
+                        renormalize=renormalize,
+                    )
                 self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
                 return
-            return orig_moe_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
+
+            if eff_k < full_k and decode_max_tokens == 0:
+                orig_topk_attr = config.num_experts_per_tok
+                config.num_experts_per_tok = eff_k
+                try:
+                    result = orig_moe_init(
+                        self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
+                    )
+                finally:
+                    config.num_experts_per_tok = orig_topk_attr
+                return result
+
+            result = orig_moe_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
+            if eff_k < full_k and decode_max_tokens > 0:
+                _attach_decode_only_moe_topk(
+                    getattr(self, "experts", None),
+                    full_k=full_k,
+                    low_k=eff_k,
+                    decode_max_tokens=decode_max_tokens,
+                    renormalize=renormalize,
+                )
+            return result
 
         @wraps(orig_causal_load)
         def causal_load_weights(self, weights):
@@ -1104,9 +1221,16 @@ def _patch_qsa_sm75() -> None:
     idx_mod.QSAIndexer.__init__ = idx_init
     qsa_mod.Qwen4ExpQSAAttention.__init__ = qsa_init
 
-    # 3b. QSAIndexer.forward: on sm < 80 / FP16 unfused path, provide pure-PyTorch FP32
-    # `gemma_rmsnorm` fallback so `from flashinfer.norm import gemma_rmsnorm` never fails on Turing.
+    # 3b. QSAIndexer.forward: on sm < 80 / FP16 unfused path, or whenever flashinfer.norm is
+    # unavailable on the unfused QSA path (e.g. quantized QSA KV cache on sm_86/sm_120 without
+    # flashinfer), provide pure-PyTorch FP32 `gemma_rmsnorm` fallback.
     orig_idx_forward = idx_mod.QSAIndexer.forward
+    try:
+        from flashinfer.norm import gemma_rmsnorm as _fi_gemma_rmsnorm  # noqa: F401
+
+        _has_flashinfer_norm = True
+    except Exception:
+        _has_flashinfer_norm = False
 
     def _gemma_rmsnorm_torch(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         xf = x.float()
@@ -1116,7 +1240,13 @@ def _patch_qsa_sm75() -> None:
     @wraps(orig_idx_forward)
     def idx_forward_safe(self, *args, **kwargs):
         proj = args[0] if args else kwargs.get("projected_qk")
-        need_fallback = (
+        attn_obj = kwargs.get("attn")
+        if attn_obj is None and len(args) >= 4:
+            attn_obj = args[3]
+        unfused_no_fi = (not _has_flashinfer_norm) and (
+            attn_obj is None or not getattr(attn_obj, "use_fused_qsa_prepare", True)
+        )
+        need_fallback = unfused_no_fi or (
             proj is not None
             and (
                 proj.dtype == torch.float16
@@ -1428,6 +1558,402 @@ def _patch_mtp_draft_cudagraphs() -> None:
     cls._kaillm_qwen4_draft_graphs = True
 
 
+def _resolve_qsa_budget_override(config) -> int | None:
+    """Resolve optional `KAILLM_QWEN4_QSA_BUDGET` override (aligned to `compress_ratio`)."""
+    raw = os.environ.get("KAILLM_QWEN4_QSA_BUDGET", "").strip()
+    if not raw:
+        return None
+    req = int(raw)
+    if req <= 0:
+        raise ValueError(f"KAILLM_QWEN4_QSA_BUDGET must be positive, got {req}")
+    default_budget = int(getattr(config, "indexer_budget", 2048))
+    compress_ratio = max(1, int(getattr(config, "indexer_compress_ratio", 4)))
+    clamped = min(req, default_budget)
+    aligned = max(compress_ratio, (clamped // compress_ratio) * compress_ratio)
+    return aligned
+
+
+_ACTIVE_QSA_KV_STATES: dict[int, list[object]] = {}
+
+
+_NATIVE_PERSISTENT_TOPK_VALUES = (512, 1024, 2048)
+
+
+def _qsa_topk_compat(
+    orig_topk,
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    token_topk: int,
+    compress_ratio: int,
+    block_indices: torch.Tensor,
+    topk_workspace: torch.Tensor,
+) -> None:
+    """CUDA-graph-safe wrapper around `qsa_indexer._topk` for arbitrary `KAILLM_QWEN4_QSA_BUDGET`.
+
+    vLLM's `torch.ops._C.persistent_topk` only accepts `k in {512, 1024, 2048}` (i.e.
+    `token_topk in {2048, 4096, 8192}` at `compress_ratio=4`). For any smaller budget
+    (`1536, 1024, 768, 512, 256, 128`, etc.), run `orig_topk` at the smallest supported
+    native `k` (`512`, `1024`, or `2048`), then refine in-place to `block_topk` with
+    zero host-device syncs while preserving leading-column valid packing required by
+    `_expand_qsa_indices_kernel`.
+    """
+    block_topk = token_topk // compress_ratio
+    if block_topk in _NATIVE_PERSISTENT_TOPK_VALUES or block_topk > 2048:
+        orig_topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, topk_workspace)
+        return
+
+    num_rows, num_cols = int(logits.shape[0]), int(logits.shape[1])
+    if num_rows == 0:
+        return
+    if num_cols == 0:
+        block_indices.fill_(-1)
+        return
+
+    native_k = 512 if block_topk < 512 else (1024 if block_topk < 1024 else 2048)
+    cand_idx = torch.empty((num_rows, native_k), dtype=torch.int32, device=logits.device)
+    orig_topk(logits, visible_blocks, native_k * compress_ratio, compress_ratio, cand_idx, topk_workspace)
+
+    vis = visible_blocks.unsqueeze(1)
+    safe_idx = cand_idx.clamp(0, num_cols - 1).long()
+    cand_logits = logits.gather(1, safe_idx)
+    valid = (cand_idx >= 0) & (cand_idx < vis) & (cand_idx < num_cols)
+    safe_cand = torch.where(
+        valid,
+        cand_logits.nan_to_num(nan=-1.0e30, neginf=-1.0e30),
+        float("-inf"),
+    )
+    sub_pos = torch.topk(safe_cand, block_topk, dim=-1, sorted=False).indices
+    picked = cand_idx.gather(1, sub_pos)
+    block_indices.copy_(torch.where(vis <= block_topk, cand_idx[:, :block_topk], picked))
+
+
+def _patch_qsa_kv_quant() -> None:
+    """Install Qwen4 QSA KV cache quantization (`KAILLM_QWEN4_KV_MODE`) & `KAILLM_QWEN4_QSA_BUDGET`.
+
+    Invariants:
+      - QSA sparse indexer caches (`raw_key_cache`, `compressed_key_cache`) are NEVER
+        quantized here — sparse block selection always runs in exact BF16/FP16.
+      - GDN recurrent states are NEVER touched here.
+      - When `KAILLM_QWEN4_KV_MODE` is unset or `bf16`, stock QSA executes untouched.
+    """
+    from vllm.forward_context import get_forward_context
+    from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as idx_ops
+    from vllm.platforms import current_platform
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+
+    from .qsa_kv_quant import (
+        QSAKVLayerState,
+        qsa_kv_config_from_env,
+        qsa_kv_quant_attention,
+        qsa_kv_quant_store,
+        warmup_qsa_kv_quant,
+    )
+
+    if getattr(qsa_mod, "_kaillm_kv_quant_patched", False):
+        return
+
+    _STOCK_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3", "float16")
+    _SPEC_FIELDS = {f.name for f in dataclasses.fields(FullAttentionSpec)}
+    _CUSTOM_QMODE = getattr(KVQuantMode, "CUSTOM", KVQuantMode.NONE)
+    _logged_kv = [False]
+    _logged_budget = [False]
+
+    # 1. QSAIndexer.__init__: apply optional KAILLM_QWEN4_QSA_BUDGET override (down to 128).
+    orig_idx_init = idx_mod.QSAIndexer.__init__
+
+    @wraps(orig_idx_init)
+    def idx_init_with_budget(self, *, vllm_config, config, layer_id, rotary_emb, quant_config=None, prefix=""):
+        orig_idx_init(
+            self,
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=layer_id,
+            rotary_emb=rotary_emb,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        budget = _resolve_qsa_budget_override(config)
+        if budget is not None and budget != self.token_topk:
+            orig_budget = self.token_topk
+            self.token_topk = budget
+            if not _logged_budget[0]:
+                _logged_budget[0] = True
+                logger.info(
+                    "kaiLLM qwen4 QSA budget override: %d -> %d tokens (compress_ratio=%d)",
+                    orig_budget,
+                    budget,
+                    self.compress_ratio,
+                )
+
+    idx_mod.QSAIndexer.__init__ = idx_init_with_budget
+
+    # 1b. qsa_indexer._topk: support arbitrary KAILLM_QWEN4_QSA_BUDGET (< 2048, e.g. 1536..128)
+    # on top of C++ persistent_topk (which only supports block_topk in {512, 1024, 2048}).
+    orig_idx_topk = getattr(idx_ops, "_topk", None)
+    if callable(orig_idx_topk) and not getattr(idx_ops, "_kaillm_topk_compat_patched", False):
+        @wraps(orig_idx_topk)
+        def _topk_compat_wrapper(
+            logits,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            block_indices,
+            topk_workspace,
+        ):
+            _qsa_topk_compat(
+                orig_idx_topk,
+                logits,
+                visible_blocks,
+                token_topk,
+                compress_ratio,
+                block_indices,
+                topk_workspace,
+            )
+
+        idx_ops._topk = _topk_compat_wrapper
+        idx_ops._kaillm_topk_compat_patched = True
+
+    # 2. Qwen4ExpQSAAttention.__init__: activate fp8 or custom packed quantized QSA KV mode.
+    orig_qsa_init = qsa_mod.Qwen4ExpQSAAttention.__init__
+
+    @wraps(orig_qsa_init)
+    def qsa_init_with_kv_quant(
+        self,
+        *,
+        vllm_config,
+        config,
+        layer_id,
+        quant_config=None,
+        reduce_results=True,
+        prefix="",
+    ):
+        cache_config = getattr(vllm_config, "cache_config", None)
+        orig_cache_dtype = getattr(cache_config, "cache_dtype", "auto") if cache_config is not None else "auto"
+        head_dim = int(getattr(config, "head_dim", None) or int(config.hidden_size) // int(config.num_attention_heads))
+        kv_cfg = qsa_kv_config_from_env(cache_dtype=orig_cache_dtype, head_dim=head_dim)
+
+        restore_cache_dtype = False
+        if cache_config is not None and orig_cache_dtype not in _STOCK_CACHE_DTYPES:
+            cache_config.cache_dtype = "auto"
+            restore_cache_dtype = True
+        try:
+            orig_qsa_init(
+                self,
+                vllm_config=vllm_config,
+                config=config,
+                layer_id=layer_id,
+                quant_config=quant_config,
+                reduce_results=reduce_results,
+                prefix=prefix,
+            )
+        finally:
+            if restore_cache_dtype and cache_config is not None:
+                cache_config.cache_dtype = orig_cache_dtype
+
+        self._kaillm_qsa_kv_cfg = None
+        self._kaillm_qsa_kv_state = None
+        if kv_cfg.is_bf16:
+            return
+
+        if kv_cfg.is_fp8:
+            if self.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+                self.kv_cache_dtype = "fp8_e4m3"
+                self.kv_cache_torch_dtype = torch.uint8
+                self.impl.kv_cache_dtype = "fp8_e4m3"
+                self.use_fused_qsa_prepare = bool(
+                    getattr(self, "use_fused_qk_norm_rope_gate", False)
+                    and getattr(getattr(self, "indexer", None), "use_fused_pre_indexer", False)
+                    and current_platform.has_device_capability(89)
+                )
+            self._kaillm_qsa_kv_cfg = kv_cfg
+            if not _logged_kv[0]:
+                _logged_kv[0] = True
+                logger.info(
+                    "kaiLLM qwen4 QSA KV mode=fp8 (512 B/head, 2.00x; fused_prepare=%s; indexer caches BF16)",
+                    self.use_fused_qsa_prepare,
+                )
+            return
+
+        # Custom packed quantized mode (k8v8, k8v4, tq4, tq35, tq3, k4v2, tq25).
+        self.kv_cache_torch_dtype = torch.uint8
+        self.use_fused_qsa_prepare = False
+        self._kaillm_qsa_kv_cfg = kv_cfg
+        max_num_seqs = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 8) or 8)
+        state = QSAKVLayerState(
+            kv_cfg,
+            layer_id=int(layer_id),
+            num_kv_heads=int(self.num_kv_heads),
+            max_num_seqs=max_num_seqs,
+        )
+        self._kaillm_qsa_kv_state = state
+        _ACTIVE_QSA_KV_STATES.setdefault(kv_cfg.slot_bytes, []).append(state)
+        if not _logged_kv[0]:
+            _logged_kv[0] = True
+            logger.info(
+                "kaiLLM qwen4 QSA KV mode=%s (%d B/head, %.2fx compression, sink=%d, recent=%d; "
+                "QSA indexer caches remain BF16)",
+                kv_cfg.mode,
+                kv_cfg.slot_bytes,
+                kv_cfg.compression_ratio,
+                kv_cfg.sink_tokens,
+                kv_cfg.recent_tokens,
+            )
+
+    qsa_mod.Qwen4ExpQSAAttention.__init__ = qsa_init_with_kv_quant
+
+    # 3. Qwen4ExpQSAAttention.get_kv_cache_spec: allocate exact packed uint8 pages.
+    orig_get_spec = qsa_mod.Qwen4ExpQSAAttention.get_kv_cache_spec
+
+    @wraps(orig_get_spec)
+    def get_kv_cache_spec_quant(self, vllm_config):
+        kv_cfg = getattr(self, "_kaillm_qsa_kv_cfg", None)
+        if kv_cfg is None or not kv_cfg.is_custom_packed:
+            return orig_get_spec(self, vllm_config)
+        block_size = vllm_config.cache_config.block_size
+        if "state_content_bytes" in _SPEC_FIELDS:
+            return FullAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=self.head_dim,
+                dtype=torch.uint8,
+                state_content_bytes=kv_cfg.slot_bytes,
+                kv_quant_mode=_CUSTOM_QMODE,
+            )
+        return FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=self.num_kv_heads,
+            head_size=kv_cfg.k_bytes,
+            head_size_v=kv_cfg.v_bytes + kv_cfg.meta_bytes,
+            dtype=torch.uint8,
+            kv_quant_mode=_CUSTOM_QMODE,
+        )
+
+    qsa_mod.Qwen4ExpQSAAttention.get_kv_cache_spec = get_kv_cache_spec_quant
+
+    # 4. Qwen4ExpQSAFlashAttentionImpl.do_kv_cache_update & forward_qsa hooks.
+    impl_cls = qsa_mod.Qwen4ExpQSAFlashAttentionImpl
+    orig_do_update = impl_cls.do_kv_cache_update
+    orig_forward_qsa = impl_cls.forward_qsa
+
+    @wraps(orig_do_update)
+    def do_kv_cache_update_quant(self, layer, key, value, kv_cache, slot_mapping):
+        state = getattr(layer, "_kaillm_qsa_kv_state", None)
+        if state is None:
+            return orig_do_update(self, layer, key, value, kv_cache, slot_mapping)
+        lpos = t2r = slens = None
+        if state.config.uses_shadow_cache:
+            try:
+                meta = get_forward_context().attn_metadata
+                if isinstance(meta, list):
+                    meta = meta[0]
+                if isinstance(meta, dict):
+                    indexer = getattr(layer, "indexer", None)
+                    raw_cache = getattr(indexer, "raw_key_cache", None)
+                    raw_prefix = getattr(raw_cache, "prefix", None)
+                    side_meta = meta.get(raw_prefix) if raw_prefix is not None else None
+                    if side_meta is not None:
+                        lpos = getattr(side_meta, "logical_positions", None)
+                        t2r = getattr(side_meta, "token_to_req", None)
+                        slens = getattr(side_meta, "seq_lens", None)
+            except Exception:
+                lpos = t2r = slens = None
+        qsa_kv_quant_store(
+            key,
+            value,
+            kv_cache,
+            slot_mapping,
+            state,
+            logical_positions=lpos,
+            token_to_req=t2r,
+            seq_lens=slens,
+        )
+
+    @wraps(orig_forward_qsa)
+    def forward_qsa_quant(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        token_to_req,
+        use_prefill_config,
+        output_gate,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        state = getattr(layer, "_kaillm_qsa_kv_state", None)
+        if state is None:
+            return orig_forward_qsa(
+                self,
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                token_to_req,
+                use_prefill_config,
+                output_gate,
+                output_scale=output_scale,
+                output_block_scale=output_block_scale,
+            )
+        del key, value
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError("QSA KV quant does not support fused output quantization")
+        num_tokens = attn_metadata.num_actual_tokens
+        output.zero_()
+        if num_tokens == 0:
+            return output
+        qsa_kv_quant_attention(
+            query[:num_tokens],
+            kv_cache,
+            layer.topk_indices_buffer[:num_tokens],
+            attn_metadata.block_table,
+            token_to_req[:num_tokens],
+            use_prefill_config,
+            state,
+            output=output[:num_tokens],
+            output_gate=output_gate[:num_tokens],
+        )
+        return output
+
+    impl_cls.do_kv_cache_update = do_kv_cache_update_quant
+    impl_cls.forward_qsa = forward_qsa_quant
+
+    # 5. Warmup hook: warm quantized QSA Triton kernels instead of stock BF16/FP8 split.
+    orig_warmup_qsa = qsa_ops.warmup_qsa_sparse_paged_attention
+
+    @wraps(orig_warmup_qsa)
+    def warmup_qsa_quant(kv_cache, block_table, *, num_query_heads, selection_width):
+        if kv_cache.dtype == torch.uint8:
+            states = _ACTIVE_QSA_KV_STATES.get(int(kv_cache.shape[-1]))
+            if states:
+                return warmup_qsa_kv_quant(
+                    kv_cache,
+                    block_table,
+                    states,
+                    num_query_heads=num_query_heads,
+                    selection_width=selection_width,
+                )
+        return orig_warmup_qsa(
+            kv_cache,
+            block_table,
+            num_query_heads=num_query_heads,
+            selection_width=selection_width,
+        )
+
+    qsa_ops.warmup_qsa_sparse_paged_attention = warmup_qsa_quant
+    qsa_mod._kaillm_kv_quant_patched = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1437,6 +1963,7 @@ def install() -> None:
         _patch_ngram_embedding()
         _patch_quant_embed_and_hc_dtype()
         _patch_qsa_sm75()
+        _patch_qsa_kv_quant()
         _patch_gdn_sm75()
     except ImportError:
         # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).

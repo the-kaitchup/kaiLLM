@@ -126,6 +126,13 @@ _QSA_LAYER_SUFFIXES = {
     "indexer.index_qk_proj.weight": "self_attn.indexer.index_qk_proj.weight",
 }
 
+_QSA_PACKED_WEIGHT_NAMES = frozenset((
+    "q_proj.weight",
+    "k_proj.weight",
+    "v_proj.weight",
+    "indexer.index_qk_proj.weight",
+))
+
 _PLE_LAYER_SUFFIXES = {
     "ple_key.weight": "ple.key_proj.weight",
     "ple_value.weight": "ple.value_proj.weight",
@@ -1019,16 +1026,20 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             elif name.endswith(QWEN4_GEMMA_NORM_SUFFIXES):
                 weight = weight.float() - 1.0
 
-            # 4. Mixed-dtype QSA qkv_proj shard 3 (`indexer.index_qk_proj` BF16 beside Q6_K/Q4_K Q/K/V).
-            if name.endswith(".self_attn.indexer.index_qk_proj.weight"):
-                attn_prefix = name.removesuffix(".indexer.index_qk_proj.weight")
-                if attn_prefix in getattr(self, "_quantized_qkv_layers", set()):
-                    qtype_id = _SCALAR_DTYPE_TO_QTYPE.get(weight.dtype)
-                    if qtype_id is not None:
-                        stem = name.removesuffix(".weight")
-                        yield stem + ".qweight_type", torch.tensor(qtype_id, dtype=torch.uint8)
-                        yield stem + ".qweight", weight
-                        continue
+            # 4. Mixed-dtype QSA qkv_proj shards (e.g. BF16 k_proj/v_proj/indexer.index_qk_proj
+            # beside quantized q_proj in GSQ-RCO IQ3_XXS / IQ2_S / Q2_K_XL).
+            layer_prefix, sep, shard_name = name.rpartition(".self_attn.")
+            if (
+                sep
+                and shard_name in _QSA_PACKED_WEIGHT_NAMES
+                and f"{layer_prefix}.self_attn" in getattr(self, "_quantized_qkv_layers", set())
+            ):
+                qtype_id = _SCALAR_DTYPE_TO_QTYPE.get(weight.dtype)
+                if qtype_id is not None:
+                    stem = name.removesuffix(".weight")
+                    yield stem + ".qweight_type", torch.tensor(qtype_id, dtype=torch.uint8)
+                    yield stem + ".qweight", weight
+                    continue
 
             # 5. Match destination floating dtype where known.
             target_dtype = getattr(self, "_parameter_dtypes", {}).get(name)

@@ -256,9 +256,26 @@ def config_flags():
 
 def load_cuda_toolchain(payload=None):
     """The runtime's CUDA header selection, loaded by path (standard library only, no torch or vLLM import)."""
-    path = plugin_directory(payload) / "native/cuda_toolchain.py"
-    spec = importlib.util.spec_from_file_location("kaillm_runtime_cuda_toolchain", path)
+    import types
+
+    native_dir = plugin_directory(payload) / "native"
+    pkg_name = "kaillm_runtime_native"
+    pkg = sys.modules.get(pkg_name)
+    if pkg is None:
+        pkg = types.ModuleType(pkg_name)
+        sys.modules[pkg_name] = pkg
+    pkg.__path__ = [str(native_dir)]
+
+    compat_name = f"{pkg_name}.platform_compat"
+    compat_spec = importlib.util.spec_from_file_location(compat_name, native_dir / "platform_compat.py")
+    compat_module = importlib.util.module_from_spec(compat_spec)
+    sys.modules[compat_name] = compat_module
+    compat_spec.loader.exec_module(compat_module)
+
+    tc_name = f"{pkg_name}.cuda_toolchain"
+    spec = importlib.util.spec_from_file_location(tc_name, native_dir / "cuda_toolchain.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[tc_name] = module
     spec.loader.exec_module(module)
     return module
 
