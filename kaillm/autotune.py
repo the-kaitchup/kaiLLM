@@ -1314,6 +1314,45 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
     })
+
+    # Surgical middle/upper NO-GDN-SKIP candidates (#179): SKIP_MOE_LAYERS keeps ALL 40
+    # GDN+QSA+HC+shared_expert intact while cutting routed-MoE GEMM bandwidth, and K=5/9/23
+    # trust-draft sweeps target re-anchoring frequency cleanly across 2x-10x+!
+    _add("p25_clean_k12_gap4_rpen13_skipmoe2", "Full-40L GDN/HC + SKIP_MOE every:2 + top_k=3 + K=12 (gap=4.0, rpen=1.25) + tq25", kv="tq25", qsa_budget=256, spec_tokens=12, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **clean_mtp_4_16k, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_BETA": "5.0", "KAILLM_T2_SPEC_MAX_GAP": "4.0",
+        "KAILLM_T2_SPEC_CONF_THR": "0.88", "KAILLM_T2_SPEC_TIGHT_GAP": "0.5",
+        "KAILLM_T2_SPEC_GREEDY_GAP": "0.8",
+    })
+    _add("p26_full40_k5_mtp4_rpen20_td", "Full-40L K=5 (re-anchor every 6 tok) + top_k=2 + tq25 + QSA256 + MTP(k4,u4-32k,rpen=2.0) + td", kv="tq25", qsa_budget=256, spec_tokens=5, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_4, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.0",
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+    })
+    _add("p27_full40_k9_skipmoe2_rpen22_td", "Full-40L GDN/HC + SKIP_MOE every:2 + K=9 + top_k=2 + tq25 + QSA128 + MTP(k2,rpen=2.2) + td", kv="tq25", qsa_budget=128, spec_tokens=9, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_2, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.2",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+    })
+    _add("p28_full40_k23_skipmoeall_rpen25_td", "Full-40L GDN/HC+shared + SKIP_MOE all + K=23 + tq25 + QSA128 + MTP(k1,u3-16k,rpen=2.5) + td", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **clean_mtp_1_16k, **lmhead_u3, **dense_fast,
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.5",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "all",
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+    })
     return pool
 
 
