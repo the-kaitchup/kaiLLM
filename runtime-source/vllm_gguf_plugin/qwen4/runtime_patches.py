@@ -470,9 +470,15 @@ def _parse_moe_topk_config(config, prefix: str) -> tuple[int, int, int]:
     num_layers = int(getattr(config, "num_hidden_layers", 40))
     if layer_idx < keep_edges or layer_idx >= num_layers - keep_edges:
         return full_k, full_k, 0
+    moe_topk_prefill = os.environ.get("KAILLM_QWEN4_MOE_TOPK_PREFILL", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     raw_dec = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "0").strip()
-    decode_max_tokens = max(0, int(raw_dec)) if raw_dec else 0
-    if req_k == 0:
+    decode_max_tokens = 0 if moe_topk_prefill else (max(0, int(raw_dec)) if raw_dec else 0)
+    if req_k == 0 and not moe_topk_prefill:
         decode_max_tokens = max(64, decode_max_tokens)
     return full_k, req_k, decode_max_tokens
 
@@ -972,11 +978,21 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             skip_routed_this_layer = (eff_k == 0) or (
                 layer_idx is not None and layer_idx in skip_moe_layers
             )
+            skip_moe_prefill = os.environ.get("KAILLM_QWEN4_SKIP_MOE_PREFILL", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
             skip_max_tokens = 0
             if skip_routed_this_layer:
                 skip_max_tokens = (
                     sys.maxsize
-                    if (is_mtp and eff_k == 0)
+                    if (
+                        (is_mtp and eff_k == 0)
+                        or (not is_mtp and skip_moe_prefill)
+                        or (eff_k == 0 and decode_max_tokens == 0)
+                    )
                     else max(1, decode_max_tokens or _resolve_decode_skip_max_tokens())
                 )
             renormalize = bool(getattr(config, "norm_topk_prob", True))
@@ -1253,7 +1269,13 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     if lidx is None:
                         lidx = _extract_layer_idx(prefix)
                     if lidx is not None and lidx in (skip_decode | skip_gdn | skip_qsa):
-                        _attach_decode_only_gdn_skip(self, _resolve_decode_skip_max_tokens())
+                        skip_layers_prefill = os.environ.get(
+                            "KAILLM_QWEN4_SKIP_LAYERS_PREFILL", "0"
+                        ).strip().lower() in ("1", "true", "yes", "on")
+                        _attach_decode_only_gdn_skip(
+                            self,
+                            sys.maxsize if skip_layers_prefill else _resolve_decode_skip_max_tokens(),
+                        )
             return res
 
         @wraps(orig_model_init)

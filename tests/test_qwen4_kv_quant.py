@@ -3094,6 +3094,118 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             self.assertEqual(cs_calls[-1][1], True)
             self.assertEqual(len(cache_calls), 3)
 
+    def test_prefill_scaling_flags_moe_topk_skip_moe_and_skip_layers(self) -> None:
+        """#309 P0-B: MOE_TOPK_PREFILL, SKIP_MOE_PREFILL, SKIP_LAYERS_PREFILL opt-in prefill scaling."""
+        import sys
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from vllm_gguf_plugin.qwen4 import runtime_patches as rp
+
+        cfg = SimpleNamespace(num_experts_per_tok=8, num_hidden_layers=40, ple_layer_ids=[])
+
+        # 1. KAILLM_QWEN4_MOE_TOPK_PREFILL=1 overrides DECODE_MAX_TOKENS=512 -> 0 (prefill + decode)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_TOPK": "4",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+                "KAILLM_QWEN4_MOE_TOPK_PREFILL": "0",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.10.mlp"), (8, 4, 512))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_TOPK": "4",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+                "KAILLM_QWEN4_MOE_TOPK_PREFILL": "1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.10.mlp"), (8, 4, 0))
+            # Edge layers still protected!
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.0.mlp"), (8, 8, 0))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_TOPK": "0",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "0",
+                "KAILLM_QWEN4_MOE_TOPK_PREFILL": "0",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.10.mlp"), (8, 0, 64))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_TOPK": "0",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+                "KAILLM_QWEN4_MOE_TOPK_PREFILL": "1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.10.mlp"), (8, 0, 0))
+
+        # 2. _attach_moe_skip_routed with sys.maxsize (SKIP_MOE_PREFILL=1) vs decode-only (512)
+        class _DummyMoE:
+            tp_size = 1
+            is_sequence_parallel = False
+
+            def __init__(self):
+                self.routed_calls = []
+                self.shared_calls = []
+
+            def shared_expert(self, x):
+                self.shared_calls.append(x.shape[0])
+                return x + 1.0
+
+            def forward(self, x):
+                self.routed_calls.append(x.shape[0])
+                return x + 2.0
+
+        m_dec = _DummyMoE()
+        rp._attach_moe_skip_routed(m_dec, 512)
+        _ = m_dec.forward(torch.zeros((8192, 4)))
+        _ = m_dec.forward(torch.zeros((4, 4)))
+        self.assertEqual(m_dec.routed_calls, [8192])
+        self.assertEqual(m_dec.shared_calls, [4])
+
+        m_all = _DummyMoE()
+        rp._attach_moe_skip_routed(m_all, sys.maxsize)
+        out_pre = m_all.forward(torch.zeros((8192, 4)))
+        out_dec = m_all.forward(torch.zeros((4, 4)))
+        self.assertEqual(m_all.routed_calls, [])
+        self.assertEqual(m_all.shared_calls, [8192, 4])
+        self.assertTrue(torch.allclose(out_pre, torch.ones((8192, 4))))
+        self.assertTrue(torch.allclose(out_dec, torch.ones((4, 4))))
+
+        # 3. _attach_decode_only_gdn_skip with sys.maxsize (SKIP_LAYERS_PREFILL=1) respects aux tap protection
+        class _DummyLayer:
+            def __init__(self, protected=False):
+                self.calls = []
+                self._kaillm_aux_tap_protected = protected
+
+            def forward(self, h, prev_out, prev_inj, pos):
+                self.calls.append(h.shape[0])
+                return h + 1.0, prev_out, prev_inj
+
+        l_skip = _DummyLayer(protected=False)
+        rp._attach_decode_only_gdn_skip(l_skip, sys.maxsize)
+        h0 = torch.zeros((8192, 4))
+        p0 = torch.zeros((8192, 4))
+        i0 = torch.zeros((8192, 4))
+        h1, _, _ = l_skip.forward(h0, p0, i0, torch.arange(8192))
+        self.assertEqual(l_skip.calls, [])
+        self.assertTrue(torch.equal(h1, h0))
+
+        l_tap = _DummyLayer(protected=True)
+        rp._attach_decode_only_gdn_skip(l_tap, sys.maxsize)
+        h2, _, _ = l_tap.forward(h0, p0, i0, torch.arange(8192))
+        self.assertEqual(l_tap.calls, [8192])
+        self.assertTrue(torch.allclose(h2, h0 + 1.0))
+
 
 if __name__ == "__main__":
     unittest.main()
