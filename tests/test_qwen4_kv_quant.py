@@ -4181,14 +4181,13 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("hbs = 0 if is_pure_aq else", hm_src)
         self.assertIn("not is_pure_aq", hm_src)
 
-        # Verify QSA splitk & merge kernels do_not_specialize strides
+        # Verify QSA splitk & merge kernels keep stride alignment specialization (avoid scalar load collapse!)
         kvq_src = (
             Path(__file__).resolve().parents[1]
             / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "qsa_kv_quant.py"
         ).read_text(encoding="utf-8")
-        self.assertIn('"stride_q_row"', kvq_src)
-        self.assertIn('"stride_output_gate_row"', kvq_src)
-        self.assertIn('"stride_table_req"', kvq_src)
+        self.assertIn('@triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])', kvq_src)
+        self.assertIn('@triton.jit(do_not_specialize=["num_rows"])', kvq_src)
 
         # Verify kai_moe_i4.cu subgroup warp mask (#401 P2) & fused FWHT256 combine (#410)
         cu_src = mi4.SOURCE.read_text(encoding="utf-8")

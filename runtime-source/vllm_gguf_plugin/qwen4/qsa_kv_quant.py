@@ -1936,30 +1936,7 @@ if HAS_TRITON:
                     tl.store(tail + 1, pos_h.to(tl.int64), mask=valid_slot)
                     tl.store(tail + 2, pos_w.to(tl.int64), mask=valid_slot)
 
-    @triton.jit(
-        do_not_specialize=[
-            "stride_q_row",
-            "stride_q_head",
-            "stride_c_block",
-            "stride_c_tok",
-            "stride_c_head",
-            "stride_cf_block",
-            "stride_cf_tok",
-            "stride_cf_head",
-            "stride_indices_row",
-            "stride_table_req",
-            "stride_sh_tag_h",
-            "stride_sh_kv_h",
-            "stride_sh_kv_b",
-            "stride_output_row",
-            "stride_output_head",
-            "stride_output_gate_row",
-            "stride_output_gate_head",
-            "num_rows",
-            "num_cache_blocks",
-            "num_requests",
-        ]
-    )
+    @triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])
     def _qsa_kv_quant_gqa_splitk_kernel(
         q_ptr,
         kv_u8_ptr,
@@ -2230,15 +2207,7 @@ if HAS_TRITON:
                 mask=head_offsets < GROUP_SIZE,
             )
 
-    @triton.jit(
-        do_not_specialize=[
-            "stride_output_row",
-            "stride_output_head",
-            "stride_output_gate_row",
-            "stride_output_gate_head",
-            "num_rows",
-        ]
-    )
+    @triton.jit(do_not_specialize=["num_rows"])
     def _qsa_kv_quant_merge_splitk_kernel(
         partial_output_ptr,
         partial_lse_ptr,
