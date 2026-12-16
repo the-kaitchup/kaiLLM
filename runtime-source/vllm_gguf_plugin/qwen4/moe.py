@@ -140,32 +140,30 @@ def _qwen4_itq_prefill(
         block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
         sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, st.E)
     l2_mb = blackwell.l2_cache_bytes(dev) / (1024 ** 2)
-    default_chunk = "64" if l2_mb >= 90.0 else ("32" if l2_mb >= 40.0 else "16")
+    base_chunk = 64 if l2_mb >= 90.0 else (32 if l2_mb >= 40.0 else 16)
+    # 4-bit decoded weight chunks are ~2x smaller than int8 w8_c -> double default chunk for 2x fewer loops!
+    default_chunk = str(min(st.E, base_chunk * 2) if mode in ("mxfp4_row", "int4_row") else base_chunk)
     e_chunk = int(os.environ.get("KAILLM_ITQ_PREFILL_E_CHUNK", default_chunk))
     out = torch.empty((R, st.m), device=dev, dtype=torch.float32)
     for e0 in range(0, st.E, e_chunk):
         e1 = min(st.E, e0 + e_chunk)
-        w8_c = st._decode_chunk_i8(dev, stream, e0, e1)
         if mode == "mxfp4_row":
-            w_fp4, w_mxs = quantize_mxfp4_gs32(w8_c)
-            del w8_c
+            w_fp4, w_mxs = st._decode_chunk_mxfp4(dev, stream, e0, e1)
             moe_dense_mxfp4_row(
                 q_or_xr, xs, w_fp4, w_mxs, st.wscale[e0:e1], sorted_ids, expert_ids,
                 st.m, k if shared else 1, R, block_m=block_m, out=out, e_start=e0,
             )
-            del w_fp4, w_mxs
             continue
         if mode == "int4_row":
-            from ..inkling.moe_i4_cuda import moe_dense_i4_gs64_itq, quantize_i4_gs64
+            from ..inkling.moe_i4_cuda import moe_dense_i4_gs64_itq
 
-            w_i4, w_i4s = quantize_i4_gs64(w8_c)
-            del w8_c
+            w_i4, w_i4s = st._decode_chunk_i4_gs64(dev, stream, e0, e1)
             moe_dense_i4_gs64_itq(
                 q_or_xr, xs, w_i4, w_i4s, st.wscale[e0:e1], sorted_ids, expert_ids,
                 st.m, k if shared else 1, R, block_m=block_m, out=out, e_start=e0,
             )
-            del w_i4, w_i4s
             continue
+        w8_c = st._decode_chunk_i8(dev, stream, e0, e1)
         if mode == "int8_row":
             moe_dense_i8_row(
                 q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, expert_ids,
@@ -224,22 +222,32 @@ def _qwen4_itq_prefill_combine(
     R = T * k
     sorted_ids, expert_ids, block_m = aligned
     l2_mb = blackwell.l2_cache_bytes(dev) / (1024 ** 2)
-    default_chunk = "64" if l2_mb >= 90.0 else ("32" if l2_mb >= 40.0 else "16")
+    base_chunk = 64 if l2_mb >= 90.0 else (32 if l2_mb >= 40.0 else 16)
+    default_chunk = str(min(st.E, base_chunk * 2) if mode in ("mxfp4_row", "int4_row") else base_chunk)
     e_chunk = int(os.environ.get("KAILLM_ITQ_PREFILL_E_CHUNK", default_chunk))
     out = torch.zeros((T, st.m), device=dev, dtype=torch.float32)
     w32_flat = w32.reshape(-1)
     if mode == "mxfp4_row":
         for e0 in range(0, st.E, e_chunk):
             e1 = min(st.E, e0 + e_chunk)
-            w8_c = st._decode_chunk_i8(dev, stream, e0, e1)
-            w_fp4, w_mxs = quantize_mxfp4_gs32(w8_c)
-            del w8_c
+            w_fp4, w_mxs = st._decode_chunk_mxfp4(dev, stream, e0, e1)
             pos_c = None if st.pos is None else st.pos[e0:e1]
             moe_dense_mxfp4_row_fwht256_combine(
                 q_or_xr, xs, w_fp4, w_mxs, st.wscale[e0:e1], st.sv, pos_c, w32_flat,
                 sorted_ids, expert_ids, st.m, k, R, out=out, block_m=block_m, e_start=e0,
             )
-            del w_fp4, w_mxs
+        return out
+    if mode == "int4_row":
+        from ..inkling.moe_i4_cuda import moe_dense_i4_gs64_fwht256_combine
+
+        for e0 in range(0, st.E, e_chunk):
+            e1 = min(st.E, e0 + e_chunk)
+            w_i4, w_i4s = st._decode_chunk_i4_gs64(dev, stream, e0, e1)
+            pos_c = None if st.pos is None else st.pos[e0:e1]
+            moe_dense_i4_gs64_fwht256_combine(
+                q_or_xr, xs, w_i4, w_i4s, st.wscale[e0:e1], st.sv, pos_c, w32_flat,
+                sorted_ids, expert_ids, st.m, k, R, out=out, block_m=block_m, e_start=e0,
+            )
         return out
     fn = moe_dense_i8_row_fwht256_combine if mode == "int8_row" else moe_dense_fp8_row_fwht256_combine
     for e0 in range(0, st.E, e_chunk):
@@ -404,17 +412,17 @@ def run_fused_qwen4_itq_pair(
             del xr_gu
             y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "mxfp4_row", aligned=aligned)
             del xq_gu, xs_gu
-            xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
+            # Single-pass SwiGLU + FWHT256 + MXFP4 gs=32 (out_mode=5, zero xr_dn BF16 staging!)
+            xq_dn = torch.empty((R, dn.n // 2), dtype=torch.uint8, device=dev)
+            xs_dn = torch.empty((R, dn.n // 32), dtype=torch.uint8, device=dev)
             _check(
                 flib.itq_moe_qwen4_post_swiglu_prep(
                     y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, ids32.data_ptr(),
-                    dn.su.data_ptr(), xr_dn.data_ptr(), None, R, 2, stream,
+                    dn.su.data_ptr(), xq_dn.data_ptr(), xs_dn.data_ptr(), R, 5, stream,
                 ),
-                "qwen4_post_swiglu_prep_bf16_mxfp4",
+                "qwen4_post_swiglu_prep_mxfp4",
             )
             del y_gu
-            xq_dn, xs_dn = quantize_mxfp4_gs32(xr_dn)
-            del xr_dn
             if os.environ.get("KAILLM_ITQ_FUSED_COMBINE", "0") == "1" and dn.block_out == 256 and dn.m % 256 == 0:
                 out = _qwen4_itq_prefill_combine(dn, xq_dn, xs_dn, ids, w32, "mxfp4_row", aligned)
                 del xq_dn, xs_dn
@@ -436,17 +444,21 @@ def run_fused_qwen4_itq_pair(
             del xr_gu
             y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int4_row", aligned=aligned)
             del xq_gu, xs_gu
-            xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
+            # Single-pass SwiGLU + FWHT256 + INT4 gs=64 (out_mode=4, zero xr_dn BF16 staging!)
+            xq_dn = torch.empty((R, dn.n // 8), dtype=torch.int32, device=dev)
+            xs_dn = torch.empty((R, dn.n // 64), dtype=torch.float32, device=dev)
             _check(
                 flib.itq_moe_qwen4_post_swiglu_prep(
                     y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, ids32.data_ptr(),
-                    dn.su.data_ptr(), xr_dn.data_ptr(), None, R, 2, stream,
+                    dn.su.data_ptr(), xq_dn.data_ptr(), xs_dn.data_ptr(), R, 4, stream,
                 ),
-                "qwen4_post_swiglu_prep_bf16_int4",
+                "qwen4_post_swiglu_prep_int4",
             )
             del y_gu
-            xq_dn, xs_dn = quantize_i4_gs64(xr_dn)
-            del xr_dn
+            if os.environ.get("KAILLM_ITQ_FUSED_COMBINE", "0") == "1" and dn.block_out == 256 and dn.m % 256 == 0:
+                out = _qwen4_itq_prefill_combine(dn, xq_dn, xs_dn, ids, w32, "int4_row", aligned)
+                del xq_dn, xs_dn
+                return out
             y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int4_row", aligned=aligned)
             del xq_dn, xs_dn
         elif mode == "int8_128":

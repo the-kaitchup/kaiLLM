@@ -20,7 +20,7 @@ from ..native.platform_compat import load_shared_library
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/kai_moe_i4.cu"
-BUILD_CONTRACT = "sm86-kai-moe-i4-gs64-v1"
+BUILD_CONTRACT = "sm86-kai-moe-i4-gs64-v2-fwht256"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 
@@ -58,6 +58,11 @@ def library(device: torch.device) -> ctypes.CDLL:
             i, i, i, i, i, i, i, i, i, i, i, i, f, p,
         ]
         lib.kai_moe_gemm_i4_gs64.restype = i
+        lib.kai_moe_gemm_i4_gs64_fwht256_combine.argtypes = [
+            p, p, p, p, p, p, p, p, p, p, p,
+            i, i, i, i, i, i, i, i, p,
+        ]
+        lib.kai_moe_gemm_i4_gs64_fwht256_combine.restype = i
         _LIBRARIES[key] = lib
     return _LIBRARIES[key]
 
@@ -187,6 +192,45 @@ def moe_dense_i4_gs64_itq(
     )
     if rc != 0:
         raise RuntimeError(f"kai_moe_gemm_i4_gs64(itq) failed: cuda error {rc}")
+    return out
+
+
+def moe_dense_i4_gs64_fwht256_combine(
+    x_q: torch.Tensor,
+    x_sc: torch.Tensor,
+    w_q: torch.Tensor,
+    w_sc: torch.Tensor,
+    w_scale: torch.Tensor,
+    sv: torch.Tensor,
+    pos: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    k_slots: int,
+    R: int,
+    out: torch.Tensor,
+    *,
+    block_m: int = 64,
+    e_start: int = 0,
+) -> torch.Tensor:
+    """Zero-staging Ampere INT4 down-stage: GEMM + in-register FWHT256 + sv + pos + atomicAdd."""
+    from .itq_moe_prefill import _prep_sorted
+
+    dev = x_q.device
+    K = int(x_q.shape[1]) * 8
+    e_count = int(w_q.shape[0])
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    pos_ptr = None if pos is None else pos.data_ptr()
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    rc = library(dev).kai_moe_gemm_i4_gs64_fwht256_combine(
+        x_q.data_ptr(), x_sc.data_ptr(), w_q.data_ptr(), w_sc.data_ptr(),
+        w_scale.data_ptr(), sv.data_ptr(), pos_ptr, topk_weights.data_ptr(),
+        out.data_ptr(), sorted_token_ids.data_ptr(), expert_ids.data_ptr(),
+        R, k_slots, rows, K, num_m_blocks, block_m, e_start, e_count, stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"kai_moe_gemm_i4_gs64_fwht256_combine failed: cuda error {rc}")
     return out
 
 

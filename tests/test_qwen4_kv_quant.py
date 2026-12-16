@@ -4190,10 +4190,36 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn('"stride_output_gate_row"', kvq_src)
         self.assertIn('"stride_table_req"', kvq_src)
 
-        # Verify kai_moe_i4.cu subgroup warp mask (#401 P2)
+        # Verify kai_moe_i4.cu subgroup warp mask (#401 P2) & fused FWHT256 combine (#410)
         cu_src = mi4.SOURCE.read_text(encoding="utf-8")
         self.assertIn("0xffu << (threadIdx.x & 24)", cu_src)
         self.assertNotIn("__shfl_xor_sync(0xffffffffu, amax", cu_src)
+        self.assertIn("kai_moe_gemm_i4_gs64_fwht256_combine", cu_src)
+        self.assertIn("fwht256_regs8_i4", cu_src)
+        self.assertIn("__syncthreads_or", cu_src)
+        self.assertTrue(hasattr(mi4, "moe_dense_i4_gs64_fwht256_combine"))
+
+        # Verify fused direct ITQ -> 4-bit chunk decoders + SwiGLU out_mode=4/5 (#410)
+        from vllm_gguf_plugin.inkling import itq_moe_fast as imf
+        from vllm_gguf_plugin.inkling import itq_moe as im
+
+        fast_cu = imf.SOURCE.read_text(encoding="utf-8")
+        self.assertIn("itq_decode_i4_gs64_all_128b", fast_cu)
+        self.assertIn("itq_decode_mxfp4_all_128b", fast_cu)
+        self.assertIn("OUT_MODE == 4", fast_cu)
+        self.assertIn("OUT_MODE == 5", fast_cu)
+        self.assertTrue(hasattr(im.ITQExpertStage, "_decode_chunk_i4_gs64"))
+        self.assertTrue(hasattr(im.ITQExpertStage, "_decode_chunk_mxfp4"))
+
+        moe_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "moe.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_decode_chunk_mxfp4", moe_src)
+        self.assertIn("_decode_chunk_i4_gs64", moe_src)
+        self.assertIn("moe_dense_i4_gs64_fwht256_combine", moe_src)
+        self.assertIn("qwen4_post_swiglu_prep_int4", moe_src)
+        self.assertIn("qwen4_post_swiglu_prep_mxfp4", moe_src)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from ..native.cuda_architecture import bind_library_architecture, device_archite
 from ..quantization.yaqa_cuda import build_cuda_library
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/inkling_itq_moe_fast.cu"
-BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v8-qwen4-i8row"
+BUILD_CONTRACT = "sm86-inkling-itq-moe-fast-v9-qwen4-4bit"
 
 _LIBRARIES: dict[str, ctypes.CDLL] = {}
 _F32_WS: dict[int, torch.Tensor] = {}
@@ -39,6 +39,10 @@ def library(device: torch.device) -> ctypes.CDLL:
         p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         lib.itq_decode_i8_all_128b.argtypes = [p, p, p, p, p, p, i, i, i, p]
         lib.itq_decode_i8_all_128b.restype = i
+        lib.itq_decode_i4_gs64_all_128b.argtypes = [p, p, p, p, p, p, p, i, i, i, p]
+        lib.itq_decode_i4_gs64_all_128b.restype = i
+        lib.itq_decode_mxfp4_all_128b.argtypes = [p, p, p, p, p, p, p, i, i, i, p]
+        lib.itq_decode_mxfp4_all_128b.restype = i
         lib.itq_moe_gemv_sk2.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]
         lib.itq_moe_gemv_sk2.restype = i
         lib.itq_moe_gemv_sk4.argtypes = [p, p, p, p, p, i, i, p, p, p, p, i, p, i, i, p]

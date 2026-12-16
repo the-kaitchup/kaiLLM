@@ -284,6 +284,257 @@ itq_decode_i8_all_128b_kernel(const uint32_t* __restrict__ words, const long lon
   }
 }
 
+__device__ __forceinline__ int quant_s4_rn_fast(float v, float inv_sc) {
+  int q = __float2int_rn(v * inv_sc);
+  return q < -7 ? -7 : (q > 7 ? 7 : q);
+}
+
+__device__ __forceinline__ uint32_t e2m1_rn_u4(float v) {
+  const uint32_t sign = (v < 0.0f) ? 8u : 0u;
+  const float a = fabsf(v);
+  uint32_t code;
+  if (a <= 0.25f)      code = 0u;
+  else if (a < 0.75f)  code = 1u;
+  else if (a <= 1.25f) code = 2u;
+  else if (a < 1.75f)  code = 3u;
+  else if (a <= 2.5f)  code = 4u;
+  else if (a < 3.5f)   code = 5u;
+  else if (a <= 5.0f)  code = 6u;
+  else                 code = 7u;
+  return sign | code;
+}
+
+__device__ __forceinline__ uint8_t ue8m0_ceil_from_amax(float amax, float& inv_scale) {
+  if (!(amax > 0.0f)) {
+    inv_scale = 0.0f;
+    return uint8_t(127);
+  }
+  const float raw = fmaxf(amax * (1.0f / 6.0f), 1.17549435e-38f);
+  const uint32_t bits = __float_as_uint(raw);
+  int exp_i = int((bits >> 23) & 0xFFu) + (((bits & 0x7FFFFFu) != 0u) ? 1 : 0);
+  if (exp_i < 1) exp_i = 1;
+  if (exp_i > 253) exp_i = 253;
+  inv_scale = __uint_as_float(uint32_t(254 - exp_i) << 23);
+  return uint8_t(exp_i);
+}
+
+__device__ __forceinline__ int max_abs_i8x4(uint32_t w) {
+  int m0 = abs(int(int8_t(w & 0xFFu)));
+  int m1 = abs(int(int8_t((w >> 8) & 0xFFu)));
+  int m2 = abs(int(int8_t((w >> 16) & 0xFFu)));
+  int m3 = abs(int(int8_t((w >> 24) & 0xFFu)));
+  return max(max(m0, m1), max(m2, m3));
+}
+
+__device__ __forceinline__ uint32_t pack_i8x8_to_s4(uint32_t w0, uint32_t w1, float inv_sc) {
+  uint32_t out = 0u;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t(w0 & 0xFFu)), inv_sc)) & 0xFu);
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w0 >> 8) & 0xFFu)), inv_sc)) & 0xFu) << 4;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w0 >> 16) & 0xFFu)), inv_sc)) & 0xFu) << 8;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w0 >> 24) & 0xFFu)), inv_sc)) & 0xFu) << 12;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t(w1 & 0xFFu)), inv_sc)) & 0xFu) << 16;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w1 >> 8) & 0xFFu)), inv_sc)) & 0xFu) << 20;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w1 >> 16) & 0xFFu)), inv_sc)) & 0xFu) << 24;
+  out |= (uint32_t(quant_s4_rn_fast(float(int8_t((w1 >> 24) & 0xFFu)), inv_sc)) & 0xFu) << 28;
+  return out;
+}
+
+__device__ __forceinline__ uint32_t pack_i8x8_to_e2m1(uint32_t w0, uint32_t w1, float inv_sc) {
+  uint32_t b0 = e2m1_rn_u4(float(int8_t(w0 & 0xFFu)) * inv_sc)
+              | (e2m1_rn_u4(float(int8_t((w0 >> 8) & 0xFFu)) * inv_sc) << 4);
+  uint32_t b1 = e2m1_rn_u4(float(int8_t((w0 >> 16) & 0xFFu)) * inv_sc)
+              | (e2m1_rn_u4(float(int8_t((w0 >> 24) & 0xFFu)) * inv_sc) << 4);
+  uint32_t b2 = e2m1_rn_u4(float(int8_t(w1 & 0xFFu)) * inv_sc)
+              | (e2m1_rn_u4(float(int8_t((w1 >> 8) & 0xFFu)) * inv_sc) << 4);
+  uint32_t b3 = e2m1_rn_u4(float(int8_t((w1 >> 16) & 0xFFu)) * inv_sc)
+              | (e2m1_rn_u4(float(int8_t((w1 >> 24) & 0xFFu)) * inv_sc) << 4);
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// ============================================================================
+// 1b. Fused Direct ITQ -> INT4 gs=64 Chunk Decoder (zero w8_c HBM traffic!)
+// ============================================================================
+template <bool USE_STCS>
+__global__ void __launch_bounds__(128)
+itq_decode_i4_gs64_all_128b_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                                   const int* __restrict__ fmt, const int* __restrict__ table4_g,
+                                   const int* __restrict__ table2_g, uint32_t* __restrict__ w_q,
+                                   float* __restrict__ w_sc, int E, int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+  uint4* s_tiles = reinterpret_cast<uint4*>(t2 + (table2_g ? 1024 : 0));
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int rt = m >> 4, ct = n >> 4, octs = ct >> 3;
+  const int octs_per_exp = rt * octs;
+  const int total_octs = E * octs_per_exp;
+  uint4* my_stile = s_tiles + warp * 128;
+
+  for (int item = blockIdx.x * 4 + warp; item < total_octs; item += gridDim.x * 4) {
+    const int e = item / octs_per_exp;
+    const int rem = item - e * octs_per_exp;
+    const int rb = rem / octs;
+    const int o = rem - rb * octs;
+    const int base_tile = rb * ct + o * 8;
+    const int f = __ldg(fmt + e);
+    if (f == 0) {
+      for (int i = lane; i < 128; i += 32) my_stile[i] = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+      const uint32_t* ebase = words + __ldg(woff + e);
+      switch (f) {
+        case 4:  decode_oct_item<4, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 5:  decode_oct_item<5, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 6:  decode_oct_item<6, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 7:  decode_oct_item<7, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 8:  decode_oct_item<8, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 9:  decode_oct_item<9, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 11: decode_oct_item<11, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 37: decode_oct_item<37, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 38: decode_oct_item<38, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 39: decode_oct_item<39, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 40: decode_oct_item<40, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        default: decode_oct_rare(f, ebase, base_tile, r, half, lane_base, t4, t2, my_stile); break;
+      }
+    }
+    __syncwarp();
+
+    // 16 rows x 2 gs=64 groups = 32 lanes -> exact 1 lane/group, 0 shuffles!
+    const int row_i = lane >> 1;
+    const int g2 = lane & 1;
+    const uint4* src4 = my_stile + row_i * 8 + g2 * 4;
+    int amax_i = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint4 u = src4[j];
+      amax_i = max(amax_i, max(max(max_abs_i8x4(u.x), max_abs_i8x4(u.y)),
+                               max(max_abs_i8x4(u.z), max_abs_i8x4(u.w))));
+    }
+    const float amax = float(amax_i);
+    const float sc = amax * (1.0f / 7.0f);
+    const float inv_sc = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+    uint32_t q8[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint4 u = src4[j];
+      q8[2 * j + 0] = pack_i8x8_to_s4(u.x, u.y, inv_sc);
+      q8[2 * j + 1] = pack_i8x8_to_s4(u.z, u.w, inv_sc);
+    }
+    __syncwarp();
+    my_stile[row_i * 4 + g2 * 2 + 0] = make_uint4(q8[0], q8[1], q8[2], q8[3]);
+    my_stile[row_i * 4 + g2 * 2 + 1] = make_uint4(q8[4], q8[5], q8[6], q8[7]);
+    w_sc[(size_t(e) * m + size_t(rb * 16 + row_i)) * (n >> 6) + size_t(o) * 2 + g2] = sc;
+    __syncwarp();
+
+    // Coalesced 64B streaming stores (4 lanes x 16B = 64B/row, 2 passes x 8 rows)
+    const int row_lo = lane >> 2;
+    const int c4 = lane & 3;
+    const size_t n_words = size_t(n >> 3);
+    uint32_t* dst = w_q + (size_t(e) * m + size_t(rb * 16 + row_lo)) * n_words + size_t(o * 4 + c4) * 4;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      uint4* dp = reinterpret_cast<uint4*>(dst + size_t(k * 8) * n_words);
+      const uint4 val = my_stile[(row_lo + k * 8) * 4 + c4];
+      if constexpr (USE_STCS) {
+        __stcs(dp, val);
+      } else {
+        *dp = val;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 1c. Fused Direct ITQ -> MXFP4 (OCP E2M1 + UE8M0 gs=32) Chunk Decoder (zero w8_c!)
+// ============================================================================
+template <bool USE_STCS>
+__global__ void __launch_bounds__(128)
+itq_decode_mxfp4_all_128b_kernel(const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+                                 const int* __restrict__ fmt, const int* __restrict__ table4_g,
+                                 const int* __restrict__ table2_g, uint8_t* __restrict__ w_fp4,
+                                 uint8_t* __restrict__ w_mxs, int E, int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+  uint4* s_tiles = reinterpret_cast<uint4*>(t2 + (table2_g ? 1024 : 0));
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int rt = m >> 4, ct = n >> 4, octs = ct >> 3;
+  const int octs_per_exp = rt * octs;
+  const int total_octs = E * octs_per_exp;
+  uint4* my_stile = s_tiles + warp * 128;
+
+  for (int item = blockIdx.x * 4 + warp; item < total_octs; item += gridDim.x * 4) {
+    const int e = item / octs_per_exp;
+    const int rem = item - e * octs_per_exp;
+    const int rb = rem / octs;
+    const int o = rem - rb * octs;
+    const int base_tile = rb * ct + o * 8;
+    const int f = __ldg(fmt + e);
+    if (f == 0) {
+      for (int i = lane; i < 128; i += 32) my_stile[i] = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+      const uint32_t* ebase = words + __ldg(woff + e);
+      switch (f) {
+        case 4:  decode_oct_item<4, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 5:  decode_oct_item<5, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 6:  decode_oct_item<6, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 7:  decode_oct_item<7, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 8:  decode_oct_item<8, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 9:  decode_oct_item<9, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 11: decode_oct_item<11, 12>(ebase, base_tile, r, half, lane_base, t4, my_stile); break;
+        case 37: decode_oct_item<37, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 38: decode_oct_item<38, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 39: decode_oct_item<39, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        case 40: decode_oct_item<40, 10>(ebase, base_tile, r, half, lane_base, t2, my_stile); break;
+        default: decode_oct_rare(f, ebase, base_tile, r, half, lane_base, t4, t2, my_stile); break;
+      }
+    }
+    __syncwarp();
+
+    // 16 rows x 4 gs=32 groups: 2 passes x 8 rows, 4 contiguous lanes/row = direct 64B coalesced stores!
+    const int row_lo = lane >> 2;
+    const int g4 = lane & 3;
+    const size_t n_half = size_t(n >> 1);
+    const size_t n_g32 = size_t(n >> 5);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int row_i = row_lo + k * 8;
+      const uint4 u0 = my_stile[row_i * 8 + g4 * 2 + 0];
+      const uint4 u1 = my_stile[row_i * 8 + g4 * 2 + 1];
+      int amax_i = max(max(max_abs_i8x4(u0.x), max_abs_i8x4(u0.y)),
+                       max(max_abs_i8x4(u0.z), max_abs_i8x4(u0.w)));
+      amax_i = max(amax_i, max(max(max_abs_i8x4(u1.x), max_abs_i8x4(u1.y)),
+                               max(max_abs_i8x4(u1.z), max_abs_i8x4(u1.w))));
+      float inv_sc;
+      const uint8_t exp_u8 = ue8m0_ceil_from_amax(float(amax_i), inv_sc);
+      const uint4 out_v = make_uint4(
+          pack_i8x8_to_e2m1(u0.x, u0.y, inv_sc),
+          pack_i8x8_to_e2m1(u0.z, u0.w, inv_sc),
+          pack_i8x8_to_e2m1(u1.x, u1.y, inv_sc),
+          pack_i8x8_to_e2m1(u1.z, u1.w, inv_sc));
+      const size_t global_row = size_t(e) * m + size_t(rb * 16 + row_i);
+      uint4* dp = reinterpret_cast<uint4*>(w_fp4 + global_row * n_half + size_t(o * 4 + g4) * 16);
+      if constexpr (USE_STCS) {
+        __stcs(dp, out_v);
+      } else {
+        *dp = out_v;
+      }
+      w_mxs[global_row * n_g32 + size_t(o) * 4 + g4] = exp_u8;
+    }
+  }
+}
+
 // ============================================================================
 // 2. Intra-CTA Split-K Decode GEMV (WARPS=4, SK=2, PF=2 — bit-exact)
 // ============================================================================
@@ -1102,6 +1353,42 @@ itq_moe_qwen4_post_swiglu_prep_kernel(
     }
     *reinterpret_cast<uint2*>(reinterpret_cast<int8_t*>(out_q) + size_t(r) * 512 + e0_dn) = make_uint2(w0, w1);
     if ((lane & 15) == 0) out_s[size_t(r) * 4 + warp * 2 + (lane >> 4)] = sc * 0.0625f;
+  } else if constexpr (OUT_MODE == 4) {
+    // Fused single-pass gs=64 signed INT4 (8 lanes x 8 elems = 64 elems, zero BF16 staging!)
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(h[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float sc = (amax * 0.0625f) * (1.0f / 7.0f);
+    const float inv_sc = (amax > 0.f) ? (7.0f / amax) : 0.f;
+    uint32_t word = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      word |= (uint32_t(quant_s4_rn_fast(h[i], inv_sc)) & 0xFu) << (4 * i);
+    }
+    reinterpret_cast<uint32_t*>(out_q)[size_t(r) * 64 + warp * 32 + lane] = word;
+    if ((lane & 7) == 0) out_s[size_t(r) * 8 + warp * 4 + (lane >> 3)] = sc;
+  } else if constexpr (OUT_MODE == 5) {
+    // Fused single-pass gs=32 MXFP4 E2M1+UE8M0 (4 lanes x 8 elems = 32 elems, zero BF16 staging!)
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(h[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    float inv_sc;
+    const uint8_t exp_u8 = ue8m0_ceil_from_amax(amax * 0.0625f, inv_sc);
+    const float scale_h = inv_sc * 0.0625f;
+    uint32_t word = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t n0 = e2m1_rn_u4(h[2 * i] * scale_h);
+      const uint32_t n1 = e2m1_rn_u4(h[2 * i + 1] * scale_h);
+      word |= ((n0 | (n1 << 4)) << (8 * i));
+    }
+    reinterpret_cast<uint32_t*>(out_q)[size_t(r) * 64 + warp * 32 + lane] = word;
+    if ((lane & 3) == 0) reinterpret_cast<uint8_t*>(out_s)[size_t(r) * 16 + warp * 8 + (lane >> 2)] = exp_u8;
   } else {
     __nv_bfloat162 out2[4];
 #pragma unroll
@@ -1196,6 +1483,54 @@ extern "C" int itq_decode_i8_all_128b(const void* words, const void* woff, const
         reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
         reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
         reinterpret_cast<const int*>(table2), reinterpret_cast<int8_t*>(w8), E, m, n);
+  }
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_decode_i4_gs64_all_128b(const void* words, const void* woff, const void* fmt,
+                                           const void* table4, const void* table2, void* w_q,
+                                           void* w_sc, int E, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 128 || E < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0)) + sizeof(uint4) * 4 * 128;
+  const int total_octs = E * (m >> 4) * (n >> 7);
+  const int blocks = std::max(1, std::min(sm_count() * 6, (total_octs + 3) / 4));
+  if (E <= 32) {
+    itq_decode_i4_gs64_all_128b_kernel<false><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<uint32_t*>(w_q),
+        reinterpret_cast<float*>(w_sc), E, m, n);
+  } else {
+    itq_decode_i4_gs64_all_128b_kernel<true><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<uint32_t*>(w_q),
+        reinterpret_cast<float*>(w_sc), E, m, n);
+  }
+  return int(cudaGetLastError());
+}
+
+extern "C" int itq_decode_mxfp4_all_128b(const void* words, const void* woff, const void* fmt,
+                                         const void* table4, const void* table2, void* w_fp4,
+                                         void* w_mxs, int E, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 128 || E < 1 || (!table4 && !table2)) return int(cudaErrorInvalidValue);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0)) + sizeof(uint4) * 4 * 128;
+  const int total_octs = E * (m >> 4) * (n >> 7);
+  const int blocks = std::max(1, std::min(sm_count() * 6, (total_octs + 3) / 4));
+  if (E <= 64) {
+    itq_decode_mxfp4_all_128b_kernel<false><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<uint8_t*>(w_fp4),
+        reinterpret_cast<uint8_t*>(w_mxs), E, m, n);
+  } else {
+    itq_decode_mxfp4_all_128b_kernel<true><<<blocks, 128, smem, stream>>>(
+        reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+        reinterpret_cast<const int*>(fmt), reinterpret_cast<const int*>(table4),
+        reinterpret_cast<const int*>(table2), reinterpret_cast<uint8_t*>(w_fp4),
+        reinterpret_cast<uint8_t*>(w_mxs), E, m, n);
   }
   return int(cudaGetLastError());
 }
@@ -1377,6 +1712,12 @@ extern "C" int itq_moe_qwen4_post_swiglu_prep(
                     yp, svp, posp, idp, sup, out_q, sp, R);
   if (out_mode == 3)
     return launch_k(itq_moe_qwen4_post_swiglu_prep_kernel<3>, dim3(R), dim3(128), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, R);
+  if (out_mode == 4)
+    return launch_k(itq_moe_qwen4_post_swiglu_prep_kernel<4>, dim3(R), dim3(128), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, R);
+  if (out_mode == 5)
+    return launch_k(itq_moe_qwen4_post_swiglu_prep_kernel<5>, dim3(R), dim3(128), 0, stream,
                     yp, svp, posp, idp, sup, out_q, sp, R);
   return int(cudaErrorInvalidValue);
 }

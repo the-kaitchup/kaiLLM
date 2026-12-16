@@ -308,6 +308,64 @@ class ITQExpertStage:
         ), "decode_i8_all")
         return w8
 
+    def _decode_chunk_i4_gs64(self, dev, stream, e0: int, e1: int):
+        """Ephemeral direct ITQ -> gs=64 signed INT4 decode into shared workspace (zero w8_c HBM traffic)."""
+        from .iq_moe_cuda import get_shared_moe_workspace
+        from . import itq_moe_fast
+
+        ec = e1 - e0
+        if self.n % 128 == 0 and os.getenv("KAILLM_ITQ_DECODE_128B", "1") != "0":
+            q_bytes = ec * self.m * (self.n // 2)
+            sc_bytes = ec * self.m * (self.n // 64) * 4
+            ws = get_shared_moe_workspace(dev, q_bytes + sc_bytes)
+            w_q = ws[:q_bytes].view(torch.int32).view(ec, self.m, self.n // 8)
+            w_sc = ws[q_bytes : q_bytes + sc_bytes].view(torch.float32).view(ec, self.m, self.n // 64)
+            t4, t2 = self.tables.get(4), self.tables.get(2)
+            woff_ptr = self.woff.data_ptr() + 8 * e0
+            fmt_ptr = self.fmt.data_ptr() + 4 * e0
+            flib = itq_moe_fast.library(dev)
+            _check(flib.itq_decode_i4_gs64_all_128b(
+                self.words.data_ptr(), woff_ptr, fmt_ptr,
+                None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                w_q.data_ptr(), w_sc.data_ptr(), ec, self.m, self.n, stream,
+            ), "decode_i4_gs64_all_128b")
+            return w_q, w_sc
+        from .moe_i4_cuda import quantize_i4_gs64
+
+        w8_c = self._decode_chunk_i8(dev, stream, e0, e1)
+        w_q, w_sc = quantize_i4_gs64(w8_c)
+        del w8_c
+        return w_q, w_sc
+
+    def _decode_chunk_mxfp4(self, dev, stream, e0: int, e1: int):
+        """Ephemeral direct ITQ -> MXFP4 (E2M1+UE8M0 gs=32) decode into shared workspace (zero w8_c!)."""
+        from .iq_moe_cuda import get_shared_moe_workspace
+        from . import itq_moe_fast
+
+        ec = e1 - e0
+        if self.n % 128 == 0 and os.getenv("KAILLM_ITQ_DECODE_128B", "1") != "0":
+            q_bytes = ec * self.m * (self.n // 2)
+            sc_bytes = ec * self.m * (self.n // 32)
+            ws = get_shared_moe_workspace(dev, q_bytes + sc_bytes)
+            w_fp4 = ws[:q_bytes].view(torch.uint8).view(ec, self.m, self.n // 2)
+            w_mxs = ws[q_bytes : q_bytes + sc_bytes].view(torch.uint8).view(ec, self.m, self.n // 32)
+            t4, t2 = self.tables.get(4), self.tables.get(2)
+            woff_ptr = self.woff.data_ptr() + 8 * e0
+            fmt_ptr = self.fmt.data_ptr() + 4 * e0
+            flib = itq_moe_fast.library(dev)
+            _check(flib.itq_decode_mxfp4_all_128b(
+                self.words.data_ptr(), woff_ptr, fmt_ptr,
+                None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
+                w_fp4.data_ptr(), w_mxs.data_ptr(), ec, self.m, self.n, stream,
+            ), "decode_mxfp4_all_128b")
+            return w_fp4, w_mxs
+        from .itq_moe_prefill import quantize_mxfp4_gs32
+
+        w8_c = self._decode_chunk_i8(dev, stream, e0, e1)
+        w_fp4, w_mxs = quantize_mxfp4_gs32(w8_c)
+        del w8_c
+        return w_fp4, w_mxs
+
     def _decode_all_i8(self, dev, stream):
         return self._decode_chunk_i8(dev, stream, 0, self.E)
 
