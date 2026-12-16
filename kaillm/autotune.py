@@ -1354,14 +1354,13 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
     })
 
-    # Confidence-Gated High-K + Direct-Shortlist candidates (#186/#187):
+    # Confidence-Gated High-K + Direct-Shortlist candidates (#186/#187/#188):
     # Exact target_argmax whenever p_top1 >= CONF_THR (protects digits/vars/keys/tags),
-    # wide nucleus-verified relaxation on uncertain phrasing, and 15x faster direct
-    # shortlist drafting (no K x 248k full_logits scatter or draft_logits HBM scan!).
-    _add("p29_confgate80_k15_skipmoe2", "ConfGate(0.80, tight=0, gap=6) + Direct-Shortlist K=15 + SKIP_MOE every:2 + top_k=3 + tq25", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+    # wide nucleus-verified relaxation on uncertain phrasing, 15x faster direct shortlist
+    # drafting, AND rock-solid Full-40L MOE_TOPK=4 backbone (85% LongCtx, zero MoE cliff!).
+    _add("p29_confgate80_k15_topk4", "ConfGate(0.80, tight=0, gap=6) + Direct-Shortlist K=15 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
         **clean_mtp_4_16k, **lmhead_u4, **dense_fast,
-        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
-        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
@@ -1370,10 +1369,9 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_MAX_GAP": "6.0", "KAILLM_T2_SPEC_GREEDY_GAP": "6.0",
         "KAILLM_T2_SPEC_BETA": "6.0",
     })
-    _add("p30_confgate90_k15_skipmoe2", "ConfGate(0.90, tight=0, gap=8) + Direct-Shortlist K=15 + SKIP_MOE every:2 + top_k=3 + tq25", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+    _add("p30_confgate90_k15_topk4", "ConfGate(0.90, tight=0, gap=8) + Direct-Shortlist K=15 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
         **nuc_mtp_2, **lmhead_u4, **dense_fast,
-        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
-        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
@@ -1382,10 +1380,9 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_MAX_GAP": "8.0", "KAILLM_T2_SPEC_GREEDY_GAP": "8.0",
         "KAILLM_T2_SPEC_BETA": "8.0",
     })
-    _add("p31_confgate95_k23_skipmoe2", "ConfGate(0.95, tight=0, gap=10) + Direct-Shortlist K=23 + SKIP_MOE every:2 + top_k=2 + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+    _add("p31_confgate95_k23_topk4", "ConfGate(0.95, tight=0, gap=10) + Direct-Shortlist K=23 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
         **nuc_mtp_2, **lmhead_u3, **dense_fast,
-        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
-        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.35",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
@@ -1394,11 +1391,11 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_MAX_GAP": "10.0", "KAILLM_T2_SPEC_GREEDY_GAP": "10.0",
         "KAILLM_T2_SPEC_BETA": "10.0",
     })
-    _add("p32_confgate98_k23_skipmoeall", "ConfGate(0.98, tight=0, gap=12) + Direct-Shortlist K=23 + SKIP_MOE all + MTP(k1,u3-16k) + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+    _add("p32_confgate98_k23_skipmoe2", "ConfGate(0.98, tight=0, gap=12) + Direct-Shortlist K=23 + SKIP_MOE every:2 (top_k=4) + MTP(k1,u3-16k)", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
         **clean_mtp_1_16k, **lmhead_u3, **dense_fast,
         "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
-        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "all",
-        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.5",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
