@@ -17,6 +17,92 @@ from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_block_argmax
 # used ONLY when LOSSY_MODE=True (--trust-me-bro 2/3) to prevent n-gram loops.
 _LOSSY_HIST_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
+# Qwen4 / Qwen3.5 248,320-vocab stop & end-of-thinking token IDs:
+#   248069 = </think>, 248046 = <|im_end|>, 248044 = <|endoftext|>
+_QWEN4_DEFAULT_STOP_IDS: tuple[int, int, int] = (248069, 248046, 248044)
+_REGISTERED_STOP_IDS: tuple[int, ...] | None = None
+
+
+def register_spec_stop_token_ids(ids) -> tuple[int, ...]:
+    """Register model-specific stop / `</think>` token IDs protected from lossy ConfGate override."""
+    global _REGISTERED_STOP_IDS
+    cleaned = tuple(int(x) for x in ids if int(x) >= 0)
+    _REGISTERED_STOP_IDS = cleaned if cleaned else None
+    return cleaned
+
+
+def _resolve_protect_stop_ids(vocab_size: int) -> tuple[int, int, int]:
+    """Resolve up to 3 stop/`</think>` token IDs protected from lossy relaxation (or (-1,-1,-1))."""
+    raw_en = os.environ.get("KAILLM_T2_SPEC_PROTECT_STOP", "1").strip().lower()
+    if raw_en in ("0", "off", "false", "no"):
+        return (-1, -1, -1)
+    v = int(vocab_size)
+    raw_ids = os.environ.get("KAILLM_T2_SPEC_STOP_IDS", "").strip()
+    if raw_ids:
+        parsed = []
+        for tok in raw_ids.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                tid = int(tok)
+            except ValueError:
+                continue
+            if 0 <= tid < v and tid not in parsed:
+                parsed.append(tid)
+                if len(parsed) == 3:
+                    break
+        while len(parsed) < 3:
+            parsed.append(-1)
+        return (parsed[0], parsed[1], parsed[2])
+    if _REGISTERED_STOP_IDS is not None:
+        parsed = [tid for tid in _REGISTERED_STOP_IDS if 0 <= tid < v][:3]
+        while len(parsed) < 3:
+            parsed.append(-1)
+        return (parsed[0], parsed[1], parsed[2])
+    if v == 248320:
+        return _QWEN4_DEFAULT_STOP_IDS
+    return (-1, -1, -1)
+
+
+@triton.jit
+def _target_wants_stop(
+    target_logits_ptr,
+    target_logits_stride,
+    logit_idx,
+    target_max_logit,
+    draft_sampled,
+    stop_tok_0,
+    stop_tok_1,
+    stop_tok_2,
+    stop_margin,
+):
+    """Return True if target ranks a protected stop/`</think>` token within `stop_margin` of max
+    while the draft proposed a different token (prevents ConfGate overriding `</think>` with `"Wait"`).
+    """
+    valid_max = target_max_logit > float("-inf")
+    stop_thr = target_max_logit - stop_margin
+    s0 = tl.load(
+        target_logits_ptr + logit_idx * target_logits_stride + tl.maximum(0, stop_tok_0),
+        mask=stop_tok_0 >= 0,
+        other=float("-inf"),
+    ).to(tl.float32)
+    s1 = tl.load(
+        target_logits_ptr + logit_idx * target_logits_stride + tl.maximum(0, stop_tok_1),
+        mask=stop_tok_1 >= 0,
+        other=float("-inf"),
+    ).to(tl.float32)
+    s2 = tl.load(
+        target_logits_ptr + logit_idx * target_logits_stride + tl.maximum(0, stop_tok_2),
+        mask=stop_tok_2 >= 0,
+        other=float("-inf"),
+    ).to(tl.float32)
+    return valid_max & (
+        ((stop_tok_0 >= 0) & (draft_sampled != stop_tok_0) & (s0 >= stop_thr))
+        | ((stop_tok_1 >= 0) & (draft_sampled != stop_tok_1) & (s1 >= stop_thr))
+        | ((stop_tok_2 >= 0) & (draft_sampled != stop_tok_2) & (s2 >= stop_thr))
+    )
+
 
 def _get_lossy_hist(device: torch.device, max_num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
     idx = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
@@ -617,6 +703,10 @@ def _rejection_kernel(
     lossy_log_conf_thr,
     lossy_greedy_gap,
     lossy_exact_period,
+    stop_tok_0,
+    stop_tok_1,
+    stop_tok_2,
+    stop_margin,
     # [max_num_reqs, 128] int32 rolling token history (LOSSY_MODE only)
     lossy_hist_ptr,
     # [max_num_reqs] int64 last verified pos (LOSSY_MODE only)
@@ -634,6 +724,7 @@ def _rejection_kernel(
     TRUST_DRAFT_ALL: tl.constexpr,
     TRUST_NGRAM8: tl.constexpr,
     CONF_GATE: tl.constexpr,
+    PROTECT_STOP: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -902,6 +993,26 @@ def _rejection_kernel(
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
+                        if PROTECT_STOP:
+                            target_max_logit_td = _compute_global_target_max(
+                                target_local_max_ptr,
+                                target_local_max_stride,
+                                logit_idx,
+                                vocab_num_blocks,
+                                PADDED_VOCAB_NUM_BLOCKS,
+                            )
+                            stop_hit_td = _target_wants_stop(
+                                target_logits_ptr,
+                                target_logits_stride,
+                                logit_idx,
+                                target_max_logit_td,
+                                draft_sampled,
+                                stop_tok_0,
+                                stop_tok_1,
+                                stop_tok_2,
+                                stop_margin,
+                            )
+                            allow_relax = allow_relax & (~stop_hit_td)
                         accepted = (target_argmax == draft_sampled) | allow_relax
                         hit_g5 = in_loop & is_valid_draft & (draft_sampled != target_argmax)
                         accepted = tl.where(hit_g5, False, accepted)
@@ -995,6 +1106,19 @@ def _rejection_kernel(
                             vocab_num_blocks,
                             PADDED_VOCAB_NUM_BLOCKS,
                         )
+                        if PROTECT_STOP:
+                            stop_hit_g = _target_wants_stop(
+                                target_logits_ptr,
+                                target_logits_stride,
+                                logit_idx,
+                                target_max_logit,
+                                draft_sampled,
+                                stop_tok_0,
+                                stop_tok_1,
+                                stop_tok_2,
+                                stop_margin,
+                            )
+                            allow_relax = allow_relax & (~stop_hit_g)
                         # When `in_loop` triggers, `allow_relax` is False so we fall back
                         # cleanly to exact `target_argmax == draft_sampled` verification;
                         # NEVER hard-ban `target_argmax` on legitimate structured repeats.
@@ -1283,6 +1407,26 @@ def _rejection_kernel(
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
+                        if PROTECT_STOP:
+                            target_max_logit_tdn = _compute_global_target_max(
+                                target_local_max_ptr,
+                                target_local_max_stride,
+                                logit_idx,
+                                vocab_num_blocks,
+                                PADDED_VOCAB_NUM_BLOCKS,
+                            )
+                            stop_hit_tdn = _target_wants_stop(
+                                target_logits_ptr,
+                                target_logits_stride,
+                                logit_idx,
+                                target_max_logit_tdn,
+                                draft_sampled,
+                                stop_tok_0,
+                                stop_tok_1,
+                                stop_tok_2,
+                                stop_margin,
+                            )
+                            allow_relax = allow_relax & (~stop_hit_tdn)
                         accepted = (exact_accept | allow_relax) & is_valid_draft
                         hit_g5 = in_loop & is_valid_draft & (target_logprob < -0.22314355)
                         accepted = tl.where(hit_g5, False, accepted)
@@ -1369,6 +1513,19 @@ def _rejection_kernel(
                             vocab_num_blocks,
                             PADDED_VOCAB_NUM_BLOCKS,
                         )
+                        if PROTECT_STOP:
+                            stop_hit_ng = _target_wants_stop(
+                                target_logits_ptr,
+                                target_logits_stride,
+                                logit_idx,
+                                target_max_logit,
+                                draft_sampled,
+                                stop_tok_0,
+                                stop_tok_1,
+                                stop_tok_2,
+                                stop_margin,
+                            )
+                            allow_relax = allow_relax & (~stop_hit_ng)
                         target_max_logprob = target_max_logit - step_target_lse
                         is_high_conf = target_max_logprob >= lossy_log_conf_thr
                         eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
@@ -1396,6 +1553,8 @@ def _rejection_kernel(
                                 & is_high_conf
                                 & (target_logprob >= target_max_logprob - 1.0e-5)
                             )
+                            if PROTECT_STOP:
+                                conf_argmax_hit = conf_argmax_hit & (~stop_hit_ng)
                             exact_accept = exact_accept | conf_argmax_hit
                         # When `in_loop` triggers, `allow_relax` is False so we revert cleanly
                         # to exact speculative verification (`exact_accept`) without hard-banning.
@@ -2162,6 +2321,11 @@ def rejection_sample(
         else:
             lossy_greedy_gap = float(def_ggap)
         lossy_exact_period = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", def_per))
+        stop_tok_0, stop_tok_1, stop_tok_2 = _resolve_protect_stop_ids(vocab_size)
+        protect_stop = (stop_tok_0 >= 0) or (stop_tok_1 >= 0) or (stop_tok_2 >= 0)
+        stop_margin = max(
+            0.0, float(os.environ.get("KAILLM_T2_SPEC_STOP_MARGIN", "0.5") or "0.5")
+        )
         lossy_hist, lossy_last_pos = _get_lossy_hist(target_logits.device, temperature.shape[0])
         lossy_ban_tok = draft_sampled.new_empty(num_reqs, dtype=torch.int64)
     else:
@@ -2172,6 +2336,11 @@ def rejection_sample(
         lossy_log_conf_thr = 1.0
         lossy_greedy_gap = 0.0
         lossy_exact_period = 0
+        stop_tok_0 = -1
+        stop_tok_1 = -1
+        stop_tok_2 = -1
+        protect_stop = False
+        stop_margin = 0.5
         lossy_hist = None
         lossy_last_pos = None
         lossy_ban_tok = None
@@ -2224,6 +2393,10 @@ def rejection_sample(
         lossy_log_conf_thr,
         lossy_greedy_gap,
         lossy_exact_period,
+        stop_tok_0,
+        stop_tok_1,
+        stop_tok_2,
+        stop_margin,
         lossy_hist,
         lossy_last_pos,
         lossy_ban_tok,
@@ -2238,6 +2411,7 @@ def rejection_sample(
         TRUST_DRAFT_ALL=trust_draft_all,
         TRUST_NGRAM8=trust_ngram8,
         CONF_GATE=conf_gate,
+        PROTECT_STOP=protect_stop,
         num_warps=1,
     )
 

@@ -1470,7 +1470,9 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                         perm = perm.to(hidden_states.device)
                         self._kaillm_mtp_perm = perm
                     hidden_states = hidden_states.index_select(-1, perm)
-                bias = getattr(getattr(self, "lm_head", None), "_kaillm_output_bias", None)
+                bias = getattr(self, "_kaillm_mtp_draft_bias", None)
+                if bias is None:
+                    bias = getattr(getattr(self, "lm_head", None), "_kaillm_output_bias", None)
                 if bias is not None:
                     return self.logits_processor(self.lm_head, hidden_states, embedding_bias=bias)
                 return orig_mtp_compute_logits(self, hidden_states, spec_step_idx=spec_step_idx)
@@ -2210,9 +2212,18 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     else target_model
                 )
                 t_lm_head = getattr(t_lang, "lm_head", None) or getattr(target_model, "lm_head", None)
-                from .mtp_quant import maybe_build_mtp_shortlist_lm_head
+                from .mtp_quant import (
+                    maybe_attach_draft_wait_bias,
+                    maybe_build_mtp_shortlist_lm_head,
+                )
 
-                maybe_build_mtp_shortlist_lm_head(draft_model, target_lm_head=t_lm_head)
+                sl_res = maybe_build_mtp_shortlist_lm_head(draft_model, target_lm_head=t_lm_head)
+                if sl_res is None:
+                    maybe_attach_draft_wait_bias(
+                        draft_model,
+                        target_lm_head=t_lm_head,
+                        attr_name="_kaillm_mtp_draft_bias",
+                    )
                 # Always release any transient shortlist CPU copy stashed on target_lm_head.
                 if t_lm_head is not None:
                     for attr in (
@@ -3729,20 +3740,30 @@ def _patch_qwen4_dflash2() -> None:
         df_qm_raw = os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "").strip().lower()
         if df_qm_raw in ("0", "off", "false", "none"):
             df_qm_raw = ""
+        df_sl_res = None
         if df_sl_size > 0 or df_qm_raw:
             from .mtp_quant import maybe_build_mtp_shortlist_lm_head
 
-            maybe_build_mtp_shortlist_lm_head(
+            df_sl_res = maybe_build_mtp_shortlist_lm_head(
                 dflash_model,
                 target_lm_head=target_lm_head,
                 shortlist_size=df_sl_size,
                 quant_mode=df_qm_raw,
+            )
+        if df_sl_res is None:
+            from .mtp_quant import maybe_attach_draft_wait_bias
+
+            maybe_attach_draft_wait_bias(
+                dflash_model,
+                target_lm_head=target_lm_head,
+                attr_name="_kaillm_dflash_draft_bias",
             )
 
         # Wrap `compute_candidates` and `compute_logits` when permutation, shortlist, or bias is active.
         need_head_wrap = (
             perm is not None
             or getattr(dflash_model, "_kaillm_mtp_shortlist_ids", None) is not None
+            or getattr(dflash_model, "_kaillm_dflash_draft_bias", None) is not None
             or getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None) is not None
         )
         if need_head_wrap:
@@ -3780,7 +3801,9 @@ def _patch_qwen4_dflash2() -> None:
                             local_ids
                         ).to(torch.int64)
                         return global_ids, vals
-                    bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
+                    bias = getattr(dflash_model, "_kaillm_dflash_draft_bias", None)
+                    if bias is None:
+                        bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
                     if bias is not None:
                         return dflash_model.candidate_logits_processor.get_top_k_tokens(
                             dflash_model.lm_head,
@@ -3824,7 +3847,9 @@ def _patch_qwen4_dflash2() -> None:
                         )
                         full_logits.index_copy_(-1, sl_ids, logits_short)
                         return full_logits
-                    bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
+                    bias = getattr(dflash_model, "_kaillm_dflash_draft_bias", None)
+                    if bias is None:
+                        bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
                     if bias is not None and getattr(dflash_model, "logits_processor", None) is not None:
                         return dflash_model.logits_processor(
                             dflash_model.lm_head, hs, embedding_bias=bias

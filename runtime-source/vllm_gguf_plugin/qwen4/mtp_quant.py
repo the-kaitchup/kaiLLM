@@ -35,6 +35,170 @@ _Q8_0_BLOCK_BYTES = 34
 _Q4_0_BLOCK_BYTES = 18
 
 
+# Verified Qwen4-35B-A3B capitalized hesitation starter token IDs (vocab_size=248320):
+#   13784="Wait", 13428=" Wait" (both <16384, inside 16k/32k shortlists)
+#   77264="Hmm",  85152=" Hmm", 84485=" hmm"
+# Lowercase "wait"/" wait" (11158/3655) are intentionally excluded to preserve code/prose.
+QWEN4_DRAFT_WAIT_TOKEN_IDS: tuple[int, ...] = (13784, 13428, 77264, 85152, 84485)
+_DRAFT_WAIT_WORDS: tuple[str, ...] = ("Wait", " Wait", "Hmm", " Hmm", " hmm")
+
+
+def resolve_draft_wait_penalty_ids(
+    vocab_size: int,
+    *,
+    penalty_override: float | None = None,
+    tokenizer=None,
+) -> tuple[float, tuple[int, ...]]:
+    """Resolve speculator-only hesitation damping `(penalty, token_ids)` from env or tokenizer."""
+    if penalty_override is not None:
+        pen = float(penalty_override)
+    else:
+        raw = os.environ.get("KAILLM_QWEN4_MTP_WAIT_PENALTY", "0").strip()
+        try:
+            pen = float(raw) if raw else 0.0
+        except ValueError:
+            pen = 0.0
+    if pen <= 0.0 or int(vocab_size) <= 0:
+        return 0.0, ()
+    v = int(vocab_size)
+    raw_ids = os.environ.get("KAILLM_QWEN4_MTP_WAIT_IDS", "").strip()
+    if raw_ids:
+        out: list[int] = []
+        for item in raw_ids.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                tid = int(item)
+            except ValueError:
+                continue
+            if 0 <= tid < v and tid not in out:
+                out.append(tid)
+        return pen, tuple(out)
+    if tokenizer is not None and hasattr(tokenizer, "encode"):
+        out = []
+        for word in _DRAFT_WAIT_WORDS:
+            try:
+                enc = tokenizer.encode(word, add_special_tokens=False)
+            except TypeError:
+                enc = tokenizer.encode(word)
+            except Exception:
+                enc = []
+            if isinstance(enc, (list, tuple)) and len(enc) == 1:
+                tid = int(enc[0])
+                if 0 <= tid < v and tid not in out:
+                    out.append(tid)
+        if out:
+            return pen, tuple(out)
+    if v == 248320:
+        return pen, QWEN4_DRAFT_WAIT_TOKEN_IDS
+    return pen, ()
+
+
+def apply_draft_wait_penalty_to_bias(
+    bias: torch.Tensor | None,
+    *,
+    vocab_size: int,
+    penalty: float,
+    token_ids: tuple[int, ...],
+    shortlist_ids: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """Apply speculator-only hesitation damping into a fresh draft bias tensor (NEVER mutates input)."""
+    if penalty <= 0.0 or not token_ids:
+        return bias
+    out_rows = int(shortlist_ids.numel()) if shortlist_ids is not None else int(vocab_size)
+    if out_rows <= 0:
+        return bias
+    if bias is not None and torch.is_tensor(bias) and int(bias.numel()) == out_rows:
+        out = bias.to(device=device, dtype=dtype).clone()
+    else:
+        out = torch.zeros((out_rows,), dtype=dtype, device=device)
+    applied = 0
+    if shortlist_ids is not None:
+        sl_cpu = shortlist_ids.detach().cpu().tolist()
+        pos_map = {int(gid): idx for idx, gid in enumerate(sl_cpu)}
+        for gid in token_ids:
+            local_i = pos_map.get(int(gid))
+            if local_i is not None:
+                out[local_i] = out[local_i] - float(penalty)
+                applied += 1
+    else:
+        for gid in token_ids:
+            if 0 <= int(gid) < out_rows:
+                out[int(gid)] = out[int(gid)] - float(penalty)
+                applied += 1
+    if applied == 0 and bias is None:
+        return None
+    return out.contiguous()
+
+
+def maybe_attach_draft_wait_bias(
+    draft_module: torch.nn.Module,
+    *,
+    target_lm_head: torch.nn.Module | None = None,
+    attr_name: str = "_kaillm_draft_bias",
+    tokenizer=None,
+) -> bool:
+    """Attach a speculator-only hesitation bias buffer onto `draft_module` (NEVER mutates `target_lm_head`)."""
+    lm_head = getattr(draft_module, "lm_head", None) or target_lm_head
+    if lm_head is None:
+        return False
+    vocab_size = int(
+        getattr(draft_module, "_kaillm_mtp_shortlist_vocab", 0)
+        or getattr(lm_head, "org_vocab_size", 0)
+        or getattr(lm_head, "vocab_size", 0)
+        or getattr(getattr(draft_module, "config", None), "vocab_size", 0)
+        or 0
+    )
+    if vocab_size <= 0:
+        w = getattr(lm_head, "weight", None)
+        if torch.is_tensor(w) and w.ndim == 2:
+            vocab_size = int(w.shape[0])
+    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(vocab_size, tokenizer=tokenizer)
+    if wait_pen <= 0.0 or not wait_ids:
+        return False
+    # Resolve device/dtype cleanly without touching target parameters.
+    dev = _find_cuda_device(draft_module) or _find_cuda_device(lm_head)
+    if dev is None:
+        p = next(draft_module.parameters(), None)
+        if p is None:
+            p = next(lm_head.parameters(), None)
+        dev = p.device if p is not None else torch.device("cpu")
+    dtype = torch.bfloat16
+    w_ref = getattr(lm_head, "weight", None)
+    if torch.is_tensor(w_ref) and w_ref.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        dtype = w_ref.dtype
+    src_bias = getattr(lm_head, "_kaillm_output_bias", None)
+    if src_bias is None and target_lm_head is not None:
+        src_bias = getattr(target_lm_head, "_kaillm_output_bias", None)
+    base_bias = (
+        src_bias.to(device=dev, dtype=dtype)
+        if (src_bias is not None and torch.is_tensor(src_bias) and int(src_bias.numel()) == vocab_size)
+        else None
+    )
+    draft_bias = apply_draft_wait_penalty_to_bias(
+        base_bias,
+        vocab_size=vocab_size,
+        penalty=wait_pen,
+        token_ids=wait_ids,
+        shortlist_ids=None,
+        device=dev,
+        dtype=dtype,
+    )
+    if draft_bias is None:
+        return False
+    draft_module.register_buffer(attr_name, draft_bias, persistent=False)
+    logger.info(
+        "Applied speculator-only KAILLM_QWEN4_MTP_WAIT_PENALTY=%.2f on %s (%d tokens; target untouched).",
+        wait_pen,
+        attr_name,
+        len(wait_ids),
+    )
+    return True
+
+
 def build_shortlist_token_ids(
     vocab_size: int,
     shortlist_size: int,
@@ -935,12 +1099,29 @@ def maybe_build_mtp_shortlist_lm_head(
             freed_bytes = int(dst_mod.weight.numel() * dst_mod.weight.element_size())
             dst_mod.weight.data = torch.empty((0,), dtype=dtype, device=dev)
 
+    base_dst_bias: torch.Tensor | None = None
     if src_bias is not None and torch.is_tensor(src_bias):
         b = src_bias.to(device=dev, dtype=dtype)
         if shortlist_ids is not None and int(b.numel()) == vocab_size:
-            dst_mod.register_buffer("_kaillm_shortlist_bias", b.index_select(0, shortlist_ids).contiguous(), persistent=False)
+            base_dst_bias = b.index_select(0, shortlist_ids).contiguous()
         elif shortlist_ids is None:
-            dst_mod.register_buffer("_kaillm_output_bias", b.contiguous(), persistent=False)
+            base_dst_bias = b.contiguous()
+    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(vocab_size)
+    if wait_pen > 0.0 and wait_ids:
+        base_dst_bias = apply_draft_wait_penalty_to_bias(
+            base_dst_bias,
+            vocab_size=vocab_size,
+            penalty=wait_pen,
+            token_ids=wait_ids,
+            shortlist_ids=shortlist_ids,
+            device=dev,
+            dtype=dtype,
+        )
+    if base_dst_bias is not None:
+        if shortlist_ids is not None:
+            dst_mod.register_buffer("_kaillm_shortlist_bias", base_dst_bias, persistent=False)
+        else:
+            dst_mod.register_buffer("_kaillm_output_bias", base_dst_bias, persistent=False)
 
     mtp_module._kaillm_mtp_shortlist_built = True
     mtp_module._kaillm_mtp_own_lm_head = True

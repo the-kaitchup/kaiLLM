@@ -2667,6 +2667,139 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             else:
                 os.environ["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = saved_ds
 
+    def test_fix_a_protect_stop_ids_resolution_and_model_generality(self):
+        """#284 Fix A: stop/</think> protection resolves dynamically, stays safe on any vocab, and wires _rejection_kernel."""
+        import importlib.util
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        try:
+            spec = importlib.util.spec_from_file_location("_test_rsu_fix_a", str(rsu_path))
+            rsu = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(rsu)
+        except ImportError:
+            self.skipTest("vllm triton dependencies not installed in this Python env")
+
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("KAILLM_T2_SPEC_PROTECT_STOP", None)
+                os.environ.pop("KAILLM_T2_SPEC_STOP_IDS", None)
+                rsu.register_spec_stop_token_ids(())
+                # Qwen4 248,320 vocab auto-protects </think>, <|im_end|>, <|endoftext|>.
+                self.assertEqual(rsu._resolve_protect_stop_ids(248320), (248069, 248046, 248044))
+                # Non-Qwen4 vocab safely disables unless registered or passed via env.
+                self.assertEqual(rsu._resolve_protect_stop_ids(151936), (-1, -1, -1))
+                # Registered IDs work cleanly for any model family (filtering OOB IDs).
+                rsu.register_spec_stop_token_ids((151668, 151645, 999999))
+                self.assertEqual(rsu._resolve_protect_stop_ids(151936), (151668, 151645, -1))
+                rsu.register_spec_stop_token_ids(())
+
+            with mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_SPEC_PROTECT_STOP": "0"},
+                clear=False,
+            ):
+                self.assertEqual(rsu._resolve_protect_stop_ids(248320), (-1, -1, -1))
+
+            with mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_SPEC_PROTECT_STOP": "1", "KAILLM_T2_SPEC_STOP_IDS": "7, 15, 999, 7"},
+                clear=False,
+            ):
+                self.assertEqual(rsu._resolve_protect_stop_ids(32), (7, 15, -1))
+
+            # Verify Triton helper and kernel signature carry stop_tok_0..2, stop_margin, PROTECT_STOP.
+            self.assertTrue(hasattr(rsu, "_target_wants_stop"))
+            src = rsu_path.read_text(encoding="utf-8")
+            self.assertIn("PROTECT_STOP: tl.constexpr", src)
+            self.assertIn("stop_hit_ng = _target_wants_stop(", src)
+            self.assertIn("stop_hit_g = _target_wants_stop(", src)
+            self.assertIn("PROTECT_STOP=protect_stop", src)
+            # Guard against Python `~False` Triton footgun!
+            self.assertNotIn("(~stop_hit_ng)", src.split("if PROTECT_STOP:")[0])
+        finally:
+            rsu.register_spec_stop_token_ids(())
+
+    def test_fix_b_speculator_only_wait_penalty_and_zero_target_mutation(self):
+        """#284 Fix B: KAILLM_QWEN4_MTP_WAIT_PENALTY damps Wait/Hmm ONLY on drafter bias without mutating target."""
+        from vllm_gguf_plugin.qwen4 import mtp_quant as mq
+
+        # 1. Token resolution: Qwen4 auto-resolves capitalized Wait/Hmm only (keeps lowercase wait/await untouched!).
+        with mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_WAIT_PENALTY": "1.8"}, clear=False):
+            os.environ.pop("KAILLM_QWEN4_MTP_WAIT_IDS", None)
+            pen, ids = mq.resolve_draft_wait_penalty_ids(248320)
+            self.assertAlmostEqual(pen, 1.8, places=5)
+            self.assertEqual(ids, (13784, 13428, 77264, 85152, 84485))
+            self.assertNotIn(11158, ids)
+            self.assertNotIn(3655, ids)
+            # Unknown vocab returns empty without tokenizer.
+            pen_u, ids_u = mq.resolve_draft_wait_penalty_ids(32000)
+            self.assertAlmostEqual(pen_u, 1.8, places=5)
+            self.assertEqual(ids_u, ())
+            # Tokenizer dynamic resolution works for any vocab!
+            fake_tok = SimpleNamespace(
+                encode=lambda w, add_special_tokens=False: {"Wait": [42], " Wait": [43], "Hmm": [99]}.get(w, [1, 2])
+            )
+            _, ids_tok = mq.resolve_draft_wait_penalty_ids(32000, tokenizer=fake_tok)
+            self.assertEqual(ids_tok, (42, 43, 99))
+
+        # 2. Pure bias helper: merges cleanly onto shortlist & full-vocab WITHOUT mutating input bias!
+        orig_target_bias = torch.zeros(32, dtype=torch.float32)
+        orig_target_bias[20] = -2.5  # simulated loop_breaker Hmm bias
+        orig_snap = orig_target_bias.clone()
+
+        sl_ids = torch.tensor([2, 5, 10, 20, 25], dtype=torch.int64)
+        sl_in_bias = orig_target_bias.index_select(0, sl_ids).clone()
+        sl_out = mq.apply_draft_wait_penalty_to_bias(
+            sl_in_bias,
+            vocab_size=32,
+            penalty=1.5,
+            token_ids=(5, 20, 30),  # 5 & 20 in shortlist, 30 outside
+            shortlist_ids=sl_ids,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        self.assertTrue(torch.equal(orig_target_bias, orig_snap))
+        self.assertAlmostEqual(float(sl_out[0].item()), 0.0, places=5)
+        self.assertAlmostEqual(float(sl_out[1].item()), -1.5, places=5)  # gid 5
+        self.assertAlmostEqual(float(sl_out[3].item()), -4.0, places=5)  # gid 20 (-2.5 + -1.5)
+
+        # 3. maybe_attach_draft_wait_bias attaches speculator-only bias on shared lm_head with ZERO target mutation!
+        target_lm = torch.nn.Module()
+        target_lm.weight = torch.nn.Parameter(torch.randn(32, 8), requires_grad=False)
+        target_lm.vocab_size = 32
+        target_lm.register_buffer("_kaillm_output_bias", orig_target_bias.clone(), persistent=False)
+        w_snap = target_lm.weight.clone()
+        b_snap = target_lm._kaillm_output_bias.clone()
+
+        draft_mod = torch.nn.Module()
+        draft_mod.lm_head = target_lm  # shared!
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_MTP_WAIT_PENALTY": "2.0", "KAILLM_QWEN4_MTP_WAIT_IDS": "5,12"},
+            clear=False,
+        ):
+            attached = mq.maybe_attach_draft_wait_bias(
+                draft_mod, target_lm_head=target_lm, attr_name="_kaillm_dflash_draft_bias"
+            )
+        self.assertTrue(attached)
+        self.assertTrue(hasattr(draft_mod, "_kaillm_dflash_draft_bias"))
+        self.assertAlmostEqual(float(draft_mod._kaillm_dflash_draft_bias[5].item()), -2.0, places=5)
+        self.assertAlmostEqual(float(draft_mod._kaillm_dflash_draft_bias[12].item()), -2.0, places=5)
+        self.assertAlmostEqual(float(draft_mod._kaillm_dflash_draft_bias[20].item()), -2.5, places=5)
+        # Target weight & target bias are 100% UNMUTATED!
+        self.assertTrue(torch.equal(target_lm.weight, w_snap))
+        self.assertTrue(torch.equal(target_lm._kaillm_output_bias, b_snap))
+
 
 if __name__ == "__main__":
     unittest.main()
