@@ -415,11 +415,7 @@ def estimate_level_feasibility(
         }
 
     total_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
-    raw_wt = model.vram_weight_bytes
-    if model.architecture == "qwen4exp" and model.checkpoint_format == "humming" and spec.level >= 1:
-        # KAILLM_QWEN4_LMHEAD_QUANT=u4|u3 repacks BF16 lm_head (~1,017 MiB -> ~254 MiB) in place.
-        raw_wt = max(0, raw_wt - 640 * _MIB)
-    weights_bytes = int(raw_wt * 1.08)
+    weights_bytes = int(model.vram_weight_bytes * 1.08)
     # Runtime scratch + CUDA graphs + PyTorch allocator overhead
     overhead_bytes = int(1.8 * _GIB) if total_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(total_bytes * 0.075))
 
@@ -1081,8 +1077,9 @@ def build_phase2b_probe_pool(
         "KAILLM_QWEN4_MTP_QSA_BUDGET": "64",
         "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
     }
-    lmhead_u4 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u4", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
-    lmhead_u3 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u3", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
+    # Target weights are NEVER modified (weight quantization/shortlisting is strictly draft-only!).
+    lmhead_u4 = {"KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
+    lmhead_u3 = {"KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
     dense_fast = {"KAILLM_ACT_QUANT_DENSE_FP8": "prenorm" if has_fp8 else "off", "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "16"}
 
     # Tier 1–3: Near-lossless to gentle (lossless verify: full MTP top_k=8 / QSA=1024 for max accept!)
@@ -1118,7 +1115,6 @@ def build_phase2b_probe_pool(
     })
     _add("p06_tq25_topk4_skip10gdn_k10", "Tiny MTP K=10 + tq25 + QSA384 + top_k=4 + skip 10 GDN + Q4 dense", kv="tq25", qsa_budget=384, spec_tokens=10, loop_breaker="hmm3", env={
         **tiny_mtp, **lmhead_u4, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.25", "KAILLM_QWEN4_MOE_MIN_K": "2",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:10",
@@ -1132,7 +1128,6 @@ def build_phase2b_probe_pool(
     # Tier 7–10: Aggressive to Ultra >=10x (u4 shortlist K=12..23 for B=8 KV fit & quality + K=31 ceiling!)
     _add("p07_nano_k12_skip12gdn_topk3", "Tiny u4-16k MTP K=12 + tq25 + QSA256 + top_k=3 + skip 12 GDN + aggr lossy", kv="tq25", qsa_budget=256, spec_tokens=12, loop_breaker="hmm3", env={
         **tiny_mtp, **lmhead_u4, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.25", "KAILLM_QWEN4_MOE_MIN_K": "2",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:12",
@@ -1145,7 +1140,6 @@ def build_phase2b_probe_pool(
     _add("p08_nano_k15_keep16_topk3_td", "Nano u4-16k MTP K=15 + tq25 + QSA256 + keep:16 layers + top_k=3 + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="strong", env={
         **nano_mtp_u4, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.0",
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.35", "KAILLM_QWEN4_MOE_MIN_K": "1",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:16",
@@ -1153,7 +1147,6 @@ def build_phase2b_probe_pool(
     })
     _add("p09_nano_k19_keep10_topk2_td", "Nano u4-16k MTP K=19 + tq25 + QSA192 + keep:10 layers + top_k=2 + trust-draft", kv="tq25", qsa_budget=192, spec_tokens=19, loop_breaker="strong", env={
         **nano_mtp_u4, **lmhead_u4, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.40", "KAILLM_QWEN4_MOE_MIN_K": "1",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:10",
@@ -1161,7 +1154,6 @@ def build_phase2b_probe_pool(
     })
     _add("p10_nano_k23_keep6_topk2_td", "Ultra >=10x Nano u4-16k MTP K=23 + tq25 + QSA128 + keep:6 layers + FP32 GDN + trust-draft", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
         **nano_mtp_u4, **lmhead_u3, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:6",
@@ -1169,7 +1161,6 @@ def build_phase2b_probe_pool(
     })
     _add("p11_nano_k23_keep4_topk1_td", "Ultra >=12x Nano u3-16k MTP K=23 + tq25 + QSA96 + keep:4 layers + skip PLE + FP32 GDN", kv="tq25", qsa_budget=96, spec_tokens=23, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
         **nano_mtp_u3, **lmhead_u3, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:4",
@@ -1178,7 +1169,6 @@ def build_phase2b_probe_pool(
     })
     _add("p12_ultra_k31_keep4_topk1_td", "Ceiling >=15x Nano u3-16k MTP K=31 + tq25 + QSA64 + keep:4 layers + skip PLE + FP32 GDN", kv="tq25", qsa_budget=64, spec_tokens=31, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
         **nano_mtp_u3, **lmhead_u3, **dense_fast,
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:4",
@@ -1561,7 +1551,6 @@ def build_phase2b_probe_pool(
     _add("p44_bridge_k11_keep24_topk3_td", "Bridge L5: keep:24 layers + K=11 + top_k=3 + tq25 + QSA256 + u4 lmhead + FP32 GDN + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=11, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
         **nuc_mtp_2, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.5",
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:24",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
@@ -1570,7 +1559,6 @@ def build_phase2b_probe_pool(
     _add("p45_bridge_k15_keep20_topk2_td", "Bridge L6: keep:20 layers + K=15 + top_k=2 + tq25 + QSA128 + u4 lmhead + FP32 GDN + trust-draft", kv="tq25", qsa_budget=128, spec_tokens=15, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
         **nuc_mtp_2, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.5",
-        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:20",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",

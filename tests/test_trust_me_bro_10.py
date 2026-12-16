@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive unit tests for the locked Phase 2B 10-level `--trust-me-bro` ladder,
-CLI wiring, Dokidoki standalone MTP auto-fill, compressed PM-KVQ auto-sizing,
-and `gguf_extension.load_cuda_toolchain` fix."""
+"""Comprehensive unit tests for the target-weight-untouched Phase 2B 10-level
+`--trust-me-bro` ladder, CLI wiring, Dokidoki standalone MTP auto-fill,
+compressed PM-KVQ auto-sizing, and `gguf_extension.load_cuda_toolchain` fix."""
 from __future__ import annotations
 
 import json
@@ -49,13 +49,13 @@ def _write_qwen4_gguf(path: Path, *, pad_bytes: int = 0) -> None:
 
 
 class TrustMeBro10Tests(unittest.TestCase):
-    def test_qwen4_all_11_levels_across_gpus_and_formats(self):
-        expected_kv = ["bf16", "k4v2", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25"]
-        expected_edge = [None, "k8v4", "k4v2", "k4v2", "k4v2", None, None, None, None, None, None]
-        expected_qsa = [2048, 512, 256, 256, 256, 256, 192, 192, 128, 128, 64]
-        expected_topk = [8, 5, 4, 4, 3, 3, 2, 2, 2, 2, 1]
-        expected_k = [3, 6, 8, 11, 10, 12, 15, 17, 20, 23, 31]
-        expected_lb = ["off", "hmm3", "hmm3", "hmm3", "strong", "strong", "strong", "strong", "strong", "strong", "strong"]
+    def test_qwen4_all_11_levels_zero_target_weight_requant(self):
+        expected_kv = ["bf16", "k8v4", "k4v2", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25"]
+        expected_edge = [None, None, "k8v4", "k4v2", "k4v2", None, None, None, None, None, None]
+        expected_qsa = [2048, 1024, 512, 256, 256, 256, 192, 192, 128, 128, 64]
+        expected_topk = [8, 8, 6, 5, 3, 3, 2, 2, 2, 2, 1]
+        expected_k = [3, 5, 6, 8, 10, 12, 15, 17, 20, 23, 31]
+        expected_lb = ["off", "off", "strong", "strong", "strong", "strong", "strong", "strong", "strong", "strong", "strong"]
         expected_skip = [None, None, None, None, "keep:30", "keep:24", "keep:18", "keep:12", "keep:9", "keep:6", "keep:4"]
 
         for fmt in ("itq", "gguf", "humming"):
@@ -76,70 +76,64 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual([s.loop_breaker for s in specs], expected_lb)
                 self.assertEqual([s.environment.get("KAILLM_QWEN4_SKIP_DECODE_LAYERS") for s in specs], expected_skip)
 
-                # Base (level 0) is strictly exact + lossless MTP K=3 (zero down-quant or lossy spec)
-                b0 = specs[0]
-                self.assertEqual(b0.activation_quant, "none")
-                self.assertEqual(b0.spec_mode, "mtp_lossless")
-                self.assertEqual(b0.environment.get("KAILLM_T2_LOSSY_SPEC"), "0")
-                self.assertEqual(b0.environment.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "0")
-                self.assertNotIn("KAILLM_ACT_QUANT_MTP", b0.environment)
-                self.assertNotIn("KAILLM_QWEN4_LMHEAD_QUANT", b0.environment)
+                # Base (0) and L1 (1) are strictly LOSSLESS verification!
+                for lvl in (0, 1):
+                    self.assertEqual(specs[lvl].spec_mode, "mtp_lossless")
+                    self.assertEqual(specs[lvl].environment.get("KAILLM_T2_LOSSY_SPEC"), "0")
+                    self.assertEqual(specs[lvl].environment.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "0")
+                self.assertEqual(specs[0].activation_quant, "none")
+                self.assertNotIn("KAILLM_ACT_QUANT_MTP", specs[0].environment)
 
-                # L1..L3: Full-40L Confidence-Gated Direct-Shortlist (NEVER ACCEPT_ALL!)
-                for lvl in (1, 2, 3):
+                # L2..L3: Full-40L Confidence-Gated Direct-Shortlist with exact_period > 0
+                for lvl in (2, 3):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "0")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CONF_GATE"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_NO_BI_GUARD"), "1")
-                    self.assertEqual(env.get("KAILLM_T2_SPEC_EXACT_PERIOD"), "0")
-                    self.assertNotIn("KAILLM_ACT_QUANT_DENSE", env)
-                self.assertEqual(specs[3].environment.get("KAILLM_QWEN4_MOE_BATCH_TOP_E"), "48")
+                    self.assertGreater(int(env.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0")), 0)
 
-                # L4: keep:30 + K=10 + TRUST_DRAFT_ALL=1, NO sym4_i8 dense (#234/#235!)
-                self.assertNotIn("KAILLM_ACT_QUANT_DENSE", specs[4].environment)
-                self.assertEqual(specs[4].environment.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "1")
-
-                # L5..L10: sym4_i8 dense on non-humming, omitted on humming
-                for lvl in range(5, 11):
+                # L4..L10: Progressive depth-skipped Trust-Draft
+                for lvl in range(4, 11):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "1")
-                    if fmt == "humming":
-                        self.assertNotIn("KAILLM_ACT_QUANT_DENSE", env)
-                    else:
-                        self.assertEqual(env.get("KAILLM_ACT_QUANT_DENSE"), "sym4_i8")
-
-                # lm_head quantization: u4 on L1..L8, u3 on L9..L10
-                for lvl in range(1, 9):
-                    self.assertEqual(specs[lvl].environment.get("KAILLM_QWEN4_LMHEAD_QUANT"), "u4")
                 for lvl in (9, 10):
-                    self.assertEqual(specs[lvl].environment.get("KAILLM_QWEN4_LMHEAD_QUANT"), "u3")
                     self.assertEqual(specs[lvl].environment.get("KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES"), "1")
                 self.assertEqual(specs[10].environment.get("KAILLM_QWEN4_SKIP_PLE_ON_DECODE"), "1")
 
-                # Global safety invariants across ALL 11 points:
-                #   - FP32 FlashInfer GDN state everywhere (never BF16/FP16!)
-                #   - legacy_tmb_level=0 everywhere (zero accidental Inkling side-effects!)
-                #   - LMHEAD_FP8_MIN_M >= 16 everywhere
-                #   - vLLM top-level --kv-cache-dtype auto everywhere
+                # HARD RULE: ZERO target checkpoint weight re-quantization across ALL 11 levels!
                 for s in specs:
+                    self.assertNotIn("KAILLM_QWEN4_LMHEAD_QUANT", s.environment)
+                    self.assertNotIn("KAILLM_T2_Q5_LM_HEAD", s.environment)
+                    self.assertNotIn("KAILLM_ACT_QUANT_DENSE", s.environment)
+                    self.assertEqual(s.environment.get("KAILLM_T2_Q4_DENSE"), "0")
+                    self.assertEqual(s.environment.get("KAILLM_T2_Q4_LMHEAD"), "0")
+                    self.assertEqual(s.environment.get("KAILLM_T2_I8_MOE"), "0")
+                    self.assertEqual(s.environment.get("KAILLM_T2_FP8_MOE"), "0")
+                    # FP32 FlashInfer GDN everywhere, legacy_tmb_level=0 everywhere, vLLM auto KV everywhere
                     self.assertEqual(s.mamba_cache_dtype, "auto")
                     self.assertEqual(s.mamba_ssm_cache_dtype, "auto")
                     self.assertEqual(s.legacy_tmb_level, 0)
                     self.assertEqual(s.vllm_kv_cache_dtype, "auto")
-                    self.assertEqual(s.environment.get("KAILLM_T2_I8_MOE"), "0")
-                    self.assertEqual(s.environment.get("KAILLM_T2_FP8_MOE"), "0")
-                    self.assertEqual(s.environment.get("KAILLM_T2_Q4_DENSE"), "0")
-                    self.assertEqual(s.environment.get("KAILLM_T2_Q4_LMHEAD"), "0")
                     self.assertGreaterEqual(int(s.environment.get("KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M", "0")), 16)
                     self.assertNotIn("KAILLM_QWEN4_SKIP_GDN_LAYERS", s.environment)
-                # L1..L10 set GPU-appropriate MTP act quant (u4_fp8 on sm_120, u4 on sm_86)
-                exp_mtp = "u4_fp8" if cap == "12.0" else "u4"
+
                 for lvl in range(1, 11):
-                    self.assertEqual(specs[lvl].environment.get("KAILLM_ACT_QUANT_MTP"), exp_mtp)
                     self.assertEqual(specs[lvl].environment.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS"), "512")
+
+    def test_draft_quant_toggle_disables_all_draft_weight_quant_cleanly(self):
+        fam = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
+        with mock.patch.object(tmb, "_ALLOW_DRAFT_QUANT", False):
+            for lvl in range(1, 11):
+                s = tmb.resolve_trust_me_bro(lvl, family=fam, capability="12.0")
+                self.assertEqual(s.environment.get("KAILLM_ACT_QUANT_MTP"), "off")
+                self.assertEqual(s.environment.get("KAILLM_ACT_QUANT_MTP_MOE"), "0")
+                self.assertNotIn("KAILLM_QWEN4_MTP_MOE_QUANT", s.environment)
+                self.assertNotIn("KAILLM_QWEN4_MTP_DENSE_MODE", s.environment)
+                self.assertNotIn("KAILLM_QWEN4_MTP_LMHEAD_QUANT", s.environment)
+                self.assertNotIn("KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST", s.environment)
 
     def test_exact_kv_memory_factors_match_kv_kernel_contract(self):
         # Verify exact bytes from kv-kernel-dev contract (#21): (2*b_per_head + 320) / 2368
@@ -182,19 +176,24 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual(prep["mamba_cache_dtype"], "auto")
                 self.assertEqual(prep["command"][prep["command"].index("--mamba-cache-dtype") + 1], "auto")
                 self.assertNotIn("--mamba-ssm-cache-dtype", prep["command"])
-                # Qwen4 NEVER exports legacy KAILLM_TRUST_ME_BRO (all knobs explicit)
                 self.assertNotIn("KAILLM_TRUST_ME_BRO", prep["environment"])
+                self.assertNotIn("KAILLM_QWEN4_LMHEAD_QUANT", prep["environment"])
+                self.assertNotIn("KAILLM_ACT_QUANT_DENSE", prep["environment"])
                 self.assertEqual(prep["speculative_method"], "mtp")
                 if lvl == 0:
                     self.assertEqual(prep["num_speculative_tokens"], 3)
                     self.assertEqual(prep["activation_quant"], "none")
                     self.assertEqual(prep["qwen4_kv_mode"], "bf16")
                     self.assertEqual(prep["loop_breaker"], "off")
-                elif lvl == 2:
+                elif lvl == 1:
+                    self.assertEqual(prep["num_speculative_tokens"], 5)
+                    self.assertEqual(prep["qwen4_kv_mode"], "k8v4")
+                    self.assertEqual(prep["loop_breaker"], "off")
+                elif lvl == 3:
                     self.assertEqual(prep["num_speculative_tokens"], 8)
                     self.assertEqual(prep["qwen4_kv_mode"], "tq25")
                     self.assertEqual(prep["environment"]["KAILLM_QWEN4_KV_EDGE_MODE"], "k4v2")
-                    self.assertEqual(prep["loop_breaker"], "hmm3:2")
+                    self.assertEqual(prep["loop_breaker"], "hmm3:2.5")
                 elif lvl == 10:
                     self.assertEqual(prep["num_speculative_tokens"], 31)
                     self.assertEqual(prep["loop_breaker"], "hmm3:2.5")
@@ -217,7 +216,6 @@ class TrustMeBro10Tests(unittest.TestCase):
         selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
         ext_spec = json.dumps({"method": "mtp", "model": "/models/qwen4-mtp-draft-1207"})
 
-        # Dokidoki + standalone MTP draft automatically inherits K=3 at Base (L0) and K=15 at L6!
         args_b0 = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "0", "--speculative-config", ext_spec, "--compute-capability", "12.0", "--dry-run"
         ]))
@@ -231,9 +229,7 @@ class TrustMeBro10Tests(unittest.TestCase):
         prep_l6 = serve.prepare_command(args_l6, selected, family=doki)
         self.assertEqual(prep_l6["speculative_method"], "mtp")
         self.assertEqual(prep_l6["num_speculative_tokens"], 15)
-        self.assertEqual(prep_l6["environment"]["KAILLM_ACT_QUANT_MTP"], "u4_fp8")
 
-        # `--spec-tokens 0` cleanly disables even external standalone MTP for No-MTP Ref!
         args_ref = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "0", "--speculative-config", ext_spec, "--spec-tokens", "0",
             "--compute-capability", "12.0", "--dry-run"
@@ -242,9 +238,8 @@ class TrustMeBro10Tests(unittest.TestCase):
         self.assertIsNone(prep_ref["speculative_method"])
         self.assertEqual(prep_ref["num_speculative_tokens"], 0)
 
-        # Explicit `--kv-cache-dtype tq4` overrides both KV_MODE and clears PM-KVQ KV_EDGE_MODE
         args_kv = p.parse_args(serve._normalize_argv([
-            "doki_dir", "--trust-me-bro", "2", "--kv-cache-dtype", "tq4", "--compute-capability", "12.0", "--dry-run"
+            "doki_dir", "--trust-me-bro", "3", "--kv-cache-dtype", "tq4", "--compute-capability", "12.0", "--dry-run"
         ]))
         prep_kv = serve.prepare_command(args_kv, selected, family=doki)
         self.assertEqual(prep_kv["qwen4_kv_mode"], "tq4")
@@ -252,7 +247,6 @@ class TrustMeBro10Tests(unittest.TestCase):
         self.assertNotIn("KAILLM_QWEN4_KV_EDGE_MODE", prep_kv["environment"])
         self.assertEqual(prep_kv["command"][prep_kv["command"].index("--kv-cache-dtype") + 1], "auto")
 
-        # Non-MTP Dokidoki without standalone draft defaults to spec=None, or ngram when opted in
         args_l2 = p.parse_args(serve._normalize_argv(["doki_dir", "--trust-me-bro", "2", "--compute-capability", "12.0", "--dry-run"]))
         prep_default = serve.prepare_command(args_l2, selected, family=doki)
         self.assertIsNone(prep_default["speculative_method"])
@@ -263,8 +257,6 @@ class TrustMeBro10Tests(unittest.TestCase):
 
     def test_cli_auto_kv_scales_for_qwen4_compressed_tmb_levels_and_base_mtp_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # 16.5 GiB GGUF on 24 GiB RTX 3090 at 73,728 context:
-            # Base (L0, BF16 + Lossless MTP scratch) fails min_kv check; L5 (tq25) fits cleanly!
             model = Path(tmp) / "qwen4_heavy.gguf"
             _write_qwen4_gguf(model, pad_bytes=int(16.5 * 2**30))
             gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24300, "name": "RTX 3090"}
@@ -287,7 +279,6 @@ class TrustMeBro10Tests(unittest.TestCase):
             kv_l5 = int(cmd_l5[cmd_l5.index("--kv-cache-memory-bytes") + 1])
             self.assertGreaterEqual(kv_l5, 1 * 2**30)
 
-            # Confirm Base (L0) reserves 1344 MiB MTP scratch on 24 GB 3090 vs `--spec-tokens 0` Ref!
             light = Path(tmp) / "qwen4_light.gguf"
             _write_qwen4_gguf(light, pad_bytes=int(12.5 * 2**30))
             cmd_base, _ = _prep(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "0"])
@@ -345,11 +336,9 @@ class TrustMeBro10Tests(unittest.TestCase):
             parts = env["LD_LIBRARY_PATH"].split(":")
             self.assertEqual(parts[0], str(cu13_lib.resolve()))
             self.assertEqual(parts[-1], "/usr/local/cuda/lib64")
-            # Idempotent on repeated call (no duplicate entries)
             serve._prepend_nvrtc_lib_dirs(env, extra_site_roots=[site_dir])
             self.assertEqual(env["LD_LIBRARY_PATH"].split(":").count(str(cu13_lib.resolve())), 1)
 
-        # High-K (K=31, B=8) FULL_DECODE_ONLY captures exact {1..8} | {q*32} (16 graphs, zero padding!)
         fam = {
             "architecture": "qwen4exp", "format": "gguf", "itq": True,
             "mtp_layers": 1, "speculation": "mtp", "cudagraph_mode": "FULL_DECODE_ONLY",

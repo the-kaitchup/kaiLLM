@@ -546,12 +546,6 @@ def _auto_kv_cache_bytes(
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
-        # Humming/Dokidoki checkpoints store lm_head in BF16 (~1,017 MiB); at L1..L10,
-        # KAILLM_QWEN4_LMHEAD_QUANT=u4|u3 repacks lm_head in place (~254/191 MiB),
-        # conservatively freeing >=640 MiB VRAM for KV cache.
-        if arch == "qwen4exp" and model_path.is_dir() and tmb_level is not None and tmb_level >= 1:
-            raw_weights = max(0, raw_weights - 640 * _MIB)
-
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
         has_ext_mtp = False
         spec_cfg_raw = _flag_value(forwarded, "--speculative-config")

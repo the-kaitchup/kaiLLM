@@ -519,11 +519,14 @@ class AutotuneTests(unittest.TestCase):
             self.assertGreaterEqual(len(pool), 12)
             self.assertEqual(pool[0]["id"], "base")
             self.assertNotIn("KAILLM_ACT_QUANT_MTP", pool[0]["environment"])
-            # Confirm LMHEAD_FP8_MIN_M >= 16 and KAILLM_QWEN4_KV_MODE everywhere (never QSA_KV_DTYPE!)
+            # Confirm LMHEAD_FP8_MIN_M >= 16, KAILLM_QWEN4_KV_MODE everywhere, and ZERO target weight quant!
             for c in pool:
                 self.assertGreaterEqual(int(c["environment"]["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
                 self.assertIn("KAILLM_QWEN4_KV_MODE", c["environment"])
                 self.assertNotIn("KAILLM_QWEN4_QSA_KV_DTYPE", c["environment"])
+                self.assertNotIn("KAILLM_QWEN4_LMHEAD_QUANT", c["environment"])
+                self.assertNotIn("KAILLM_T2_Q5_LM_HEAD", c["environment"])
+                self.assertNotIn("KAILLM_ACT_QUANT_DENSE", c["environment"])
                 self.assertLessEqual(int(c["spec_tokens"]), 31)
                 gdn_skip = c["environment"].get("KAILLM_QWEN4_SKIP_GDN_LAYERS")
                 if gdn_skip:
