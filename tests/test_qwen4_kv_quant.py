@@ -1763,6 +1763,124 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIs(seen_calls[0][1], dummy_cache)
         self.assertEqual(int(t_full[0].item()), 17)
 
+    def test_conf_gate_deferred_topp_skips_full_verify_rows(self):
+        """#195: CONF_GATE=1 defers apply_top_k_top_p from [B*(K+1), V] to ONLY [B, V]."""
+        import importlib.util
+        import numpy as np
+
+        try:
+            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs_mod
+        except ImportError:
+            self.skipTest("vllm rejection_sampler not installed in this Python env")
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        spec = importlib.util.spec_from_file_location("_test_rsu_defer", str(rsu_path))
+        rsu = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rsu)
+
+        seen = {"skip_flags": [], "deferred_fns": [], "draft_logits": [], "topp_shapes": []}
+
+        def _fake_rej(*args, **kwargs):
+            seen["draft_logits"].append(args[1])
+            fn = kwargs.get("deferred_top_k_top_p_fn")
+            seen["deferred_fns"].append(fn)
+            if fn is not None:
+                # Simulate applying deferred top-p to ONLY [B, V] (4 rows instead of 64!).
+                out = fn(torch.zeros((4, 32), dtype=torch.float32))
+                seen["topp_shapes"].append(tuple(out.shape))
+            return torch.zeros((4, 16), dtype=torch.int64), torch.ones((4,), dtype=torch.int32)
+
+        class _FakeStates:
+            def __init__(self, has_topp: bool):
+                self.has_topp = has_topp
+                self.temperature = SimpleNamespace(gpu=torch.full((4,), 0.7))
+                self.seeds = SimpleNamespace(gpu=torch.zeros((4,), dtype=torch.int64))
+
+            def get_top_k_top_p(self, idx_map, idx_map_np, vocab):
+                if self.has_topp:
+                    return None, torch.full((4,), 0.95), True
+                return None, None, False
+
+        class _FakeSampler:
+            def __init__(self, has_topp: bool):
+                self.return_sampling_mask = False
+                self.logprobs_mode = "raw_logprobs"
+                self.use_fp64_gumbel = False
+                self.sampling_states = _FakeStates(has_topp)
+
+            def apply_sampling_params(self, logits, *a, skip_top_k_top_p=False, **kw):
+                seen["skip_flags"].append(skip_top_k_top_p)
+                return logits
+
+        orig_rsu_fn = rs_mod.rejection_sample
+        try:
+            rs_mod.rejection_sample = rsu.rejection_sample
+            if hasattr(rs_mod.RejectionSampler, "_kaillm_defer_topp_patched"):
+                delattr(rs_mod.RejectionSampler, "_kaillm_defer_topp_patched")
+            rp._patch_conf_gate_deferred_topp()
+            rs_mod.rejection_sample = _fake_rej
+
+            dummy_rs = SimpleNamespace(
+                use_block_verification=False,
+                fly_window_size=0,
+                synthetic_conditional_rates=None,
+                watermark_key=None,
+                num_speculative_steps=15,
+                fly_entropy_threshold=0.3,
+                fly_entropy_top_k=3,
+                sampler=_FakeSampler(has_topp=True),
+            )
+            logits = torch.zeros((64, 32), dtype=torch.float32)
+            idx_map = torch.arange(4, dtype=torch.int32)
+            idx_map_np = np.arange(4, dtype=np.int32)
+            exp_idx = torch.arange(4, dtype=torch.int32).repeat_interleave(16)
+            exp_pos = torch.arange(16, dtype=torch.int32).repeat(4)
+            cu = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32)
+            ds = torch.zeros((64,), dtype=torch.int64)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0"},
+                    clear=False,
+                ),
+                mock.patch("vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p", side_effect=lambda x, *a, **kw: x),
+            ):
+                rs_mod.RejectionSampler._verify(
+                    dummy_rs, logits, torch.zeros((4, 15, 32)), ds, ds, cu,
+                    idx_map, idx_map_np, exp_idx, exp_pos, np.full((4,), 100), ds,
+                )
+            self.assertEqual(seen["skip_flags"], [True])
+            self.assertIsNone(seen["draft_logits"][0])
+            self.assertIsNotNone(seen["deferred_fns"][0])
+            self.assertEqual(seen["topp_shapes"], [(4, 32)])
+
+            # Greedy (no top_k/top_p): deferred_fn MUST be None (0 index_select overhead!).
+            dummy_rs.sampler = _FakeSampler(has_topp=False)
+            with mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0"},
+                clear=False,
+            ):
+                rs_mod.RejectionSampler._verify(
+                    dummy_rs, logits, torch.zeros((4, 15, 32)), ds, ds, cu,
+                    idx_map, idx_map_np, exp_idx, exp_pos, np.full((4,), 100), ds,
+                )
+            self.assertEqual(seen["skip_flags"], [True, True])
+            self.assertIsNone(seen["deferred_fns"][1])
+        finally:
+            rs_mod.rejection_sample = orig_rsu_fn
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1568,6 +1568,7 @@ def _resample_kernel(
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     LOSSY_MODE: tl.constexpr,
+    PACKED_RESAMPLE_LOGITS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -1595,8 +1596,9 @@ def _resample_kernel(
     block_idx = tl.program_id(1)
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block < vocab_size
+    target_row = req_idx.to(tl.int64) if PACKED_RESAMPLE_LOGITS else resample_token_idx
     target_logits = tl.load(
-        target_logits_ptr + resample_token_idx * target_logits_stride + block,
+        target_logits_ptr + target_row * target_logits_stride + block,
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
@@ -1866,6 +1868,7 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
+    deferred_top_k_top_p_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     assert draft_logits is None or (
@@ -2238,6 +2241,28 @@ def rejection_sample(
         num_warps=1,
     )
 
+    # Optional deferred top-k/top-p on ONLY the `num_reqs` bonus/rejected rows ([B, V])
+    # instead of all `B*(K+1)` verify rows — cuts top-p traffic by (K+1)x and dodges the
+    # 64-row `_apply_topp_split` cliff on B=4/8 high-K ConfGate!
+    resample_target_logits = target_logits
+    packed_resample_logits = False
+    if (
+        deferred_top_k_top_p_fn is not None
+        and not has_draft_logits
+        and num_reqs > 0
+        and num_logits > 0
+    ):
+        resample_rows = (
+            cu_num_logits[:-1].to(torch.int64) + num_sampled.to(torch.int64)
+        ).clamp(0, num_logits - 1)
+        resample_target_logits = target_logits.index_select(0, resample_rows)
+        if resample_target_logits.dtype != torch.float32:
+            resample_target_logits = resample_target_logits.float()
+        resample_target_logits = deferred_top_k_top_p_fn(resample_target_logits)
+        if resample_target_logits.stride(-1) != 1:
+            resample_target_logits = resample_target_logits.contiguous()
+        packed_resample_logits = True
+
     # Resample the rejected/bonus tokens.
     RESAMPLE_BLOCK_SIZE = 1024
     resample_num_blocks = triton.cdiv(vocab_size, RESAMPLE_BLOCK_SIZE)
@@ -2255,8 +2280,8 @@ def rejection_sample(
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
-        target_logits,
-        target_logits.stride(0),
+        resample_target_logits,
+        resample_target_logits.stride(0),
         target_rejected_logsumexp,
         draft_logits,
         draft_logits_stride_0,
@@ -2287,6 +2312,7 @@ def rejection_sample(
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
         LOSSY_MODE=lossy_mode,
+        PACKED_RESAMPLE_LOGITS=packed_resample_logits,
     )
 
     # Insert the resampled tokens into the output sampled.

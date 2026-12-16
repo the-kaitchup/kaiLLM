@@ -2418,6 +2418,132 @@ def _patch_trust_draft_fast_verify() -> None:
     runner_cls._kaillm_trust_fast_verify_patched = True
 
 
+def _patch_conf_gate_deferred_topp() -> None:
+    """Defer `apply_top_k_top_p` from `[B*(K+1), V]` to `[B, V]` under `CONF_GATE=1` + Direct-Shortlist.
+
+    Eliminates the 64-row `_apply_topp_split` cliff on `B=4` (`4*(15+1)=64`) and cuts
+    `top_k/top_p` traffic by `(K+1)x` on `B=1/2/4/8` while preserving exact `top_k/top_p`
+    on every bonus & resampled token. Opt out with `KAILLM_T2_SPEC_DEFER_TOPP=0`.
+    """
+    import inspect
+
+    from vllm.config.model import PROCESSED_LOGPROBS_MODES
+    from vllm.v1.sample.ops import topk_topp_sampler as _topk_topp_mod
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs_mod
+
+    rs_cls = getattr(rs_mod, "RejectionSampler", None)
+    if rs_cls is None or getattr(rs_cls, "_kaillm_defer_topp_patched", False):
+        return
+    if "deferred_top_k_top_p_fn" not in inspect.signature(rs_mod.rejection_sample).parameters:
+        return
+    orig_verify = rs_cls._verify
+
+    @wraps(orig_verify)
+    def verify_with_deferred_topp(
+        self,
+        logits,
+        draft_logits,
+        draft_sampled,
+        pos,
+        cu_num_logits,
+        idx_mapping,
+        idx_mapping_np,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        seq_lens_upper_bound_np,
+        verify_draft_sampled,
+    ):
+        conf_gate = os.environ.get("KAILLM_T2_SPEC_CONF_GATE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        ds_raw = os.environ.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST", "").strip().lower()
+        direct_shortlist = ds_raw not in ("0", "false", "no", "off")
+        defer_raw = os.environ.get("KAILLM_T2_SPEC_DEFER_TOPP", "").strip().lower()
+        defer_topp = (
+            conf_gate
+            and not trust_all
+            and direct_shortlist
+            and defer_raw not in ("0", "false", "no", "off")
+            and not self.use_block_verification
+            and self.fly_window_size == 0
+            and self.synthetic_conditional_rates is None
+            and self.watermark_key is None
+            and not self.sampler.return_sampling_mask
+            and self.sampler.logprobs_mode not in PROCESSED_LOGPROBS_MODES
+        )
+        if not defer_topp:
+            return orig_verify(
+                self,
+                logits,
+                draft_logits,
+                draft_sampled,
+                pos,
+                cu_num_logits,
+                idx_mapping,
+                idx_mapping_np,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                verify_draft_sampled,
+            )
+        processed_logits = self.sampler.apply_sampling_params(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            draft_sampled,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=True,
+        )
+        top_k, top_p, has_topp_only_rows = self.sampler.sampling_states.get_top_k_top_p(
+            idx_mapping, idx_mapping_np, processed_logits.shape[-1]
+        )
+        deferred_fn = (
+            (
+                lambda r_logits: _topk_topp_mod.apply_top_k_top_p(
+                    r_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
+                )
+            )
+            if (top_k is not None or top_p is not None)
+            else None
+        )
+        sampled, num_sampled = rs_mod.rejection_sample(
+            processed_logits,
+            None,
+            verify_draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            self.sampler.sampling_states.temperature.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            self.num_speculative_steps,
+            self.synthetic_conditional_rates,
+            use_fp64=self.sampler.use_fp64_gumbel,
+            use_block_verification=self.use_block_verification,
+            fly_window_size=self.fly_window_size,
+            fly_entropy_threshold=self.fly_entropy_threshold,
+            fly_entropy_top_k=self.fly_entropy_top_k,
+            deferred_top_k_top_p_fn=deferred_fn,
+        )
+        return processed_logits, sampled, num_sampled
+
+    rs_cls._verify = verify_with_deferred_topp
+    rs_cls._kaillm_defer_topp_patched = True
+
+
 def _resolve_qsa_budget_override(config, prefix: str = "") -> int | None:
     """Resolve optional `KAILLM_QWEN4_QSA_BUDGET` / `KAILLM_QWEN4_MTP_QSA_BUDGET` override."""
     if _is_mtp_prefix(prefix):
@@ -3044,6 +3170,10 @@ def install() -> None:
         pass
     try:
         _patch_trust_draft_fast_verify()
+    except ImportError:
+        pass
+    try:
+        _patch_conf_gate_deferred_topp()
     except ImportError:
         pass
     try:
