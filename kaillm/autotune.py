@@ -1025,46 +1025,59 @@ def build_phase2b_probe_pool(
     # 0. Base = Vanilla Lossless MTP K=3 + exact BF16 KV + exact activations (no MTP down-quant!)
     _add("base", "Base (Lossless MTP K=3 + BF16 KV)", act=base_act, kv="bf16", qsa_budget=2048, spec_tokens=3, env={})
 
-    # Progressive MTP drafter tiers (0.0000 KL under lossless verify; unlocks fast K=4..32!)
-    fast_mtp = {
+    # Progressive MTP drafter tiers:
+    #   - lossless_mtp: keeps full top_k=8 & QSA=1024 so lossless acceptance stays high (#129),
+    #     while Q4_0 MoE + u4 lm_head halves draft latency at ~0% acceptance loss!
+    #   - fast_mtp / tiny_mtp / nano_mtp: progressive shortlist (32k->16k u4/u3) & top_k=4->2->0 for lossy tiers!
+    lossless_mtp = {
         "KAILLM_ACT_QUANT_MTP": "u4_fp8" if has_fp8 else "u4",
         "KAILLM_ACT_QUANT_MTP_MOE": "1",
         "KAILLM_QWEN4_MTP_MOE_QUANT": "q4_0",
         "KAILLM_QWEN4_MTP_DENSE_MODE": "sym4_i8",
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "8",
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "1024",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+    }
+    fast_mtp = {
+        **lossless_mtp,
         "KAILLM_QWEN4_MTP_MOE_TOPK": "4",
         "KAILLM_QWEN4_MTP_QSA_BUDGET": "256",
-        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "32768",
     }
     tiny_mtp = {
         **fast_mtp,
         "KAILLM_QWEN4_MTP_MOE_TOPK": "2",
         "KAILLM_QWEN4_MTP_QSA_BUDGET": "128",
-        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
-        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "32768",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "16384",
     }
-    nano_mtp = {
+    nano_mtp_u4 = {
         **tiny_mtp,
         "KAILLM_QWEN4_MTP_MOE_TOPK": "0",  # shared-expert-only ultra-fast drafter!
         "KAILLM_QWEN4_MTP_QSA_BUDGET": "64",
-        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u2",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
         "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "16384",
+    }
+    nano_mtp_u3 = {
+        **nano_mtp_u4,
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
     }
     lmhead_u4 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u4", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
     lmhead_u3 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u3", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
     dense_fast = {"KAILLM_ACT_QUANT_DENSE_FP8": "prenorm" if has_fp8 else "off", "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "16"}
 
-    # Tier 1–3: Near-lossless to gentle (~1.25x - 1.8x over Base)
-    _add("p01_fast_mtp_kv8", "Fast MTP K=4 + 8-bit KV + i8 Act", kv=kv_8bit, spec_tokens=4, env={**fast_mtp, **dense_fast})
-    _add("p02_fast_mtp_k8v4_lm4", "Fast MTP K=5 + k8v4 + u4 lm_head", kv="k8v4", spec_tokens=5, env={**fast_mtp, **lmhead_u4, **dense_fast})
-    _add("p03_k4v2_qsa1024_k6", "Fast MTP K=6 + k4v2 + QSA1024 + prob=0.15", kv="k4v2", qsa_budget=1024, spec_tokens=6, env={
-        **fast_mtp, **lmhead_u4, **dense_fast,
+    # Tier 1–3: Near-lossless to gentle (lossless verify: full MTP top_k=8 / QSA=1024 for max accept!)
+    _add("p01_fast_mtp_kv8", "Lossless Q4 MTP K=4 + 8-bit KV + i8 Act", kv=kv_8bit, spec_tokens=4, env={**lossless_mtp, **dense_fast})
+    _add("p02_fast_mtp_k8v4_lm4", "Lossless Q4 MTP K=5 + k8v4 + u4 lm_head", kv="k8v4", spec_tokens=5, env={**lossless_mtp, **lmhead_u4, **dense_fast})
+    _add("p03_k4v2_qsa1024_k6", "Lossless Q4 MTP K=6 + k4v2 + QSA1024 + prob=0.15", kv="k4v2", qsa_budget=1024, spec_tokens=6, env={
+        **lossless_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "6", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.15", "KAILLM_QWEN4_MOE_MIN_K": "3",
     })
 
-    # Tier 4–6: Medium (~2.0x - 3.8x over Base: dynamic MoE + mild/med lossy K=7..10 + GDN skip)
-    _add("p04_k4v2_topk5_mild_k7", "Tiny MTP K=7 + k4v2 + QSA512 + top_k=5 + mild lossy + hmm3", kv="k4v2", qsa_budget=512, spec_tokens=7, loop_breaker="hmm3", env={
-        **tiny_mtp, **lmhead_u4, **dense_fast,
+    # Tier 4–6: Medium (~2.0x - 4.0x over Base: dynamic MoE + mild/med lossy K=7..10 + GDN skip)
+    _add("p04_k4v2_topk5_mild_k7", "Fast MTP K=7 + k4v2 + QSA512 + top_k=5 + mild lossy + hmm3", kv="k4v2", qsa_budget=512, spec_tokens=7, loop_breaker="hmm3", env={
+        **fast_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "5", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.22", "KAILLM_QWEN4_MOE_MIN_K": "3",
         "KAILLM_T2_LOSSY_SPEC": "1",
@@ -1091,47 +1104,52 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_GREEDY_GAP": "1.4", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
     })
 
-    # Tier 7–10: Aggressive to Ultra >=10x (Nano MTP K=12..31 + whole-GDN skip + trust-draft!)
-    _add("p07_nano_k12_skip14gdn_topk3", "Nano MTP K=12 + tq25 + QSA256 + top_k=3 + skip 14 GDN + aggr lossy", kv="tq25", qsa_budget=256, spec_tokens=12, loop_breaker="hmm3", env={
-        **nano_mtp, **lmhead_u3, **dense_fast,
+    # Tier 7–10: Aggressive to Ultra >=10x (u4 shortlist K=12..23 for B=8 KV fit & quality + K=31 ceiling!)
+    _add("p07_nano_k12_skip12gdn_topk3", "Tiny u4-16k MTP K=12 + tq25 + QSA256 + top_k=3 + skip 12 GDN + aggr lossy", kv="tq25", qsa_budget=256, spec_tokens=12, loop_breaker="hmm3", env={
+        **tiny_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.35", "KAILLM_QWEN4_MOE_MIN_K": "1",
-        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:14",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:12",
         "KAILLM_T2_LOSSY_SPEC": "1",
         "KAILLM_T2_SPEC_BETA": "4.0", "KAILLM_T2_SPEC_MAX_GAP": "4.5",
         "KAILLM_T2_SPEC_GREEDY_GAP": "2.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
     })
-    _add("p08_nano_k16_skip18gdn_topk2", "Nano MTP K=16 + tq25 + QSA192 + top_k=2 + skip 18 GDN + trust-draft", kv="tq25", qsa_budget=192, spec_tokens=16, loop_breaker="strong", env={
-        **nano_mtp, **lmhead_u3, **dense_fast,
+    _add("p08_nano_k15_skip14gdn_topk3_td", "Nano u4-16k MTP K=15 + tq25 + QSA256 + top_k=3 + skip 14 GDN + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="strong", env={
+        **nano_mtp_u4, **lmhead_u4, **dense_fast,
+        "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
+        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.35", "KAILLM_QWEN4_MOE_MIN_K": "1",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:14",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+    })
+    _add("p09_nano_k19_skip18gdn_topk2_td", "Nano u4-16k MTP K=19 + tq25 + QSA192 + top_k=2 + skip 18 GDN + trust-draft", kv="tq25", qsa_budget=192, spec_tokens=19, loop_breaker="strong", env={
+        **nano_mtp_u4, **lmhead_u4, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_MOE_PROB_THRESH": "0.40", "KAILLM_QWEN4_MOE_MIN_K": "1",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:18",
-        "KAILLM_T2_LOSSY_SPEC": "1",
-        "KAILLM_T2_SPEC_BETA": "5.5", "KAILLM_T2_SPEC_MAX_GAP": "6.0",
-        "KAILLM_T2_SPEC_GREEDY_GAP": "2.8", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
     })
-    _add("p09_nano_k20_skip22gdn_topk2", "Nano MTP K=20 + tq25 + QSA128 + top_k=2 + skip 22 GDN + trust-draft", kv="tq25", qsa_budget=128, spec_tokens=20, loop_breaker="strong", env={
-        **nano_mtp, **lmhead_u3, **dense_fast,
+    _add("p10_nano_k23_skip22gdn_topk2_td", "Nano u4-16k MTP K=23 + tq25 + QSA128 + top_k=2 + skip 22 GDN + trust-draft", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="strong", env={
+        **nano_mtp_u4, **lmhead_u3, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.45", "KAILLM_QWEN4_MOE_MIN_K": "1",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:22",
         "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
     })
-    _add("p10_nano_k24_skip24gdn_topk1", "Nano MTP K=24 + tq25 + QSA96 + top_k=1 + skip 24 GDN + trust-draft", kv="tq25", qsa_budget=96, spec_tokens=24, loop_breaker="strong", env={
-        **nano_mtp, **lmhead_u3, **dense_fast,
+    _add("p11_nano_k23_skipall_topk1_td", "Ultra >=10x Nano u3-16k MTP K=23 + tq25 + QSA96 + top_k=1 + skip all GDN/MoE", kv="tq25", qsa_budget=96, spec_tokens=23, loop_breaker="strong", env={
+        **nano_mtp_u3, **lmhead_u3, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:24",
-        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "all",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "all",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
     })
-    _add("p11_ultra_k31_skipallgdn_topk1", "Ultra >=10x Nano MTP K=31 + tq25 + QSA64 + top_k=1 + skip all GDN/MoE + trust-draft", kv="tq25", qsa_budget=64, spec_tokens=31, loop_breaker="strong", env={
-        **nano_mtp, **lmhead_u3, **dense_fast,
+    _add("p12_ultra_k31_skipall_topk1_td", "Ceiling Nano u3-16k MTP K=31 + tq25 + QSA64 + top_k=1 + skip all GDN/MoE", kv="tq25", qsa_budget=64, spec_tokens=31, loop_breaker="strong", env={
+        **nano_mtp_u3, **lmhead_u3, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "all",
