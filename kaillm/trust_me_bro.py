@@ -37,9 +37,91 @@ from typing import Any
 MAX_TRUST_ME_BRO_LEVEL = 10
 MIN_TRUST_ME_BRO_LEVEL = 0
 
-# Single switch controlling MTP draft-head-only compression (target weights are
-# NEVER re-quantized regardless of this flag).
+# Single switch controlling speculator/drafter-only compression (target weights
+# are NEVER modified regardless of this flag).
 _ALLOW_DRAFT_QUANT: bool = True
+
+# Canonical multi-speculator backends & default Qwen4-35B-A3B DFlash2 drafters.
+SPECULATOR_METHODS: tuple[str, ...] = ("mtp", "dflash", "ngram_gpu", "ngram", "none")
+DFLASH2_DEFAULT_MODEL = "quant-mind/Qwen4-35B-A3B-DFlash2-W4A16"
+DFLASH2_BF16_MODEL = "RadixArk/Qwen4-35B-A3B-Dflash2"
+
+
+def speculator_display_name(spec_method: str | None, spec_tokens: int | None = None) -> str:
+    """Plain-English single-cell label for the active speculator backend."""
+    if spec_tokens is not None and int(spec_tokens) <= 0:
+        return "Off"
+    m = str(spec_method or "none").strip().lower()
+    if m in ("", "none", "off"):
+        return "Off"
+    if m == "mtp":
+        return "MTP"
+    if m in ("dflash", "dflash2"):
+        return "DFlash2"
+    if m == "ngram_gpu":
+        return "NgramGPU"
+    if m == "ngram":
+        return "Ngram"
+    return m
+
+
+def build_speculative_config(
+    spec_method: str | None,
+    spec_tokens: int,
+    *,
+    spec_model: str | None = None,
+    lookup_min: int = 2,
+    lookup_max: int = 5,
+) -> dict[str, Any] | None:
+    """Construct a valid vLLM `--speculative-config` dict for `mtp`, `dflash`, `ngram_gpu`, or `ngram`."""
+    m = str(spec_method or "none").strip().lower()
+    k = int(spec_tokens or 0)
+    if k <= 0 or m in ("", "none", "off"):
+        return None
+    if m == "mtp":
+        cfg: dict[str, Any] = {"method": "mtp", "num_speculative_tokens": k}
+        if spec_model:
+            cfg["model"] = str(spec_model)
+        return cfg
+    if m in ("dflash", "dflash2"):
+        model_ref = str(spec_model or DFLASH2_DEFAULT_MODEL)
+        return {
+            "method": "dflash",
+            "model": model_ref,
+            "num_speculative_tokens": k,
+            "draft_load_config": {"load_format": "auto"},
+        }
+    if m in ("ngram_gpu", "ngram"):
+        return {
+            "method": m,
+            "num_speculative_tokens": k,
+            "prompt_lookup_min": int(lookup_min),
+            "prompt_lookup_max": int(lookup_max),
+        }
+    raise ValueError(f"Unsupported speculator method {spec_method!r}; expected one of {SPECULATOR_METHODS}")
+
+
+def estimate_dflash_vram_bytes(
+    spec_model: str | None = None,
+    *,
+    max_num_seqs: int = 8,
+) -> int:
+    """Estimate total GPU VRAM for Qwen4 DFlash2 drafter weights + 5x sw=2048 BF16 KV + scratch.
+
+    DFlash2-W4A16 (`quant-mind/Qwen4-35B-A3B-DFlash2-W4A16`): ~0.38 GiB weights.
+    DFlash2-BF16 (`RadixArk/Qwen4-35B-A3B-Dflash2`): ~0.79 GiB weights.
+    Sliding-window KV (`5` layers × `2048` tokens × `5.1 KB/tok` ≈ `52 MiB/seq` capped at
+    `max_num_seqs` + ~256 MiB graph/activation scratch). Notably drops MTP's 11th QSA layer!
+    """
+    mib = 1024 * 1024
+    ref = str(spec_model or DFLASH2_DEFAULT_MODEL).lower()
+    is_bf16 = ("bf16" in ref or "radixark" in ref) and not any(
+        tok in ref for tok in ("w4", "int4", "q4", "gptq", "awq", "fp8")
+    )
+    weight_bytes = 810 * mib if is_bf16 else 400 * mib
+    # 5 layers * 2048 window * ~5.1 KiB/tok (~10.5 MiB/seq across 5 layers) + 256 MiB CG scratch
+    sw_kv_bytes = min(max(int(max_num_seqs), 1), 16) * 24 * mib
+    return weight_bytes + sw_kv_bytes + 256 * mib
 
 # Canonical Qwen4 QSA KV cache modes (kept in sync with qwen4/qsa_kv_quant.py).
 QWEN4_KV_MODES: tuple[str, ...] = (
@@ -213,12 +295,14 @@ class TrustMeBroLevelSpec:
     mamba_ssm_cache_dtype: str  # "auto" (FP32 FlashInfer GDN)
     qsa_budget: int
     moe_topk: int
-    spec_mode: str  # "off" | "mtp_lossless" | "mtp_confgate_*" | "mtp_trust_draft"
+    spec_mode: str  # "off" | "mtp_lossless" | "mtp_confgate_*" | "mtp_trust_draft" | "dflash_*" | "ngram_gpu"
     spec_tokens: int
-    spec_fallback: str  # "none" | "ngram"
+    spec_fallback: str  # "none" | "ngram" | "ngram_gpu"
     loop_breaker: str  # "off" | "hmm3" | "strong"
     legacy_tmb_level: int  # 0 for Qwen4 (explicit env vars); 0..3 for legacy Inkling
     environment: dict[str, str] = field(default_factory=dict)
+    spec_method: str = "mtp"  # "mtp" | "dflash" | "ngram_gpu" | "none"
+    spec_model: str | None = None  # optional external draft/DFlash2 repo or path
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -384,6 +468,8 @@ def resolve_qwen4_level(
             loop_breaker="off",
             legacy_tmb_level=0,
             environment=env,
+            spec_method="mtp",
+            spec_model=None,
         )
 
     act_mode = _act_fast()
@@ -445,6 +531,8 @@ def resolve_qwen4_level(
         mtp_cfg: dict[str, str],
         verify_env: dict[str, str],
         extra_env: dict[str, str] | None = None,
+        spec_method: str = "mtp",
+        spec_model: str | None = None,
     ) -> TrustMeBroLevelSpec:
         env = {
             **base_guards,
@@ -489,6 +577,8 @@ def resolve_qwen4_level(
             loop_breaker=loop_breaker,
             legacy_tmb_level=0,
             environment=env,
+            spec_method=spec_method,
+            spec_model=spec_model,
         )
 
     # ------------------------------------------------------------------
@@ -788,6 +878,8 @@ def resolve_trust_me_bro(
             loop_breaker="off",
             legacy_tmb_level=0,
             environment={"KAILLM_TRUST_ME_BRO_LEVEL": "0"},
+            spec_method="none",
+            spec_model=None,
         )
     tier_map = {
         1: ("inkling_tmb1", "L1 Balanced", "near_lossless", "Quest256 sparse attn + FP8/INT8 prefill MoE + W4A8/W5A8 dense & lm_head + exact spec."),
@@ -820,6 +912,8 @@ def resolve_trust_me_bro(
         loop_breaker="off",
         legacy_tmb_level=legacy,
         environment={"KAILLM_TRUST_ME_BRO_LEVEL": str(lvl)},
+        spec_method="none",
+        spec_model=None,
     )
 
 
@@ -843,16 +937,17 @@ def format_ladder_markdown(
     """Render a plain-English Markdown summary table of Base + L1..L10 with strictly one value per cell."""
     specs = all_levels(family=family, capability=capability)
     lines = [
-        "| Level | Profile | Risk Tier | Activation Quant | KV Cache | KV Edge | KV Factor | QSA Budget | MoE Top-K | Decode Layers | Speculation Mode | Spec Tokens | Loop Breaker |",
-        "|---|---|---|---|---|---|---:|---:|---:|---|---|---:|---|",
+        "| Level | Profile | Risk Tier | Activation Quant | KV Cache | KV Edge | KV Factor | QSA Budget | MoE Top-K | Decode Layers | Speculator | Speculation Mode | Spec Tokens | Loop Breaker |",
+        "|---|---|---|---|---|---|---:|---:|---:|---|---|---|---|---|",
     ]
     for s in specs:
         lvl_tag = "Base" if s.level == 0 else f"L{s.level}"
         kv_edge = s.environment.get("KAILLM_QWEN4_KV_EDGE_MODE") or "-"
         dec_layers = s.environment.get("KAILLM_QWEN4_SKIP_DECODE_LAYERS") or "all:40"
+        spec_lbl = speculator_display_name(s.spec_method, s.spec_tokens)
         lines.append(
             f"| {lvl_tag} | `{s.name}` | {s.risk_tier} | `{s.activation_quant}` | "
             f"`{s.kv_mode}` | `{kv_edge}` | {s.kv_bytes_factor:.2f}x | {s.qsa_budget} | "
-            f"{s.moe_topk} | `{dec_layers}` | `{s.spec_mode}` | {s.spec_tokens} | `{s.loop_breaker}` |"
+            f"{s.moe_topk} | `{dec_layers}` | {spec_lbl} | `{s.spec_mode}` | {s.spec_tokens} | `{s.loop_breaker}` |"
         )
     return "\n".join(lines)

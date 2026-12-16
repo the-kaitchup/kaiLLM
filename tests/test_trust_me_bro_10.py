@@ -353,6 +353,56 @@ class TrustMeBro10Tests(unittest.TestCase):
         caps = prep["capture_sizes"]
         self.assertEqual(caps, [1, 2, 3, 4, 5, 6, 7, 8, 32, 64, 96, 128, 160, 192, 224, 256])
 
+    def test_multi_speculator_dflash_and_ngram_gpu_plumbing_and_vram_accounting(self):
+        doki = {"architecture": "qwen4exp", "format": "humming", "humming": True, "itq": False, "speculation": "none", "mtp_layers": 0}
+        p = serve.parser()
+        selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
+
+        # 1. --dflash builds multi-batch DFlash2 speculative config and inherits K<=7 from --trust-me-bro
+        args_df = p.parse_args(serve._normalize_argv([
+            "doki_dir", "--trust-me-bro", "3", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
+            "--max-num-seqs", "8", "--compute-capability", "12.0", "--dry-run",
+        ]))
+        prep_df = serve.prepare_command(args_df, selected, family=doki)
+        self.assertEqual(prep_df["speculative_method"], "dflash")
+        self.assertEqual(prep_df["speculative_model"], tmb.DFLASH2_DEFAULT_MODEL)
+        self.assertEqual(prep_df["num_speculative_tokens"], 7)
+
+        # 2. --spec-method ngram_gpu builds 0-VRAM GPU prompt-lookup spec config
+        args_ng = p.parse_args(serve._normalize_argv([
+            "doki_dir", "--trust-me-bro", "1", "--spec-method", "ngram_gpu",
+            "--compute-capability", "12.0", "--dry-run",
+        ]))
+        prep_ng = serve.prepare_command(args_ng, selected, family=doki)
+        self.assertEqual(prep_ng["speculative_method"], "ngram_gpu")
+        self.assertEqual(prep_ng["num_speculative_tokens"], 5)
+
+        # 3. cli.py VRAM accounting: DFlash2-W4A16 & ngram_gpu free VRAM vs MTP on 24 GB RTX 3090
+        with tempfile.TemporaryDirectory() as tmp:
+            chima = Path(tmp) / "chima.gguf"
+            _write_qwen4_gguf(chima, pad_bytes=int(13.0 * 2**30))
+            gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24300, "name": "RTX 3090"}
+            payload = ROOT / "runtime-source"
+
+            def _kv_bytes(argv):
+                norm = cli._normalize_cli_argv(argv)
+                args, fwd = cli.parser().parse_known_args(norm)
+                with mock.patch.object(cli, "payload_root", return_value=payload), \
+                     mock.patch.object(cli, "query_gpu", return_value=gpu_3090), \
+                     mock.patch.object(cli, "check_host_compiler", return_value=None):
+                    cmd, _ = cli.prepare_serve(args, fwd)
+                return int(cmd[cmd.index("--kv-cache-memory-bytes") + 1])
+
+            kv_mtp = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1"])
+            kv_df_w4 = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1", "--dflash", tmb.DFLASH2_DEFAULT_MODEL])
+            kv_df_bf16 = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1", "--dflash", tmb.DFLASH2_BF16_MODEL])
+            kv_ngram = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1", "--spec-method", "ngram_gpu"])
+            # W4A16 DFlash2 leaves >400 MiB more KV than BF16 DFlash2 & >400 MiB more than MTP scratch;
+            # 0-VRAM ngram_gpu leaves strictly most KV!
+            self.assertGreater(kv_ngram, kv_df_w4)
+            self.assertGreater(kv_df_w4, kv_df_bf16)
+            self.assertGreater(kv_df_w4, kv_mtp)
+
 
 if __name__ == "__main__":
     unittest.main()

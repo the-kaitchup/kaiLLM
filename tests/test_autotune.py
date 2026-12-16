@@ -146,6 +146,16 @@ class AutotuneTests(unittest.TestCase):
         )
         self.assertTrue(f10_3090["feasible"])
         self.assertGreaterEqual(f10_3090["max_feasible_batch"], 8)
+        # Verify DFlash2-W4A16 & ngram_gpu feasibility pricing (drops MTP 11th QSA layer -> smaller 1-seq KV!)
+        from dataclasses import replace
+        sp_mtp = tmb.resolve_trust_me_bro(1, family=chima.as_family(), capability="8.6")
+        sp_df = replace(sp_mtp, spec_method="dflash", spec_model=tmb.DFLASH2_DEFAULT_MODEL, spec_tokens=7)
+        sp_ng = replace(sp_mtp, spec_method="ngram_gpu", spec_model=None, spec_tokens=5)
+        fm = autotune.estimate_level_feasibility(sp_mtp, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
+        fd = autotune.estimate_level_feasibility(sp_df, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
+        fn = autotune.estimate_level_feasibility(sp_ng, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
+        self.assertLess(fd["est_kv_1seq_gib"], fm["est_kv_1seq_gib"])
+        self.assertGreater(fn["est_available_kv_gib"], fd["est_available_kv_gib"])
 
     def test_pareto_frontier_token_efficiency_and_budget_selection(self):
         prof = _synthetic_profile()
@@ -193,6 +203,7 @@ class AutotuneTests(unittest.TestCase):
             self.assertIn("Raw Decode, Prefill Speed, Runtime Health & Configuration", md)
             self.assertIn("Effective Decode B=1", md)
             self.assertIn("Raw Decode B=1", md)
+            self.assertIn("| Speculator |", md)
             self.assertIn("LongCtx Acc", md)
             self.assertIn("★", md)
             self.assertIn("token_efficiency", csv_txt)
@@ -546,6 +557,10 @@ class AutotuneTests(unittest.TestCase):
             self.assertNotIn("--num-speculative-tokens", argv)
             parsed = serve_parser.parse_args(argv[4:])
             self.assertEqual(parsed.model, "/tmp/m.gguf")
+        # Confirm DFlash2 & NgramGPU probe candidates exist in pool and parse cleanly!
+        c_ids = {c["id"] for c in pool}
+        self.assertIn("df01_dflash_lossless_k7_k8v4", c_ids)
+        self.assertIn("ng01_ngram_gpu_lossless_k5_k8v4", c_ids)
         # Also verify native --mamba-ssm-cache-dtype flag parses directly in serve.py!
         parsed_ssm = serve_parser.parse_args(["/tmp/m.gguf", "--mamba-ssm-cache-dtype", "float16"])
         self.assertEqual(parsed_ssm.mamba_ssm_cache_dtype, "float16")

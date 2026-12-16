@@ -37,10 +37,13 @@ import urllib.request
 from . import cli
 from .models import resolve_model, resolve_ple
 from .trust_me_bro import (
+    DFLASH2_DEFAULT_MODEL,
     MAX_TRUST_ME_BRO_LEVEL,
     MIN_TRUST_ME_BRO_LEVEL,
     TrustMeBroLevelSpec,
+    estimate_dflash_vram_bytes,
     resolve_trust_me_bro,
+    speculator_display_name,
     supports_fp8_capability,
 )
 
@@ -420,15 +423,32 @@ def estimate_level_feasibility(
     overhead_bytes = int(1.8 * _GIB) if total_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(total_bytes * 0.075))
 
     # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes).
-    # vLLM allocates 1 committed slot (+1 speculative staging slot when MTP is active),
+    # vLLM allocates 1 committed slot (+1 speculative staging slot when speculation is active),
     # independent of speculative draft length K (verified at K=31, B=8 in 20.3 GiB on RTX 3090).
+    spec_method = str(getattr(spec, "spec_method", "mtp") or "mtp").lower()
     gdn_elem_bytes = 2 if spec.mamba_cache_dtype == "bfloat16" else 4
-    eff_spec_k = spec.spec_tokens if model.has_mtp else 0
+    if spec_method == "mtp":
+        eff_spec_k = spec.spec_tokens if model.has_mtp else 0
+    elif spec_method in ("dflash", "ngram_gpu", "ngram"):
+        eff_spec_k = spec.spec_tokens
+    else:
+        eff_spec_k = 0
     gdn_slots_per_seq = 2 if eff_spec_k > 0 else 1
     gdn_per_seq = 30 * 32 * 128 * 128 * gdn_elem_bytes * gdn_slots_per_seq if model.architecture == "qwen4exp" else 0
 
-    # QSA KV bytes per token across all full-attention layers (10 backbone + optional 1 MTP)
-    n_qsa = 10 + (1 if (model.has_mtp and eff_spec_k > 0) else 0)
+    # Drafter VRAM:
+    #   - DFlash2: ~0.38 GiB W4A16 / ~0.79 GiB BF16 + 5x sw=2048 BF16 KV (drops MTP's 11th QSA layer!)
+    #   - ngram_gpu / none: 0 MiB drafter VRAM (drops MTP's 11th QSA layer!)
+    #   - MTP: embedded in GGUF weights (adds 11th QSA layer)
+    drafter_bytes = (
+        estimate_dflash_vram_bytes(getattr(spec, "spec_model", None), max_num_seqs=max_num_seqs)
+        if (spec_method == "dflash" and eff_spec_k > 0)
+        else 0
+    )
+
+    # QSA KV bytes per token across all full-attention layers (10 backbone + 1 only when MTP is active)
+    uses_mtp_qsa = (spec_method == "mtp" and model.has_mtp and eff_spec_k > 0)
+    n_qsa = 10 + (1 if uses_mtp_qsa else 0)
     per_tok_bf16 = n_qsa * (2048 + 320) if model.architecture == "qwen4exp" else 16 * 2048
     kv_1seq_bytes = int(max_model_len * per_tok_bf16 * spec.kv_bytes_factor)
     sink_recent_bytes = (
@@ -437,7 +457,7 @@ def estimate_level_feasibility(
         else 0
     )
 
-    avail_for_kv_and_gdn = total_bytes - weights_bytes - overhead_bytes - sink_recent_bytes
+    avail_for_kv_and_gdn = total_bytes - weights_bytes - overhead_bytes - drafter_bytes - sink_recent_bytes
     gdn_total = gdn_per_seq * max_num_seqs
     avail_kv = avail_for_kv_and_gdn - gdn_total
 
@@ -1010,6 +1030,8 @@ def build_phase2b_probe_pool(
         kv: str = "bf16",
         qsa_budget: int = 2048,
         spec_tokens: int = 3 if has_mtp else 0,
+        spec_method: str = "mtp" if has_mtp else "none",
+        spec_model: str | None = None,
         loop_breaker: str = "off",
         mamba_ssm_cache_dtype: str = "auto",
         env: dict[str, str] | None = None,
@@ -1023,13 +1045,16 @@ def build_phase2b_probe_pool(
         }
         if env:
             e.update(env)
+        eff_k = spec_tokens if (spec_method in ("dflash", "ngram_gpu", "ngram") or has_mtp) else 0
         pool.append({
             "id": cid,
             "label": label,
             "activation_quant": act,
             "kv_mode": kv,
             "qsa_budget": qsa_budget,
-            "spec_tokens": spec_tokens if has_mtp else 0,
+            "spec_method": spec_method if eff_k > 0 else "none",
+            "spec_model": spec_model,
+            "spec_tokens": eff_k,
             "loop_breaker": loop_breaker,
             "mamba_ssm_cache_dtype": mamba_ssm_cache_dtype,
             "environment": e,
@@ -1564,6 +1589,51 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
     })
+
+    # Multi-Speculator candidates (#258/#259): DFlash2-W4A16 (parallel 5-layer dense block drafter,
+    # 0.38 GiB, B=1..8 CGs, drops MTP's 11th QSA layer!) + zero-VRAM Triton ngram_gpu (lossless!).
+    # Strictly zero target weight modification across all candidates!
+    dflash_ref = os.environ.get("KAILLM_QWEN4_DFLASH_MODEL") or DFLASH2_DEFAULT_MODEL
+    _add("df01_dflash_lossless_k7_k8v4", "DFlash2-W4A16 Exact Lossless K=7 + k8v4 + QSA1024 + Full-40L top_k=8", kv="k8v4", qsa_budget=1024, spec_tokens=7, spec_method="dflash", spec_model=dflash_ref, loop_breaker="off", mamba_ssm_cache_dtype="auto", env={
+        **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "8", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+        "KAILLM_T2_LOSSY_SPEC": "0", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+    })
+    _add("df02_dflash_confgate_k7_k4v2", "DFlash2-W4A16 Gentle ConfGate K=7 + PM-KVQ k4v2(edge k8v4) + QSA512 + top_k=6 + strong LB", kv="k4v2", qsa_budget=512, spec_tokens=7, spec_method="dflash", spec_model=dflash_ref, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
+        **dense_fast,
+        "KAILLM_QWEN4_KV_EDGE_MODE": "k8v4",
+        "KAILLM_QWEN4_MOE_TOPK": "6", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "16",
+        "KAILLM_T2_SPEC_CONF_THR": "0.80", "KAILLM_T2_SPEC_TIGHT_GAP": "0.15",
+        "KAILLM_T2_SPEC_MAX_GAP": "1.25", "KAILLM_T2_SPEC_GREEDY_GAP": "0.35",
+        "KAILLM_T2_SPEC_BETA": "1.8",
+    })
+    _add("df03_dflash_confgate_k7_pmkvq", "DFlash2-W4A16 Balanced ConfGate K=7 + PM-KVQ tq25(edge k4v2) + QSA256 + top_k=5 + strong LB", kv="tq25", qsa_budget=256, spec_tokens=7, spec_method="dflash", spec_model=dflash_ref, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
+        **dense_fast,
+        "KAILLM_QWEN4_KV_EDGE_MODE": "k4v2",
+        "KAILLM_QWEN4_MOE_TOPK": "5", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "12",
+        "KAILLM_T2_SPEC_CONF_THR": "0.85", "KAILLM_T2_SPEC_TIGHT_GAP": "0.25",
+        "KAILLM_T2_SPEC_MAX_GAP": "1.8", "KAILLM_T2_SPEC_GREEDY_GAP": "0.65",
+        "KAILLM_T2_SPEC_BETA": "2.5",
+    })
+    _add("df04_dflash_trust_k7_keep30", "DFlash2-W4A16 Trust-Draft K=7 + keep:30 + PM-KVQ tq25(edge k4v2) + QSA256 + top_k=3 + strong LB", kv="tq25", qsa_budget=256, spec_tokens=7, spec_method="dflash", spec_model=dflash_ref, loop_breaker="strong", mamba_ssm_cache_dtype="auto", env={
+        **dense_fast,
+        "KAILLM_QWEN4_KV_EDGE_MODE": "k4v2",
+        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+        "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:30",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+    })
+    _add("ng01_ngram_gpu_lossless_k5_k8v4", "NgramGPU (0 MB) Exact Lossless K=5 + k8v4 + QSA1024 + Full-40L top_k=8", kv="k8v4", qsa_budget=1024, spec_tokens=5, spec_method="ngram_gpu", loop_breaker="off", mamba_ssm_cache_dtype="auto", env={
+        **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "8", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
+        "KAILLM_T2_LOSSY_SPEC": "0", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+    })
     return pool
 
 
@@ -1647,8 +1717,8 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
         "",
         "#### Raw Decode, Prefill Speed, Runtime Health & Configuration (8k-in / 64k-out, tok/s)",
         "",
-        "| Level | Raw Decode B=1 | Raw Decode B=2 | Raw Decode B=4 | Raw Decode B=8 | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Raw Token Efficiency | Chat Decode | Chat MTP Len | 8-Gram Diversity | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Spec Tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|",
+        "| Level | Raw Decode B=1 | Raw Decode B=2 | Raw Decode B=4 | Raw Decode B=8 | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Raw Token Efficiency | Chat Decode | Chat MTP Len | 8-Gram Diversity | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Speculator | Spec Tokens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---|---:|",
     ])
     for e in entries:
         sp = e.get("spec") or {}
@@ -1672,6 +1742,8 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
 
         vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
         spec_toks = sp.get("spec_tokens")
+        spec_method = e.get("spec_method") or sp.get("spec_method") or ("mtp" if (spec_toks and int(spec_toks) > 0) else "none")
+        spec_lbl = speculator_display_name(spec_method, spec_toks)
         lines.append(
             f"| {_lvl_tag(int(e['level']))} | "
             f"{_fmt_raw_dec('1')} | {_fmt_raw_dec('2')} | {_fmt_raw_dec('4')} | {_fmt_raw_dec('8')} | "
@@ -1684,7 +1756,7 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
             f"{_fmt_num(vram_gib, '.2f')} | {int(e.get('preemptions') or 0)} | "
             f"`{sp.get('activation_quant', '-')}` | `{sp.get('kv_mode', '-')}` | "
             f"{sp.get('qsa_budget', '-')} | {sp.get('moe_topk', '-')} | "
-            f"{0 if not spec_toks else int(spec_toks)} |"
+            f"{spec_lbl} | {0 if not spec_toks else int(spec_toks)} |"
         )
 
     recs = profile.get("recommended_levels") or {}
@@ -1721,7 +1793,7 @@ def render_csv_table(profile: dict[str, Any]) -> str:
     buf = io.StringIO()
     cols = [
         "gpu", "compute_capability", "model", "format", "level", "level_tag", "name", "risk_tier",
-        "activation_quant", "kv_mode", "qsa_budget", "moe_topk", "spec_mode", "spec_tokens",
+        "activation_quant", "kv_mode", "qsa_budget", "moe_topk", "spec_method", "spec_mode", "spec_tokens",
         "loop_breaker", "status",
         "prefill_b1_tok_s", "prefill_b2_tok_s", "prefill_b4_tok_s", "prefill_b8_tok_s", "prefill_speedup",
         "decode_b1_4k_tok_s", "decode_b1_tok_s", "decode_b2_tok_s", "decode_b4_tok_s", "decode_b8_tok_s",
@@ -1757,6 +1829,10 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "kv_mode": sp.get("kv_mode", ""),
             "qsa_budget": sp.get("qsa_budget", ""),
             "moe_topk": sp.get("moe_topk", ""),
+            "spec_method": speculator_display_name(
+                e.get("spec_method") or sp.get("spec_method") or ("mtp" if sp.get("spec_tokens") else "none"),
+                sp.get("spec_tokens"),
+            ),
             "spec_mode": sp.get("spec_mode", ""),
             "spec_tokens": sp.get("spec_tokens", ""),
             "loop_breaker": sp.get("loop_breaker", ""),

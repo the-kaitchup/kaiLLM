@@ -15,6 +15,7 @@ from .cuda_host_compiler import check_host_compiler
 from .models import resolve_model, resolve_ple
 from .trust_me_bro import (
     MAX_TRUST_ME_BRO_LEVEL,
+    estimate_dflash_vram_bytes,
     estimate_qwen4_kv_factor,
     normalize_kv_mode,
     resolve_qwen4_level,
@@ -547,34 +548,73 @@ def _auto_kv_cache_bytes(
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
-        has_ext_mtp = False
+        spec_method_raw = (_flag_value(forwarded, "--spec-method") or "").strip().lower()
+        dflash_flag = _flag_value(forwarded, "--dflash")
         spec_cfg_raw = _flag_value(forwarded, "--speculative-config")
+        spec_cfg_obj = None
         if spec_cfg_raw:
             try:
-                spec_cfg_obj = json.loads(spec_cfg_raw)
-                has_ext_mtp = bool(
-                    isinstance(spec_cfg_obj, dict)
-                    and spec_cfg_obj.get("method") == "mtp"
-                    and int(spec_cfg_obj.get("num_speculative_tokens", 1) or 0) > 0
-                )
+                parsed_sc = json.loads(spec_cfg_raw)
+                if isinstance(parsed_sc, dict):
+                    spec_cfg_obj = parsed_sc
             except (ValueError, TypeError):
-                has_ext_mtp = False
-        if spec_tokens_raw is not None:
-            mtp_active = (has_mtp or has_ext_mtp) and spec_tokens_raw.isdigit() and int(spec_tokens_raw) > 0
-        else:
-            # Base (level=0) runs Lossless MTP K=3 by default on Qwen4; MTP is disabled only
-            # when `--spec-tokens 0` is explicitly requested.
-            mtp_active = has_mtp or has_ext_mtp
+                spec_cfg_obj = None
 
-        # Reserve extra scratch for MTP's multi-shape CUDA graphs + 8k prefill `_mmq_run` workspace
-        # (prevents ~400 MiB OOM during 8k-chunk prefill on 24 GiB RTX 3090 under L1/L2 MTP).
-        mtp_scratch = 0
-        if mtp_active and not (_has_flag(forwarded, "--dspark") or _has_flag(forwarded, "--dspine")):
-            mtp_scratch = (1344 * _MIB if effective_per_gpu <= 26 * _GIB else 768 * _MIB) * stages
+        # Determine active speculator backend (`mtp`, `dflash`, `ngram_gpu`, `ngram`, `none`)
+        active_spec_method = "none"
+        dflash_model_ref = dflash_flag
+        if spec_tokens_raw is not None and spec_tokens_raw.isdigit() and int(spec_tokens_raw) == 0:
+            active_spec_method = "none"
+        elif dflash_flag or spec_method_raw == "dflash":
+            active_spec_method = "dflash"
+        elif spec_method_raw in ("ngram_gpu", "ngram", "none"):
+            active_spec_method = spec_method_raw
+        elif spec_cfg_obj is not None:
+            sc_m = str(spec_cfg_obj.get("method") or "none").lower()
+            sc_k = int(spec_cfg_obj.get("num_speculative_tokens", 1) or 0)
+            if sc_k > 0:
+                active_spec_method = sc_m
+                if sc_m == "dflash":
+                    dflash_model_ref = spec_cfg_obj.get("model")
+        elif arch == "qwen4exp" and tmb_level is not None:
+            tmb_spec_s = resolve_qwen4_level(tmb_level, capability=eff_cap)
+            if tmb_spec_s.spec_tokens > 0:
+                tmb_m = str(getattr(tmb_spec_s, "spec_method", "mtp") or "mtp").lower()
+                if tmb_m == "dflash":
+                    active_spec_method = "dflash"
+                    dflash_model_ref = os.environ.get("KAILLM_QWEN4_DFLASH_MODEL") or tmb_spec_s.spec_model
+                elif tmb_m in ("ngram_gpu", "ngram"):
+                    active_spec_method = tmb_m
+                elif tmb_m == "mtp" and has_mtp:
+                    active_spec_method = "mtp"
+        elif has_mtp:
+            active_spec_method = "mtp"
+
+        # When switching off MTP (`dflash`, `ngram_gpu`, `none`) on a GGUF that has an embedded
+        # MTP layer, vLLM drops MTP's 11th QSA KV layer (10 backbone QSA layers vs 11)!
+        if arch == "qwen4exp" and has_mtp and active_spec_method != "mtp" and estimate is not None:
+            min_kv, target_kv = estimate
+            fixed_kv = 384 * _MIB
+            adj_min = _align_up(int(max(0, min_kv - fixed_kv) * (10.0 / 11.0)) + fixed_kv, 64 * _MIB)
+            adj_tgt = _align_up(int(adj_min * 1.20), 64 * _MIB)
+            estimate = (adj_min, adj_tgt)
+
+        # Accurate per-speculator VRAM pricing:
+        #   - `mtp`: 1344 MiB (<=26 GiB) / 768 MiB (>26 GiB) scratch
+        #   - `dflash`: ~400 MiB W4A16 / ~810 MiB BF16 weights + 5x sw=2048 BF16 KV + 256 MiB scratch
+        #   - `ngram_gpu` / `ngram` / `none`: 0 MiB drafter VRAM!
+        spec_vram = 0
+        if not (_has_flag(forwarded, "--dspark") or _has_flag(forwarded, "--dspine")):
+            if active_spec_method == "mtp":
+                spec_vram = (1344 * _MIB if effective_per_gpu <= 26 * _GIB else 768 * _MIB) * stages
+            elif active_spec_method == "dflash":
+                max_seqs_raw = _flag_value(forwarded, "--max-num-seqs")
+                max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
+                spec_vram = estimate_dflash_vram_bytes(dflash_model_ref, max_num_seqs=max_seqs_est) * stages
 
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
-        ) + mtp_scratch
+        ) + spec_vram
         available_kv = _align_down(budget_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
 
         if not compressed and estimate is not None:

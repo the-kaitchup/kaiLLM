@@ -107,7 +107,16 @@ def parser():
     )
     result.add_argument(
         "--speculative-config", metavar="JSON",
-        help="vLLM speculative config to use instead of the GGUF's default drafts (e.g. a DSpine / dflash drafter)",
+        help="vLLM speculative config to use instead of the GGUF's default drafts (e.g. a DFlash2 / DSpine / standalone MTP drafter)",
+    )
+    result.add_argument(
+        "--spec-method", choices=("auto", "mtp", "dflash", "ngram_gpu", "ngram", "none"), default=None,
+        help="Explicit speculator backend override (auto, mtp, dflash, ngram_gpu, ngram, none)",
+    )
+    result.add_argument(
+        "--dflash", metavar="DRAFTER", default=None,
+        help="Multi-batch DFlash2 parallel block drafter (local directory or HF repo, e.g. "
+             "quant-mind/Qwen4-35B-A3B-DFlash2-W4A16 or RadixArk/Qwen4-35B-A3B-Dflash2; --spec-tokens defaults to 7)",
     )
     result.add_argument('--dspark', type=Path, metavar='DRAFTER.gguf',
                         help='Use the native Inkling 2 GGUF block drafter. --spec-tokens defaults to 5.')
@@ -132,11 +141,8 @@ def parser():
     )
     result.add_argument(
         "--trust-me-bro", nargs="?", const=1, default=None, type=int, choices=tuple(range(0, 11)), metavar="LEVEL",
-        help="Enable opt-in speed optimization ladder (0 = exact baseline, 1..10 = progressive speed levels; "
-             "bare flag defaults to 1). On Qwen4: L0 exact, L1 lossless MTP K=3, L2 safe MoE act, "
-             "L3 8-bit KV (fp8/k8v8), L4 asymmetric k8v4 + MTP K=4, L5 TurboQuant 4-bit + full safe act, "
-             "L6 TQ3.5 (QJL) + QSA1536, L7 K4V2 + decode top-k 7 + MTP K=5, L8 K4V2 + QSA512 + decode top-k 6 + mild lossy spec + hmm3, "
-             "L9 TQ2.5 + QSA256 + decode top-k 5 + medium spec, L10 max TMB (QSA128, top-k 4, BF16 GDN, aggressive spec, strong loop-breaker). "
+        help="Enable opt-in speed optimization ladder (0 = Base lossless MTP baseline, 1..10 = progressive speed levels; "
+             "bare flag defaults to 1; target checkpoint weights remain untouched across all levels). "
              "On Inkling 2 Mini: levels 1, 2, 3 preserve exact legacy behavior.",
     )
     result.add_argument(
@@ -391,15 +397,53 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         family = {**family, 'cudagraph_mode': dspark_cg_mode, 'environment': dspark_env}
     elif getattr(args, "dspine", None):
         spec, tokens = dspine_speculative_config(args)
-    elif is_qwen4_tmb and args.spec_tokens is None and not getattr(args, "speculative_config", None):
-        if tmb_spec.spec_tokens == 0:
+    elif getattr(args, "dflash", None) or getattr(args, "spec_method", None) in ("dflash", "ngram_gpu", "ngram", "none"):
+        if getattr(args, "speculative_config", None):
+            raise ValueError("Select one speculative decoding method (--dflash/--spec-method vs --speculative-config)")
+        req_method = "dflash" if getattr(args, "dflash", None) else str(args.spec_method)
+        if req_method == "none" or (args.spec_tokens is not None and int(args.spec_tokens) == 0):
             tokens, spec = 0, None
+        elif req_method == "dflash":
+            dflash_ref = (
+                str(args.dflash)
+                if getattr(args, "dflash", None)
+                else os.getenv("KAILLM_QWEN4_DFLASH_MODEL")
+                or (tmb_spec.spec_model if is_qwen4_tmb and tmb_spec.spec_model else None)
+                or tmb_mod.DFLASH2_DEFAULT_MODEL
+            )
+            default_k = min(int(tmb_spec.spec_tokens), 7) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 7
+            tokens = default_k if args.spec_tokens is None else int(args.spec_tokens)
+            spec = tmb_mod.build_speculative_config("dflash", tokens, spec_model=dflash_ref)
+        else:
+            default_k = min(int(tmb_spec.spec_tokens), 8) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 5
+            tokens = default_k if args.spec_tokens is None else int(args.spec_tokens)
+            spec = tmb_mod.build_speculative_config(
+                req_method, tokens, lookup_min=args.lookup_min, lookup_max=args.lookup_max
+            )
+    elif is_qwen4_tmb and args.spec_tokens is None and not getattr(args, "speculative_config", None):
+        tmb_method = str(getattr(tmb_spec, "spec_method", "mtp") or "mtp").lower()
+        if tmb_spec.spec_tokens == 0 or tmb_method == "none":
+            tokens, spec = 0, None
+        elif tmb_method == "dflash":
+            dflash_ref = os.getenv("KAILLM_QWEN4_DFLASH_MODEL") or tmb_spec.spec_model or tmb_mod.DFLASH2_DEFAULT_MODEL
+            tokens = int(tmb_spec.spec_tokens)
+            spec = tmb_mod.build_speculative_config("dflash", tokens, spec_model=dflash_ref)
+        elif tmb_method in ("ngram_gpu", "ngram"):
+            tokens = int(tmb_spec.spec_tokens)
+            spec = tmb_mod.build_speculative_config(
+                tmb_method, tokens, lookup_min=args.lookup_min, lookup_max=args.lookup_max
+            )
         elif speculation == "mtp":
             tokens = tmb_spec.spec_tokens
             spec = policy.mtp_config(tokens)
-        elif speculation == "none" and tmb_spec.spec_fallback == "ngram":
+        elif speculation == "none" and tmb_spec.spec_fallback in ("ngram", "ngram_gpu"):
             fb = os.getenv("KAILLM_QWEN4_NGRAM_FALLBACK", "").strip().lower()
-            if fb in ("1", "true", "on", "ngram"):
+            if fb in ("ngram_gpu", "gpu"):
+                tokens = min(tmb_spec.spec_tokens, 5)
+                spec = tmb_mod.build_speculative_config(
+                    "ngram_gpu", tokens, lookup_min=args.lookup_min, lookup_max=args.lookup_max
+                )
+            elif fb in ("1", "true", "on", "ngram"):
                 tokens = min(tmb_spec.spec_tokens, 4)
                 spec = {
                     "method": "ngram",
@@ -443,12 +487,13 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         elif (
             is_qwen4_tmb
             and isinstance(spec, dict)
-            and spec.get("method") == "mtp"
+            and spec.get("method") in ("mtp", "dflash", "ngram_gpu", "ngram")
             and "num_speculative_tokens" not in spec
             and tmb_spec.spec_tokens > 0
         ):
-            spec["num_speculative_tokens"] = int(tmb_spec.spec_tokens)
-            tokens = int(tmb_spec.spec_tokens)
+            eff_k = min(int(tmb_spec.spec_tokens), 7) if spec.get("method") == "dflash" else int(tmb_spec.spec_tokens)
+            spec["num_speculative_tokens"] = eff_k
+            tokens = eff_k
         else:
             tokens = int(spec.get("num_speculative_tokens", tokens))
     captures = policy.capture_family(
@@ -723,6 +768,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,
         "speculative_method": spec["method"] if spec else None,
+        "speculative_model": spec.get("model") if isinstance(spec, dict) else None,
         "model_architecture": arch,
         "model_format": family.get("format", "gguf"),
         "plan": act_quant_info["plan"],
