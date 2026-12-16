@@ -1114,6 +1114,32 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertTrue(mtp_mod._kaillm_mtp_own_lm_head)
         self.assertTrue(mtp_mod._kaillm_mtp_shortlist_needs_perm)
 
+        # 3. #110 P0 aliasing guard: when eagle_model.lm_head IS target_lm_head (shared object),
+        # maybe_build_mtp_shortlist_lm_head MUST take from_target=True and NEVER mutate target_lm_head!
+        orig_qm = object()
+        shared_head = torch.nn.Module()
+        shared_head.gguf_compact = [_FakeCompactPart()]
+        shared_head.tp_size = 1
+        shared_head.quant_method = orig_qm
+        mtp_shared = torch.nn.Module()
+        mtp_shared.lm_head = shared_head
+        mtp_shared.config = SimpleNamespace(dtype=torch.bfloat16)
+
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "512", "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4"}),
+            mock.patch.object(torch, "is_tensor", side_effect=lambda obj: isinstance(obj, torch.Tensor) or obj is shared_head.gguf_compact[0].weight),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+            mock.patch.object(torch.cuda, "empty_cache", return_value=None),
+            mock.patch.object(mq, "build_shortlist_token_ids", side_effect=lambda v, s, **kw: torch.arange(512, dtype=torch.int64)),
+            mock.patch.object(mq, "_build_quantized_linear_method", side_effect=_fake_build),
+        ):
+            info2 = mq.maybe_build_mtp_shortlist_lm_head(mtp_shared, target_lm_head=shared_head)
+        self.assertIsNotNone(info2)
+        self.assertIsNot(mtp_shared.lm_head, shared_head)
+        self.assertIs(shared_head.quant_method, orig_qm)
+        self.assertTrue(hasattr(shared_head, "gguf_compact"))
+        self.assertTrue(mtp_shared._kaillm_mtp_shortlist_needs_perm)
+
 
 if __name__ == "__main__":
     unittest.main()

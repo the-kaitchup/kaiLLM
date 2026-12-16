@@ -736,7 +736,12 @@ def maybe_build_mtp_shortlist_lm_head(
     dtype = torch.bfloat16
     dev = None
 
-    for cand, is_tgt in ((lm_head, False), (target_lm_head, True)):
+    candidates: list[tuple[torch.nn.Module | None, bool]] = []
+    if lm_head is not None and lm_head is not target_lm_head:
+        candidates.append((lm_head, False))
+    if target_lm_head is not None:
+        candidates.append((target_lm_head, True))
+    for cand, is_tgt in candidates:
         if cand is None:
             continue
         if is_tgt and getattr(cand, "_kaillm_shortlist_src_gguf", None) is not None:
