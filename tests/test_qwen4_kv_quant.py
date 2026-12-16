@@ -4222,6 +4222,12 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         # Verify #422/#424 B=4/8 verify decode_cap=2048 + shared grouped_bm8 fix (no DECODE_ROWS=512 cliff!)
         self.assertIn('elif gu.E <= 256:\n        decode_cap = max(DECODE_ROWS, 2048)', moe_src)
         self.assertIn('KAILLM_ITQ_GROUPED_MIN_R', moe_src)
+        iq_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "inkling" / "iq_cuda.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("base_decode_cap = 2048 if (E <= 256 and qt in _GROUPED_TYPES) else 512", iq_src)
+        self.assertIn('aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))', iq_src)
 
 
 if __name__ == "__main__":

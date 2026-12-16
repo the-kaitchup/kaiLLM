@@ -716,7 +716,8 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
     bte = _active_qwen4_batch_top_e(T)
     aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
     aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))
-    decode_max_r = min(512, aq_min_r - 1) if aq_moe_mode and aq_moe_mode != "off" else 512
+    base_decode_cap = 2048 if (E <= 256 and qt in _GROUPED_TYPES) else 512
+    decode_max_r = min(base_decode_cap, aq_min_r - 1) if aq_moe_mode and aq_moe_mode != "off" else base_decode_cap
     if bte > 0:
         # Keep consolidated decode batches (up to B=8, K=31, top_k=8 -> R=2048) on the grouped
         # empty-expert-skipping GEMV path instead of dequantizing all 256 experts!
@@ -760,7 +761,12 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         use_grouped = (grouped_min_r > 0 and R >= grouped_min_r and qt in _GROUPED_TYPES and E <= 256)
 
         if use_grouped:
-            default_bm8_r = "64" if (qt == 40 and blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else "1024"
+            if qt == 40 and blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80:
+                default_bm8_r = "64"
+            elif qt in (18, 21, 22):
+                default_bm8_r = "384"
+            else:
+                default_bm8_r = "1024"
             use_bm8 = (
                 (R >= bte * 3 or R >= 64)
                 if bte > 0
@@ -1070,9 +1076,8 @@ def run_iq_moe_pair_fused(
     bte = _active_qwen4_batch_top_e(T)
     if bte > 0 and R <= 2048:
         return None
-    aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "384"))
-    decode_max_r = min(512, aq_min_r - 1)
-    if R < aq_min_r or R <= decode_max_r:
+    aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))
+    if R < aq_min_r:
         return None
 
     dev = x.device
