@@ -2182,7 +2182,9 @@ def _patch_trust_draft_fast_verify() -> None:
     orig_sample = runner_cls.sample
 
     @wraps(orig_sample)
-    def sample_with_trust_fast_verify(self, hidden_states, input_batch, grammar_output):
+    def sample_with_trust_fast_verify(
+        self, hidden_states, input_batch, grammar_output, *args, **kwargs
+    ):
         trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
             "1",
             "true",
@@ -2203,6 +2205,12 @@ def _patch_trust_draft_fast_verify() -> None:
             and fast_en
             and exact_per <= 0
             and getattr(self, "batch_sharder", None) is None
+            and getattr(self, "benchmark_graphs", None) is None
+            and not getattr(self, "ngram_gpu_match_only", False)
+            and not (
+                getattr(self, "ngram_gpu_single_active", False)
+                and getattr(input_batch, "ngram_single_active", False)
+            )
             and grammar_output is None
             and input_batch.num_reqs > 0
             and input_batch.num_draft_tokens > 0
@@ -2245,6 +2253,12 @@ def _patch_trust_draft_fast_verify() -> None:
             # Compute target lm_head ONLY on the 1 needed row per request ([B, H] vs [B*(K+1), H]).
             sample_hidden_1 = hidden_states.index_select(0, resample_hidden_idx)
             logits_1 = self.model.compute_logits(sample_hidden_1)
+            graph_phases = args[0] if args else kwargs.get("graph_phases")
+            default_dispatch = getattr(self, "default_dispatch", None)
+            if default_dispatch is not None and graph_phases is not None and sample_hidden_1.shape[0] > 0:
+                default_dispatch.add(graph_phases, 3)
+            # Mask banned loop tokens BEFORE apply_sampling_params so min_p / top_k / top_p exclude them cleanly.
+            rsu_mod.mask_banned_logits_(logits_1, ban_tok)
             zero_local_pos = torch.zeros(
                 input_batch.num_reqs,
                 dtype=input_batch.expanded_local_pos.dtype,
@@ -2259,13 +2273,7 @@ def _patch_trust_draft_fast_verify() -> None:
                 resample_tok,
                 zero_local_pos,
                 input_batch.seq_lens_cpu_upper_bound.numpy()[: input_batch.num_reqs],
-                skip_top_k_top_p=True,
-            )
-            rsu_mod.mask_banned_logits_(processed_logits, ban_tok)
-            processed_logits = samp.sampling_states.apply_top_k_top_p(
-                processed_logits,
-                input_batch.idx_mapping,
-                input_batch.idx_mapping_np,
+                skip_top_k_top_p=False,
             )
             resampled_tok = gumbel_sample(
                 processed_logits,
@@ -2304,7 +2312,7 @@ def _patch_trust_draft_fast_verify() -> None:
             )
             return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
-        return orig_sample(self, hidden_states, input_batch, grammar_output)
+        return orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
 
     runner_cls.sample = sample_with_trust_fast_verify
     runner_cls._kaillm_trust_fast_verify_patched = True

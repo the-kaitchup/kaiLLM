@@ -2095,6 +2095,13 @@ def _trust_draft_verify_plan_kernel(
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    if end_idx <= start_idx:
+        tl.store(accepted_len_ptr + req_idx, tl.zeros((), dtype=tl.int32))
+        tl.store(ban_tok_ptr + req_idx, tl.full((), -1, dtype=tl.int64))
+        tl.store(resample_hidden_idx_ptr + req_idx, tl.zeros((), dtype=tl.int64))
+        tl.store(resample_pos_ptr + req_idx, tl.zeros((), dtype=tl.int64))
+        tl.store(resample_tok_ptr + req_idx, tl.zeros((), dtype=tl.int64))
+        return
     num_draft_tokens = end_idx - start_idx - 1
 
     pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
@@ -2333,6 +2340,11 @@ def _trust_draft_finalize_kernel(
     lossy_last_pos_ptr,
 ):
     req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    if end_idx <= start_idx:
+        tl.store(num_sampled_ptr + req_idx, tl.zeros((), dtype=tl.int32))
+        return
     acc = tl.load(accepted_len_ptr + req_idx).to(tl.int64)
     final_tok = tl.load(resampled_tok_ptr + req_idx).to(tl.int64)
     tl.store(sampled_ptr + req_idx * sampled_stride + acc, final_tok)
@@ -2341,7 +2353,6 @@ def _trust_draft_finalize_kernel(
 
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
     if req_state_idx >= 0:
-        start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
         pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
         anchor_tok = tl.load(draft_sampled_ptr + start_idx).to(tl.int32)
         hist_base = lossy_hist_ptr + req_state_idx * 128
@@ -2408,6 +2419,13 @@ def trust_draft_fast_verify_plan(
         rs = int(idx_mapping[r].item())
         s = int(cu_num_logits[r].item())
         e = int(cu_num_logits[r + 1].item())
+        if e <= s:
+            accepted_len[r] = 0
+            ban_tok[r] = -1
+            resample_hidden_idx[r] = 0
+            resample_pos[r] = 0
+            resample_tok[r] = 0
+            continue
         nd = e - s - 1
         pos0 = int(pos[s].item())
         a0 = int(draft_sampled[s].item())
@@ -2515,13 +2533,17 @@ def trust_draft_fast_finalize(
         )
         return sampled, num_sampled
     for r in range(num_reqs):
+        s = int(cu_num_logits[r].item())
+        e = int(cu_num_logits[r + 1].item())
+        if e <= s:
+            num_sampled[r] = 0
+            continue
         acc = int(accepted_len[r].item())
         sampled[r, acc] = int(resampled_tok[r].item())
         n_emit = acc + 1
         num_sampled[r] = n_emit
         rs = int(idx_mapping[r].item())
         if rs >= 0:
-            s = int(cu_num_logits[r].item())
             p0 = int(pos[s].item())
             lossy_hist[rs, p0 & 127] = int(draft_sampled[s].item())
             for k in range(n_emit):
