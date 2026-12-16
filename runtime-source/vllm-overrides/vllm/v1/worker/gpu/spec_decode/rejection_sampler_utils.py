@@ -850,7 +850,7 @@ def _rejection_kernel(
                                     & (hist_t1 == p1_32)
                                     & (hist_t0 == c32)
                                 ).to(tl.int32)
-                            ) > 0
+                            ) >= 2
                             rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
                             pingpong6 = pingpong5 & (prev_token == prev5_token)
                             cyc3_rep = (
@@ -867,12 +867,24 @@ def _rejection_kernel(
                             )
                             in_loop = gram8_rep | rep6_same | pingpong6 | cyc3_rep | cyc4_rep
                         else:
-                            in_loop = gram5_rep | rep4_same | pingpong5
+                            gram5_rep2 = tl.sum(
+                                (
+                                    (idx128 >= 4)
+                                    & (hist_t4 == p4_32)
+                                    & (hist_t3 == p3_32)
+                                    & (hist_t2 == p2_32)
+                                    & (hist_t1 == p1_32)
+                                    & (hist_t0 == c32)
+                                ).to(tl.int32)
+                            ) >= 2
+                            in_loop = gram5_rep2 | rep4_same | pingpong5
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
                         accepted = (target_argmax == draft_sampled) | allow_relax
-                        hit_g5 = in_loop & is_valid_draft
+                        hit_g5 = in_loop & is_valid_draft & (draft_sampled != target_argmax)
+                        accepted = tl.where(hit_g5, False, accepted)
+                        ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
                             in_loop = gram5_rep | rep4_same | pingpong5
@@ -900,14 +912,14 @@ def _rejection_kernel(
                             vocab_num_blocks,
                             PADDED_VOCAB_NUM_BLOCKS,
                         )
+                        # When `in_loop` triggers, `allow_relax` is False so we fall back
+                        # cleanly to exact `target_argmax == draft_sampled` verification;
+                        # NEVER hard-ban `target_argmax` on legitimate structured repeats.
                         accepted = (target_argmax == draft_sampled) | (
                             allow_relax
                             & (lossy_greedy_gap > 0.0)
                             & (target_logit >= target_max_logit - lossy_greedy_gap)
                         )
-                        hit_g5 = gram5_rep & is_valid_draft
-                    accepted = tl.where(hit_g5, False, accepted)
-                    ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
                     accepted = target_argmax == draft_sampled
                 accepted &= is_valid_draft
@@ -1134,7 +1146,7 @@ def _rejection_kernel(
                                     & (hist_t1 == p1_32)
                                     & (hist_t0 == c32)
                                 ).to(tl.int32)
-                            ) > 0
+                            ) >= 2
                             rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
                             pingpong6 = pingpong5 & (prev_token == prev5_token)
                             cyc3_rep = (
@@ -1151,12 +1163,24 @@ def _rejection_kernel(
                             )
                             in_loop = gram8_rep | rep6_same | pingpong6 | cyc3_rep | cyc4_rep
                         else:
-                            in_loop = gram5_rep | rep4_same | pingpong5
+                            gram5_rep2 = tl.sum(
+                                (
+                                    (idx128 >= 4)
+                                    & (hist_t4 == p4_32)
+                                    & (hist_t3 == p3_32)
+                                    & (hist_t2 == p2_32)
+                                    & (hist_t1 == p1_32)
+                                    & (hist_t0 == c32)
+                                ).to(tl.int32)
+                            ) >= 2
+                            in_loop = gram5_rep2 | rep4_same | pingpong5
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
                         accepted = (exact_accept | allow_relax) & is_valid_draft
-                        hit_g5 = in_loop & is_valid_draft
+                        hit_g5 = in_loop & is_valid_draft & (target_logprob < -0.22314355)
+                        accepted = tl.where(hit_g5, False, accepted)
+                        ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
                             in_loop = gram5_rep | rep4_same | pingpong5
@@ -1189,12 +1213,11 @@ def _rejection_kernel(
                                 & (target_logprob >= target_max_logprob - eff_gap)
                             )
                         )
+                        # When `in_loop` triggers, `allow_relax` is False so we revert cleanly
+                        # to exact speculative verification (`exact_accept`) without hard-banning.
                         accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
                             target_logprob > float("-inf")
                         )
-                        hit_g5 = gram5_rep & is_valid_draft & (target_logprob < -0.05)
-                    accepted = tl.where(hit_g5, False, accepted)
-                    ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
@@ -1902,8 +1925,18 @@ def rejection_sample(
         min_p = float(os.environ.get("KAILLM_T2_SPEC_MIN_P", def_min_p))
         lossy_log_min_p = math.log(min_p) if 0.0 < min_p <= 1.0 else 1.0
         lossy_max_gap = float(os.environ.get("KAILLM_T2_SPEC_MAX_GAP", def_gap))
-        lossy_tight_gap = float(os.environ.get("KAILLM_T2_SPEC_TIGHT_GAP", def_tight))
-        conf_thr = float(os.environ.get("KAILLM_T2_SPEC_CONF_THR", def_conf))
+        if "KAILLM_T2_SPEC_TIGHT_GAP" in os.environ:
+            lossy_tight_gap = float(os.environ["KAILLM_T2_SPEC_TIGHT_GAP"])
+        elif tmb_level <= 1 and explicit_lossy and lossy_max_gap > 0.0:
+            lossy_tight_gap = min(0.35, lossy_max_gap)
+        else:
+            lossy_tight_gap = float(def_tight)
+        conf_thr = float(
+            os.environ.get(
+                "KAILLM_T2_SPEC_CONF_THR",
+                "0.85" if (tmb_level <= 1 and explicit_lossy) else def_conf,
+            )
+        )
         lossy_log_conf_thr = math.log(conf_thr) if 0.0 < conf_thr < 1.0 else 1.0
         lossy_greedy_gap = float(os.environ.get("KAILLM_T2_SPEC_GREEDY_GAP", def_ggap))
         lossy_exact_period = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", def_per))
@@ -2259,7 +2292,7 @@ def _trust_draft_verify_plan_kernel(
                         & (hist_t1 == p1_32)
                         & (hist_t0 == c32)
                     ).to(tl.int32)
-                ) > 0
+                ) >= 2
                 rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
                 pingpong6 = pingpong5 & (prev_token == prev5_token)
                 cyc3_rep = (
@@ -2285,7 +2318,7 @@ def _trust_draft_verify_plan_kernel(
                         & (hist_t1 == p1_32)
                         & (hist_t0 == c32)
                     ).to(tl.int32)
-                ) > 0
+                ) >= 2
                 in_loop = gram5_rep | rep4_same | pingpong5
 
             accepted = (~in_loop) & is_valid_draft
@@ -2451,10 +2484,20 @@ def trust_draft_fast_verify_plan(
             rep4 = (d_raw == p1) and (d_raw == p2) and (d_raw == p3)
             pp5 = (d_raw == p2) and (p1 == p3) and (d_raw == p4)
             if trust_ngram8:
-                g8 = any(
-                    hist[j] == d_raw and hist[j - 1] == p1 and hist[j - 2] == p2 and hist[j - 3] == p3
-                    and hist[j - 4] == p4 and hist[j - 5] == p5 and hist[j - 6] == p6 and hist[j - 7] == p7
-                    for j in range(7, 128)
+                g8 = (
+                    sum(
+                        1
+                        for j in range(7, 128)
+                        if hist[j] == d_raw
+                        and hist[j - 1] == p1
+                        and hist[j - 2] == p2
+                        and hist[j - 3] == p3
+                        and hist[j - 4] == p4
+                        and hist[j - 5] == p5
+                        and hist[j - 6] == p6
+                        and hist[j - 7] == p7
+                    )
+                    >= 2
                 )
                 r6 = rep4 and (d_raw == p4) and (d_raw == p5)
                 pp6 = pp5 and (p1 == p5)
@@ -2462,10 +2505,17 @@ def trust_draft_fast_verify_plan(
                 c4 = (d_raw == p4) and (p1 == p5) and (p2 == p6) and (p3 == p7)
                 in_loop = g8 or r6 or pp6 or c3 or c4
             else:
-                g5 = any(
-                    hist[j] == d_raw and hist[j - 1] == p1 and hist[j - 2] == p2
-                    and hist[j - 3] == p3 and hist[j - 4] == p4
-                    for j in range(4, 128)
+                g5 = (
+                    sum(
+                        1
+                        for j in range(4, 128)
+                        if hist[j] == d_raw
+                        and hist[j - 1] == p1
+                        and hist[j - 2] == p2
+                        and hist[j - 3] == p3
+                        and hist[j - 4] == p4
+                    )
+                    >= 2
                 )
                 in_loop = g5 or rep4 or pp5
             if in_loop:

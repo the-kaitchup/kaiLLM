@@ -354,6 +354,79 @@ def _resolve_decode_skip_max_tokens() -> int:
     return 64
 
 
+def _attn_metadata_has_prefill(meta) -> bool:
+    """Return True if any attention/GDN/QSA metadata object reports active prefill."""
+    if meta is None:
+        return False
+    if isinstance(meta, dict):
+        seen: set[int] = set()
+        for m in meta.values():
+            mid = id(m)
+            if mid in seen:
+                continue
+            seen.add(mid)
+            if _attn_metadata_has_prefill(m):
+                return True
+        return False
+    if isinstance(meta, (list, tuple)):
+        return any(_attn_metadata_has_prefill(item) for item in meta)
+    npf = getattr(meta, "num_prefills", None)
+    if npf is not None and int(npf) > 0:
+        return True
+    npt = getattr(meta, "num_prefill_tokens", None)
+    if npt is not None and int(npt) > 0:
+        return True
+    return False
+
+
+def _is_true_decode_pass(num_tokens: int, max_tokens: int) -> bool:
+    """Return True iff the current forward pass is a pure decode/verify pass within `max_tokens`.
+
+    Protects short prefill tail chunks (e.g., final 80-200 tokens of a 16k prompt containing
+    the user's question) and `PIECEWISE` CUDA graphs shared with prefill from triggering
+    decode-only skips, reduced `top_k`, or dynamic MoE pruning. Pure decode & spec-decode
+    verify passes (`FULL` CUDA graph capture or eager with `num_prefills == 0`) return True.
+    """
+    if max_tokens <= 0 or num_tokens > max_tokens:
+        return False
+    if max_tokens >= sys.maxsize:
+        return True
+    try:
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if not is_forward_context_available():
+            return True
+        fc = get_forward_context()
+    except Exception:
+        return True
+
+    cg_mode = getattr(fc, "cudagraph_runtime_mode", None)
+    if cg_mode is not None and getattr(cg_mode, "name", None) == "PIECEWISE":
+        return False
+
+    bdesc = getattr(fc, "batch_descriptor", None)
+    if bdesc is not None and getattr(bdesc, "is_prefill", None) is True:
+        return False
+
+    meta = getattr(fc, "attn_metadata", None)
+    if meta is None:
+        return True
+
+    meta_id = id(meta)
+    cached = getattr(fc, "_kaillm_prefill_cache", None)
+    if cached is not None and cached[0] == meta_id:
+        return not cached[1]
+    has_prefill = _attn_metadata_has_prefill(meta)
+    try:
+        fc._kaillm_prefill_cache = (meta_id, has_prefill)
+    except Exception:
+        pass
+    return not has_prefill
+
+
 def _parse_moe_topk_config(config, prefix: str) -> tuple[int, int, int]:
     """Return `(full_top_k, effective_top_k, decode_max_tokens)` for a Qwen4 MoE layer.
 
@@ -581,7 +654,7 @@ def _attach_moe_skip_routed(moe_block, skip_max_tokens: int) -> None:
     @wraps(orig_fwd)
     def _moe_forward_skip_routed(hidden_states: torch.Tensor, *args, **kwargs):
         if (
-            hidden_states.shape[0] <= skip_max_tokens
+            _is_true_decode_pass(hidden_states.shape[0], skip_max_tokens)
             and getattr(moe_block, "tp_size", 1) == 1
             and not getattr(moe_block, "is_sequence_parallel", False)
         ):
@@ -634,7 +707,7 @@ def _attach_moe_dynamic_prune(
     @wraps(orig_select)
     def _select_experts_dynamic_prune(hidden_states: torch.Tensor, *args, **kwargs):
         topk_weights, topk_ids = orig_select(hidden_states, *args, **kwargs)
-        if hidden_states.shape[0] <= decode_max_tokens:
+        if _is_true_decode_pass(hidden_states.shape[0], decode_max_tokens):
             topk_weights, topk_ids = _prune_fn(topk_weights, topk_ids)
         return topk_weights, topk_ids
 
@@ -662,7 +735,7 @@ def _attach_decode_only_gdn_skip(layer, skip_max_tokens: int) -> None:
         **kwargs,
     ):
         if (
-            hidden_states.shape[0] <= skip_max_tokens
+            _is_true_decode_pass(hidden_states.shape[0], skip_max_tokens)
             and prev_block_output is not None
             and prev_injection is not None
         ):
@@ -698,7 +771,9 @@ def _attach_decode_only_moe_topk(
 
         @wraps(orig_fwd)
         def _itq_forward_decode_topk(hidden_states: torch.Tensor, *args, **kwargs):
-            experts_mod.top_k = low_k if hidden_states.shape[0] <= decode_max_tokens else full_k
+            experts_mod.top_k = (
+                low_k if _is_true_decode_pass(hidden_states.shape[0], decode_max_tokens) else full_k
+            )
             return orig_fwd(hidden_states, *args, **kwargs)
 
         experts_mod.forward = _itq_forward_decode_topk
@@ -715,7 +790,10 @@ def _attach_decode_only_moe_topk(
     @wraps(orig_select)
     def _select_experts_decode_topk(hidden_states: torch.Tensor, *args, **kwargs):
         topk_weights, topk_ids = orig_select(hidden_states, *args, **kwargs)
-        if hidden_states.shape[0] <= decode_max_tokens and topk_weights.shape[-1] > low_k:
+        if (
+            _is_true_decode_pass(hidden_states.shape[0], decode_max_tokens)
+            and topk_weights.shape[-1] > low_k
+        ):
             topk_weights, sel = torch.topk(topk_weights, low_k, dim=-1)
             topk_ids = topk_ids.gather(-1, sel).contiguous()
             if renormalize:

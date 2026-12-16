@@ -1418,6 +1418,195 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertEqual(int(num_sampled[2].item()), 6)
         self.assertEqual(int(sampled_out[2, 5].item()), 73)
 
+    def test_p0_fix_a_ngram8_allows_single_repeat_catches_third_occurrence(self):
+        """Fix A: 1x structured 8-gram repeat is accepted; 2+ prior copies (runaway loop) breaks."""
+        import importlib.util
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        spec = importlib.util.spec_from_file_location("_test_rsu_p0a", str(rsu_path))
+        rsu = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(rsu)
+        except ImportError:
+            self.skipTest("vllm spec_decode dependencies not installed in this Python env")
+
+        cu = torch.tensor([0, 9], dtype=torch.int32)
+        idx_map = torch.tensor([0], dtype=torch.int32)
+        logits_idx = torch.arange(0, 9, dtype=torch.int64)
+        phrase = [201, 202, 203, 204, 205, 206, 207, 208]
+
+        with mock.patch.dict(os.environ, {"KAILLM_T2_TRUST_LOOP_NGRAM": "8"}, clear=False):
+            # Step 1 (pos 10..18): 1st occurrence of phrase (anchor=201, drafts=202..208 + 209)
+            d1 = torch.tensor([201, 202, 203, 204, 205, 206, 207, 208, 209], dtype=torch.int64)
+            p1 = torch.arange(10, 19, dtype=torch.int64)
+            s1, a1, b1, _, _, _ = rsu.trust_draft_fast_verify_plan(
+                d1, cu, p1, idx_map, logits_idx, num_speculative_steps=8, max_num_reqs=4
+            )
+            self.assertEqual(int(a1[0].item()), 8)
+            self.assertEqual(int(b1[0].item()), -1)
+            rsu.trust_draft_fast_finalize(
+                s1, a1, torch.tensor([210], dtype=torch.int64), cu, idx_map, d1, p1, max_num_reqs=4
+            )
+
+            # Step 2 (pos 19..27): 2nd occurrence of EXACT same 8-gram (1 prior copy in hist) -> MUST ACCEPT!
+            d2 = torch.tensor([210, 201, 202, 203, 204, 205, 206, 207, 208], dtype=torch.int64)
+            p2 = torch.arange(19, 28, dtype=torch.int64)
+            s2, a2, b2, _, _, _ = rsu.trust_draft_fast_verify_plan(
+                d2, cu, p2, idx_map, logits_idx, num_speculative_steps=8, max_num_reqs=4
+            )
+            self.assertEqual(int(a2[0].item()), 8, "Single structured 8-gram repeat must NOT be banned")
+            self.assertEqual(int(b2[0].item()), -1)
+            rsu.trust_draft_fast_finalize(
+                s2, a2, torch.tensor([211], dtype=torch.int64), cu, idx_map, d2, p2, max_num_reqs=4
+            )
+
+            # Step 3 (pos 28..36): 3rd occurrence of EXACT same 8-gram (2 prior copies in hist) -> MUST BREAK & BAN 208!
+            d3 = torch.tensor([211, 201, 202, 203, 204, 205, 206, 207, 208], dtype=torch.int64)
+            p3 = torch.arange(28, 37, dtype=torch.int64)
+            _, a3, b3, _, _, _ = rsu.trust_draft_fast_verify_plan(
+                d3, cu, p3, idx_map, logits_idx, num_speculative_steps=8, max_num_reqs=4
+            )
+            self.assertEqual(int(a3[0].item()), 7)
+            self.assertEqual(int(b3[0].item()), 208)
+
+    def test_p0_fix_b_true_decode_pass_protects_short_prefill_tail_and_piecewise(self):
+        """Fix B: short tail prefill chunks (T<=256, num_prefills>0) & PIECEWISE graphs NEVER skip/prune."""
+        import sys
+        import types
+
+        fake_fc_mod = types.ModuleType("vllm.forward_context")
+        state = {"avail": True, "fc": None}
+        fake_fc_mod.is_forward_context_available = lambda: state["avail"]
+        fake_fc_mod.get_forward_context = lambda: state["fc"]
+
+        # Wire all decode-only hooks: layer skip, MoE routed skip, decode-only top-k, dynamic prune.
+        layer_calls = [0]
+
+        class _DummyLayer(torch.nn.Module):
+            def forward(self, hidden_states, prev_block_output, prev_injection, positions):
+                layer_calls[0] += 1
+                return hidden_states + 1.0, prev_block_output, prev_injection
+
+        moe_calls = [0]
+        shared_calls = [0]
+
+        class _DummyMoE(torch.nn.Module):
+            tp_size = 1
+            is_sequence_parallel = False
+
+            def shared_expert(self, x):
+                shared_calls[0] += 1
+                return x * 2.0
+
+            def forward(self, hidden_states):
+                moe_calls[0] += 1
+                return hidden_states * 5.0
+
+        class _DummyRouter(torch.nn.Module):
+            def select_experts(self, hidden_states):
+                t = hidden_states.shape[0]
+                w = torch.tensor([[0.60, 0.25, 0.08, 0.04, 0.02, 0.005, 0.003, 0.002]], dtype=torch.float32).repeat(t, 1)
+                ids = torch.arange(8, dtype=torch.int32).unsqueeze(0).repeat(t, 1)
+                return w, ids
+
+        layer = _DummyLayer()
+        rp._attach_decode_only_gdn_skip(layer, skip_max_tokens=256)
+        moe = _DummyMoE()
+        rp._attach_moe_skip_routed(moe, skip_max_tokens=256)
+        experts_topk = SimpleNamespace(router=_DummyRouter())
+        rp._attach_decode_only_moe_topk(
+            experts_topk, full_k=8, low_k=4, decode_max_tokens=256, renormalize=True
+        )
+        experts_prune = SimpleNamespace(router=_DummyRouter())
+        rp._attach_moe_dynamic_prune(
+            experts_prune,
+            prob_thresh=0.15,
+            cum_prob=0.0,
+            min_k=2,
+            decode_max_tokens=256,
+            renormalize=True,
+        )
+
+        with mock.patch.dict(sys.modules, {"vllm.forward_context": fake_fc_mod}):
+            # 1. Short tail prefill chunk (T=116 <= 256): QSA says 0 prefills (K=31 threshold)
+            #    while GDN says num_prefills=1, num_prefill_tokens=116 -> MUST NOT skip or prune!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="NONE"),
+                batch_descriptor=None,
+                attn_metadata={
+                    "model.layers.3.self_attn.raw_key_cache": SimpleNamespace(num_prefills=0, num_prefill_tokens=0),
+                    "model.layers.0.linear_attn": SimpleNamespace(num_prefills=1, num_prefill_tokens=116),
+                },
+            )
+            self.assertFalse(rp._is_true_decode_pass(116, 256))
+            # Always-skip MTP sentinel (sys.maxsize) still returns True even with prefill metadata.
+            self.assertTrue(rp._is_true_decode_pass(116, sys.maxsize))
+
+            x_tail = torch.ones((116, 16))
+            y_l, _, _ = layer.forward(x_tail, x_tail, x_tail, None)
+            self.assertEqual(layer_calls[0], 1)
+            self.assertEqual(float(y_l.mean().item()), 2.0)
+
+            y_m = moe.forward(x_tail)
+            self.assertEqual(moe_calls[0], 1)
+            self.assertEqual(shared_calls[0], 0)
+            self.assertEqual(float(y_m.mean().item()), 5.0)
+
+            w_tk, ids_tk = experts_topk.router.select_experts(x_tail)
+            self.assertEqual(w_tk.shape[-1], 8)
+            self.assertEqual(ids_tk.shape[-1], 8)
+
+            _, ids_pr = experts_prune.router.select_experts(x_tail)
+            self.assertTrue(bool((ids_pr >= 0).all()), "Prefill tail must NEVER prune experts")
+
+            # 2. PIECEWISE CUDA graph capture (T=128 <= 256, dummy num_prefills=0) -> MUST NOT skip!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="PIECEWISE"),
+                batch_descriptor=None,
+                attn_metadata={
+                    "model.layers.0.linear_attn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0),
+                },
+            )
+            self.assertFalse(rp._is_true_decode_pass(128, 256))
+
+            # 3. Pure decode / FULL CUDA graph capture (T=24 <= 256, num_prefills=0) -> MUST skip & prune!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="FULL"),
+                batch_descriptor=None,
+                attn_metadata={
+                    "model.layers.3.self_attn.raw_key_cache": SimpleNamespace(num_prefills=0, num_prefill_tokens=0),
+                    "model.layers.0.linear_attn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0),
+                },
+            )
+            self.assertTrue(rp._is_true_decode_pass(24, 256))
+
+            x_dec = torch.ones((24, 16))
+            y_ld, _, _ = layer.forward(x_dec, x_dec, x_dec, None)
+            self.assertEqual(layer_calls[0], 1, "Pure decode must skip layer")
+            self.assertEqual(float(y_ld.mean().item()), 1.0)
+
+            y_md = moe.forward(x_dec)
+            self.assertEqual(moe_calls[0], 1, "Pure decode must skip routed MoE")
+            self.assertEqual(shared_calls[0], 1)
+            self.assertEqual(float(y_md.mean().item()), 2.0)
+
+            w_tkd, ids_tkd = experts_topk.router.select_experts(x_dec)
+            self.assertEqual(w_tkd.shape[-1], 4)
+            self.assertEqual(ids_tkd.shape[-1], 4)
+
+            _, ids_prd = experts_prune.router.select_experts(x_dec)
+            self.assertTrue(bool((ids_prd == -1).any()), "Pure decode must prune low-weight experts")
+
 
 if __name__ == "__main__":
     unittest.main()

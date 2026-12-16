@@ -22,6 +22,7 @@ from torch import nn
 from ..inkling import blackwell
 from ..inkling.iq_cuda import build_grouped_tiles_small
 from ..inkling.itq_moe import DECODE_ROWS, ITQExpertStage, _check, _default_prefill_mode, _lib
+from .runtime_patches import _is_true_decode_pass
 
 
 def _qwen4_itq_gemv(
@@ -502,7 +503,7 @@ class Qwen4ITQExperts(nn.Module):
         if hidden_states.shape[0] == 0:
             return torch.empty_like(hidden_states)
         skip_max = int(getattr(self, "_kaillm_skip_decode_max_tokens", 0) or 0)
-        if skip_max > 0 and hidden_states.shape[0] <= skip_max:
+        if skip_max > 0 and _is_true_decode_pass(hidden_states.shape[0], skip_max):
             out = torch.zeros_like(hidden_states)
             if self.comp is not None:
                 out = self.comp(out.float(), hidden_states.float(), 0).to(hidden_states.dtype)
@@ -518,7 +519,7 @@ class Qwen4ITQExperts(nn.Module):
         if (
             prune_fn is not None
             and prune_max > 0
-            and hidden_states.shape[0] <= prune_max
+            and _is_true_decode_pass(hidden_states.shape[0], prune_max)
             and hidden_states.shape[0] * int(topk_ids.shape[1]) <= DECODE_ROWS
         ):
             topk_weights, topk_ids = prune_fn(topk_weights, topk_ids)
