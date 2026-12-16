@@ -493,6 +493,13 @@ class AutotuneTests(unittest.TestCase):
                 self.assertGreaterEqual(int(c["environment"]["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
                 self.assertIn("KAILLM_QWEN4_KV_MODE", c["environment"])
                 self.assertNotIn("KAILLM_QWEN4_QSA_KV_DTYPE", c["environment"])
+                self.assertLessEqual(int(c["spec_tokens"]), 31)
+                gdn_skip = c["environment"].get("KAILLM_QWEN4_SKIP_GDN_LAYERS")
+                if gdn_skip:
+                    self.assertTrue(
+                        gdn_skip == "all" or gdn_skip.startswith(("count:", "every:")),
+                        f"Invalid GDN skip spec: {gdn_skip!r}",
+                    )
 
         pc = _load_module("probe_candidates", SCRIPTS_DIR / "probe_candidates.py")
         argv = pc.build_probe_serve_argv(pool[1], model="/tmp/m.gguf", max_model_len=73728, max_num_seqs=8)

@@ -412,8 +412,20 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         else:
             captures = [c for c in captures if c <= 2 * rows] or [rows]
         if graph_mode == "FULL_DECODE_ONLY" and not (spec and spec.get("enable_adaptive_verification")):
-            # decode graphs only: finer sizes (a step runs in the next captured size, padded rows cost MoE reads)
-            captures = sorted({c for c in range(1, min(rows, 8) + 1)} | set(range(8, rows + 1, 4)) | {rows})
+            # Decode graphs only: always include exact draft sizes (1..min(max_num_seqs, 8))
+            # and exact verification sizes (q * (tokens + 1)) so high-K speculation (K=8..31)
+            # never explodes graph pool VRAM or pads B=1/2/4/8 verify rows.
+            exact_verify = {q * (tokens + 1) for q in range(1, max_num_seqs + 1)}
+            draft_sizes = {c for c in range(1, min(max_num_seqs, 8) + 1)}
+            if tokens >= 8:
+                captures = sorted(draft_sizes | exact_verify | {rows})
+            else:
+                captures = sorted(
+                    {c for c in range(1, min(rows, 8) + 1)}
+                    | set(range(8, rows + 1, 4))
+                    | exact_verify
+                    | {rows}
+                )
     graph = {
         "mode": 0, "cudagraph_mode": graph_mode,
         "cudagraph_capture_sizes": captures,
