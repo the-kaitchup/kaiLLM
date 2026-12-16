@@ -2376,6 +2376,7 @@ def _patch_qsa_kv_quant() -> None:
             num_kv_heads=int(self.num_kv_heads),
             max_num_seqs=max_num_seqs,
         )
+        state._kaillm_qsa_attn = self
         self._kaillm_qsa_kv_state = state
         _ACTIVE_QSA_KV_STATES.setdefault(kv_cfg.slot_bytes, []).append(state)
         if not _logged_kv[0]:
@@ -2530,12 +2531,39 @@ def _patch_qsa_kv_quant() -> None:
         if kv_cache.dtype == torch.uint8:
             states = _ACTIVE_QSA_KV_STATES.get(int(kv_cache.shape[-1]))
             if states:
+                warm_kw: dict[str, object] = {}
+                for st in states:
+                    attn_ref = getattr(st, "_kaillm_qsa_attn", None)
+                    idx_ref = getattr(attn_ref, "indexer", None) if attn_ref is not None else None
+                    if idx_ref is None:
+                        continue
+                    warm_kw["index_n_heads"] = int(getattr(idx_ref, "index_n_heads", 8))
+                    warm_kw["index_head_dim"] = int(getattr(idx_ref, "index_head_dim", 128))
+                    warm_kw["compress_ratio"] = int(getattr(idx_ref, "compress_ratio", 4))
+                    rot = getattr(idx_ref, "rotary_emb", None)
+                    warm_kw["mrope_section"] = getattr(rot, "mrope_section", None)
+                    raw_c = getattr(idx_ref, "raw_key_cache", None)
+                    comp_c = getattr(idx_ref, "compressed_key_cache", None)
+                    raw_t = getattr(raw_c, "kv_cache", None) if raw_c is not None else None
+                    comp_t = getattr(comp_c, "kv_cache", None) if comp_c is not None else None
+                    if torch.is_tensor(raw_t) and raw_t.ndim >= 2 and raw_t.numel() > 0:
+                        warm_kw["state_ring_size"] = int(raw_t.shape[1])
+                        warm_kw["state_row_width"] = int(raw_t.shape[-1])
+                    if torch.is_tensor(comp_t) and comp_t.ndim >= 2 and comp_t.numel() > 0:
+                        warm_kw["comp_page_size"] = int(comp_t.shape[1])
+                    if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
+                        warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
+                    warm_kw["pre_rotate_modes"] = (
+                        bool(getattr(attn_ref, "_kaillm_qsa_query_pre_rotated", False)),
+                    )
+                    break
                 return warmup_qsa_kv_quant(
                     kv_cache,
                     block_table,
                     states,
                     num_query_heads=num_query_heads,
                     selection_width=selection_width,
+                    **warm_kw,
                 )
         return orig_warmup_qsa(
             kv_cache,

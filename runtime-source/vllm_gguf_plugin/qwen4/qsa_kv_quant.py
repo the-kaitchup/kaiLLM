@@ -2416,6 +2416,7 @@ def qsa_prepare_quant(
     token_to_req: torch.Tensor | None = None,
     seq_lens: torch.Tensor | None = None,
     pre_rotate_q: bool = True,
+    _tile_h_q_override: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused QSA indexer prepare + main QK-norm/RoPE/gate + quantized KV store.
 
@@ -2494,7 +2495,9 @@ def qsa_prepare_quant(
         num_reqs = 1
 
     s_qjl_arg = state.s_qjl if state.s_qjl is not None else state.s_rot
-    if num_tokens <= 4096:
+    if _tile_h_q_override is not None:
+        TILE_T_Q, TILE_H_Q = 2, int(_tile_h_q_override)
+    elif num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
@@ -2792,6 +2795,10 @@ def warmup_qsa_kv_quant(
     compress_ratio: int = 4,
     state_ring_size: int = 8,
     comp_page_size: int = 16,
+    mrope_section: tuple[int, int, int] | None = None,
+    rope_pos_offset: int | None = None,
+    state_row_width: int | None = None,
+    pre_rotate_modes: tuple[bool, ...] = (True, False),
 ) -> tuple[tuple[str, int, int], ...]:
     """Ensure all layer states are GPU-resident and JIT-compile all reachable store/prepare/split-K/merge kernels."""
     state_list = [states] if isinstance(states, QSAKVLayerState) else list(states)
@@ -2819,7 +2826,8 @@ def warmup_qsa_kv_quant(
     if state.shadow is not None:
         qsa_kv_quant_store(k, v, kv_cache, slots, state, logical_positions=lpos, token_to_req=t2r_1, seq_lens=slens)
 
-    # Warm fused single-launch qsa_prepare_quant (decode TILE_H_Q=2 + prefill-ready specialization).
+    # Warm fused single-launch qsa_prepare_quant for BOTH decode (TILE_H_Q=2) and
+    # long-prefill (>4096 tokens, TILE_H_Q=4) specializations with the exact runtime ring/page sizes.
     try:
         idx_q = torch.zeros((1, index_n_heads * index_head_dim), dtype=torch.bfloat16, device=dev)
         idx_k = torch.zeros((1, index_head_dim), dtype=torch.bfloat16, device=dev)
@@ -2828,7 +2836,12 @@ def warmup_qsa_kv_quant(
         idx_qn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
         idx_kn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
         idx_q_out = torch.empty((1, index_n_heads, index_head_dim), dtype=torch.bfloat16, device=dev)
-        st_cache = torch.zeros((1, state_ring_size, index_head_dim), dtype=torch.bfloat16, device=dev)
+        st_width = (
+            int(state_row_width)
+            if state_row_width is not None
+            else (index_head_dim + (12 if rope_pos_offset is not None else 0))
+        )
+        st_cache = torch.zeros((1, state_ring_size, st_width), dtype=torch.bfloat16, device=dev)
         st_slots = torch.full((1,), -1, dtype=torch.int64, device=dev)
         st_bt = torch.zeros((1, 1), dtype=torch.int32, device=dev)
         qsl = torch.tensor([0, 1], dtype=torch.int32, device=dev)
@@ -2840,19 +2853,23 @@ def warmup_qsa_kv_quant(
         main_qn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
         main_kn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
         main_kv = kv_cache.transpose(1, 2)
-        for use_sh in (False, True) if state.shadow is not None else (False,):
-            qsa_prepare_quant(
-                idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
-                idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
-                comp_cache, comp_slots, k_work,
-                compress_ratio=compress_ratio, mrope_section=None, rope_pos_offset=None,
-                main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
-                main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
-                state=state,
-                token_to_req=t2r_1 if use_sh else None,
-                seq_lens=slens if use_sh else None,
-                pre_rotate_q=True,
-            )
+        for tile_h_q in (2, 4):
+            for use_sh in (False, True) if state.shadow is not None else (False,):
+                qsa_prepare_quant(
+                    idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
+                    idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
+                    comp_cache, comp_slots, k_work,
+                    compress_ratio=compress_ratio,
+                    mrope_section=mrope_section,
+                    rope_pos_offset=rope_pos_offset,
+                    main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
+                    main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
+                    state=state,
+                    token_to_req=t2r_1 if use_sh else None,
+                    seq_lens=slens if use_sh else None,
+                    pre_rotate_q=True,
+                    _tile_h_q_override=tile_h_q,
+                )
     except Exception as exc:
         logger.warning("qsa_prepare_quant warmup skipped: %s", exc)
 
@@ -2878,7 +2895,7 @@ def warmup_qsa_kv_quant(
     indices_buf = torch.full((max_probe_rows, selection_width + 1), -1, dtype=torch.int32, device=dev)
     indices_buf[:, selection_width] = 0
 
-    for pre_rot in (True, False):
+    for pre_rot in pre_rotate_modes:
         for n_rows, use_prefill in probe_cases:
             block_n, warps, stages, _tiles, num_splits = _select_quant_launch_config(
                 n_rows,

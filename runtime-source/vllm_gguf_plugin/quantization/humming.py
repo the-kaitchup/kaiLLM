@@ -6,9 +6,12 @@ Core kernel. Forward execution never materializes a dense floating-point weight.
 Activations remain FP16/BF16; no activation quantization is introduced here.
 """
 
+import ctypes
+import glob
 import importlib.metadata
 import json
 import os
+import sys
 
 import numpy as np
 import torch
@@ -42,6 +45,52 @@ def _cast_metadata(values: np.ndarray, dtype: torch.dtype, name: str) -> torch.T
             "use a dtype with sufficient scale range, such as bfloat16"
         )
     return converted
+
+
+_NVRTC_BUILTINS_PRELOADED = False
+
+
+def _ensure_nvrtc_builtins_loaded() -> None:
+    """Ensure `libnvrtc-builtins.so.*` from pip `nvidia/cu13/lib64` is dlopen-able by Humming NVRTC.
+
+    When `LD_LIBRARY_PATH` only includes `/usr/local/cuda/lib64` (CUDA 12.x) while PyTorch/Humming
+    links pip `nvidia/cu13/lib64/libnvrtc.so.13`, `nvrtcCompileProgram` fails with
+    `NVRTC_ERROR_BUILTIN_OPERATION_FAILURE: failed to open libnvrtc-builtins.so.13.0`.
+    Preloading with `RTLD_GLOBAL` puts the matching SONAME into glibc's loaded-DSO table immediately
+    for the current process AND updates `LD_LIBRARY_PATH` for any spawned child processes.
+    """
+    global _NVRTC_BUILTINS_PRELOADED
+    if _NVRTC_BUILTINS_PRELOADED:
+        return
+    _NVRTC_BUILTINS_PRELOADED = True
+    seen_dirs: list[str] = []
+    search_roots = list(sys.path)
+    try:
+        import site
+
+        search_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for rel in ("nvidia/cu13/lib64", "nvidia/cu13/lib", "nvidia/cuda_nvrtc/lib"):
+            cand = os.path.join(root, rel)
+            if os.path.isdir(cand) and cand not in seen_dirs:
+                seen_dirs.append(cand)
+    if not seen_dirs:
+        return
+    cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    cur_parts = [p for p in cur_ld.split(":") if p]
+    prepend = [d for d in seen_dirs if d not in cur_parts]
+    if prepend:
+        os.environ["LD_LIBRARY_PATH"] = ":".join(prepend + cur_parts)
+    for d in seen_dirs:
+        for so in sorted(glob.glob(os.path.join(d, "libnvrtc-builtins.so.*"))):
+            try:
+                ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                pass
 
 
 def humming_available() -> bool:
@@ -174,6 +223,7 @@ class GGUFHummingLinear(torch.nn.Module):
                  hadamard_block_size: int = 0, fp8_weight_col: torch.Tensor | None = None,
                  fp8_weight_scale: torch.Tensor | None = None, fp8_min_m: int = 0):
         super().__init__()
+        _ensure_nvrtc_builtins_loaded()
         from vllm.utils.humming import create_humming_locks, humming_forward
 
         self.layer_config = layer_config
@@ -514,6 +564,7 @@ def _build_humming_layer_from_packed(
     prefix: str = "",
     a_quant: str | None = None,
 ) -> GGUFHummingLinear:
+    _ensure_nvrtc_builtins_loaded()
     from vllm import envs
     from vllm.utils.humming import (
         HummingInputSchema,
