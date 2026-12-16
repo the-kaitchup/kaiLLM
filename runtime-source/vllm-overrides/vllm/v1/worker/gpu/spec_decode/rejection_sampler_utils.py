@@ -1242,7 +1242,13 @@ def _rejection_kernel(
                                 target_argmax,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (is_valid_draft & (draft_sampled == prev_token))
+                            ) | (
+                                is_valid_draft
+                                & (
+                                    (draft_sampled == prev_token)
+                                    | (draft_sampled == prev2_token)
+                                )
+                            )
                             allow_relax = allow_relax & (~crit_hit_td)
                         accepted = (target_argmax == draft_sampled) | allow_relax
                         hit_g5 = in_loop & is_valid_draft & (draft_sampled != target_argmax)
@@ -1357,7 +1363,13 @@ def _rejection_kernel(
                                 target_argmax,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (is_valid_draft & (draft_sampled == prev_token))
+                            ) | (
+                                is_valid_draft
+                                & (
+                                    (draft_sampled == prev_token)
+                                    | (draft_sampled == prev2_token)
+                                )
+                            )
                             allow_relax = allow_relax & (~crit_hit_g)
                         # When `in_loop` or `crit_hit_g` triggers, `allow_relax` is False so we
                         # fall back cleanly to exact `target_argmax == draft_sampled` verification;
@@ -1688,7 +1700,13 @@ def _rejection_kernel(
                                 target_argmax_tdn,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (is_valid_draft & (draft_sampled == prev_token))
+                            ) | (
+                                is_valid_draft
+                                & (
+                                    (draft_sampled == prev_token)
+                                    | (draft_sampled == prev2_token)
+                                )
+                            )
                             allow_relax = allow_relax & (~crit_hit_tdn)
                         accepted = (exact_accept | allow_relax) & is_valid_draft
                         hit_g5 = in_loop & is_valid_draft & (target_logprob < -0.22314355)
@@ -1805,7 +1823,13 @@ def _rejection_kernel(
                                 target_argmax_ng,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (is_valid_draft & (draft_sampled == prev_token))
+                            ) | (
+                                is_valid_draft
+                                & (
+                                    (draft_sampled == prev_token)
+                                    | (draft_sampled == prev2_token)
+                                )
+                            )
                             allow_relax = allow_relax & (~crit_hit_ng)
                         target_max_logprob = target_max_logit - step_target_lse
                         is_high_conf = target_max_logprob >= lossy_log_conf_thr

@@ -3744,6 +3744,13 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             )
             self.assertIn("_is_critical_pair(", src)
             self.assertIn("draft_sampled == prev_token", src)
+            self.assertIn("draft_sampled == prev2_token", src)
+            pc_blocks = src.split("if PROTECT_CRITICAL:")[1:]
+            self.assertEqual(len(pc_blocks), 4, "Expected 4 PROTECT_CRITICAL blocks in _rejection_kernel")
+            for idx, blk in enumerate(pc_blocks):
+                head = blk.split("allow_relax = allow_relax & (~crit_hit")[0]
+                self.assertIn("draft_sampled == prev_token", head, f"PROTECT_CRITICAL block {idx} missing prev_token")
+                self.assertIn("draft_sampled == prev2_token", head, f"PROTECT_CRITICAL block {idx} missing prev2_token")
             self.assertIn("PROTECT_CRITICAL", src)
             self.assertIn("ACCEPT_NONCRIT", src)
             self.assertIn("lossy_noncrit_gap", src)
