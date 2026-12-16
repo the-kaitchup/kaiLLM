@@ -673,6 +673,10 @@ def _rejection_kernel(
         hist_pm1 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 1) & 127))).to(tl.int64)
         hist_pm2 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 2) & 127))).to(tl.int64)
         hist_pm3 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 3) & 127))).to(tl.int64)
+        if (TRUST_DRAFT_ALL and TRUST_NGRAM8) or (NO_BI_GUARD and not TRUST_DRAFT_ALL):
+            hist_pm4 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 4) & 127))).to(tl.int64)
+            hist_pm5 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 5) & 127))).to(tl.int64)
+            hist_pm6 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 6) & 127))).to(tl.int64)
         if TRUST_DRAFT_ALL and TRUST_NGRAM8:
             s5 = (pos0 - 132 + idx128) & 127
             s6 = (pos0 - 133 + idx128) & 127
@@ -680,9 +684,6 @@ def _rejection_kernel(
             hist_t5 = tl.where(is_new_req, -1, tl.load(hist_base + s5))
             hist_t6 = tl.where(is_new_req, -1, tl.load(hist_base + s6))
             hist_t7 = tl.where(is_new_req, -1, tl.load(hist_base + s7))
-            hist_pm4 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 4) & 127))).to(tl.int64)
-            hist_pm5 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 5) & 127))).to(tl.int64)
-            hist_pm6 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 6) & 127))).to(tl.int64)
 
     accepted_length = tl.zeros((), tl.int64)
     # Freeze the accepted prefix and recovery stats until the window is confirmed.
@@ -907,9 +908,69 @@ def _rejection_kernel(
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
+                            prev5_token = tl.where(
+                                i == 0, hist_pm4,
+                                tl.where(
+                                    i == 1, hist_pm3,
+                                    tl.where(
+                                        i == 2, hist_pm2,
+                                        tl.where(
+                                            i == 3, hist_pm1,
+                                            tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 4), mask=i > 3, other=-1).to(tl.int64),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev6_token = tl.where(
+                                i == 0, hist_pm5,
+                                tl.where(
+                                    i == 1, hist_pm4,
+                                    tl.where(
+                                        i == 2, hist_pm3,
+                                        tl.where(
+                                            i == 3, hist_pm2,
+                                            tl.where(
+                                                i == 4, hist_pm1,
+                                                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 5), mask=i > 4, other=-1).to(tl.int64),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev7_token = tl.where(
+                                i == 0, hist_pm6,
+                                tl.where(
+                                    i == 1, hist_pm5,
+                                    tl.where(
+                                        i == 2, hist_pm4,
+                                        tl.where(
+                                            i == 3, hist_pm3,
+                                            tl.where(
+                                                i == 4, hist_pm2,
+                                                tl.where(
+                                                    i == 5, hist_pm1,
+                                                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 6), mask=i > 5, other=-1).to(tl.int64),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
                             rep3_same = (draft_sampled == prev_token) & (draft_sampled == prev2_token)
                             pingpong4 = (draft_sampled == prev2_token) & (prev_token == prev3_token)
-                            in_loop = gram5_rep | rep3_same | pingpong4
+                            cyc3_rep = (
+                                (draft_sampled == prev3_token)
+                                & (prev_token == prev4_token)
+                                & (prev2_token == prev5_token)
+                                & (draft_sampled == prev6_token)
+                            )
+                            cyc4_rep = (
+                                (draft_sampled == prev4_token)
+                                & (prev_token == prev5_token)
+                                & (prev2_token == prev6_token)
+                                & (prev3_token == prev7_token)
+                            )
+                            in_loop = gram5_rep | rep3_same | pingpong4 | cyc3_rep | cyc4_rep
                         else:
                             in_loop = (
                                 (draft_sampled == prev_token)
@@ -1228,9 +1289,69 @@ def _rejection_kernel(
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
+                            prev5_token = tl.where(
+                                i == 0, hist_pm4,
+                                tl.where(
+                                    i == 1, hist_pm3,
+                                    tl.where(
+                                        i == 2, hist_pm2,
+                                        tl.where(
+                                            i == 3, hist_pm1,
+                                            tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 4), mask=i > 3, other=-1).to(tl.int64),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev6_token = tl.where(
+                                i == 0, hist_pm5,
+                                tl.where(
+                                    i == 1, hist_pm4,
+                                    tl.where(
+                                        i == 2, hist_pm3,
+                                        tl.where(
+                                            i == 3, hist_pm2,
+                                            tl.where(
+                                                i == 4, hist_pm1,
+                                                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 5), mask=i > 4, other=-1).to(tl.int64),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev7_token = tl.where(
+                                i == 0, hist_pm6,
+                                tl.where(
+                                    i == 1, hist_pm5,
+                                    tl.where(
+                                        i == 2, hist_pm4,
+                                        tl.where(
+                                            i == 3, hist_pm3,
+                                            tl.where(
+                                                i == 4, hist_pm2,
+                                                tl.where(
+                                                    i == 5, hist_pm1,
+                                                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 6), mask=i > 5, other=-1).to(tl.int64),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
                             rep3_same = (draft_sampled == prev_token) & (draft_sampled == prev2_token)
                             pingpong4 = (draft_sampled == prev2_token) & (prev_token == prev3_token)
-                            in_loop = gram5_rep | rep3_same | pingpong4
+                            cyc3_rep = (
+                                (draft_sampled == prev3_token)
+                                & (prev_token == prev4_token)
+                                & (prev2_token == prev5_token)
+                                & (draft_sampled == prev6_token)
+                            )
+                            cyc4_rep = (
+                                (draft_sampled == prev4_token)
+                                & (prev_token == prev5_token)
+                                & (prev2_token == prev6_token)
+                                & (prev3_token == prev7_token)
+                            )
+                            in_loop = gram5_rep | rep3_same | pingpong4 | cyc3_rep | cyc4_rep
                         else:
                             in_loop = (
                                 (draft_sampled == prev_token)
