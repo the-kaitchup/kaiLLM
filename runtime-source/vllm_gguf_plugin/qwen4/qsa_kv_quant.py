@@ -337,6 +337,72 @@ def qsa_kv_config_from_env(
     return build_qsa_kv_config(raw, head_dim=head_dim)
 
 
+_QSA_LAYER_TYPE_NAMES = ("qwen_sparse_attention", "indexed_attention", "full_attention")
+
+
+def qsa_edge_layer_ids(config: Any, edge_layers: int = 1) -> frozenset[int]:
+    """Return the first `edge_layers` and last `edge_layers` backbone QSA layer indices.
+
+    Identifies QSA attention layers from `config.layer_types` (matching `Qwen4Exp`
+    `_QSA_LAYER_TYPES`), falling back to `full_attention_interval` / `num_hidden_layers`.
+    """
+    n_edge = int(edge_layers)
+    if n_edge <= 0:
+        return frozenset()
+    layer_types = getattr(config, "layer_types", None) if config is not None else None
+    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+        qsa_ids = [idx for idx, lt in enumerate(layer_types) if lt in _QSA_LAYER_TYPE_NAMES]
+        if not qsa_ids:
+            qsa_ids = [idx for idx, lt in enumerate(layer_types) if str(lt) != "linear_attention"]
+    else:
+        num_layers = (
+            int(getattr(config, "num_hidden_layers", 40) or 40) if config is not None else 40
+        )
+        interval = max(
+            1,
+            int(getattr(config, "full_attention_interval", 4) or 4) if config is not None else 4,
+        )
+        qsa_ids = [idx for idx in range(num_layers) if (idx + 1) % interval == 0]
+    if not qsa_ids:
+        return frozenset()
+    if n_edge * 2 >= len(qsa_ids):
+        return frozenset(qsa_ids)
+    return frozenset(qsa_ids[:n_edge] + qsa_ids[-n_edge:])
+
+
+def qsa_kv_config_for_layer(
+    config: Any = None,
+    *,
+    layer_id: int | None = None,
+    prefix: str = "",
+    cache_dtype: str | None = None,
+    head_dim: int = 256,
+) -> QSAKVQuantConfig:
+    """Resolve per-layer QSA KV config supporting layer-adaptive mixed precision (PM-KVQ/KVTuner).
+
+    Env controls:
+      - `KAILLM_QWEN4_KV_MODE`: base QSA KV mode for all QSA layers (fallback: `cache_dtype`).
+      - `KAILLM_QWEN4_KV_EDGE_MODE`: optional higher-precision KV mode (e.g. `k4v2`, `tq4`,
+        `k8v4`, `bf16`) for the first & last backbone QSA layers.
+      - `KAILLM_QWEN4_KV_EDGE_LAYERS`: leading & trailing QSA layer count protected by
+        `KAILLM_QWEN4_KV_EDGE_MODE` (default `1` -> layers `3` & `39` on 40L Qwen4).
+      - `KAILLM_QWEN4_MTP_KV_MODE`: optional KV mode override for MTP's QSA layer.
+    """
+    is_mtp = bool(prefix) and (prefix.startswith("mtp.") or ".mtp." in prefix)
+    if is_mtp:
+        mtp_mode = os.environ.get("KAILLM_QWEN4_MTP_KV_MODE", "").strip()
+        if mtp_mode:
+            return build_qsa_kv_config(mtp_mode, head_dim=head_dim)
+        return qsa_kv_config_from_env(cache_dtype=cache_dtype, head_dim=head_dim)
+
+    edge_mode = os.environ.get("KAILLM_QWEN4_KV_EDGE_MODE", "").strip()
+    if edge_mode and layer_id is not None:
+        edge_layers = _parse_nonneg_int_env("KAILLM_QWEN4_KV_EDGE_LAYERS", 1)
+        if edge_layers > 0 and int(layer_id) in qsa_edge_layer_ids(config, edge_layers):
+            return build_qsa_kv_config(edge_mode, head_dim=head_dim)
+    return qsa_kv_config_from_env(cache_dtype=cache_dtype, head_dim=head_dim)
+
+
 def qsa_kv_slot_bytes(mode: str, head_dim: int = 256) -> int:
     """Return packed bytes per `(token, kv_head)` slot for VRAM budgeting."""
     return build_qsa_kv_config(mode, head_dim=head_dim, sink_tokens=0, recent_tokens=0).slot_bytes

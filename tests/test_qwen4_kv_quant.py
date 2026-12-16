@@ -2009,6 +2009,236 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                     total_adv = sum((c + bm - 1) // bm for c in adv)
                     self.assertLessEqual(total_adv, bound)
 
+    def test_layer_adaptive_mixed_kv_config_planning_and_warmup(self):
+        """PM-KVQ/KVTuner layer-adaptive mixed QSA KV: edge resolution, vLLM packing, roundtrip, & warmup."""
+        # 1. Edge QSA layer resolution from Qwen4Exp layer_types and interval fallback.
+        layer_types = [
+            "qwen_sparse_attention" if (i + 1) % 4 == 0 else "linear_attention"
+            for i in range(40)
+        ]
+        cfg_lt = SimpleNamespace(layer_types=layer_types, num_hidden_layers=40, full_attention_interval=4)
+        self.assertEqual(qkv.qsa_edge_layer_ids(cfg_lt, 0), frozenset())
+        self.assertEqual(qkv.qsa_edge_layer_ids(cfg_lt, 1), frozenset({3, 39}))
+        self.assertEqual(qkv.qsa_edge_layer_ids(cfg_lt, 2), frozenset({3, 7, 35, 39}))
+        self.assertEqual(qkv.qsa_edge_layer_ids(cfg_lt, 5), frozenset(range(3, 40, 4)))
+
+        cfg_fb = SimpleNamespace(num_hidden_layers=40, full_attention_interval=4)
+        self.assertEqual(qkv.qsa_edge_layer_ids(cfg_fb, 1), frozenset({3, 39}))
+
+        # 2. Per-layer env resolution: edge layers get EDGE_MODE, mid layers get KV_MODE, MTP isolated!
+        clean_env = {
+            "KAILLM_QWEN4_KV_MODE": "tq25",
+            "KAILLM_QWEN4_KV_EDGE_MODE": "k8v4",
+            "KAILLM_QWEN4_KV_EDGE_LAYERS": "1",
+            "KAILLM_QWEN4_MTP_KV_MODE": "",
+            "KAILLM_QWEN4_KV_SINK_TOKENS": "0",
+            "KAILLM_QWEN4_KV_RECENT_TOKENS": "0",
+        }
+        with mock.patch.dict(os.environ, clean_env):
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=3, prefix="model.layers.3.self_attn").mode, "k8v4")
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=39, prefix="model.layers.39.self_attn").mode, "k8v4")
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=7, prefix="model.layers.7.self_attn").mode, "tq25")
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=19, prefix="model.layers.19.self_attn").mode, "tq25")
+            # MTP must NOT inherit backbone edge mode even if layer_id=3 or 0!
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=3, prefix="mtp.layers.0.self_attn").mode, "tq25")
+
+        with mock.patch.dict(os.environ, {**clean_env, "KAILLM_QWEN4_MTP_KV_MODE": "k4v2"}):
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=0, prefix="mtp.layers.0.self_attn").mode, "k4v2")
+
+        with mock.patch.dict(os.environ, {**clean_env, "KAILLM_QWEN4_KV_EDGE_MODE": ""}):
+            self.assertEqual(qkv.qsa_kv_config_for_layer(cfg_lt, layer_id=3, prefix="model.layers.3.self_attn").mode, "tq25")
+
+        # 3. End-to-end vLLM hybrid block-outermost KV packing & strided view non-overlap + accuracy!
+        try:
+            from vllm.v1.kv_cache_interface import (
+                CircularBufferSpec,
+                FullAttentionSpec,
+                KVCacheLayout,
+                MLAAttentionSpec,
+                MambaSpec,
+            )
+            from vllm.v1.core.kv_cache_planning import (
+                _get_packed_kv_cache_groups,
+                get_kv_cache_config_from_groups,
+                validate_kv_cache_layout,
+            )
+            from vllm.v1.worker.gpu.attn_utils import allocate_kv_cache
+        except ImportError:
+            return
+
+        mid_cfg = qkv.build_qsa_kv_config("tq25", head_dim=256, sink_tokens=0, recent_tokens=0)
+        for edge_mode in ("k4v2", "k8v4", "bf16"):
+            edge_cfg = qkv.build_qsa_kv_config(edge_mode, head_dim=256, sink_tokens=0, recent_tokens=0)
+            block_size = 64
+            mid_spec = FullAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=2,
+                head_size=256,
+                head_size_v=256,
+                dtype=torch.uint8,
+                state_content_bytes=mid_cfg.slot_bytes,
+            )
+            if edge_cfg.is_bf16:
+                edge_spec = FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=256,
+                    head_size_v=256,
+                    dtype=torch.bfloat16,
+                )
+            else:
+                edge_spec = FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=256,
+                    head_size_v=256,
+                    dtype=torch.uint8,
+                    state_content_bytes=edge_cfg.slot_bytes,
+                )
+            specs = {}
+            for i in range(40):
+                if i % 4 != 3:
+                    specs[f"model.layers.{i}.linear_attn"] = MambaSpec(
+                        shapes=((4, 8192), (32, 128, 128)),
+                        dtypes=(torch.bfloat16, torch.float32),
+                        block_size=block_size,
+                        mamba_cache_mode="none",
+                    )
+                else:
+                    specs[f"model.layers.{i}.self_attn.attn"] = edge_spec if i in (3, 39) else mid_spec
+                    specs[f"model.layers.{i}.self_attn.indexer.compressed_key_cache"] = MLAAttentionSpec(
+                        block_size=block_size, num_kv_heads=1, head_size=1024, dtype=torch.bfloat16, tokens_per_state=4
+                    )
+                    specs[f"model.layers.{i}.self_attn.indexer.raw_key_cache"] = CircularBufferSpec(
+                        block_size=16, num_kv_heads=1, head_size=1024, head_size_v=0, dtype=torch.bfloat16
+                    )
+            specs["mtp.layers.0.self_attn.attn"] = mid_spec
+            specs["mtp.layers.0.self_attn.indexer.compressed_key_cache"] = MLAAttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1024, dtype=torch.bfloat16, tokens_per_state=4
+            )
+            specs["mtp.layers.0.self_attn.indexer.raw_key_cache"] = CircularBufferSpec(
+                block_size=16, num_kv_heads=1, head_size=1024, head_size_v=0, dtype=torch.bfloat16
+            )
+            vcfg = SimpleNamespace(
+                cache_config=SimpleNamespace(
+                    block_size=block_size,
+                    get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+                    num_gpu_blocks_override=2,
+                    prefix_cache_retention_interval=0,
+                    mamba_cache_mode="none",
+                ),
+                attention_config=SimpleNamespace(hisparse_config=None),
+                scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+                kv_transfer_config=None,
+            )
+            groups = _get_packed_kv_cache_groups(vcfg, specs)
+            self.assertIsNotNone(groups)
+            validate_kv_cache_layout(KVCacheLayout.BLHNC, groups)
+            # All 11 QSA + 11 compressed caches MUST stay in a single block_size=64 group!
+            qsa_groups = [g for g in groups if "model.layers.3.self_attn.attn" in g.layer_names]
+            self.assertEqual(len(qsa_groups), 1)
+            self.assertIn("model.layers.7.self_attn.attn", qsa_groups[0].layer_names)
+            self.assertIn("mtp.layers.0.self_attn.attn", qsa_groups[0].layer_names)
+            self.assertEqual(qsa_groups[0].kv_cache_spec.block_size, block_size)
+
+            kv_cfg_plan = get_kv_cache_config_from_groups(vcfg, groups, available_memory=1024**3)
+            kbs = [g.kv_cache_spec.block_size for g in groups]
+            caches = allocate_kv_cache(kv_cfg_plan, torch.device("cpu"), KVCacheLayout.BLHNC, kbs)
+            c3 = caches["model.layers.3.self_attn.attn"]
+            c7 = caches["model.layers.7.self_attn.attn"]
+            # Strided float32 view MUST succeed on both packed layers (for Triton metadata stores)!
+            self.assertEqual(c7.transpose(1, 2).view(torch.float32).shape[-1], mid_cfg.slot_bytes // 4)
+            if not edge_cfg.is_bf16:
+                self.assertEqual(c3.transpose(1, 2).view(torch.float32).shape[-1], edge_cfg.slot_bytes // 4)
+
+            # Store + attend directly on the real vLLM strided views and confirm k8v4 beats tq25!
+            if edge_mode == "k8v4":
+                rng = torch.Generator().manual_seed(77)
+                T = 32
+                q = torch.randn((4, 16, 256), generator=rng, dtype=torch.bfloat16)
+                k = torch.randn((T, 2, 256), generator=rng, dtype=torch.bfloat16)
+                v = torch.randn((T, 2, 256), generator=rng, dtype=torch.bfloat16)
+                slots = torch.arange(T, dtype=torch.int64)
+                bt = torch.tensor([[0, 1]], dtype=torch.int32)
+                t2r = torch.zeros((4,), dtype=torch.int32)
+                idx = torch.cat(
+                    [torch.arange(T, dtype=torch.int32).unsqueeze(0).expand(4, T), torch.full((4, 1), T, dtype=torch.int32)],
+                    dim=1,
+                )
+                st_edge = qkv.QSAKVLayerState(edge_cfg, layer_id=3, num_kv_heads=2, max_num_seqs=1, device="cpu")
+                st_mid = qkv.QSAKVLayerState(mid_cfg, layer_id=7, num_kv_heads=2, max_num_seqs=1, device="cpu")
+                qkv.qsa_kv_quant_store(k, v, c3, slots, st_edge)
+                qkv.qsa_kv_quant_store(k, v, c7, slots, st_mid)
+                out_edge = qkv.qsa_kv_quant_attention(q, c3, idx, bt, t2r, False, st_edge)
+                out_mid = qkv.qsa_kv_quant_attention(q, c7, idx, bt, t2r, False, st_mid)
+                # Exact BF16 reference
+                k_rep = k.float().repeat_interleave(8, dim=1)
+                v_rep = v.float().repeat_interleave(8, dim=1)
+                scores = torch.einsum("qhd,khd->qhk", q.float(), k_rep) * (256.0 ** -0.5)
+                ref = torch.einsum("qhk,khd->qhd", torch.softmax(scores, dim=-1), v_rep)
+                err_edge = float((out_edge.float() - ref).pow(2).mean().item())
+                err_mid = float((out_mid.float() - ref).pow(2).mean().item())
+                self.assertLess(err_edge, err_mid * 0.25)
+
+        # 4. Warmup hook MUST warm BOTH edge & middle modes on a single warmup_qsa_sparse_paged_attention call!
+        try:
+            from vllm.models.qwen4_exp.nvidia import model as _q4_model  # noqa: F401
+            from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+        except ImportError:
+            return
+        rp._patch_qsa_kv_quant()
+        saved_packed = dict(rp._ACTIVE_QSA_KV_STATES)
+        saved_stock = dict(rp._ACTIVE_STOCK_QSA_ATTNS)
+        try:
+            rp._ACTIVE_QSA_KV_STATES.clear()
+            rp._ACTIVE_STOCK_QSA_ATTNS.clear()
+            cfg_e = qkv.build_qsa_kv_config("k8v4", head_dim=256, sink_tokens=0, recent_tokens=0)
+            cfg_m = qkv.build_qsa_kv_config("tq25", head_dim=256, sink_tokens=0, recent_tokens=0)
+            st_e = qkv.QSAKVLayerState(cfg_e, layer_id=3, num_kv_heads=2, max_num_seqs=1, device="cpu")
+            st_m = qkv.QSAKVLayerState(cfg_m, layer_id=7, num_kv_heads=2, max_num_seqs=1, device="cpu")
+            kv_e = torch.zeros((2, 2, 16, cfg_e.slot_bytes), dtype=torch.uint8)
+            kv_m = torch.zeros((2, 2, 16, cfg_m.slot_bytes), dtype=torch.uint8)
+            st_e._kaillm_qsa_attn = SimpleNamespace(kv_cache=kv_e, indexer=None, _kaillm_qsa_query_pre_rotated=True)
+            st_m._kaillm_qsa_attn = SimpleNamespace(kv_cache=kv_m, indexer=None, _kaillm_qsa_query_pre_rotated=True)
+            rp._ACTIVE_QSA_KV_STATES[(cfg_e.mode, cfg_e.slot_bytes)] = [st_e]
+            rp._ACTIVE_QSA_KV_STATES[(cfg_m.mode, cfg_m.slot_bytes)] = [st_m]
+
+            warmed_layers = []
+            orig_ed_e = st_e.ensure_device
+            orig_ed_m = st_m.ensure_device
+
+            def _spy_e(dev):
+                warmed_layers.append((st_e.config.mode, st_e.layer_id))
+                return orig_ed_e(dev)
+
+            def _spy_m(dev):
+                warmed_layers.append((st_m.config.mode, st_m.layer_id))
+                return orig_ed_m(dev)
+
+            st_e.ensure_device = _spy_e
+            st_m.ensure_device = _spy_m
+
+            # Single call passing ONLY layer 3's kv_cache (as upstream qwen4_exp_qsa_warmup does)
+            # MUST warm BOTH the k8v4 edge bucket AND the tq25 middle bucket!
+            res = qsa_ops.warmup_qsa_sparse_paged_attention(
+                kv_e,
+                torch.zeros((1, 2), dtype=torch.int32),
+                num_query_heads=16,
+                selection_width=32,
+            )
+            self.assertIsInstance(res, tuple)
+            self.assertEqual(warmed_layers, [("k8v4", 3), ("tq25", 7)])
+            # Distinct (mode, slot_bytes) keys also separate equal-byte modes (tq3 vs k4v2 both 208B).
+            cfg_tq3 = qkv.build_qsa_kv_config("tq3", head_dim=256, sink_tokens=0, recent_tokens=0)
+            cfg_k4v2 = qkv.build_qsa_kv_config("k4v2", head_dim=256, sink_tokens=0, recent_tokens=0)
+            self.assertEqual(cfg_tq3.slot_bytes, cfg_k4v2.slot_bytes)
+            self.assertNotEqual((cfg_tq3.mode, cfg_tq3.slot_bytes), (cfg_k4v2.mode, cfg_k4v2.slot_bytes))
+        finally:
+            rp._ACTIVE_QSA_KV_STATES.clear()
+            rp._ACTIVE_QSA_KV_STATES.update(saved_packed)
+            rp._ACTIVE_STOCK_QSA_ATTNS.clear()
+            rp._ACTIVE_STOCK_QSA_ATTNS.update(saved_stock)
+
 
 if __name__ == "__main__":
     unittest.main()

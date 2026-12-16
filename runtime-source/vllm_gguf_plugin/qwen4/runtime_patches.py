@@ -2714,7 +2714,8 @@ def _resolve_qsa_budget_override(config, prefix: str = "") -> int | None:
     return aligned
 
 
-_ACTIVE_QSA_KV_STATES: dict[int, list[object]] = {}
+_ACTIVE_QSA_KV_STATES: dict[tuple[str, int], list[object]] = {}
+_ACTIVE_STOCK_QSA_ATTNS: dict[str, list[object]] = {}
 _QSA_PREPARE_CTX = threading.local()
 
 
@@ -2818,7 +2819,8 @@ def _patch_qsa_kv_quant() -> None:
 
     from .qsa_kv_quant import (
         QSAKVLayerState,
-        qsa_kv_config_from_env,
+        build_qsa_kv_config,
+        qsa_kv_config_for_layer,
         qsa_kv_quant_attention,
         qsa_kv_quant_store,
         qsa_prepare_quant,
@@ -2831,7 +2833,7 @@ def _patch_qsa_kv_quant() -> None:
     _STOCK_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3", "float16")
     _SPEC_FIELDS = {f.name for f in dataclasses.fields(FullAttentionSpec)}
     _CUSTOM_QMODE = getattr(KVQuantMode, "CUSTOM", KVQuantMode.NONE)
-    _logged_kv = [False]
+    _logged_kv: set[tuple[str, str]] = set()
     _logged_budget = {False: False, True: False}
 
     # 1. QSAIndexer.__init__: apply optional KAILLM_QWEN4_QSA_BUDGET / KAILLM_QWEN4_MTP_QSA_BUDGET.
@@ -3011,7 +3013,8 @@ def _patch_qsa_kv_quant() -> None:
         qsa_meta_builder_cls.update_draft_decode_metadata = _qsa_update_draft_decode_metadata
         qsa_meta_builder_cls._kaillm_draft_meta_update_patched = True
 
-    # 2. Qwen4ExpQSAAttention.__init__: activate fp8 or custom packed quantized QSA KV mode.
+    # 2. Qwen4ExpQSAAttention.__init__: activate fp8 or custom packed quantized QSA KV mode
+    # (supports per-layer mixed precision via KAILLM_QWEN4_KV_EDGE_MODE / KAILLM_QWEN4_MTP_KV_MODE).
     orig_qsa_init = qsa_mod.Qwen4ExpQSAAttention.__init__
 
     @wraps(orig_qsa_init)
@@ -3028,10 +3031,22 @@ def _patch_qsa_kv_quant() -> None:
         cache_config = getattr(vllm_config, "cache_config", None)
         orig_cache_dtype = getattr(cache_config, "cache_dtype", "auto") if cache_config is not None else "auto"
         head_dim = int(getattr(config, "head_dim", None) or int(config.hidden_size) // int(config.num_attention_heads))
-        kv_cfg = qsa_kv_config_from_env(cache_dtype=orig_cache_dtype, head_dim=head_dim)
+        kv_cfg = qsa_kv_config_for_layer(
+            config,
+            layer_id=layer_id,
+            prefix=prefix,
+            cache_dtype=orig_cache_dtype,
+            head_dim=head_dim,
+        )
+        if kv_cfg.is_fp8 and torch.cuda.is_available() and not current_platform.has_device_capability(89):
+            kv_cfg = build_qsa_kv_config("k8v8", head_dim=head_dim)
 
         restore_cache_dtype = False
-        if cache_config is not None and orig_cache_dtype not in _STOCK_CACHE_DTYPES:
+        if cache_config is not None and (
+            orig_cache_dtype not in _STOCK_CACHE_DTYPES
+            or kv_cfg.is_bf16
+            or kv_cfg.is_custom_packed
+        ):
             cache_config.cache_dtype = "auto"
             restore_cache_dtype = True
         try:
@@ -3048,9 +3063,22 @@ def _patch_qsa_kv_quant() -> None:
             if restore_cache_dtype and cache_config is not None:
                 cache_config.cache_dtype = orig_cache_dtype
 
-        self._kaillm_qsa_kv_cfg = None
+        role = "mtp" if _is_mtp_prefix(prefix) else "qsa"
+        self._kaillm_qsa_kv_cfg = kv_cfg
         self._kaillm_qsa_kv_state = None
         if kv_cfg.is_bf16:
+            _ACTIVE_STOCK_QSA_ATTNS.setdefault("bf16", []).append(self)
+            log_key = (role, "bf16")
+            if log_key not in _logged_kv and (
+                os.environ.get("KAILLM_QWEN4_KV_EDGE_MODE", "").strip()
+                or os.environ.get("KAILLM_QWEN4_MTP_KV_MODE", "").strip()
+            ):
+                _logged_kv.add(log_key)
+                logger.info(
+                    "kaiLLM qwen4 QSA KV (%s layer %s) mode=bf16 (1024 B/head, 1.00x; indexer caches BF16)",
+                    role,
+                    layer_id,
+                )
             return
 
         if kv_cfg.is_fp8:
@@ -3063,11 +3091,14 @@ def _patch_qsa_kv_quant() -> None:
                     and getattr(getattr(self, "indexer", None), "use_fused_pre_indexer", False)
                     and current_platform.has_device_capability(89)
                 )
-            self._kaillm_qsa_kv_cfg = kv_cfg
-            if not _logged_kv[0]:
-                _logged_kv[0] = True
+            _ACTIVE_STOCK_QSA_ATTNS.setdefault("fp8", []).append(self)
+            log_key = (role, "fp8")
+            if log_key not in _logged_kv:
+                _logged_kv.add(log_key)
                 logger.info(
-                    "kaiLLM qwen4 QSA KV mode=fp8 (512 B/head, 2.00x; fused_prepare=%s; indexer caches BF16)",
+                    "kaiLLM qwen4 QSA KV (%s layer %s) mode=fp8 (512 B/head, 2.00x; fused_prepare=%s; indexer caches BF16)",
+                    role,
+                    layer_id,
                     self.use_fused_qsa_prepare,
                 )
             return
@@ -3090,7 +3121,6 @@ def _patch_qsa_kv_quant() -> None:
             )
         )
         self._kaillm_qsa_query_pre_rotated = bool(self.use_fused_qsa_prepare)
-        self._kaillm_qsa_kv_cfg = kv_cfg
         max_num_seqs = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 8) or 8)
         state = QSAKVLayerState(
             kv_cfg,
@@ -3100,12 +3130,15 @@ def _patch_qsa_kv_quant() -> None:
         )
         state._kaillm_qsa_attn = self
         self._kaillm_qsa_kv_state = state
-        _ACTIVE_QSA_KV_STATES.setdefault(kv_cfg.slot_bytes, []).append(state)
-        if not _logged_kv[0]:
-            _logged_kv[0] = True
+        _ACTIVE_QSA_KV_STATES.setdefault((kv_cfg.mode, kv_cfg.slot_bytes), []).append(state)
+        log_key = (role, kv_cfg.mode)
+        if log_key not in _logged_kv:
+            _logged_kv.add(log_key)
             logger.info(
-                "kaiLLM qwen4 QSA KV mode=%s (%d B/head, %.2fx compression, sink=%d, recent=%d, "
+                "kaiLLM qwen4 QSA KV (%s layer %s) mode=%s (%d B/head, %.2fx compression, sink=%d, recent=%d, "
                 "fused_prepare=%s, pre_rotate_q=%s; QSA indexer caches remain BF16)",
+                role,
+                layer_id,
                 kv_cfg.mode,
                 kv_cfg.slot_bytes,
                 kv_cfg.compression_ratio,
@@ -3245,48 +3278,101 @@ def _patch_qsa_kv_quant() -> None:
     impl_cls.do_kv_cache_update = do_kv_cache_update_quant
     impl_cls.forward_qsa = forward_qsa_quant
 
-    # 5. Warmup hook: warm quantized QSA Triton kernels instead of stock BF16/FP8 split.
+    # 5. Warmup hook: warm EVERY active stock (BF16/FP8) and custom-packed QSA KV mode
+    # before CUDA graph capture (upstream qwen4_exp_qsa_warmup only probes the first QSA layer).
     orig_warmup_qsa = qsa_ops.warmup_qsa_sparse_paged_attention
+
+    def _extract_warm_kw(states: list[object]) -> dict[str, object]:
+        warm_kw: dict[str, object] = {}
+        for st in states:
+            attn_ref = getattr(st, "_kaillm_qsa_attn", None)
+            idx_ref = getattr(attn_ref, "indexer", None) if attn_ref is not None else None
+            if idx_ref is None:
+                continue
+            warm_kw["index_n_heads"] = int(getattr(idx_ref, "index_n_heads", 8))
+            warm_kw["index_head_dim"] = int(getattr(idx_ref, "index_head_dim", 128))
+            warm_kw["compress_ratio"] = int(getattr(idx_ref, "compress_ratio", 4))
+            rot = getattr(idx_ref, "rotary_emb", None)
+            warm_kw["mrope_section"] = getattr(rot, "mrope_section", None)
+            raw_c = getattr(idx_ref, "raw_key_cache", None)
+            comp_c = getattr(idx_ref, "compressed_key_cache", None)
+            raw_t = getattr(raw_c, "kv_cache", None) if raw_c is not None else None
+            comp_t = getattr(comp_c, "kv_cache", None) if comp_c is not None else None
+            if torch.is_tensor(raw_t) and raw_t.ndim >= 2 and raw_t.numel() > 0:
+                warm_kw["state_ring_size"] = int(raw_t.shape[1])
+                warm_kw["state_row_width"] = int(raw_t.shape[-1])
+            if torch.is_tensor(comp_t) and comp_t.ndim >= 2 and comp_t.numel() > 0:
+                warm_kw["comp_page_size"] = int(comp_t.shape[1])
+            if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
+                warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
+            warm_kw["pre_rotate_modes"] = (
+                bool(getattr(attn_ref, "_kaillm_qsa_query_pre_rotated", False)),
+            )
+            break
+        return warm_kw
 
     @wraps(orig_warmup_qsa)
     def warmup_qsa_quant(kv_cache, block_table, *, num_query_heads, selection_width):
-        if kv_cache.dtype == torch.uint8:
-            states = _ACTIVE_QSA_KV_STATES.get(int(kv_cache.shape[-1]))
-            if states:
-                warm_kw: dict[str, object] = {}
-                for st in states:
-                    attn_ref = getattr(st, "_kaillm_qsa_attn", None)
-                    idx_ref = getattr(attn_ref, "indexer", None) if attn_ref is not None else None
-                    if idx_ref is None:
-                        continue
-                    warm_kw["index_n_heads"] = int(getattr(idx_ref, "index_n_heads", 8))
-                    warm_kw["index_head_dim"] = int(getattr(idx_ref, "index_head_dim", 128))
-                    warm_kw["compress_ratio"] = int(getattr(idx_ref, "compress_ratio", 4))
-                    rot = getattr(idx_ref, "rotary_emb", None)
-                    warm_kw["mrope_section"] = getattr(rot, "mrope_section", None)
-                    raw_c = getattr(idx_ref, "raw_key_cache", None)
-                    comp_c = getattr(idx_ref, "compressed_key_cache", None)
-                    raw_t = getattr(raw_c, "kv_cache", None) if raw_c is not None else None
-                    comp_t = getattr(comp_c, "kv_cache", None) if comp_c is not None else None
-                    if torch.is_tensor(raw_t) and raw_t.ndim >= 2 and raw_t.numel() > 0:
-                        warm_kw["state_ring_size"] = int(raw_t.shape[1])
-                        warm_kw["state_row_width"] = int(raw_t.shape[-1])
-                    if torch.is_tensor(comp_t) and comp_t.ndim >= 2 and comp_t.numel() > 0:
-                        warm_kw["comp_page_size"] = int(comp_t.shape[1])
-                    if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
-                        warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
-                    warm_kw["pre_rotate_modes"] = (
-                        bool(getattr(attn_ref, "_kaillm_qsa_query_pre_rotated", False)),
+        dev = kv_cache.device
+        results: list[object] = []
+        ran_any = False
+
+        # Warm each distinct stock mode (e.g. bf16/fp8 edge layers alongside packed mid layers).
+        for _stock_mode, attns in _ACTIVE_STOCK_QSA_ATTNS.items():
+            for attn_ref in reversed(attns):
+                stock_kv = getattr(attn_ref, "kv_cache", None)
+                if torch.is_tensor(stock_kv) and stock_kv.numel() > 0 and stock_kv.device == dev:
+                    res = orig_warmup_qsa(
+                        stock_kv,
+                        block_table,
+                        num_query_heads=num_query_heads,
+                        selection_width=selection_width,
                     )
+                    if res:
+                        results.extend(res)
+                    ran_any = True
                     break
-                return warmup_qsa_kv_quant(
-                    kv_cache,
-                    block_table,
-                    states,
-                    num_query_heads=num_query_heads,
-                    selection_width=selection_width,
-                    **warm_kw,
-                )
+
+        # Warm each distinct custom-packed (mode, slot_bytes) bucket with its own bound kv_cache.
+        for (_mode, sb), states in _ACTIVE_QSA_KV_STATES.items():
+            if not states:
+                continue
+            live_states = []
+            bucket_kv = None
+            for st in states:
+                attn_ref = getattr(st, "_kaillm_qsa_attn", None)
+                cand = getattr(attn_ref, "kv_cache", None) if attn_ref is not None else None
+                if (
+                    torch.is_tensor(cand)
+                    and cand.numel() > 0
+                    and cand.device == dev
+                    and cand.dtype == torch.uint8
+                    and int(cand.shape[-1]) == sb
+                ):
+                    live_states.append(st)
+                    if bucket_kv is None:
+                        bucket_kv = cand
+            if bucket_kv is None:
+                if kv_cache.dtype == torch.uint8 and int(kv_cache.shape[-1]) == sb:
+                    bucket_kv = kv_cache
+                    live_states = states
+                else:
+                    continue
+            warm_kw = _extract_warm_kw(live_states)
+            res = warmup_qsa_kv_quant(
+                bucket_kv,
+                block_table,
+                live_states,
+                num_query_heads=num_query_heads,
+                selection_width=selection_width,
+                **warm_kw,
+            )
+            if res:
+                results.extend(res)
+            ran_any = True
+
+        if ran_any:
+            return tuple(results)
         return orig_warmup_qsa(
             kv_cache,
             block_table,
