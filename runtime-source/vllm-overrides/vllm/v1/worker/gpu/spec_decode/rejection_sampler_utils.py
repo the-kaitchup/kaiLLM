@@ -276,6 +276,7 @@ def _compute_local_logits_stats_kernel(
     num_logits,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    COMPUTE_GREEDY_SUMEXP: tl.constexpr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -292,7 +293,8 @@ def _compute_local_logits_stats_kernel(
     mask = block_offsets < vocab_size
 
     if temp == 0.0:
-        # Greedy sampling. Only the target max/argmax are needed.
+        # Greedy sampling. Target max/argmax (plus local sumexp when CONF_GATE is active,
+        # computed in-register with zero extra HBM reads).
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
             mask=mask,
@@ -310,6 +312,23 @@ def _compute_local_logits_stats_kernel(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             value,
         )
+        if COMPUTE_GREEDY_SUMEXP:
+            shifted = tl.where(
+                value > float("-inf"),
+                target_logits - value,
+                float("-inf"),
+            )
+            target_sumexp = tl.where(
+                value > float("-inf"),
+                tl.sum(tl.exp(shifted)),
+                0.0,
+            )
+            tl.store(
+                target_local_sumexp_ptr
+                + logit_idx * target_local_sumexp_stride
+                + block_idx,
+                target_sumexp,
+            )
     else:
         # Get local target max and summed exponentials.
         target_logits = tl.load(
@@ -614,6 +633,7 @@ def _rejection_kernel(
     NO_BI_GUARD: tl.constexpr,
     TRUST_DRAFT_ALL: tl.constexpr,
     TRUST_NGRAM8: tl.constexpr,
+    CONF_GATE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -917,11 +937,34 @@ def _rejection_kernel(
                         # When `in_loop` triggers, `allow_relax` is False so we fall back
                         # cleanly to exact `target_argmax == draft_sampled` verification;
                         # NEVER hard-ban `target_argmax` on legitimate structured repeats.
-                        accepted = (target_argmax == draft_sampled) | (
-                            allow_relax
-                            & (lossy_greedy_gap > 0.0)
-                            & (target_logit >= target_max_logit - lossy_greedy_gap)
-                        )
+                        if CONF_GATE:
+                            greedy_target_lse = _compute_global_logsumexp(
+                                target_local_max_ptr,
+                                target_local_max_stride,
+                                target_local_sumexp_ptr,
+                                target_local_sumexp_stride,
+                                logit_idx,
+                                vocab_num_blocks,
+                                PADDED_VOCAB_NUM_BLOCKS,
+                            )
+                            greedy_max_logprob = target_max_logit - greedy_target_lse
+                            is_high_conf_g = greedy_max_logprob >= lossy_log_conf_thr
+                            eff_greedy_gap = tl.where(
+                                is_high_conf_g,
+                                tl.maximum(0.0, lossy_tight_gap),
+                                lossy_greedy_gap,
+                            )
+                            accepted = (target_argmax == draft_sampled) | (
+                                allow_relax
+                                & (eff_greedy_gap > 0.0)
+                                & (target_logit >= target_max_logit - eff_greedy_gap)
+                            )
+                        else:
+                            accepted = (target_argmax == draft_sampled) | (
+                                allow_relax
+                                & (lossy_greedy_gap > 0.0)
+                                & (target_logit >= target_max_logit - lossy_greedy_gap)
+                            )
                 else:
                     accepted = target_argmax == draft_sampled
                 accepted &= is_valid_draft
@@ -1208,7 +1251,14 @@ def _rejection_kernel(
                         target_max_logprob = target_max_logit - step_target_lse
                         is_high_conf = target_max_logprob >= lossy_log_conf_thr
                         eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
-                        eff_log_beta = tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta)
+                        if CONF_GATE:
+                            eff_log_beta = tl.where(
+                                is_high_conf & (lossy_tight_gap <= 0.0),
+                                0.0,
+                                tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta),
+                            )
+                        else:
+                            eff_log_beta = tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta)
                         relaxed_accept = (
                             (target_logprob + eff_log_beta > tl.log(u) + draft_logprob)
                             | ((~is_high_conf) & (target_logprob >= lossy_log_min_p))
@@ -1217,6 +1267,15 @@ def _rejection_kernel(
                                 & (target_logprob >= target_max_logprob - eff_gap)
                             )
                         )
+                        if CONF_GATE and not HAS_DRAFT_LOGITS:
+                            # Direct-shortlist (one-hot q=1) safety: never randomly reject a
+                            # non-looping confident target argmax (else one-hot resample masks it).
+                            conf_argmax_hit = (
+                                (~in_loop)
+                                & is_high_conf
+                                & (target_logprob >= target_max_logprob - 1.0e-5)
+                            )
+                            exact_accept = exact_accept | conf_argmax_hit
                         # When `in_loop` triggers, `allow_relax` is False so we revert cleanly
                         # to exact speculative verification (`exact_accept`) without hard-banning.
                         accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
@@ -1734,9 +1793,32 @@ def rejection_sample(
         and synthetic_conditional_rates is None
         and fly_window_size == 0
     )
-    if trust_draft_all_early:
-        # Under TRUST_DRAFT_ALL, acceptance & loop-break target fallback never need draft_logits;
-        # dropping them skips K x vocab_size draft_logits HBM scans in stats/verify/resample.
+    conf_gate_early = (
+        os.environ.get("KAILLM_T2_SPEC_CONF_GATE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+        and not use_block_verification
+        and synthetic_conditional_rates is None
+        and fly_window_size == 0
+    )
+    _ds_raw = os.environ.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST", "").strip().lower()
+    direct_shortlist_early = (
+        (
+            trust_draft_all_early
+            or (
+                not watermark
+                and (
+                    _ds_raw in ("1", "true", "yes", "on")
+                    or (conf_gate_early and _ds_raw not in ("0", "false", "no", "off"))
+                )
+            )
+        )
+        and not use_block_verification
+        and synthetic_conditional_rates is None
+        and fly_window_size == 0
+    )
+    if direct_shortlist_early:
+        # Under TRUST_DRAFT_ALL / CONF_GATE direct-shortlist, acceptance & target fallback
+        # never need full 248k draft_logits; dropping them skips K x vocab_size HBM scans.
         draft_logits = None
     draft_logits_stride_0 = 0
     draft_logits_stride_1 = 0
@@ -1798,6 +1880,7 @@ def rejection_sample(
         num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        COMPUTE_GREEDY_SUMEXP=conf_gate_early and not trust_draft_all_early,
     )
 
     # Precompute the running joint ratio and residual mass for block
@@ -1893,13 +1976,17 @@ def rejection_sample(
     lossy_env = os.environ.get("KAILLM_T2_LOSSY_SPEC", "").strip().lower()
     explicit_lossy = lossy_env in ("1", "true", "yes", "on")
     trust_draft_all = trust_draft_all_early
+    conf_gate = conf_gate_early and not trust_draft_all
     trust_ngram8 = int(os.environ.get("KAILLM_T2_TRUST_LOOP_NGRAM", "8") or "8") >= 8
+    _nobi_raw = os.environ.get("KAILLM_T2_SPEC_NO_BI_GUARD", "").strip().lower()
     no_bi_guard = (
         trust_draft_all
-        or os.environ.get("KAILLM_T2_SPEC_NO_BI_GUARD", "0").strip().lower() in ("1", "true", "yes", "on")
+        or _nobi_raw in ("1", "true", "yes", "on")
+        or (conf_gate and _nobi_raw not in ("0", "false", "no", "off"))
     )
     lossy_requested = (
         trust_draft_all
+        or conf_gate
         or explicit_lossy
         or (tmb_level >= 1 and (lossy_env if lossy_env else default_lossy) == "1")
     )
@@ -1922,7 +2009,7 @@ def rejection_sample(
             def_beta, def_min_p, def_gap, def_tight, def_conf, def_ggap, def_per = (
                 "1.35", "0.0", "-1.0", "-1.0", "1.0", "0.10", "0"
             )
-        if trust_draft_all:
+        if trust_draft_all or conf_gate:
             def_per = "0"
         lossy_beta = max(1.0, float(os.environ.get("KAILLM_T2_SPEC_BETA", def_beta)))
         lossy_log_beta = math.log(lossy_beta)
@@ -1931,6 +2018,8 @@ def rejection_sample(
         lossy_max_gap = float(os.environ.get("KAILLM_T2_SPEC_MAX_GAP", def_gap))
         if "KAILLM_T2_SPEC_TIGHT_GAP" in os.environ:
             lossy_tight_gap = float(os.environ["KAILLM_T2_SPEC_TIGHT_GAP"])
+        elif conf_gate:
+            lossy_tight_gap = 0.0
         elif tmb_level <= 1 and explicit_lossy and lossy_max_gap > 0.0:
             lossy_tight_gap = min(0.35, lossy_max_gap)
         else:
@@ -1938,11 +2027,16 @@ def rejection_sample(
         conf_thr = float(
             os.environ.get(
                 "KAILLM_T2_SPEC_CONF_THR",
-                "0.85" if (tmb_level <= 1 and explicit_lossy) else def_conf,
+                "0.85" if (conf_gate or (tmb_level <= 1 and explicit_lossy)) else def_conf,
             )
         )
         lossy_log_conf_thr = math.log(conf_thr) if 0.0 < conf_thr < 1.0 else 1.0
-        lossy_greedy_gap = float(os.environ.get("KAILLM_T2_SPEC_GREEDY_GAP", def_ggap))
+        if "KAILLM_T2_SPEC_GREEDY_GAP" in os.environ:
+            lossy_greedy_gap = float(os.environ["KAILLM_T2_SPEC_GREEDY_GAP"])
+        elif conf_gate and lossy_max_gap > 0.0:
+            lossy_greedy_gap = lossy_max_gap
+        else:
+            lossy_greedy_gap = float(def_ggap)
         lossy_exact_period = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", def_per))
         lossy_hist, lossy_last_pos = _get_lossy_hist(target_logits.device, temperature.shape[0])
         lossy_ban_tok = draft_sampled.new_empty(num_reqs, dtype=torch.int64)
@@ -2019,6 +2113,7 @@ def rejection_sample(
         NO_BI_GUARD=no_bi_guard,
         TRUST_DRAFT_ALL=trust_draft_all,
         TRUST_NGRAM8=trust_ngram8,
+        CONF_GATE=conf_gate,
         num_warps=1,
     )
 

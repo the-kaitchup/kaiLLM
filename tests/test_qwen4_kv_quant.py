@@ -1670,6 +1670,99 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertAlmostEqual(float(seen_logits[1][0, 5].item()), -0.25, places=5)
         self.assertEqual(int(t1[0].item()), 9)
 
+    def test_conf_gate_direct_shortlist_skips_full_vocab_scatter_and_cache(self):
+        """#186: KAILLM_T2_SPEC_CONF_GATE=1 uses direct [B, shortlist] sampling (logits_cache=None)."""
+        try:
+            from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
+        except ImportError:
+            self.skipTest("vllm speculator not installed in this Python env")
+
+        rp._patch_mtp_draft_cudagraphs()
+        seen_calls = []
+
+        def _fake_gumbel(logits, idx_mapping, temperature, seeds, sample_src_positions, **kw):
+            seen_calls.append((tuple(logits.shape), kw.get("logits_cache"), logits.clone()))
+            return logits.argmax(dim=-1)
+
+        class _DummySpec:
+            vocab_size = 64
+            max_num_reqs = 4
+            draft_watermarker = None
+            use_fp64_gumbel = False
+
+            def __init__(self):
+                self.model = SimpleNamespace(
+                    _kaillm_mtp_shortlist_ids=torch.tensor([3, 17, 41, 55], dtype=torch.int64),
+                    _kaillm_mtp_shortlist_vocab=64,
+                )
+
+            def compute_draft_logits(self, hidden_states, spec_step_idx):
+                return torch.tensor([[0.0, 2.0, 1.0, 0.0]], dtype=torch.float32)
+
+            def _maybe_predict_acceptance(self, *a, **kw):
+                pass
+
+        spec_obj = _DummySpec()
+        idx_map = torch.tensor([0], dtype=torch.int32)
+        dummy_cache = torch.zeros((1, 4, 64), dtype=torch.float32)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+                    "KAILLM_T2_SPEC_CONF_GATE": "1",
+                    "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.5",
+                },
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_fake_gumbel),
+        ):
+            t0 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                spec_obj, torch.zeros((1, 4)), torch.zeros((1,), dtype=torch.int64),
+                idx_map, torch.ones((4,)), torch.zeros((4,), dtype=torch.int64),
+                torch.tensor(0, dtype=torch.int64), dummy_cache,
+            )
+            t1 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                spec_obj, torch.zeros((1, 4)), torch.zeros((1,), dtype=torch.int64),
+                idx_map, torch.ones((4,)), torch.zeros((4,), dtype=torch.int64),
+                torch.tensor(1, dtype=torch.int64), dummy_cache,
+            )
+
+        # Must sample directly on [1, 4] shortlist with logits_cache=None (NOT [1, 64]!),
+        # map local idx -> global ids (17 then 41 after repeat penalty -2.25).
+        self.assertEqual(seen_calls[0][0], (1, 4))
+        self.assertIsNone(seen_calls[0][1])
+        self.assertEqual(int(t0[0].item()), 17)
+        self.assertEqual(seen_calls[1][0], (1, 4))
+        self.assertIsNone(seen_calls[1][1])
+        self.assertAlmostEqual(float(seen_calls[1][2][0, 1].item()), -0.25, places=5)
+        self.assertEqual(int(t1[0].item()), 41)
+
+        # Explicit KAILLM_T2_SPEC_DIRECT_SHORTLIST=0 overrides back to full-vocab scatter.
+        seen_calls.clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+                    "KAILLM_T2_SPEC_CONF_GATE": "1",
+                    "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "0",
+                    "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "0",
+                },
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_fake_gumbel),
+        ):
+            t_full = base_spec_mod.DraftModelSpeculator.sample_draft(
+                spec_obj, torch.zeros((1, 4)), torch.zeros((1,), dtype=torch.int64),
+                idx_map, torch.ones((4,)), torch.zeros((4,), dtype=torch.int64),
+                torch.tensor(0, dtype=torch.int64), dummy_cache,
+            )
+        self.assertEqual(seen_calls[0][0], (1, 64))
+        self.assertIs(seen_calls[0][1], dummy_cache)
+        self.assertEqual(int(t_full[0].item()), 17)
+
 
 if __name__ == "__main__":
     unittest.main()

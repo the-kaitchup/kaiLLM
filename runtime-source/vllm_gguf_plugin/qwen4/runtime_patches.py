@@ -2121,11 +2121,23 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 "yes",
                 "on",
             )
+            conf_gate = os.environ.get("KAILLM_T2_SPEC_CONF_GATE", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            ds_raw = os.environ.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST", "").strip().lower()
+            direct_shortlist = (
+                trust_draft_all
+                or ds_raw in ("1", "true", "yes", "on")
+                or (conf_gate and ds_raw not in ("0", "false", "no", "off"))
+            )
             raw_rpen = os.environ.get("KAILLM_QWEN4_MTP_REPEAT_PENALTY", "0").strip()
             repeat_pen = float(raw_rpen) if raw_rpen else 0.0
 
             if shortlist_ids is None:
-                if repeat_pen <= 0.0 and not (trust_draft_all and self.draft_watermarker is None):
+                if repeat_pen <= 0.0 and not (direct_shortlist and self.draft_watermarker is None):
                     return orig_sample_draft(
                         self,
                         hidden_states,
@@ -2144,7 +2156,7 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 if use_rpen and recent_buf is not None:
                     apply_draft_repeat_penalty(logits, idx_mapping, draft_step, recent_buf, repeat_pen)
                 if draft_logits is not None:
-                    use_fast_td = trust_draft_all and self.draft_watermarker is None
+                    use_fast_td = direct_shortlist and self.draft_watermarker is None
                     sampler = (
                         base_spec_mod.gumbel_sample
                         if self.draft_watermarker is None
@@ -2174,8 +2186,9 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 shortlist_ids = shortlist_ids.to(logits_short.device)
                 draft_model._kaillm_mtp_shortlist_ids = shortlist_ids
             # Fast direct-shortlist sampling (15x smaller than full 248k vocab):
-            # skips allocating/scattering full_logits and writing draft_logits under TRUST_DRAFT_ALL!
-            if draft_logits is None or (trust_draft_all and self.draft_watermarker is None):
+            # skips allocating/scattering full_logits and writing draft_logits under
+            # TRUST_DRAFT_ALL, CONF_GATE, or explicit KAILLM_T2_SPEC_DIRECT_SHORTLIST=1!
+            if draft_logits is None or (direct_shortlist and self.draft_watermarker is None):
                 recent_buf = (
                     _get_draft_recent_buf(self, logits_short.device) if repeat_pen > 0.0 else None
                 )
