@@ -2982,12 +2982,12 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                     "KAILLM_T2_SPEC_CONF_GATE": "1",
                     "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
                     "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "0",
+                    "KAILLM_QWEN4_MTP_CONFGATE_TOPK": "8",
                 },
                 clear=False,
             ),
             mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_spy_cg),
         ):
-            os.environ.pop("KAILLM_QWEN4_MTP_CONFGATE_TOPK", None)
             os.environ.pop("KAILLM_QWEN4_MTP_CONFGATE_TEMP", None)
             t1 = base_spec_mod.DraftModelSpeculator.sample_draft(
                 _CGSpec(sl_12), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
@@ -2999,7 +2999,7 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertEqual(int(t2[0].item()), 15)  # highest in full 16 is 15
         self.assertEqual(seen_cg, [((1, 8), 0.5, 0.0), ((1, 8), 0.5, 0.0)])
 
-        # Opt-out KAILLM_QWEN4_MTP_CONFGATE_TOPK=0 restores full shortlist width & T=1.2.
+        # Default (unset KAILLM_QWEN4_MTP_CONFGATE_TOPK -> 0) keeps full shortlist width & T=1.2.
         seen_off = []
         with (
             mock.patch.dict(
@@ -3008,7 +3008,6 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                     "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
                     "KAILLM_T2_SPEC_CONF_GATE": "1",
                     "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-                    "KAILLM_QWEN4_MTP_CONFGATE_TOPK": "0",
                 },
                 clear=False,
             ),
@@ -3018,6 +3017,7 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                 side_effect=lambda l, im, tv, *a, **kw: (seen_off.append((tuple(l.shape), float(tv.max().item()))) or l.argmax(dim=-1)),
             ),
         ):
+            os.environ.pop("KAILLM_QWEN4_MTP_CONFGATE_TOPK", None)
             base_spec_mod.DraftModelSpeculator.sample_draft(
                 _CGSpec(sl_12), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
             )
@@ -3206,14 +3206,29 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertEqual(l_tap.calls, [8192])
         self.assertTrue(torch.allclose(h2, h0 + 1.0))
 
+        # 4. _disable_skipped_gdn_kv_cache_spec omits dead GDN state cache unless aux-tap protected
+        class _DummyGDN:
+            def get_kv_cache_spec(self, vcfg):
+                return ("mamba_spec", vcfg)
+
+        gdn_layer = SimpleNamespace(linear_attn=_DummyGDN(), _kaillm_aux_tap_protected=False)
+        rp._disable_skipped_gdn_kv_cache_spec(gdn_layer)
+        self.assertIsNone(gdn_layer.linear_attn.get_kv_cache_spec("vcfg"))
+        # If DFlash2 marks the layer protected before get_kv_cache_spec, delegate normally!
+        gdn_layer._kaillm_aux_tap_protected = True
+        self.assertEqual(gdn_layer.linear_attn.get_kv_cache_spec("vcfg"), ("mamba_spec", "vcfg"))
+
     def test_multi_budget_qsa_warmup_and_dflash2_repeat_penalty(self) -> None:
         """#329: warmup_qsa_quant warms distinct target & MTP QSA budgets; DFlash2 opt-in repeat penalty."""
         from types import SimpleNamespace
         from unittest import mock
 
-        from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
-        from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
-        from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as df2_spec_mod
+        try:
+            from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+            from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+            from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as df2_spec_mod
+        except ImportError:
+            self.skipTest("vllm qwen4_exp/dflash2 not installed in this Python env")
 
         from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
         from vllm_gguf_plugin.qwen4 import runtime_patches as rp
@@ -3234,7 +3249,7 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         st_mtp = SimpleNamespace(
             _kaillm_qsa_attn=SimpleNamespace(
                 kv_cache=kv_t,
-                _kaillm_qsa_query_pre_rotated=False,
+                _kaillm_qsa_query_pre_rotated=True,
                 indexer=SimpleNamespace(token_topk=1024, index_n_heads=8, index_head_dim=128, compress_ratio=4),
             )
         )

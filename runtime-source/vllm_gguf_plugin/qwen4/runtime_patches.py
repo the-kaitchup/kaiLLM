@@ -814,6 +814,29 @@ def _attach_moe_dynamic_prune(
     router._kaillm_dynamic_prune_wrapped = True
 
 
+def _disable_skipped_gdn_kv_cache_spec(layer) -> None:
+    """Skip GDN state KV allocation for layers bypassed on BOTH prefill and decode.
+
+    Dynamically checks `layer._kaillm_aux_tap_protected` so standalone drafters (DFlash2)
+    that protect a layer before `get_kv_cache_spec` still receive full GDN state cache.
+    """
+    lin_attn = getattr(layer, "linear_attn", None)
+    if lin_attn is None or getattr(lin_attn, "_kaillm_skip_kv_spec_wrapped", False):
+        return
+    orig_get_spec = getattr(lin_attn, "get_kv_cache_spec", None)
+    if not callable(orig_get_spec):
+        return
+
+    @wraps(orig_get_spec)
+    def _gdn_get_kv_cache_spec_skipped(vllm_config):
+        if getattr(layer, "_kaillm_aux_tap_protected", False):
+            return orig_get_spec(vllm_config)
+        return None
+
+    lin_attn.get_kv_cache_spec = _gdn_get_kv_cache_spec_skipped
+    lin_attn._kaillm_skip_kv_spec_wrapped = True
+
+
 def _attach_decode_only_gdn_skip(layer, skip_max_tokens: int) -> None:
     """Bypass an entire middle GDN decoder layer on decode (`T <= skip_max_tokens`).
 
@@ -1276,6 +1299,8 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                             self,
                             sys.maxsize if skip_layers_prefill else _resolve_decode_skip_max_tokens(),
                         )
+                        if skip_layers_prefill:
+                            _disable_skipped_gdn_kv_cache_spec(self)
             return res
 
         @wraps(orig_model_init)
@@ -2325,7 +2350,7 @@ def _patch_mtp_draft_cudagraphs() -> None:
             trust_topk = int(raw_ttopk) if raw_ttopk else 0
             raw_ttemp = os.environ.get("KAILLM_QWEN4_MTP_TRUST_TEMP", "0.4").strip()
             trust_temp = max(0.0, float(raw_ttemp)) if raw_ttemp else 0.4
-            raw_cg_topk = os.environ.get("KAILLM_QWEN4_MTP_CONFGATE_TOPK", "8").strip()
+            raw_cg_topk = os.environ.get("KAILLM_QWEN4_MTP_CONFGATE_TOPK", "0").strip()
             confgate_topk = int(raw_cg_topk) if raw_cg_topk else 0
             raw_cg_temp = os.environ.get("KAILLM_QWEN4_MTP_CONFGATE_TEMP", "0.5").strip()
             confgate_temp = max(0.0, float(raw_cg_temp)) if raw_cg_temp else 0.5
@@ -3420,6 +3445,9 @@ def _patch_qsa_kv_quant() -> None:
             if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
                 warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
         if pre_rot_set:
+            # Always warm QUERY_PRE_ROTATED=False too: mixed chunked prefill+decode steps
+            # can fall back to unfused prepare (`key_is_none=False`), flipping pre-rotation off.
+            pre_rot_set.add(False)
             warm_kw["pre_rotate_modes"] = tuple(sorted(pre_rot_set, reverse=True))
         return warm_kw
 
