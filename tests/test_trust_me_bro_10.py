@@ -290,6 +290,31 @@ class TrustMeBro10Tests(unittest.TestCase):
             kv_base = int(cmd_base[cmd_base.index("--kv-cache-memory-bytes") + 1])
             kv_ref = int(cmd_ref[cmd_ref.index("--kv-cache-memory-bytes") + 1])
             self.assertGreater(kv_ref - kv_base, 1024 * 2**20)
+            # Base (level 0) should not force --max-num-batched-tokens 8192; L1..L10 should!
+            self.assertNotIn("--max-num-batched-tokens", cmd_base)
+            self.assertIn("--max-num-batched-tokens", cmd_l5)
+            self.assertEqual(cmd_l5[cmd_l5.index("--max-num-batched-tokens") + 1], "8192")
+            # Explicit user override must be preserved.
+            cmd_l5_custom, _ = _prep(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "5", "--max-num-batched-tokens", "4096"])
+            self.assertEqual(cmd_l5_custom[cmd_l5_custom.index("--max-num-batched-tokens") + 1], "4096")
+
+            # Verify 32 GiB RTX 5090 reserves full 1792 MiB MTP scratch (prevents CUDACachingAllocator stalls)
+            gpu_5090 = {"compute_capability": "12.0", "total_memory_MiB": 32607, "free_memory_MiB": 32100, "name": "RTX 5090"}
+            with mock.patch.object(cli, "payload_root", return_value=payload), \
+                 mock.patch.object(cli, "query_gpu", return_value=gpu_5090), \
+                 mock.patch.object(cli, "check_host_compiler", return_value=None):
+                a_m, f_m = cli.parser().parse_known_args(cli._normalize_cli_argv([
+                    "serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1"
+                ]))
+                cmd_5090_mtp, _ = cli.prepare_serve(a_m, f_m)
+                a_r, f_r = cli.parser().parse_known_args(cli._normalize_cli_argv([
+                    "serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1", "--spec-tokens", "0"
+                ]))
+                cmd_5090_ref, _ = cli.prepare_serve(a_r, f_r)
+            kv_5090_mtp = int(cmd_5090_mtp[cmd_5090_mtp.index("--kv-cache-memory-bytes") + 1])
+            kv_5090_ref = int(cmd_5090_ref[cmd_5090_ref.index("--kv-cache-memory-bytes") + 1])
+            self.assertGreaterEqual(kv_5090_ref - kv_5090_mtp, 1600 * 2**20)
+            self.assertEqual(cmd_5090_mtp[cmd_5090_mtp.index("--max-num-batched-tokens") + 1], "8192")
 
     def test_bare_trust_me_bro_cli_normalization(self):
         norm = cli._normalize_cli_argv(["serve", "model.gguf", "--trust-me-bro", "--port", "9000"])
