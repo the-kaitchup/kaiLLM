@@ -1674,6 +1674,8 @@ def rejection_sample(
             def_beta, def_min_p, def_gap, def_tight, def_conf, def_ggap, def_per = (
                 "1.35", "0.0", "-1.0", "-1.0", "1.0", "0.10", "0"
             )
+        if trust_draft_all:
+            def_per = "0"
         lossy_beta = max(1.0, float(os.environ.get("KAILLM_T2_SPEC_BETA", def_beta)))
         lossy_log_beta = math.log(lossy_beta)
         min_p = float(os.environ.get("KAILLM_T2_SPEC_MIN_P", def_min_p))

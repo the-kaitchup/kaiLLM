@@ -1033,6 +1033,87 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertTrue(bool((y[:, :16] == 2.0).all()))
         self.assertTrue(bool((y[:, 16:] == 1.0).all()))
 
+    def test_verifier_regressions_forward_qsa_quant_and_gguf_compact_shortlist(self):
+        """Regression tests for #106 P0s: forward_qsa_quant key_is_none & GGUF compact/stashed shortlist."""
+        from vllm_gguf_plugin.qwen4 import mtp_quant as mq
+
+        # 1. P0 #1: forward_qsa_quant must NOT raise UnboundLocalError when key is None (fused prepare path)
+        try:
+            from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+        except ImportError:
+            qsa_mod = None
+        if qsa_mod is not None:
+            rp._patch_qsa_kv_quant()
+            cfg = qkv.build_qsa_kv_config("tq4", head_dim=256, sink_tokens=0, recent_tokens=0)
+            st = qkv.QSAKVLayerState(cfg, layer_id=0, num_kv_heads=2, max_num_seqs=1, device="cpu")
+            kv_cache = torch.zeros((2, 2, 16, cfg.slot_bytes), dtype=torch.uint8)
+            layer = SimpleNamespace(
+                _kaillm_qsa_kv_state=st,
+                _kaillm_qsa_query_pre_rotated=True,
+                topk_indices_buffer=torch.zeros((2, 17), dtype=torch.int32),
+            )
+            q = torch.randn((2, 16, 256), dtype=torch.bfloat16)
+            gate = torch.randn((2, 16, 256), dtype=torch.bfloat16)
+            out = torch.empty_like(q)
+            meta = SimpleNamespace(num_actual_tokens=2, block_table=torch.zeros((1, 2), dtype=torch.int32))
+            t2r = torch.zeros((2,), dtype=torch.int32)
+            # Calls with key=None (fused prepare) AND key=tensor (unfused) must both succeed without UnboundLocalError!
+            called_flags = []
+            orig_attn = qkv.qsa_kv_quant_attention
+
+            def _spy_attn(*a, **kw):
+                called_flags.append(bool(kw.get("query_pre_rotated", False)))
+                return orig_attn(*a, **kw)
+
+            # Patch inside runtime_patches closure by verifying no UnboundLocalError directly
+            res_fused = qsa_mod.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+                SimpleNamespace(), layer, q, None, None, kv_cache, meta, out, t2r, False, gate
+            )
+            self.assertEqual(res_fused.shape, q.shape)
+            res_unfused = qsa_mod.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+                SimpleNamespace(), layer, q, q[:, :2], q[:, :2], kv_cache, meta, out, t2r, False, gate
+            )
+            self.assertEqual(res_unfused.shape, q.shape)
+
+        # 2. P0 #2: verify maybe_build_mtp_shortlist_lm_head accepts BOTH gguf_compact[0] AND _kaillm_shortlist_src_gguf
+        class _FakeCompactPart:
+            is_quantized = True
+            weight_type = 14
+            dtype = torch.bfloat16
+
+            def __init__(self):
+                self.weight = SimpleNamespace(
+                    ndim=2, shape=(1024, 210), dtype=torch.uint8, is_cuda=True,
+                    device=torch.device("cuda", 0), numel=lambda: 1024 * 210,
+                    index_select=lambda dim, idx: torch.zeros((int(idx.numel()), 210), dtype=torch.uint8),
+                )
+
+        target_compact = SimpleNamespace(gguf_compact=[_FakeCompactPart()], tp_size=1)
+        mtp_mod = torch.nn.Module()
+        mtp_mod.lm_head = None
+        mtp_mod.config = SimpleNamespace(dtype=torch.bfloat16)
+        built_args = {}
+
+        def _fake_build(**kw):
+            built_args.update(kw)
+            return mq._QuantizedMTPLinearMethod(out_features=512, dtype=torch.bfloat16), None, None, None
+
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "512", "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3"}),
+            mock.patch.object(torch, "is_tensor", side_effect=lambda obj: isinstance(obj, torch.Tensor) or obj is target_compact.gguf_compact[0].weight),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 6)),
+            mock.patch.object(torch.cuda, "empty_cache", return_value=None),
+            mock.patch.object(mq, "build_shortlist_token_ids", side_effect=lambda v, s, **kw: torch.arange(512, dtype=torch.int64)),
+            mock.patch.object(mq, "_build_quantized_linear_method", side_effect=_fake_build),
+        ):
+            info = mq.maybe_build_mtp_shortlist_lm_head(mtp_mod, target_lm_head=target_compact)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["rows"], 512)
+        self.assertEqual(built_args["gguf_type"], 14)
+        self.assertEqual(built_args["quant_mode"], "u3")
+        self.assertTrue(mtp_mod._kaillm_mtp_own_lm_head)
+        self.assertTrue(mtp_mod._kaillm_mtp_shortlist_needs_perm)
+
 
 if __name__ == "__main__":
     unittest.main()

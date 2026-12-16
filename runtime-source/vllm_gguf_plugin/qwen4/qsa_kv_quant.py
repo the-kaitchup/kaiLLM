@@ -2853,8 +2853,8 @@ def warmup_qsa_kv_quant(
                 seq_lens=slens if use_sh else None,
                 pre_rotate_q=True,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("qsa_prepare_quant warmup skipped: %s", exc)
 
     # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits, query_pre_rotated) specialization
     # of split-K & merge across decode and prefill batch regimes (matching stock QSA warmup).

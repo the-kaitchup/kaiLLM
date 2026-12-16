@@ -623,6 +623,10 @@ def _build_humming_layer_from_packed(
     fp8_w_scale = None
     fp8_min_m = 0
     fp8_dense_env = os.environ.get("KAILLM_ACT_QUANT_DENSE_FP8", "").strip().lower()
+    if not fp8_dense_env or fp8_dense_env in ("0", "off", "false", "none"):
+        q4_lm_env = os.environ.get("KAILLM_QWEN4_LMHEAD_QUANT", "").strip().lower()
+        if q4_lm_env in ("u4_fp8", "u3_fp8") and cap >= (8, 9):
+            fp8_dense_env = "lmhead"
     if fp8_dense_env and fp8_dense_env not in ("0", "off", "false", "none") and device.type == "cuda" and cap >= (8, 0):
         is_lm_head = ("lm_head" in prefix) or (packed.shape[0] >= 65536)
         is_post_attn = any(tok in prefix for tok in ("o_proj", "out_proj", "down_proj"))

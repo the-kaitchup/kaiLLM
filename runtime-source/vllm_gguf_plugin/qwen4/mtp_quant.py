@@ -542,6 +542,7 @@ def _build_quantized_linear_method(
             packed = _quantize_bf16_to_packed(weight_bf16, bits=base_bits, group_size=gs)
             eff_qt = {2: 10, 3: 11, 4: 2}[base_bits]
             prev_fp8_env = os.environ.pop("KAILLM_ACT_QUANT_DENSE_FP8", None)
+            prev_q4_lm_env = os.environ.pop("KAILLM_QWEN4_LMHEAD_QUANT", None)
             try:
                 hm_layer = _build_humming_layer_from_packed(
                     packed,
@@ -554,6 +555,8 @@ def _build_quantized_linear_method(
             finally:
                 if prev_fp8_env is not None:
                     os.environ["KAILLM_ACT_QUANT_DENSE_FP8"] = prev_fp8_env
+                if prev_q4_lm_env is not None:
+                    os.environ["KAILLM_QWEN4_LMHEAD_QUANT"] = prev_q4_lm_env
         if use_fp8:
             fp8_col, fp8_sc = _quantize_bf16_to_fp8_col(weight_bf16)
     elif gguf_weight is not None:
@@ -574,6 +577,7 @@ def _build_quantized_linear_method(
             del w_f32
         if base_bits > 0 and packed is not None:
             prev_fp8_env = os.environ.pop("KAILLM_ACT_QUANT_DENSE_FP8", None)
+            prev_q4_lm_env = os.environ.pop("KAILLM_QWEN4_LMHEAD_QUANT", None)
             try:
                 hm_layer = _build_humming_layer_from_packed(
                     packed,
@@ -586,6 +590,8 @@ def _build_quantized_linear_method(
             finally:
                 if prev_fp8_env is not None:
                     os.environ["KAILLM_ACT_QUANT_DENSE_FP8"] = prev_fp8_env
+                if prev_q4_lm_env is not None:
+                    os.environ["KAILLM_QWEN4_LMHEAD_QUANT"] = prev_q4_lm_env
         if use_fp8 and fp8_col is None and packed is not None:
             w_f32 = torch.from_numpy(_reconstruct_packed_f32(packed)).to(device=device)
             fp8_col, fp8_sc = _quantize_bf16_to_fp8_col(w_f32)
@@ -733,6 +739,26 @@ def maybe_build_mtp_shortlist_lm_head(
     for cand, is_tgt in ((lm_head, False), (target_lm_head, True)):
         if cand is None:
             continue
+        if is_tgt and getattr(cand, "_kaillm_shortlist_src_gguf", None) is not None:
+            cached_qw = cand._kaillm_shortlist_src_gguf
+            cached_ids = cand._kaillm_shortlist_src_ids
+            vocab_size = int(getattr(cand, "_kaillm_shortlist_src_vocab", 0))
+            cached_qt = int(getattr(cand, "_kaillm_shortlist_src_gguf_type", 0))
+            if vocab_size > 0 and cached_qt > 0 and torch.is_tensor(cached_qw) and cached_qw.ndim == 2:
+                dev = (
+                    _find_cuda_device(mtp_module)
+                    or (torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu"))
+                )
+                src_gguf = cached_qw
+                src_gguf_type = cached_qt
+                cfg_dt = getattr(getattr(mtp_module, "config", None), "dtype", None)
+                if isinstance(cfg_dt, torch.dtype) and cfg_dt in (torch.bfloat16, torch.float16):
+                    dtype = cfg_dt
+                pre_sl_ids = cached_ids.to(device=dev)
+                already_sliced = True
+                src_mod = cand
+                from_target = True
+                break
         if is_tgt and getattr(cand, "_kaillm_shortlist_src_bf16", None) is not None:
             cached_w = cand._kaillm_shortlist_src_bf16
             cached_ids = cand._kaillm_shortlist_src_ids
@@ -787,6 +813,30 @@ def maybe_build_mtp_shortlist_lm_head(
             if isinstance(cfg_dt, torch.dtype) and cfg_dt in (torch.bfloat16, torch.float16):
                 dtype = cfg_dt
             break
+        compact_parts = getattr(cand, "gguf_compact", None)
+        if compact_parts is not None and len(compact_parts) == 1:
+            part0 = compact_parts[0]
+            pw = getattr(part0, "weight", None)
+            pt = int(getattr(part0, "weight_type", 0) or 0)
+            if (
+                getattr(part0, "is_quantized", False)
+                and torch.is_tensor(pw)
+                and pw.ndim == 2
+                and pw.numel() > 0
+                and pw.is_cuda
+                and pw.dtype == torch.uint8
+                and pt > 0
+            ):
+                src_mod = cand
+                from_target = is_tgt
+                src_gguf = pw
+                src_gguf_type = pt
+                vocab_size = int(pw.shape[0])
+                dev = pw.device
+                p_dt = getattr(part0, "dtype", None)
+                if isinstance(p_dt, torch.dtype) and p_dt in (torch.bfloat16, torch.float16):
+                    dtype = p_dt
+                break
 
     if src_mod is None or dev is None or dev.type != "cuda":
         return None
@@ -834,10 +884,15 @@ def maybe_build_mtp_shortlist_lm_head(
             dst_mod.register_buffer("_kaillm_mtp_fp8_s", fp8_sc, persistent=False)
         mtp_module.lm_head = dst_mod
         # Clean up transient CPU cache on target_lm_head once consumed.
-        if hasattr(src_mod, "_kaillm_shortlist_src_bf16"):
-            delattr(src_mod, "_kaillm_shortlist_src_bf16")
-        if hasattr(src_mod, "_kaillm_shortlist_src_ids"):
-            delattr(src_mod, "_kaillm_shortlist_src_ids")
+        for attr in (
+            "_kaillm_shortlist_src_bf16",
+            "_kaillm_shortlist_src_gguf",
+            "_kaillm_shortlist_src_gguf_type",
+            "_kaillm_shortlist_src_ids",
+            "_kaillm_shortlist_src_vocab",
+        ):
+            if hasattr(src_mod, attr):
+                delattr(src_mod, attr)
     else:
         dst_mod = src_mod
         if hm_layer is not None:
@@ -851,6 +906,15 @@ def maybe_build_mtp_shortlist_lm_head(
             delattr(dst_mod, "qweight")
             if hasattr(dst_mod, "qweight_type"):
                 delattr(dst_mod, "qweight_type")
+        elif hasattr(dst_mod, "gguf_compact"):
+            freed_bytes = sum(
+                int(p.weight.numel() * p.weight.element_size())
+                for p in dst_mod.gguf_compact
+                if torch.is_tensor(getattr(p, "weight", None))
+            )
+            delattr(dst_mod, "gguf_compact")
+            if hasattr(dst_mod, "_kai_compact_plan"):
+                delattr(dst_mod, "_kai_compact_plan")
         elif hasattr(dst_mod, "weight") and torch.is_tensor(dst_mod.weight):
             freed_bytes = int(dst_mod.weight.numel() * dst_mod.weight.element_size())
             dst_mod.weight.data = torch.empty((0,), dtype=dtype, device=dev)
@@ -1000,6 +1064,7 @@ def maybe_quantize_qwen4_mtp(mtp_module: torch.nn.Module) -> dict[str, object] |
         if use_u4:
             packed = _quantize_bf16_to_packed_u4(w, group_size=128)
             prev_fp8_env = os.environ.pop("KAILLM_ACT_QUANT_DENSE_FP8", None)
+            prev_q4_lm_env = os.environ.pop("KAILLM_QWEN4_LMHEAD_QUANT", None)
             try:
                 hm_layer = _build_humming_layer_from_packed(
                     packed, eff_quant_type=2, dtype=w.dtype, device=dev, prefix=name, a_quant=None,
@@ -1007,6 +1072,8 @@ def maybe_quantize_qwen4_mtp(mtp_module: torch.nn.Module) -> dict[str, object] |
             finally:
                 if prev_fp8_env is not None:
                     os.environ["KAILLM_ACT_QUANT_DENSE_FP8"] = prev_fp8_env
+                if prev_q4_lm_env is not None:
+                    os.environ["KAILLM_QWEN4_LMHEAD_QUANT"] = prev_q4_lm_env
             mod.add_module("_kaillm_mtp_humming", hm_layer)
         if use_fp8:
             fp8_col, fp8_sc = _quantize_bf16_to_fp8_col(w)

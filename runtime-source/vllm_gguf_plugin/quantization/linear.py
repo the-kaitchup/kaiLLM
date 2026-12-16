@@ -420,6 +420,24 @@ class GGUFLinearMethod(LinearMethodBase):
         logger.info_once(
             "GGUF linear weights use Humming WNA16 kernels with FP32 accumulation."
         )
+        # If MTP shortlist lm_head is requested on a GGUF target whose lm_head was repacked
+        # to Humming, stash only the sliced shortlist rows on CPU before freeing `layer.qweight`
+        # so shared-head drafts can still build the L2-resident shortlist in `load_model`.
+        if (
+            ("lm_head" in layer_prefix)
+            and len(parts) == 1
+            and int(getattr(layer, "tp_size", 1) or 1) == 1
+        ):
+            sl_req = int(os.environ.get("KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST", "0") or "0")
+            data0, wtype0 = parts[0]
+            if sl_req > 0 and torch.is_tensor(data0) and data0.ndim == 2 and data0.dtype == torch.uint8:
+                from ..qwen4.mtp_quant import build_shortlist_token_ids
+
+                sl_ids = build_shortlist_token_ids(int(data0.shape[0]), sl_req, device=data0.device)
+                layer._kaillm_shortlist_src_gguf = data0.index_select(0, sl_ids).detach().cpu()
+                layer._kaillm_shortlist_src_gguf_type = int(wtype0)
+                layer._kaillm_shortlist_src_ids = sl_ids.detach().cpu()
+                layer._kaillm_shortlist_src_vocab = int(data0.shape[0])
         if not getattr(layer, "_gguf_keep_embedding_weight", False):
             del layer.qweight
 

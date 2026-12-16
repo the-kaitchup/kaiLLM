@@ -1924,7 +1924,13 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 maybe_build_mtp_shortlist_lm_head(draft_model, target_lm_head=t_lm_head)
                 # Always release any transient shortlist CPU copy stashed on target_lm_head.
                 if t_lm_head is not None:
-                    for attr in ("_kaillm_shortlist_src_bf16", "_kaillm_shortlist_src_ids"):
+                    for attr in (
+                        "_kaillm_shortlist_src_bf16",
+                        "_kaillm_shortlist_src_gguf",
+                        "_kaillm_shortlist_src_gguf_type",
+                        "_kaillm_shortlist_src_ids",
+                        "_kaillm_shortlist_src_vocab",
+                    ):
                         if hasattr(t_lm_head, attr):
                             delattr(t_lm_head, attr)
 
@@ -2489,6 +2495,7 @@ def _patch_qsa_kv_quant() -> None:
                 output_scale=output_scale,
                 output_block_scale=output_block_scale,
             )
+        key_is_none = key is None
         del key, value
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("QSA KV quant does not support fused output quantization")
@@ -2507,7 +2514,7 @@ def _patch_qsa_kv_quant() -> None:
             output=output[:num_tokens],
             output_gate=output_gate[:num_tokens],
             query_pre_rotated=bool(
-                getattr(layer, "_kaillm_qsa_query_pre_rotated", False) and key is None
+                getattr(layer, "_kaillm_qsa_query_pre_rotated", False) and key_is_none
             ),
         )
         return output
