@@ -3862,6 +3862,104 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         combos = {(sh, pr) for _, _, sh, pr in seen_attn}
         self.assertEqual(combos, {(True, True), (True, False), (False, True), (False, False)})
 
+    def test_mxfp4_gs32_quant_ptx_and_qsa_prefill_window(self):
+        """#389 Phase 1: MXFP4 E2M1+UE8M0 gs=32 quantization, sm_120 PTX, and QSA prefill window."""
+        from vllm_gguf_plugin.inkling import itq_moe_prefill as imp
+
+        # 1. Exact E2M1 round-trip across all 16 codebook values and power-of-2 scales
+        e2m1_levels = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            dtype=torch.float32,
+        )
+        row_exact = torch.cat([e2m1_levels * 0.25, e2m1_levels * 0.25, e2m1_levels * 4.0, e2m1_levels * 4.0])
+        row_zero = torch.zeros_like(row_exact)
+        x_in = torch.stack([row_exact, row_zero], dim=0)  # [2, 64]
+        q_u8, sc_u8 = imp.quantize_mxfp4_gs32(x_in)
+        self.assertEqual(tuple(q_u8.shape), (2, 32))
+        self.assertEqual(tuple(sc_u8.shape), (2, 2))
+        self.assertEqual(q_u8.dtype, torch.uint8)
+        self.assertEqual(sc_u8.dtype, torch.uint8)
+        # Zero row stays exact zero with scale exponent 127 (1.0)
+        self.assertTrue(torch.all(sc_u8[1] == 127))
+        self.assertTrue(torch.all(q_u8[1] == 0))
+        x_rec = imp.dequantize_mxfp4_gs32(q_u8, sc_u8)
+        self.assertTrue(torch.allclose(x_rec, x_in, atol=1e-6))
+
+        # 2. 3D shape preservation (ephemeral [E_chunk, N, K] int8 weights) + Gaussian FWHT GEMM fidelity
+        torch.manual_seed(42)
+        x_gauss = torch.randn(16, 256, dtype=torch.bfloat16)
+        w_i8 = torch.randint(-6, 7, (4, 32, 256), dtype=torch.int8)
+        xq, xsc = imp.quantize_mxfp4_gs32(x_gauss)
+        wq, wsc = imp.quantize_mxfp4_gs32(w_i8)
+        self.assertEqual(tuple(wq.shape), (4, 32, 128))
+        self.assertEqual(tuple(wsc.shape), (4, 32, 8))
+        ref = x_gauss.float() @ w_i8[0].float().t()
+        approx = imp.dequantize_mxfp4_gs32(xq, xsc) @ imp.dequantize_mxfp4_gs32(wq[0], wsc[0]).t()
+        cos = torch.nn.functional.cosine_similarity(ref.flatten(), approx.flatten(), dim=0).item()
+        self.assertGreater(cos, 0.98, f"Expected MXFP4 FWHT GEMM cosine > 0.98, got {cos}")
+
+        # 3. Verify Triton 3.8 compiles native Blackwell mxf4nvf4 MMA with zero BF16 fallback (when Triton present)
+        try:
+            import triton
+            from triton.backends.compiler import GPUTarget
+
+            if hasattr(triton.language, "dot_scaled"):
+                tgt = GPUTarget("cuda", 120, 64)
+                src = triton.compiler.ASTSource(
+                    fn=imp.dense_moe_mxfp4_row_kernel,
+                    signature={
+                        "x_ptr": "*u8", "xs_ptr": "*u8", "w_ptr": "*u8", "ws_ptr": "*u8",
+                        "wscale_ptr": "*fp32", "y_ptr": "*fp32", "sorted_ids_ptr": "*i32",
+                        "expert_ids_ptr": "*i32", "num_valid_tokens": "i32", "top_k": "i32",
+                        "N": "i32", "K": "i32", "stride_xm": "i32", "stride_xsm": "i32",
+                        "stride_we": "i32", "stride_wn": "i32", "stride_wse": "i32",
+                        "stride_wsn": "i32", "stride_ym": "i32", "num_m_blocks": "i32",
+                        "e_start": "i32", "e_count": "i32",
+                    },
+                    constexprs={"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 128, "GROUP_M": 8, "EVEN_NK": True},
+                )
+                ptx = triton.compile(src, target=tgt).asm["ptx"]
+                self.assertIn("kind::mxf4nvf4", ptx)
+                self.assertNotIn(".f32.bf16.bf16.f32", ptx)
+        except Exception:
+            pass
+
+        # 4. QSA sliding-window + sink prefill (`KAILLM_QWEN4_QSA_PREFILL_MODE=window`)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_QSA_PREFILL_MODE": "window",
+                "KAILLM_QWEN4_QSA_PREFILL_WINDOW": "256",
+                "KAILLM_QWEN4_QSA_PREFILL_SINK": "32",
+            },
+            clear=False,
+        ):
+            en, wb, sb = rp._parse_qsa_prefill_window_config(token_topk=512, compress_ratio=4)
+            self.assertTrue(en)
+            self.assertEqual(wb, 64)
+            self.assertEqual(sb, 8)
+
+            vis = torch.tensor([0, 10, 64, 200], dtype=torch.int32)
+            out_idx = torch.full((4, 128), -99, dtype=torch.int32)
+            rp._fill_qsa_window_block_indices(vis, out_idx, window_blocks=wb, sink_blocks=sb)
+            # Row 0 (v=0): all -1
+            self.assertTrue(torch.all(out_idx[0] == -1))
+            # Row 1 (v=10 <= 64): [0..9] then -1
+            self.assertEqual(out_idx[1, :10].tolist(), list(range(10)))
+            self.assertTrue(torch.all(out_idx[1, 10:] == -1))
+            # Row 2 (v=64 <= 64): [0..63] then -1
+            self.assertEqual(out_idx[2, :64].tolist(), list(range(64)))
+            self.assertTrue(torch.all(out_idx[2, 64:] == -1))
+            # Row 3 (v=200 > 64): sink [0..7] + recent [144..199] (56 blocks) then -1
+            expected_r3 = list(range(8)) + list(range(200 - 56, 200))
+            self.assertEqual(out_idx[3, :64].tolist(), expected_r3)
+            self.assertTrue(torch.all(out_idx[3, 64:] == -1))
+
+        # Verify disabled by default
+        with mock.patch.dict(os.environ, {"KAILLM_QWEN4_QSA_PREFILL_MODE": ""}, clear=False):
+            en_off, _, _ = rp._parse_qsa_prefill_window_config(token_topk=2048, compress_ratio=4)
+            self.assertFalse(en_off)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2960,6 +2960,58 @@ def _resolve_qsa_budget_override(config, prefix: str = "") -> int | None:
 _ACTIVE_QSA_KV_STATES: dict[tuple[str, int], list[object]] = {}
 _ACTIVE_STOCK_QSA_ATTNS: dict[str, list[object]] = {}
 _QSA_PREPARE_CTX = threading.local()
+_QSA_PREFILL_WINDOW_CTX = threading.local()
+
+
+def _parse_qsa_prefill_window_config(token_topk: int, compress_ratio: int) -> tuple[bool, int, int]:
+    """Return `(enabled, window_blocks, sink_blocks)` for `KAILLM_QWEN4_QSA_PREFILL_MODE=window`.
+
+    Pure attention/KV prefill sparsity (ZERO target weight or MoE modification): replaces
+    quadratic `O(T^2/4)` prefill compressed-key scoring + top-k sort with deterministic
+    leading-sink + sliding-window compressed block selection on prefill only, leaving decode
+    on the exact QSA sparse indexer.
+    """
+    mode = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_MODE", "").strip().lower()
+    if mode not in ("window", "sliding", "sliding_window", "sink_window"):
+        return False, 0, 0
+    cr = max(1, int(compress_ratio))
+    block_topk = max(1, int(token_topk) // cr)
+    raw_win = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_WINDOW", "").strip()
+    win_tokens = int(raw_win) if raw_win else int(token_topk)
+    win_blocks = max(1, min(block_topk, win_tokens // cr))
+    raw_sink = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_SINK", "64").strip()
+    sink_tokens = int(raw_sink) if raw_sink else 64
+    sink_blocks = max(0, min(win_blocks // 2, sink_tokens // cr))
+    return True, win_blocks, sink_blocks
+
+
+def _fill_qsa_window_block_indices(
+    visible_blocks: torch.Tensor,
+    block_indices: torch.Tensor,
+    window_blocks: int,
+    sink_blocks: int,
+) -> None:
+    """Fill `block_indices[num_prefill, block_topk]` with sink + sliding-window block IDs (CUDA-graph-safe).
+
+    For each row `r` with `v = visible_blocks[r]` and `w = window_blocks`, `s = sink_blocks`:
+      - `v <= w`: `[0, 1, ..., v - 1]` followed by `-1`
+      - `v > w`:  `[0, ..., s - 1, v - (w - s), ..., v - 1]` followed by `-1`
+    Strictly ascending, zero duplicates, all valid IDs in `[0, v - 1]`.
+    """
+    num_rows, block_topk = int(block_indices.shape[0]), int(block_indices.shape[1])
+    if num_rows == 0 or block_topk == 0:
+        return
+    w = max(1, min(int(window_blocks), block_topk))
+    s = max(0, min(int(sink_blocks), w // 2))
+    dev = block_indices.device
+    vis = visible_blocks[:num_rows].to(device=dev, dtype=torch.int32).unsqueeze(1)
+    cols = torch.arange(block_topk, device=dev, dtype=torch.int32).unsqueeze(0)
+    eff_cnt = vis.clamp(max=w)
+    in_bounds = cols < eff_cnt
+    use_window = vis > w
+    recent_id = vis - (w - cols)
+    picked = torch.where(use_window & (cols >= s), recent_id, cols)
+    block_indices.copy_(torch.where(in_bounds, picked, -1))
 
 
 _NATIVE_PERSISTENT_TOPK_VALUES = (512, 1024, 2048)
@@ -3190,6 +3242,93 @@ def _patch_qsa_kv_quant() -> None:
 
         idx_ops._topk = _topk_compat_wrapper
         idx_ops._kaillm_topk_compat_patched = True
+
+    # 1b2. QSA sliding-window + sink prefill (`KAILLM_QWEN4_QSA_PREFILL_MODE=window`):
+    # skips quadratic prefill indexer scoring + top-k sort AND tightens the packed tile-loop
+    # bound on prefill rows while leaving decode rows 100% on the exact QSA sparse indexer.
+    orig_idx_select_prefill = getattr(idx_ops, "qsa_select_paged_prefill", None)
+    orig_idx_expand = getattr(idx_ops, "expand_qsa_block_indices", None)
+    if (
+        callable(orig_idx_select_prefill)
+        and callable(orig_idx_expand)
+        and not getattr(idx_ops, "_kaillm_prefill_window_patched", False)
+    ):
+        _logged_prefill_win = [False]
+
+        @wraps(orig_idx_select_prefill)
+        def _qsa_select_paged_prefill_window(
+            q,
+            k_cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            max_query_len,
+            block_indices,
+            max_seq_len,
+        ):
+            _QSA_PREFILL_WINDOW_CTX.pending = None
+            enabled, win_blocks, sink_blocks = _parse_qsa_prefill_window_config(
+                int(token_topk), int(compress_ratio)
+            )
+            if not enabled:
+                return orig_idx_select_prefill(
+                    q,
+                    k_cache,
+                    page_table,
+                    query_start_loc,
+                    visible_blocks,
+                    token_topk,
+                    compress_ratio,
+                    max_query_len,
+                    block_indices,
+                    max_seq_len,
+                )
+            _fill_qsa_window_block_indices(visible_blocks, block_indices, win_blocks, sink_blocks)
+            _QSA_PREFILL_WINDOW_CTX.pending = (int(block_indices.shape[0]), int(win_blocks))
+            if not _logged_prefill_win[0]:
+                _logged_prefill_win[0] = True
+                logger.info(
+                    "kaiLLM qwen4 QSA prefill window enabled: window=%d tokens (%d blocks), sink=%d tokens (%d blocks), budget=%d",
+                    win_blocks * int(compress_ratio),
+                    win_blocks,
+                    sink_blocks * int(compress_ratio),
+                    sink_blocks,
+                    int(token_topk),
+                )
+
+        @wraps(orig_idx_expand)
+        def _expand_qsa_block_indices_window(
+            block_indices,
+            query_positions,
+            visible_blocks,
+            compress_ratio,
+            token_topk,
+            out,
+        ):
+            pending = getattr(_QSA_PREFILL_WINDOW_CTX, "pending", None)
+            _QSA_PREFILL_WINDOW_CTX.pending = None
+            eff_visible = visible_blocks
+            if pending is not None:
+                n_pre, win_blocks = pending
+                block_topk = int(token_topk) // max(1, int(compress_ratio))
+                total_rows = int(visible_blocks.shape[0])
+                if 0 < n_pre <= total_rows and win_blocks < block_topk:
+                    eff_visible = visible_blocks.clone()
+                    eff_visible[total_rows - n_pre:].clamp_(max=win_blocks)
+            return orig_idx_expand(
+                block_indices,
+                query_positions,
+                eff_visible,
+                compress_ratio,
+                token_topk,
+                out,
+            )
+
+        idx_ops.qsa_select_paged_prefill = _qsa_select_paged_prefill_window
+        idx_ops.expand_qsa_block_indices = _expand_qsa_block_indices_window
+        idx_ops._kaillm_prefill_window_patched = True
 
     # 1c. QSAKeyStateCache.get_kv_cache_spec: guarantee ring capacity divides attention block_size
     # for all speculative token counts K (fixes upstream K=5..8 capacity=12 vs block_size=1088/544).

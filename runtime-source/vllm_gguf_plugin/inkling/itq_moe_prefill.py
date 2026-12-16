@@ -979,3 +979,445 @@ def moe_dense_fp8_row_fwht256_combine(
         num_warps=num_warps, num_stages=num_stages,
     )
     return out
+
+
+# ============================================================================
+# Blackwell (sm_100/sm_120) OCP MXFP4 (E2M1 + UE8M0 gs=32) 4-bit activation
+# quantization & grouped MoE Tensor Core kernels (`mma.m16n8k64.kind::mxf4nvf4`,
+# 2x FP8 / 4x BF16 TFLOPS; ZERO persistent shadow weights — ephemeral chunk only).
+# ============================================================================
+
+@triton.jit
+def _quantize_mxfp4_gs32_kernel(
+    x_ptr,          # bf16 / fp16 / fp32 / int8 [rows, K]
+    out_q_ptr,      # uint8 [rows, K // 2] (low nibble = even, high nibble = odd)
+    out_sc_ptr,     # uint8 [rows, K // 32] (UE8M0 biased exponent)
+    K,
+    stride_xm,
+    stride_qm,
+    stride_sm,
+    BLOCK_G: tl.constexpr,  # groups of 32 per CTA (e.g. 16 => 512 elements)
+):
+    row = tl.program_id(0)
+    g_blk = tl.program_id(1)
+    g_offs = g_blk * BLOCK_G + tl.arange(0, BLOCK_G)  # [BLOCK_G]
+    num_g = K // 32
+    g_mask = g_offs < num_g
+    lane = tl.arange(0, 32)
+    k_offs = g_offs[:, None] * 32 + lane[None, :]  # [BLOCK_G, 32]
+    v = tl.load(
+        x_ptr + row.to(tl.int64) * stride_xm + k_offs,
+        mask=g_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    amax = tl.max(tl.abs(v), axis=1)  # [BLOCK_G]
+    # Exact zero-overflow power-of-2 ceiling scale: 2^(exp_i - 127) >= amax / 6.0.
+    # Clamp exp_i to [1, 253] so inv_scale = 2^(127 - exp_i) is always a normal fp32.
+    raw = tl.maximum(amax * (1.0 / 6.0), 1.17549435e-38).to(tl.float32)
+    raw_bits = raw.to(tl.int32, bitcast=True)
+    exp_i = (raw_bits + 0x007FFFFF) >> 23
+    exp_i = tl.minimum(tl.maximum(exp_i, 1), 253).to(tl.int32)
+    exp_u8 = tl.where(amax > 0.0, exp_i, 127).to(tl.uint8)
+    inv_bits = ((254 - exp_i) << 23).to(tl.int32)
+    inv_scale = tl.where(amax > 0.0, inv_bits.to(tl.float32, bitcast=True), 0.0).to(tl.float32)
+
+    sv = v * inv_scale[:, None]
+    sign_bit = tl.where(sv < 0.0, 8, 0).to(tl.uint8)
+    av = tl.abs(sv)
+    # Nearest E2M1 magnitude code (ties-to-even at midpoints 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0).
+    mag = tl.where(
+        av <= 0.25, 0,
+        tl.where(
+            av < 0.75, 1,
+            tl.where(
+                av <= 1.25, 2,
+                tl.where(
+                    av < 1.75, 3,
+                    tl.where(
+                        av <= 2.5, 4,
+                        tl.where(
+                            av < 3.5, 5,
+                            tl.where(av <= 5.0, 6, 7),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).to(tl.uint8)
+    nib = sign_bit | mag  # [BLOCK_G, 32]
+    nib2 = tl.reshape(nib, (BLOCK_G, 16, 2))
+    lo, hi = tl.split(nib2)
+    packed = (lo & 0x0F) | (hi << 4)  # [BLOCK_G, 16]
+
+    p_offs = g_offs[:, None] * 16 + tl.arange(0, 16)[None, :]
+    tl.store(
+        out_q_ptr + row.to(tl.int64) * stride_qm + p_offs,
+        packed,
+        mask=g_mask[:, None],
+    )
+    tl.store(
+        out_sc_ptr + row.to(tl.int64) * stride_sm + g_offs,
+        exp_u8,
+        mask=g_mask,
+    )
+
+
+def quantize_mxfp4_gs32(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `(..., K)` tensor (BF16/FP16/FP32/INT8) to OCP MXFP4 (E2M1 packed u8 + UE8M0 gs=32).
+
+    Preserves leading dimensions: returns `(q_u8[..., K // 2], sc_u8[..., K // 32])`.
+    """
+    lead_shape = x.shape[:-1]
+    K = int(x.shape[-1])
+    if K % 32 != 0:
+        raise ValueError(f"MXFP4 gs=32 requires K % 32 == 0, got K={K}")
+    rows = x.numel() // K
+    x2d = x.reshape(rows, K).contiguous()
+    if x2d.is_cuda:
+        q = torch.empty((rows, K // 2), dtype=torch.uint8, device=x2d.device)
+        sc = torch.empty((rows, K // 32), dtype=torch.uint8, device=x2d.device)
+        if rows > 0:
+            block_g = 16  # 512 elements per CTA
+            grid = (rows, triton.cdiv(K // 32, block_g))
+            _quantize_mxfp4_gs32_kernel[grid](
+                x2d, q, sc, K,
+                x2d.stride(0), q.stride(0), sc.stride(0),
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+        return q.view(*lead_shape, K // 2), sc.view(*lead_shape, K // 32)
+
+    # Exact bit-matching CPU reference path (for unit tests & offline verification).
+    xf = x2d.float().view(rows, K // 32, 32)
+    amax = xf.abs().amax(dim=-1)
+    raw = (amax * (1.0 / 6.0)).clamp_min(1.17549435e-38)
+    raw_bits = raw.view(torch.int32)
+    exp_i = ((raw_bits + 0x007FFFFF) >> 23).clamp(1, 253)
+    exp_u8 = torch.where(amax > 0.0, exp_i, torch.full_like(exp_i, 127)).to(torch.uint8)
+    inv_bits = ((254 - exp_i) << 23).to(torch.int32)
+    inv_scale = torch.where(amax > 0.0, inv_bits.view(torch.float32), torch.zeros_like(amax))
+    sv = xf * inv_scale.unsqueeze(-1)
+    sign_bit = torch.where(sv < 0.0, 8, 0).to(torch.uint8)
+    av = sv.abs()
+    mag = torch.where(
+        av <= 0.25, 0,
+        torch.where(
+            av < 0.75, 1,
+            torch.where(
+                av <= 1.25, 2,
+                torch.where(
+                    av < 1.75, 3,
+                    torch.where(
+                        av <= 2.5, 4,
+                        torch.where(
+                            av < 3.5, 5,
+                            torch.where(av <= 5.0, 6, 7),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).to(torch.uint8)
+    nib = sign_bit | mag
+    packed = (nib[..., 0::2] & 0x0F) | (nib[..., 1::2] << 4)
+    return (
+        packed.reshape(*lead_shape, K // 2).contiguous(),
+        exp_u8.reshape(*lead_shape, K // 32).contiguous(),
+    )
+
+
+def dequantize_mxfp4_gs32(q: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+    """Exact FP32 dequantizer for OCP MXFP4 (E2M1 packed u8 + UE8M0 gs=32), for testing."""
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=q.device,
+    )
+    lead_shape = q.shape[:-1]
+    k_half = int(q.shape[-1])
+    K = k_half * 2
+    lo = (q & 0x0F).to(torch.int64)
+    hi = ((q >> 4) & 0x0F).to(torch.int64)
+    vals = torch.stack((lut[lo], lut[hi]), dim=-1).reshape(*lead_shape, K // 32, 32)
+    scale_bits = (sc.to(torch.int32) << 23).view(torch.float32)
+    return (vals * scale_bits.unsqueeze(-1)).reshape(*lead_shape, K)
+
+
+@triton.jit
+def dense_moe_mxfp4_row_kernel(
+    x_ptr,          # uint8 [M_x, K // 2] (FWHT256-rotated E2M1 activations)
+    xs_ptr,         # uint8 [M_x, K // 32] (UE8M0 scales)
+    w_ptr,          # uint8 [E_chunk, N, K // 2] (ephemeral E2M1 ITQ chunk)
+    ws_ptr,         # uint8 [E_chunk, N, K // 32] (UE8M0 scales)
+    wscale_ptr,     # float32 [E_chunk]
+    y_ptr,          # float32 [R, N]
+    sorted_ids_ptr, # int32 [num_blocks * BLOCK_M]
+    expert_ids_ptr, # int32 [num_blocks]
+    num_valid_tokens,
+    top_k,
+    N,
+    K,
+    stride_xm,
+    stride_xsm,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    stride_ym,
+    num_m_blocks,
+    e_start,
+    e_count,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    EVEN_NK: tl.constexpr,
+):
+    """Blackwell MXFP4xMXFP4 Tensor Core grouped GEMM (`mma.m16n8k64.kind::mxf4nvf4`, 2x FP8 TFLOPS)."""
+    pid = tl.program_id(0)
+    num_n_blocks = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_n_blocks
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_m_blocks - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
+        return
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_out = tl.load(sorted_ids_ptr + offs_m)
+    token_mask = (offs_out >= 0) & (offs_out < num_valid_tokens)
+    offs_tok = tl.where(token_mask, offs_out // top_k, 0)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_kp = tl.arange(0, BLOCK_K // 2)
+    offs_ks = tl.arange(0, BLOCK_K // 32)
+
+    x_ptrs = x_ptr + offs_tok[:, None].to(tl.int64) * stride_xm + offs_kp[None, :]
+    xs_ptrs = xs_ptr + offs_tok[:, None].to(tl.int64) * stride_xsm + offs_ks[None, :]
+    w_ptrs = w_ptr + expert.to(tl.int64) * stride_we + offs_n[:, None].to(tl.int64) * stride_wn + offs_kp[None, :]
+    ws_ptrs = ws_ptr + expert.to(tl.int64) * stride_wse + offs_n[:, None].to(tl.int64) * stride_wsn + offs_ks[None, :]
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    n_k_iters = tl.cdiv(K, BLOCK_K)
+    if EVEN_NK:
+        for _ in range(0, n_k_iters):
+            x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0)
+            xs_tile = tl.load(xs_ptrs, mask=token_mask[:, None], other=127)
+            w_tile = tl.load(w_ptrs)
+            ws_tile = tl.load(ws_ptrs)
+            acc = tl.dot_scaled(x_tile, xs_tile, "e2m1", tl.trans(w_tile), ws_tile, "e2m1", acc=acc)
+            x_ptrs += BLOCK_K // 2
+            xs_ptrs += BLOCK_K // 32
+            w_ptrs += BLOCK_K // 2
+            ws_ptrs += BLOCK_K // 32
+    else:
+        n_mask = offs_n < N
+        for ki in range(0, n_k_iters):
+            kp_mask = (ki * (BLOCK_K // 2) + offs_kp) < (K // 2)
+            ks_mask = (ki * (BLOCK_K // 32) + offs_ks) < (K // 32)
+            x_tile = tl.load(x_ptrs, mask=token_mask[:, None] & kp_mask[None, :], other=0)
+            xs_tile = tl.load(xs_ptrs, mask=token_mask[:, None] & ks_mask[None, :], other=127)
+            w_tile = tl.load(w_ptrs, mask=n_mask[:, None] & kp_mask[None, :], other=0)
+            ws_tile = tl.load(ws_ptrs, mask=n_mask[:, None] & ks_mask[None, :], other=127)
+            acc = tl.dot_scaled(x_tile, xs_tile, "e2m1", tl.trans(w_tile), ws_tile, "e2m1", acc=acc)
+            x_ptrs += BLOCK_K // 2
+            xs_ptrs += BLOCK_K // 32
+            w_ptrs += BLOCK_K // 2
+            ws_ptrs += BLOCK_K // 32
+
+    wsc = tl.load(wscale_ptr + expert)
+    out = acc * wsc
+
+    y_ptrs = y_ptr + offs_out[:, None].to(tl.int64) * stride_ym + offs_n[None, :]
+    if EVEN_NK:
+        tl.store(y_ptrs, out, mask=token_mask[:, None])
+    else:
+        tl.store(y_ptrs, out, mask=token_mask[:, None] & (offs_n[None, :] < N))
+
+
+def moe_dense_mxfp4_row(
+    x_fp4: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_mxs: torch.Tensor,
+    w_scale: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    top_k: int,
+    R: int,
+    block_m: int = 64,
+    block_n: int = 128,
+    num_warps: int = 4,
+    num_stages: int = 3,
+    out: torch.Tensor | None = None,
+    e_start: int = 0,
+) -> torch.Tensor:
+    """Blackwell MXFP4 (E2M1 + UE8M0 gs=32) Tensor-Core grouped GEMM for FWHT-rotated ITQ MoE."""
+    K = int(x_fp4.shape[1]) * 2
+    e_count = int(w_fp4.shape[0])
+    if out is None:
+        out = torch.empty((R, rows), device=x_fp4.device, dtype=torch.float32)
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    even_nk = (rows % block_n == 0) and (K % 128 == 0)
+    grid = (num_m_blocks * triton.cdiv(rows, block_n),)
+    dense_moe_mxfp4_row_kernel[grid](
+        x_fp4, x_scale, w_fp4, w_mxs, w_scale, out,
+        sorted_token_ids, expert_ids,
+        R, top_k, rows, K,
+        x_fp4.stride(0), x_scale.stride(0),
+        w_fp4.stride(0), w_fp4.stride(1),
+        w_mxs.stride(0), w_mxs.stride(1),
+        out.stride(0),
+        num_m_blocks,
+        e_start, e_count,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128, GROUP_M=8, EVEN_NK=even_nk,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return out
+
+
+@triton.jit
+def dense_moe_mxfp4_row_fwht256_combine_kernel(
+    x_ptr,          # uint8 [R, K // 2]
+    xs_ptr,         # uint8 [R, K // 32]
+    w_ptr,          # uint8 [E_chunk, N, K // 2]
+    ws_ptr,         # uint8 [E_chunk, N, K // 32]
+    wscale_ptr,     # float32 [E_chunk]
+    sv_ptr,         # int8 [N]
+    pos_ptr,        # float32 [E_chunk, N]
+    topk_w_ptr,     # float32 [R]
+    out_ptr,        # float32 [T, N]
+    sorted_ids_ptr, # int32 [num_blocks * BLOCK_M]
+    expert_ids_ptr, # int32 [num_blocks]
+    num_valid_tokens,
+    k_slots,
+    N,
+    K,
+    stride_xm,
+    stride_xsm,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    stride_pos_e,
+    stride_ym,
+    num_m_blocks,
+    e_start,
+    e_count,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    HAS_POS: tl.constexpr,
+):
+    """Fused MXFP4xMXFP4 TC GEMM + in-register FWHT256 + sv + pos + topk_weights + atomic_add."""
+    BLOCK_N: tl.constexpr = 256
+    pid = tl.program_id(0)
+    num_n_blocks = N // BLOCK_N
+    num_pid_in_group = GROUP_M * num_n_blocks
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_m_blocks - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
+        return
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_out = tl.load(sorted_ids_ptr + offs_m)
+    token_mask = (offs_out >= 0) & (offs_out < num_valid_tokens)
+    offs_row = tl.where(token_mask, offs_out, 0)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_kp = tl.arange(0, BLOCK_K // 2)
+    offs_ks = tl.arange(0, BLOCK_K // 32)
+
+    x_ptrs = x_ptr + offs_row[:, None].to(tl.int64) * stride_xm + offs_kp[None, :]
+    xs_ptrs = xs_ptr + offs_row[:, None].to(tl.int64) * stride_xsm + offs_ks[None, :]
+    w_ptrs = w_ptr + expert.to(tl.int64) * stride_we + offs_n[:, None].to(tl.int64) * stride_wn + offs_kp[None, :]
+    ws_ptrs = ws_ptr + expert.to(tl.int64) * stride_wse + offs_n[:, None].to(tl.int64) * stride_wsn + offs_ks[None, :]
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0)
+        xs_tile = tl.load(xs_ptrs, mask=token_mask[:, None], other=127)
+        w_tile = tl.load(w_ptrs)
+        ws_tile = tl.load(ws_ptrs)
+        acc = tl.dot_scaled(x_tile, xs_tile, "e2m1", tl.trans(w_tile), ws_tile, "e2m1", acc=acc)
+        x_ptrs += BLOCK_K // 2
+        xs_ptrs += BLOCK_K // 32
+        w_ptrs += BLOCK_K // 2
+        ws_ptrs += BLOCK_K // 32
+
+    wsc = tl.load(wscale_ptr + expert)
+    v = acc * (wsc * 0.0625)
+
+    for _ in tl.static_range(8):
+        v3 = tl.reshape(v, (BLOCK_M, 128, 2))
+        a, b = tl.split(v3)
+        v3 = tl.join(a + b, a - b)
+        v = tl.reshape(tl.permute(v3, (0, 2, 1)), (BLOCK_M, 256))
+
+    sv = tl.load(sv_ptr + offs_n).to(tl.float32)
+    v = (v * sv[None, :]).to(tl.bfloat16).to(tl.float32)
+    if HAS_POS:
+        pos = tl.load(pos_ptr + expert.to(tl.int64) * stride_pos_e + offs_n)
+        v = v * pos[None, :]
+    tw = tl.load(topk_w_ptr + offs_row, mask=token_mask, other=0.0)
+    v = v * tw[:, None]
+
+    offs_tok = tl.where(token_mask, offs_out // k_slots, 0)
+    y_ptrs = out_ptr + offs_tok[:, None].to(tl.int64) * stride_ym + offs_n[None, :]
+    tl.atomic_add(y_ptrs, v, mask=token_mask[:, None])
+
+
+def moe_dense_mxfp4_row_fwht256_combine(
+    x_fp4: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_mxs: torch.Tensor,
+    w_scale: torch.Tensor,
+    sv: torch.Tensor,
+    pos: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    k_slots: int,
+    R: int,
+    out: torch.Tensor,
+    block_m: int = 64,
+    num_warps: int = 8,
+    num_stages: int = 2,
+    e_start: int = 0,
+) -> torch.Tensor:
+    """Zero-staging MXFP4 TC down-stage + in-register FWHT256 + sv + pos + weighted atomic_add."""
+    K = int(x_fp4.shape[1]) * 2
+    assert rows % 256 == 0 and K % 128 == 0
+    e_count = int(w_fp4.shape[0])
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    has_pos = pos is not None
+    pos_t = pos if has_pos else out
+    stride_pos_e = pos.stride(0) if has_pos else 0
+    grid = (num_m_blocks * (rows // 256),)
+    dense_moe_mxfp4_row_fwht256_combine_kernel[grid](
+        x_fp4, x_scale, w_fp4, w_mxs, w_scale, sv, pos_t, topk_weights, out,
+        sorted_token_ids, expert_ids,
+        R, k_slots, rows, K,
+        x_fp4.stride(0), x_scale.stride(0),
+        w_fp4.stride(0), w_fp4.stride(1),
+        w_mxs.stride(0), w_mxs.stride(1),
+        stride_pos_e, out.stride(0),
+        num_m_blocks,
+        e_start, e_count,
+        BLOCK_M=block_m, BLOCK_K=128, GROUP_M=8, HAS_POS=has_pos,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return out
