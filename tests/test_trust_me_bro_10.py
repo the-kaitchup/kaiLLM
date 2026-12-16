@@ -190,11 +190,11 @@ class TrustMeBro10Tests(unittest.TestCase):
 
     def test_cli_auto_kv_scales_for_qwen4_compressed_tmb_levels(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # 17.5 GiB GGUF on 24 GiB RTX 3090 at 73,728 context:
-            # BF16 (L0) needs ~2.84 GiB KV but only ~1.8 GiB is free -> raises actionable error.
-            # L5 (tq4, 0.365x KV) fits cleanly and auto-sizes to ~1.8 GiB!
+            # 16.5 GiB GGUF on 24 GiB RTX 3090 at 73,728 context:
+            # BF16 (L0) needs ~2.84 GiB KV but ~2.8 GiB free with overhead -> still raises if 16.8 GiB!
+            # L5 (tq4, 0.365x KV + 1.31 GiB MTP scratch) fits cleanly and auto-sizes to ~1.25 GiB!
             model = Path(tmp) / "qwen4_heavy.gguf"
-            _write_qwen4_gguf(model, pad_bytes=int(17.5 * 2**30))
+            _write_qwen4_gguf(model, pad_bytes=int(16.8 * 2**30))
             gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24300, "name": "RTX 3090"}
             payload = ROOT / "runtime-source"
 

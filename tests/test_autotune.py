@@ -224,6 +224,25 @@ class AutotuneTests(unittest.TestCase):
         p_b2 = sm.build_distinct_prompts("http://127.0.0.1:1", "kaillm", 2, 256, batch_tag="B2", offset_seed=2)
         all_prefixes = [p[0][:120] for p in p_b1 + p_b2]
         self.assertEqual(len(set(all_prefixes)), 3)
+        # Unique 8-gram diversity ratio distinguishes authentic prose from repetition loops
+        authentic = " ".join(f"token_{i}" for i in range(60))
+        looping = ("repeat pattern alpha beta gamma delta epsilon zeta " * 20)
+        self.assertEqual(sm.unique_ngram_ratio(authentic, n=8), 1.0)
+        self.assertLess(sm.unique_ngram_ratio(looping, n=8), 0.15)
+
+    def test_token_efficiency_paired_ci_gates_lossless_noise(self):
+        fv = _load_module("run_fast_val", SCRIPTS_DIR / "run_fast_val.py")
+        base_items = [{"id": f"t{i}", "completion_tokens": 1000 + (i % 3) * 100} for i in range(20)]
+        # Noisy half-up/half-down items (1.0 lies inside 95% CI -> gated to 1.0)
+        noisy_items = [{"id": f"t{i}", "completion_tokens": (800 if i % 2 == 0 else 1250) + (i % 3) * 100} for i in range(20)]
+        ci_noisy = fv.paired_token_efficiency_ci(noisy_items, base_items)
+        self.assertFalse(ci_noisy["significant"])
+        self.assertEqual(ci_noisy["gated_tok_eff"], 1.0)
+        # Consistent 25% token reduction (e.g. loop-breaker) -> significant & preserved!
+        tight_items = [{"id": f"t{i}", "completion_tokens": int((1000 + (i % 3) * 100) * 0.75)} for i in range(20)]
+        ci_tight = fv.paired_token_efficiency_ci(tight_items, base_items)
+        self.assertTrue(ci_tight["significant"])
+        self.assertGreater(ci_tight["gated_tok_eff"], 1.30)
 
     def test_host_ram_cgroup_detection_and_engram_pin(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -457,6 +457,7 @@ def _auto_kv_cache_bytes(
     estimate: tuple[int, int] | None = None
     arch: str | None = None
     raw_weights = 0
+    has_mtp = False
     if model_path.is_file():
         md = _read_gguf_kv_header(model_path)
         arch = md.get("general.architecture")
@@ -467,9 +468,21 @@ def _auto_kv_cache_bytes(
         raw_weights = _gguf_vram_weight_bytes(
             model_path, arch, hidden_size=hidden_size, language_model_only=lm_only
         )
+        if arch:
+            has_mtp = _first_int(md, f"{arch}.nextn_predict_layers", 0) > 0
     elif model_path.is_dir() and (model_path / "config.json").is_file():
         estimate, arch = _estimate_humming_kv_bytes(model_path, max_model_len)
         raw_weights = _safetensors_vram_weight_bytes(model_path)
+        try:
+            cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+            tc = cfg.get("text_config") or cfg
+            nextn = int(tc.get("num_nextn_predict_layers", 0) or cfg.get("num_nextn_predict_layers", 0) or 0)
+            index_path = model_path / "model.safetensors.index.json"
+            if nextn > 0 and index_path.is_file():
+                wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+                has_mtp = any(".mtp." in k or k.startswith("mtp.") for k in wmap)
+        except (OSError, ValueError):
+            has_mtp = False
     else:
         return base_kv, False
 
@@ -529,9 +542,23 @@ def _auto_kv_cache_bytes(
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
+        spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
+        if spec_tokens_raw is not None:
+            mtp_active = has_mtp and spec_tokens_raw.isdigit() and int(spec_tokens_raw) > 0
+        elif tmb_level == 0:
+            mtp_active = False
+        else:
+            mtp_active = has_mtp
+
+        # Reserve extra scratch for MTP's multi-shape CUDA graphs + 8k prefill `_mmq_run` workspace
+        # (prevents ~400 MiB OOM during 8k-chunk prefill on 24 GiB RTX 3090 under L1/L2 MTP).
+        mtp_scratch = 0
+        if mtp_active and not (_has_flag(forwarded, "--dspark") or _has_flag(forwarded, "--dspine")):
+            mtp_scratch = (1344 * _MIB if effective_per_gpu <= 26 * _GIB else 768 * _MIB) * stages
+
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
-        )
+        ) + mtp_scratch
         available_kv = _align_down(budget_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
 
         if not compressed and estimate is not None:

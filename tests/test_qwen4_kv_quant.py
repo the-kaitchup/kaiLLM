@@ -626,6 +626,16 @@ class TestQwen4RuntimeHooksBudgetAndMoETopK(unittest.TestCase):
         rp._qsa_topk_compat(_fake_persistent_topk, empty_logits, torch.zeros((2,), dtype=torch.int32), 128, 4, out_empty, ws)
         self.assertTrue(bool((out_empty == -1).all()))
 
+    def test_layer_state_init_safe_under_non_cpu_default_device(self):
+        """QSAKVLayerState / make_rademacher_signs must succeed under vLLM's `with torch.device('cuda'|'meta'):`."""
+        cfg = qkv.build_qsa_kv_config("tq35", head_dim=256, sink_tokens=16, recent_tokens=64)
+        with torch.device("meta"):
+            st = qkv.QSAKVLayerState(cfg, layer_id=3, num_kv_heads=2, max_num_seqs=8)
+        self.assertEqual(st._s_rot_cpu.device.type, "cpu")
+        self.assertEqual(st._s_qjl_cpu.device.type, "cpu")
+        self.assertEqual(st._s_rot_cpu.shape, (256,))
+        self.assertTrue(bool((st._s_rot_cpu.abs() == 1.0).all()))
+
 
 if __name__ == "__main__":
     unittest.main()

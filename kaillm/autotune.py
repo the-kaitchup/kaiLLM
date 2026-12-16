@@ -502,13 +502,31 @@ def load_profile(path: Path) -> dict[str, Any] | None:
 
 
 def _entry_kld(entry: dict[str, Any]) -> float:
-    vals = [v for v in (entry.get("kld_short"), entry.get("kld_long")) if v is not None]
+    """Return effective ΔKL relative to L0 (using delta_kld_short if annotated, else kld_short)."""
+    ks = entry.get("delta_kld_short")
+    if ks is None:
+        ks = entry.get("kld_short")
+    vals = [float(v) for v in (ks, entry.get("kld_long")) if v is not None]
     return max(vals) if vals else 0.0
 
 
 def _entry_ear(entry: dict[str, Any]) -> float | None:
-    vals = [v for v in (entry.get("ear_short"), entry.get("ear_long")) if v is not None]
+    vals = [float(v) for v in (entry.get("ear_short"), entry.get("ear_long")) if v is not None]
     return min(vals) if vals else None
+
+
+def _entry_ear_retention(entry: dict[str, Any]) -> float | None:
+    ret = entry.get("ear_retention")
+    if ret is not None:
+        return float(ret)
+    return _entry_ear(entry)
+
+
+def _entry_batch_preemptions(entry: dict[str, Any], batch: int) -> int:
+    bp = entry.get("batch_preemptions")
+    if isinstance(bp, dict) and str(batch) in bp:
+        return int(bp[str(batch)] or 0)
+    return int(entry.get("preemptions") or 0)
 
 
 def _entry_batch_tok_s(entry: dict[str, Any], batch: int, *, effective: bool = True) -> float | None:
@@ -537,17 +555,58 @@ def annotate_pareto_and_derived(
     base_b8 = _entry_batch_tok_s(base, 8, effective=False) if base else None
     base_acc = base.get("val_acc") if base else None
     base_tokens = base.get("val_total_tokens") if base else None
+    base_kld_short = float(base["kld_short"]) if (base and base.get("kld_short") is not None) else None
+    base_ear_short = float(base["ear_short"]) if (base and base.get("ear_short") is not None) else None
 
     for e in entries:
-        # Compute token efficiency = L0_tokens / level_tokens when raw token counts exist.
-        tok_eff = e.get("token_efficiency")
-        if tok_eff is None:
+        # Compute ΔKL@10 and EAR retention relative to L0 (so quantized checkpoints whose L0
+        # has inherent KL vs BF16 ref are judged by marginal degradation ΔKL vs L0).
+        if e.get("kld_short") is not None:
+            if base_kld_short is not None:
+                e["delta_kld_short"] = round(max(0.0, float(e["kld_short"]) - base_kld_short), 5)
+            else:
+                e["delta_kld_short"] = round(float(e["kld_short"]), 5)
+        else:
+            e["delta_kld_short"] = None
+
+        if e.get("ear_short") is not None and base_ear_short is not None and base_ear_short > 0:
+            ear_rets = [min(1.0, float(e["ear_short"]) / base_ear_short)]
+            if e.get("ear_long") is not None:
+                ear_rets.append(float(e["ear_long"]))
+            e["ear_retention"] = round(min(ear_rets), 5)
+        else:
+            e["ear_retention"] = _entry_ear(e)
+
+        # Compute raw + statistically gated token efficiency = L0_tokens / level_tokens.
+        raw_tok_eff = e.get("raw_token_efficiency")
+        if raw_tok_eff is None:
             lvl_toks = e.get("val_total_tokens")
             if base_tokens and lvl_toks and float(lvl_toks) > 0:
-                tok_eff = float(base_tokens) / float(lvl_toks)
+                raw_tok_eff = float(base_tokens) / float(lvl_toks)
+            elif e.get("token_efficiency") is not None:
+                raw_tok_eff = float(e["token_efficiency"])
             else:
-                tok_eff = 1.0
-        e["token_efficiency"] = round(float(tok_eff), 4)
+                raw_tok_eff = 1.0
+        raw_tok_eff = round(float(raw_tok_eff), 4)
+        e["raw_token_efficiency"] = raw_tok_eff
+
+        # Statistically gate token_efficiency so T=1.0 single-seed noise on lossless levels
+        # never inflates Pareto rankings: clamp to 1.0 when 1.0 lies inside paired 95% CI,
+        # OR when loop_breaker is off and |delta_kld_short| < 0.001.
+        ci95 = e.get("token_efficiency_ci95")
+        sp = e.get("spec") or {}
+        lb = str(sp.get("loop_breaker") or "off").lower()
+        dkl_s = e.get("delta_kld_short")
+        is_lossless_nolb = (lb in ("off", "none", "")) and (dkl_s is not None) and (abs(float(dkl_s)) < 0.001)
+        if int(e["level"]) == 0:
+            gated_eff = 1.0
+        elif isinstance(ci95, dict) and ci95.get("n", 0) >= 2 and not bool(ci95.get("significant")):
+            gated_eff = 1.0
+        elif is_lossless_nolb:
+            gated_eff = 1.0
+        else:
+            gated_eff = raw_tok_eff
+        e["token_efficiency"] = round(float(gated_eff), 4)
 
         raw_batches = e.get("batch_tok_s") or {}
         e["batch_effective_tok_s"] = {
@@ -574,7 +633,7 @@ def annotate_pareto_and_derived(
     valid = [
         e for e in entries
         if e.get("status") == "ok"
-        and int(e.get("preemptions") or 0) == 0
+        and _entry_batch_preemptions(e, target_batch) == 0
         and _entry_batch_tok_s(e, target_batch, effective=True) is not None
     ]
     for a in valid:
@@ -608,17 +667,17 @@ def select_best_level(
     for e in entries:
         if e.get("status") != "ok":
             continue
-        if require_zero_preemptions and int(e.get("preemptions") or 0) > 0:
+        if require_zero_preemptions and _entry_batch_preemptions(e, target_batch) > 0:
             continue
         spd = _entry_batch_tok_s(e, target_batch, effective=True)
         if spd is None or spd <= 0:
             continue
         kl = _entry_kld(e)
-        ear = _entry_ear(e)
+        ear_ret = _entry_ear_retention(e)
         ret = e.get("val_acc_retention")
         if max_kld is not None and kl > max_kld + 1e-12:
             continue
-        if min_ear is not None and ear is not None and ear < min_ear - 1e-12:
+        if min_ear is not None and ear_ret is not None and ear_ret < min_ear - 1e-12:
             continue
         if min_acc_retention is not None and ret is not None and float(ret) < min_acc_retention - 1e-12:
             continue
@@ -690,8 +749,8 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
         f"- **Format**: `{model.get('checkpoint_format', '?')}` | **Weights**: `{model.get('vram_weight_bytes', 0) / _GIB:.2f} GiB` | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
         "",
-        "| Lvl | Name | Act / KV / QSA / TopK / Spec | Status | B=1 | B=2 | B=4 | B=8 | TokEff | Eff B=1 | PP8k | EAR@10 | ΔKL@10 | LongKL | Needle | ValAcc | VRAM GiB | Preempt | Pareto |",
-        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Lvl | Name | Act / KV / QSA / TopK / Spec | Status | B=1 (4k) | B=1 (64k) | B=2 | B=4 | B=8 | ChatMTP | 8gDiv | TokEff (Raw) | Eff B=1 | PP8k | EAR@10 | ΔKL@10 | LongKL | Needle | ValAcc | VRAM GiB | Preempt | Pareto |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
     rows = []
     for e in profile.get("levels") or []:
@@ -702,9 +761,32 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
             f"{'off' if not sp.get('spec_tokens') else 'K' + str(sp.get('spec_tokens'))}"
         )
         raw_b = e.get("batch_tok_s") or {}
+        b_pre = e.get("batch_preemptions") or {}
+        b_st = e.get("batch_status") or {}
+
+        def _fmt_b(b_key: str) -> str:
+            st = b_st.get(b_key)
+            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+                return "KV-OOM"
+            val = raw_b.get(b_key)
+            if val is None:
+                return "-"
+            s = _fmt_num(val)
+            if int(b_pre.get(b_key) or 0) > 0:
+                return f"{s}*"
+            return s
+
         eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
         vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
-        ear_val = _entry_ear(e)
+        ear_val = e.get("ear_short") if e.get("ear_short") is not None else _entry_ear(e)
+        dkl_val = e.get("delta_kld_short") if e.get("delta_kld_short") is not None else e.get("kld_short")
+        tok_eff_g = e.get("token_efficiency", 1.0)
+        tok_eff_r = e.get("raw_token_efficiency", tok_eff_g)
+        tok_eff_cell = (
+            f"{_fmt_num(tok_eff_g, '.3f', 'x')} ({_fmt_num(tok_eff_r, '.2f', 'x')})"
+            if tok_eff_r is not None and abs(float(tok_eff_r) - float(tok_eff_g)) >= 0.005
+            else _fmt_num(tok_eff_g, ".3f", "x")
+        )
         status_str = str(e.get("status", "?"))
         if status_str == "planned":
             feas = e.get("feasibility") or {}
@@ -714,11 +796,12 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
                 status_str = f"planned (<=B{feas['max_feasible_batch']})"
         rows.append(
             f"| L{e['level']} | `{e['name']}` | {cfg_str} | {status_str} | "
-            f"{_fmt_num(raw_b.get('1'))} | {_fmt_num(raw_b.get('2'))} | "
-            f"{_fmt_num(raw_b.get('4'))} | {_fmt_num(raw_b.get('8'))} | "
-            f"{_fmt_num(e.get('token_efficiency'), '.3f', 'x')} | {_fmt_num(eff_b1)} | "
+            f"{_fmt_num(e.get('b1_4k_tok_s'))} | {_fmt_b('1')} | {_fmt_b('2')} | "
+            f"{_fmt_b('4')} | {_fmt_b('8')} | "
+            f"{_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | {_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
+            f"{tok_eff_cell} | {_fmt_num(eff_b1)} | "
             f"{_fmt_num(e.get('pp8k_tok_s'), '.0f')} | {_fmt_num(ear_val, '.4f')} | "
-            f"{_fmt_num(e.get('kld_short'), '.4f')} | {_fmt_num(e.get('kld_long'), '.4f')} | "
+            f"{_fmt_num(dkl_val, '.4f')} | {_fmt_num(e.get('kld_long'), '.4f')} | "
             f"{_fmt_num(e.get('needle_acc'), '.2f')} | {_fmt_num(e.get('val_acc'), '.3f')} | "
             f"{_fmt_num(vram_gib, '.2f')} | {e.get('preemptions', 0)} | "
             f"{'★' if e.get('pareto_optimal') else ''} |"
@@ -737,9 +820,10 @@ def render_csv_table(profile: dict[str, Any]) -> str:
     cols = [
         "gpu", "compute_capability", "model", "format", "level", "name", "risk_tier",
         "activation_quant", "kv_mode", "qsa_budget", "moe_topk", "spec_mode", "spec_tokens",
-        "loop_breaker", "status", "b1_tok_s", "b2_tok_s", "b4_tok_s", "b8_tok_s",
-        "token_efficiency", "eff_b1_tok_s", "eff_b8_tok_s", "speedup_b1", "speedup_b8",
-        "pp8k_tok_s", "mtp_accept_rate", "ear_short", "kld_short", "ear_long", "kld_long",
+        "loop_breaker", "status", "b1_4k_tok_s", "b1_tok_s", "b2_tok_s", "b4_tok_s", "b8_tok_s",
+        "unique_8gram_ratio", "chat_mtp_accept_rate", "chat_mtp_mean_accept_len", "chat_decode_tok_s",
+        "raw_token_efficiency", "token_efficiency", "eff_b1_tok_s", "eff_b8_tok_s", "speedup_b1", "speedup_b8",
+        "pp8k_tok_s", "mtp_accept_rate", "ear_short", "kld_short", "delta_kld_short", "ear_long", "kld_long",
         "needle_acc", "val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
         "preemptions", "pareto_optimal",
     ]
@@ -767,10 +851,16 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "spec_tokens": sp.get("spec_tokens", ""),
             "loop_breaker": sp.get("loop_breaker", ""),
             "status": e.get("status", ""),
+            "b1_4k_tok_s": e.get("b1_4k_tok_s", ""),
             "b1_tok_s": raw_b.get("1", ""),
             "b2_tok_s": raw_b.get("2", ""),
             "b4_tok_s": raw_b.get("4", ""),
             "b8_tok_s": raw_b.get("8", ""),
+            "unique_8gram_ratio": e.get("unique_8gram_ratio", ""),
+            "chat_mtp_accept_rate": e.get("chat_mtp_accept_rate", ""),
+            "chat_mtp_mean_accept_len": e.get("chat_mtp_mean_accept_len", ""),
+            "chat_decode_tok_s": e.get("chat_decode_tok_s", ""),
+            "raw_token_efficiency": e.get("raw_token_efficiency", ""),
             "token_efficiency": e.get("token_efficiency", ""),
             "eff_b1_tok_s": eff_b.get("1", ""),
             "eff_b8_tok_s": eff_b.get("8", ""),
@@ -780,6 +870,7 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "mtp_accept_rate": e.get("mtp_accept_rate", ""),
             "ear_short": e.get("ear_short", ""),
             "kld_short": e.get("kld_short", ""),
+            "delta_kld_short": e.get("delta_kld_short", ""),
             "ear_long": e.get("ear_long", ""),
             "kld_long": e.get("kld_long", ""),
             "needle_acc": e.get("needle_acc", ""),

@@ -351,7 +351,7 @@ def make_rademacher_signs(head_dim: int, seed: int, device: torch.device | str =
     """Deterministic `±1.0` float32 Rademacher sign vector of shape `(head_dim,)`."""
     gen = torch.Generator(device="cpu")
     gen.manual_seed(int(seed) & 0x7FFF_FFFF_FFFF_FFFF)
-    bits = torch.randint(0, 2, (head_dim,), generator=gen, dtype=torch.int8)
+    bits = torch.randint(0, 2, (head_dim,), generator=gen, dtype=torch.int8, device="cpu")
     signs = bits.to(torch.float32) * 2.0 - 1.0
     return signs.to(device=device)
 

@@ -225,6 +225,36 @@ class AutoKvCacheSizingTest(unittest.TestCase):
             kv = self._prepare(["serve", str(model), "--max-model-len", "131072"], gpu_spark)
             self.assertGreaterEqual(kv, int(6.5 * 2**30))
 
+    def test_qwen4_mtp_reserves_extra_headroom_on_24gb_rtx3090(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "chimachima_q2ks.gguf"
+            entries = [
+                ("general.architecture", 8, _gguf_str("qwen4exp")),
+                ("qwen4exp.block_count", 4, struct.pack("<I", 41)),
+                ("qwen4exp.nextn_predict_layers", 4, struct.pack("<I", 1)),
+                ("qwen4exp.full_attention_interval", 4, struct.pack("<I", 4)),
+                ("qwen4exp.attention.head_count_kv", 4, struct.pack("<I", 2)),
+                ("qwen4exp.attention.key_length", 4, struct.pack("<I", 256)),
+                ("qwen4exp.attention.indexer.head_count_kv", 4, struct.pack("<I", 1)),
+                ("qwen4exp.attention.indexer.key_length", 4, struct.pack("<I", 128)),
+                ("qwen4exp.embedding_length", 4, struct.pack("<I", 2048)),
+            ]
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries)))
+            for key, kind, payload in entries:
+                buf += _gguf_str(key) + struct.pack("<I", kind) + payload
+            model.write_bytes(bytes(buf))
+            os.truncate(model, int(13.0 * 2**30))
+
+            gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24180, "name": "RTX 3090"}
+            kv_l0 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "0"], gpu_3090)
+            kv_l1 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "1"], gpu_3090)
+            kv_spec0 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--spec-tokens", "0"], gpu_3090)
+            # L0 and --spec-tokens 0 match; L1 (MTP active) reserves ~1.31 GiB extra scratch (~5.25 GiB KV vs ~6.56 GiB)
+            self.assertEqual(kv_l0, kv_spec0)
+            self.assertGreaterEqual(kv_l0 - kv_l1, int(1.25 * 2**30))
+            self.assertLessEqual(kv_l1, int(5.5 * 2**30))
+            self.assertGreaterEqual(kv_l1, int(4.8 * 2**30))
+
 
 if __name__ == "__main__":
     unittest.main()
