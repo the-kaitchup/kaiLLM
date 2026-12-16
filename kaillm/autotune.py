@@ -1488,29 +1488,29 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_MAX_GAP": "2.5", "KAILLM_T2_SPEC_GREEDY_GAP": "1.6",
         "KAILLM_T2_SPEC_BETA": "3.5",
     })
-    _add("p40_confgate90_k23_bte12", "ConfGate(0.90, gap=3.0/2.0) + K=23 + Full-40L top_k=4 + BATCH_TOP_E=12 + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
-        **nuc_mtp_2, **lmhead_u3, **dense_fast,
+    _add("p40_confgate90_k23_bte12", "ConfGate(0.88, gap=2.5/1.6) + K=23 + Full-40L top_k=4 + BATCH_TOP_E=12 + QSA256 + u4 lmhead", kv="tq25", qsa_budget=256, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_2, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_MOE_BATCH_TOP_E": "12",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-        "KAILLM_T2_SPEC_CONF_THR": "0.90", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
-        "KAILLM_T2_SPEC_MAX_GAP": "3.0", "KAILLM_T2_SPEC_GREEDY_GAP": "2.0",
-        "KAILLM_T2_SPEC_BETA": "4.5",
+        "KAILLM_T2_SPEC_CONF_THR": "0.88", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "2.5", "KAILLM_T2_SPEC_GREEDY_GAP": "1.6",
+        "KAILLM_T2_SPEC_BETA": "4.0",
     })
-    _add("p41_confgate92_k23_bte8", "ConfGate(0.92, gap=3.5/2.4) + K=23 + Full-40L top_k=4 + BATCH_TOP_E=8 + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
-        **nuc_mtp_2, **lmhead_u3, **dense_fast,
+    _add("p41_confgate92_k23_bte8", "ConfGate(0.90, gap=3.0/1.8) + K=23 + Full-40L top_k=4 + BATCH_TOP_E=8 + QSA256 + u4 lmhead", kv="tq25", qsa_budget=256, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_2, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         "KAILLM_QWEN4_MOE_BATCH_TOP_E": "8",
         "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.35",
         "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-        "KAILLM_T2_SPEC_CONF_THR": "0.92", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
-        "KAILLM_T2_SPEC_MAX_GAP": "3.5", "KAILLM_T2_SPEC_GREEDY_GAP": "2.4",
-        "KAILLM_T2_SPEC_BETA": "5.5",
+        "KAILLM_T2_SPEC_CONF_THR": "0.90", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "3.0", "KAILLM_T2_SPEC_GREEDY_GAP": "1.8",
+        "KAILLM_T2_SPEC_BETA": "5.0",
     })
     return pool
 
