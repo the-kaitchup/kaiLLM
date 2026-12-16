@@ -2297,6 +2297,51 @@ def _patch_mtp_draft_cudagraphs() -> None:
             )
             raw_rpen = os.environ.get("KAILLM_QWEN4_MTP_REPEAT_PENALTY", "0").strip()
             repeat_pen = float(raw_rpen) if raw_rpen else 0.0
+            raw_tgreedy = os.environ.get("KAILLM_QWEN4_MTP_TRUST_GREEDY", "1").strip().lower()
+            trust_greedy = raw_tgreedy not in ("0", "false", "no", "off")
+            raw_ttopk = os.environ.get("KAILLM_QWEN4_MTP_TRUST_TOPK", "0").strip()
+            trust_topk = int(raw_ttopk) if raw_ttopk else 0
+            raw_ttemp = os.environ.get("KAILLM_QWEN4_MTP_TRUST_TEMP", "0.4").strip()
+            trust_temp = max(0.0, float(raw_ttemp)) if raw_ttemp else 0.4
+
+            def _sample_trust_draft(cur_logits: torch.Tensor) -> torch.Tensor:
+                # Under TRUST_DRAFT_ALL, target verification (top_k/top_p) is bypassed on draft
+                # tokens; NEVER sample unfiltered T=1.0 across 16k-248k 1-layer MTP logits.
+                if (
+                    trust_topk > 0
+                    and trust_topk < cur_logits.shape[-1]
+                    and draft_logits is not None
+                    and trust_temp > 0.0
+                ):
+                    topk_vals, topk_ids = torch.topk(cur_logits, trust_topk, dim=-1)
+                    eff_temp = torch.clamp(temperature, max=trust_temp)
+                    pick = base_spec_mod.gumbel_sample(
+                        topk_vals,
+                        idx_mapping,
+                        eff_temp,
+                        seeds,
+                        sample_src_positions,
+                        apply_temperature=True,
+                        is_drafting=True,
+                        logits_cache=None,
+                        logits_cache_col=None,
+                        use_fp64=self.use_fp64_gumbel,
+                    )
+                    return topk_ids.gather(-1, pick.unsqueeze(-1)).squeeze(-1)
+                if trust_greedy or draft_logits is None:
+                    return cur_logits.argmax(dim=-1)
+                return base_spec_mod.gumbel_sample(
+                    cur_logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=None,
+                    logits_cache_col=None,
+                    use_fp64=self.use_fp64_gumbel,
+                )
 
             if shortlist_ids is None:
                 if repeat_pen <= 0.0 and not (direct_shortlist and self.draft_watermarker is None):
@@ -2317,7 +2362,9 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 recent_buf = _get_draft_recent_buf(self, logits.device) if use_rpen else None
                 if use_rpen and recent_buf is not None:
                     apply_draft_repeat_penalty(logits, idx_mapping, draft_step, recent_buf, repeat_pen)
-                if draft_logits is not None:
+                if trust_draft_all and self.draft_watermarker is None:
+                    sampled = _sample_trust_draft(logits)
+                elif draft_logits is not None:
                     use_fast_td = direct_shortlist and self.draft_watermarker is None
                     sampler = (
                         base_spec_mod.gumbel_sample
@@ -2358,7 +2405,9 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     apply_draft_repeat_penalty(
                         logits_short, idx_mapping, draft_step, recent_buf, repeat_pen
                     )
-                if draft_logits is not None:
+                if trust_draft_all and self.draft_watermarker is None:
+                    local_idx = _sample_trust_draft(logits_short)
+                elif draft_logits is not None:
                     local_idx = base_spec_mod.gumbel_sample(
                         logits_short,
                         idx_mapping,

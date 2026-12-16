@@ -2800,6 +2800,134 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertTrue(torch.equal(target_lm.weight, w_snap))
         self.assertTrue(torch.equal(target_lm._kaillm_output_bias, b_snap))
 
+    def test_trust_draft_greedy_and_topk_sampling_both_paths(self):
+        """#298: TRUST_DRAFT_ALL defaults to greedy argmax (or top-k + clamped temp) on BOTH shortlist & full MTP paths."""
+        try:
+            from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
+        except ImportError:
+            self.skipTest("vllm speculator not installed in this Python env")
+
+        rp._patch_mtp_draft_cudagraphs()
+
+        class _SpecStub:
+            vocab_size = 16
+            max_num_reqs = 4
+            draft_watermarker = None
+            use_fp64_gumbel = False
+
+            def __init__(self, shortlist_ids=None):
+                self.model = SimpleNamespace(
+                    _kaillm_mtp_shortlist_ids=shortlist_ids,
+                    _kaillm_mtp_shortlist_vocab=16,
+                )
+                self._logits = (
+                    torch.tensor([[0.1, 3.0, 2.5, -1.0]], dtype=torch.float32)
+                    if shortlist_ids is not None
+                    else torch.tensor(
+                        [[0.0, 0.1, 2.5, 0.0, 0.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                        dtype=torch.float32,
+                    )
+                )
+
+            def compute_draft_logits(self, hidden_states, spec_step_idx):
+                return self._logits.clone()
+
+            def _maybe_predict_acceptance(self, *a, **kw):
+                pass
+
+        idx_map = torch.tensor([0], dtype=torch.int32)
+        pos = torch.zeros((1,), dtype=torch.int64)
+        temp = torch.tensor([1.0, 0.0, 0.7, 1.2], dtype=torch.float32)
+        seeds = torch.zeros((4,), dtype=torch.int64)
+        step0 = torch.tensor(0, dtype=torch.int64)
+        dummy_cache = torch.zeros((1, 4, 16), dtype=torch.float32)
+        sl_ids = torch.tensor([3, 7, 11, 14], dtype=torch.int64)
+
+        # 1. Default TRUST_GREEDY=1: pure argmax (gumbel_sample MUST NOT be called) on BOTH paths!
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_LOSSY_ACCEPT_ALL": "1", "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "0"},
+                clear=False,
+            ),
+            mock.patch.object(
+                base_spec_mod,
+                "gumbel_sample",
+                side_effect=AssertionError("gumbel_sample must not run under TRUST_GREEDY=1"),
+            ),
+        ):
+            os.environ.pop("KAILLM_QWEN4_MTP_TRUST_GREEDY", None)
+            os.environ.pop("KAILLM_QWEN4_MTP_TRUST_TOPK", None)
+            tok_sl = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(sl_ids), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            self.assertEqual(int(tok_sl[0].item()), 7)  # shortlist col 1 -> global 7
+            tok_full = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(None), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            self.assertEqual(int(tok_full[0].item()), 5)  # full col 5
+
+        # 2. TRUST_TOPK=2 + TRUST_TEMP=0.35: slices to [B, 2] & clamps temperature <= 0.35 on BOTH paths!
+        seen = []
+
+        def _spy_topk_gumbel(logits, idx_mapping, t_vec, seeds_in, s_pos, **kw):
+            seen.append((tuple(logits.shape), float(t_vec.max().item()), float(t_vec[1].item())))
+            return torch.tensor([1], dtype=torch.int64)  # pick 2nd highest inside top-2
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+                    "KAILLM_QWEN4_MTP_TRUST_TOPK": "2",
+                    "KAILLM_QWEN4_MTP_TRUST_TEMP": "0.35",
+                    "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "0",
+                },
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_spy_topk_gumbel),
+        ):
+            tok_sl2 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(sl_ids), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            self.assertEqual(int(tok_sl2[0].item()), 11)  # 2nd best in shortlist (col 2 -> global 11)
+            tok_full2 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(None), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            self.assertEqual(int(tok_full2[0].item()), 2)  # 2nd best in full vocab (col 2)
+        self.assertEqual(len(seen), 2)
+        for shp, tmax, t_greedy in seen:
+            self.assertEqual(shp, (1, 2))
+            self.assertAlmostEqual(tmax, 0.35, places=5)
+            self.assertAlmostEqual(t_greedy, 0.0, places=5)
+
+        # 3. Opt-out TRUST_GREEDY=0, TRUST_TOPK=0 falls back to full gumbel_sample cleanly.
+        opt_calls = []
+
+        def _spy_full(logits, *a, **kw):
+            opt_calls.append(tuple(logits.shape))
+            return logits.argmax(dim=-1)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+                    "KAILLM_QWEN4_MTP_TRUST_GREEDY": "0",
+                    "KAILLM_QWEN4_MTP_TRUST_TOPK": "0",
+                },
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_spy_full),
+        ):
+            base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(sl_ids), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            base_spec_mod.DraftModelSpeculator.sample_draft(
+                _SpecStub(None), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+        self.assertEqual(opt_calls, [(1, 4), (1, 16)])
+
 
 if __name__ == "__main__":
     unittest.main()
