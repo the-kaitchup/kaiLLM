@@ -427,6 +427,79 @@ class AutotuneTests(unittest.TestCase):
         # Exactly 60 partial-credit points across 3 lengths x 4 families (20 per length)!
         self.assertEqual(total_pts, 60)
 
+    def test_select_spaced_10_levels_dp_drops_flat_and_dominated(self):
+        base = {
+            "id": "base", "name": "base", "level": 0, "status": "ok",
+            "batch_tok_s": {"1": 450.0, "8": 1400.0}, "preemptions": 0,
+            "kld_short": 0.10, "delta_kld_short": 0.0, "token_efficiency": 1.0,
+        }
+        # 18 candidates spanning 1.04x..3.20x over Base:
+        #   - 5 clustered flat points around 1.04x..1.09x
+        #   - 10 well-spaced Pareto points from 1.15x..3.20x
+        #   - 1 dominated point (slower AND worse KL)
+        #   - 1 preempted point (fast, but preemptions=2)
+        #   - 1 CoT-inflated cliff (raw 3.6x, but tok_eff=0.58 -> excluded!)
+        cands = []
+        raw_specs = [
+            ("flat_a", 468.0, 0.0005, 1.0, 0),
+            ("flat_b", 473.0, 0.0008, 1.0, 0),
+            ("flat_c", 479.0, 0.0011, 1.0, 0),
+            ("flat_d", 485.0, 0.0014, 1.0, 0),
+            ("p1", 518.0, 0.002, 1.0, 0),   # 1.15x
+            ("p2", 585.0, 0.004, 1.0, 0),   # 1.30x
+            ("dom", 560.0, 0.012, 1.0, 0),  # dominated by p2!
+            ("p3", 660.0, 0.007, 1.0, 0),   # 1.47x
+            ("p4", 745.0, 0.011, 1.0, 0),   # 1.66x
+            ("p5", 840.0, 0.016, 1.0, 0),   # 1.87x
+            ("p6", 945.0, 0.022, 1.0, 0),   # 2.10x
+            ("p7", 1060.0, 0.030, 1.0, 0),  # 2.36x
+            ("p8", 1190.0, 0.042, 1.0, 0),  # 2.64x
+            ("p9", 1315.0, 0.058, 1.0, 0),  # 2.92x
+            ("p10", 1440.0, 0.080, 1.0, 0), # 3.20x
+            ("preempt_bad", 1520.0, 0.050, 1.0, 2),
+            ("cot_cliff", 1620.0, 0.150, 0.58, 0),
+        ]
+        for cid, spd, dkl, te, pre in raw_specs:
+            cands.append({
+                "id": cid, "name": cid, "status": "ok",
+                "batch_tok_s": {"1": spd}, "preemptions": pre,
+                "delta_kld_short": dkl, "token_efficiency": te,
+            })
+
+        res = autotune.select_spaced_10_levels(base, cands, n_levels=10, target_batch=1, min_step_gain=0.05)
+        picked_ids = [e["id"] for e in res["selected"]]
+        self.assertEqual(len(picked_ids), 10)
+        # DP must drop flat_a..flat_d, dominated, preempted, and CoT-cliff -> picks exact p1..p10!
+        self.assertEqual(picked_ids, [f"p{i}" for i in range(1, 11)])
+        self.assertGreater(res["min_step_ratio"], 1.08)
+        self.assertAlmostEqual(res["max_speedup"], 3.2, places=2)
+        self.assertEqual(res["flat_steps"], [])
+
+        # Check gap detection when middle points are missing
+        sparse_cands = [c for c in cands if c["id"] in ("p1", "p2", "p8", "p10")]
+        res_gap = autotune.select_spaced_10_levels(base, sparse_cands, n_levels=4, target_batch=1)
+        self.assertTrue(len(res_gap["gaps"]) >= 1)
+
+    def test_phase2b_probe_pool_and_probe_script_markdown(self):
+        for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0")):
+            fam = {"architecture": "qwen4exp", "format": "humming" if fmt == "humming" else "gguf",
+                   "humming": fmt == "humming", "itq": fmt == "itq", "mtp_layers": 0 if fmt == "humming" else 1}
+            pool = autotune.build_phase2b_probe_pool(family=fam, capability=cap)
+            self.assertGreaterEqual(len(pool), 12)
+            self.assertEqual(pool[0]["id"], "base")
+            # Confirm LMHEAD_FP8_MIN_M >= 16 everywhere (never 1!)
+            for c in pool:
+                self.assertGreaterEqual(int(c["environment"]["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
+
+        pc = _load_module("probe_candidates", SCRIPTS_DIR / "probe_candidates.py")
+        base = {"id": "base", "status": "ok", "batch_tok_s": {"1": 400.0}, "pp8k_tok_s": 10000.0, "preemptions": 0, "delta_kld_short": 0.0}
+        c1 = {"id": "p01", "status": "ok", "batch_tok_s": {"1": 520.0}, "pp8k_tok_s": 12000.0, "preemptions": 0, "delta_kld_short": 0.002}
+        sp = autotune.select_spaced_10_levels(base, [c1], n_levels=1)
+        md = pc.render_probe_markdown(base, [c1], sp)
+        self.assertIn("| `base` | Base |", md)
+        self.assertIn("| `p01` | L1 |", md)
+        self.assertIn("LongCtx 16k", md)
+
 
 if __name__ == "__main__":
     unittest.main()

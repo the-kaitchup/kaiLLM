@@ -548,9 +548,11 @@ def annotate_pareto_and_derived(
     *,
     target_batch: int = 1,
 ) -> list[dict[str, Any]]:
-    """Compute token-efficiency adjusted throughput, Prefill/Decode speedups vs Base, and 2D Pareto frontier."""
+    """Compute token-efficiency adjusted throughput, Prefill/Decode speedups vs Base (and No-MTP Ref), and 2D Pareto frontier."""
     by_level = {int(e["level"]): e for e in entries}
     base = by_level.get(0)
+    ref = by_level.get(-1)
+    ref_b1 = _entry_batch_tok_s(ref, 1, effective=False) if ref else None
     base_pp8k = float(base["pp8k_tok_s"]) if (base and base.get("pp8k_tok_s")) else None
     base_b1 = _entry_batch_tok_s(base, 1, effective=False) if base else None
     base_b8 = _entry_batch_tok_s(base, 8, effective=False) if base else None
@@ -609,7 +611,7 @@ def annotate_pareto_and_derived(
         dkl_s = e.get("delta_kld_short")
         lb_off = lb in ("off", "none", "")
         is_lossless_nolb = lb_off and (dkl_s is not None) and (abs(float(dkl_s)) < 0.001)
-        if int(e["level"]) == 0:
+        if int(e["level"]) <= 0:
             gated_eff = 1.0
         elif isinstance(ci95, dict) and ci95.get("n", 0) >= 2 and not bool(ci95.get("significant")):
             gated_eff = 1.0
@@ -633,6 +635,7 @@ def annotate_pareto_and_derived(
         pp8k_val = float(e["pp8k_tok_s"]) if e.get("pp8k_tok_s") else None
         e["pp8k_speedup"] = round(pp8k_val / base_pp8k, 3) if (pp8k_val and base_pp8k) else None
         e["speedup_b1"] = round(eff_b1 / base_b1, 3) if (eff_b1 and base_b1) else None
+        e["speedup_vs_nomtp_b1"] = round(eff_b1 / ref_b1, 3) if (eff_b1 and ref_b1) else None
         e["speedup_b8"] = round(eff_b8 / base_b8, 3) if (eff_b8 and base_b8) else None
 
         acc = e.get("val_acc")
@@ -700,9 +703,10 @@ def select_best_level(
 
     if not eligible:
         fallback = next((e for e in entries if int(e["level"]) == 0), entries[0] if entries else None)
+        fb_lvl = int(fallback["level"]) if fallback else 0
         return {
-            "level": int(fallback["level"]) if fallback else 0,
-            "reason": "No measured level satisfied all constraints; falling back to L0 exact baseline.",
+            "level": fb_lvl,
+            "reason": f"No measured level satisfied all constraints; falling back to {_lvl_tag(fb_lvl)} baseline.",
             "entry": fallback,
         }
 
@@ -718,7 +722,7 @@ def select_best_level(
     return {
         "level": int(winner["level"]),
         "reason": (
-            f"L{winner['level']} ({winner['name']}): effective B={target_batch} "
+            f"{_lvl_tag(int(winner['level']))} ({winner['name']}): effective B={target_batch} "
             f"{spd:.1f} tok/s, max ΔKL={_entry_kld(winner):.4f}, "
             f"tok_eff={winner.get('token_efficiency', 1.0):.3f}x"
         ),
@@ -748,6 +752,408 @@ def compute_recommended_tiers(profile: dict[str, Any], *, target_batch: int = 1)
     }
 
 
+def _extract_pareto_frontier(
+    entries: list[dict[str, Any]],
+    *,
+    target_batch: int = 1,
+) -> list[dict[str, Any]]:
+    """Return strict 2D Pareto-optimal entries (maximize effective speed, minimize ΔKL),
+    sorted ascending by effective speed."""
+    pts = [
+        (float(_entry_batch_tok_s(e, target_batch, effective=True) or 0.0), float(_entry_kld(e)), e)
+        for e in entries
+        if (_entry_batch_tok_s(e, target_batch, effective=True) or 0.0) > 0.0
+    ]
+    pts.sort(key=lambda t: (-t[0], t[1]))
+    frontier: list[tuple[float, float, dict[str, Any]]] = []
+    min_kl_seen = float("inf")
+    for spd, kl, e in pts:
+        if kl < min_kl_seen - 1e-12:
+            frontier.append((spd, kl, e))
+            min_kl_seen = kl
+        elif abs(kl - min_kl_seen) <= 1e-12 and frontier and abs(spd - frontier[-1][0]) <= 1e-9:
+            # Tie on exact (speed, kl) — keep the first one
+            continue
+    frontier.sort(key=lambda t: (t[0], t[1]))
+    return [e for _, _, e in frontier]
+
+
+def select_spaced_10_levels(
+    base_entry: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    n_levels: int = 10,
+    target_batch: int = 1,
+    min_step_gain: float = 0.05,
+    max_kld_cap: float | None = None,
+    min_long_ctx: float | None = None,
+    min_tok_eff: float | None = 0.70,
+    require_zero_preemptions: bool = True,
+) -> dict[str, Any]:
+    """Empirically select `n_levels` (default 10) strictly monotonic speed levels (`L1..L10`)
+    above `Base` (Lossless MTP) using exact Uniform Log-Speedup Dynamic Programming over
+    the true Pareto frontier.
+
+    Drops flat/redundant/dominated candidates so every step `Base -> L1 -> ... -> L10`
+    delivers a clear, significant speed jump while flagging any remaining speed gaps.
+    """
+    s0 = float(_entry_batch_tok_s(base_entry, target_batch, effective=True) or 0.0)
+    if s0 <= 0.0:
+        raise ValueError(f"Base entry has no positive effective speed at B={target_batch}")
+
+    valid: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for c in candidates:
+        if c.get("status", "ok") != "ok":
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": f"status={c.get('status')}"})
+            continue
+        if require_zero_preemptions and _entry_batch_preemptions(c, target_batch) > 0:
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": "preemptions>0"})
+            continue
+        spd = _entry_batch_tok_s(c, target_batch, effective=True)
+        if spd is None or spd <= s0 * 1.005:
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": "not_faster_than_base"})
+            continue
+        kl = _entry_kld(c)
+        if max_kld_cap is not None and kl > max_kld_cap + 1e-12:
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": f"kld={kl:.4f}>cap"})
+            continue
+        lc = c.get("long_ctx_acc")
+        if min_long_ctx is not None and lc is not None and float(lc) < min_long_ctx - 1e-12:
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": f"long_ctx={lc:.3f}<min"})
+            continue
+        te = float(c.get("token_efficiency") or 1.0)
+        if min_tok_eff is not None and te < min_tok_eff - 1e-12:
+            rejected.append({"id": c.get("id") or c.get("name"), "reason": f"tok_eff={te:.3f}<min"})
+            continue
+        valid.append(c)
+
+    frontier = _extract_pareto_frontier(valid, target_batch=target_batch)
+    pareto_size = len(frontier)
+    pool = list(frontier)
+    used_peel = False
+
+    # If strict Pareto frontier has fewer than n_levels points, peel successive non-dominated
+    # layers only where they fill distinct speed slots (>=1% apart).
+    if len(pool) < n_levels and len(valid) > len(pool):
+        used_peel = True
+        remaining = [c for c in valid if c not in pool]
+        while len(pool) < n_levels and remaining:
+            layer = _extract_pareto_frontier(remaining, target_batch=target_batch)
+            if not layer:
+                break
+            added_any = False
+            for cand in layer:
+                c_spd = float(_entry_batch_tok_s(cand, target_batch, effective=True) or 0.0)
+                if all(
+                    abs(c_spd - float(_entry_batch_tok_s(p, target_batch, effective=True) or 0.0)) / max(c_spd, 1e-9) >= 0.01
+                    for p in pool
+                ):
+                    pool.append(cand)
+                    added_any = True
+                remaining.remove(cand)
+            if not added_any:
+                break
+        pool.sort(key=lambda e: (float(_entry_batch_tok_s(e, target_batch, effective=True) or 0.0), _entry_kld(e)))
+
+    m = len(pool)
+    if m == 0:
+        return {
+            "base_speed": round(s0, 2),
+            "target_batch": target_batch,
+            "n_requested": n_levels,
+            "pareto_frontier_size": 0,
+            "used_peel_layers": False,
+            "selected": [],
+            "step_ratios": [],
+            "cumulative_speedups": [],
+            "min_step_ratio": None,
+            "max_speedup": 1.0,
+            "gaps": [],
+            "flat_steps": [],
+            "rejected": rejected,
+        }
+
+    if m <= n_levels:
+        chosen = list(pool)
+    else:
+        # Exact Uniform Log-Speedup Spacing DP anchored at Base (idx 0) and max speed (idx m)
+        speeds = [s0] + [float(_entry_batch_tok_s(e, target_batch, effective=True) or s0) for e in pool]
+        ideal_log = math.log(speeds[m] / s0) / float(n_levels)
+        min_log = math.log(1.0 + max(0.0, float(min_step_gain)))
+
+        INF = float("inf")
+        dp = [[INF] * (m + 1) for _ in range(n_levels + 1)]
+        parent = [[-1] * (m + 1) for _ in range(n_levels + 1)]
+        dp[0][0] = 0.0
+
+        for k in range(1, n_levels + 1):
+            v_lo = k
+            v_hi = m if k == n_levels else (m - (n_levels - k))
+            for v in range(v_lo, v_hi + 1):
+                if k == n_levels and v != m:
+                    continue
+                u_lo = 0 if k == 1 else (k - 1)
+                u_hi = 0 if k == 1 else (v - 1)
+                best_cost = INF
+                best_u = -1
+                sv = speeds[v]
+                for u in range(u_lo, u_hi + 1):
+                    prev = dp[k - 1][u]
+                    if prev >= INF:
+                        continue
+                    su = speeds[u]
+                    if sv <= su:
+                        continue
+                    step_log = math.log(sv / su)
+                    cost = prev + (step_log - ideal_log) ** 2
+                    if step_log < min_log:
+                        cost += 10.0 * (min_log - step_log) ** 2
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_u = u
+                dp[k][v] = best_cost
+                parent[k][v] = best_u
+
+        # Backtrack optimal indices 1..m
+        idxs: list[int] = []
+        cur = m
+        for k in range(n_levels, 0, -1):
+            if cur <= 0:
+                break
+            idxs.append(cur)
+            cur = parent[k][cur]
+        idxs.reverse()
+        chosen = [pool[idx - 1] for idx in idxs]
+
+    # Compute adjacent step ratios, cumulative speedups, gaps, and flat steps
+    chosen_speeds = [float(_entry_batch_tok_s(e, target_batch, effective=True) or s0) for e in chosen]
+    step_ratios: list[float] = []
+    cum_speedups: list[float] = []
+    gaps: list[dict[str, Any]] = []
+    flat_steps: list[dict[str, Any]] = []
+    max_spd = chosen_speeds[-1] / s0
+    gap_thresh = max(1.30, max_spd ** (1.75 / max(len(chosen), 1)))
+
+    prev_s = s0
+    for idx, (e, cur_s) in enumerate(zip(chosen, chosen_speeds), start=1):
+        ratio = cur_s / prev_s
+        step_ratios.append(round(ratio, 4))
+        cum_speedups.append(round(cur_s / s0, 3))
+        if ratio > gap_thresh:
+            gaps.append({
+                "between": [f"L{idx - 1}" if idx > 1 else "Base", f"L{idx}"],
+                "speed_from": round(prev_s, 1),
+                "speed_to": round(cur_s, 1),
+                "ratio": round(ratio, 3),
+            })
+        if ratio < 1.0 + min_step_gain:
+            flat_steps.append({
+                "between": [f"L{idx - 1}" if idx > 1 else "Base", f"L{idx}"],
+                "speed_from": round(prev_s, 1),
+                "speed_to": round(cur_s, 1),
+                "ratio": round(ratio, 3),
+            })
+        prev_s = cur_s
+
+    return {
+        "base_speed": round(s0, 2),
+        "target_batch": target_batch,
+        "n_requested": n_levels,
+        "pareto_frontier_size": pareto_size,
+        "used_peel_layers": used_peel,
+        "selected": chosen,
+        "step_ratios": step_ratios,
+        "cumulative_speedups": cum_speedups,
+        "min_step_ratio": min(step_ratios) if step_ratios else None,
+        "max_speedup": round(max_spd, 3),
+        "gaps": gaps,
+        "flat_steps": flat_steps,
+        "rejected": rejected,
+    }
+
+
+def build_phase2b_probe_pool(
+    *,
+    family: dict[str, Any],
+    capability: str | None = "12.0",
+) -> list[dict[str, Any]]:
+    """Build a diverse Phase 2B candidate pool (Base + geometrically escalated frontier up to >=10x)
+    using the Phase 2B kernel env-var contract (#92/#95) for rapid empirical 10-level discovery."""
+    is_humming = family.get("format") == "humming" or bool(family.get("humming"))
+    has_mtp = int(family.get("mtp_layers", 1 if not is_humming else 0) or 0) > 0
+    cap_t = tuple(int(p) for p in str(capability).split(".")) if capability and "." in str(capability) else (12, 0)
+    has_fp8 = cap_t >= (8, 9)
+
+    base_act = "none"
+    fast_act = ("fp8_moe" if has_fp8 else "i8_moe") if is_humming else "i8_row"
+    kv_8bit = "fp8" if has_fp8 else "k8v8"
+
+    pool: list[dict[str, Any]] = []
+
+    def _add(
+        cid: str,
+        label: str,
+        *,
+        act: str = fast_act,
+        kv: str = "bf16",
+        qsa_budget: int = 2048,
+        spec_tokens: int = 3 if has_mtp else 0,
+        loop_breaker: str = "off",
+        env: dict[str, str] | None = None,
+    ) -> None:
+        e = {
+            "KAILLM_QWEN4_QSA_KV_DTYPE": kv,
+            "KAILLM_QWEN4_QSA_BUDGET": str(qsa_budget),
+            "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16",
+            "KAILLM_T2_I8_MOE": "0",
+            "KAILLM_T2_FP8_MOE": "0",
+        }
+        if env:
+            e.update(env)
+        pool.append({
+            "id": cid,
+            "label": label,
+            "activation_quant": act,
+            "kv_mode": kv,
+            "qsa_budget": qsa_budget,
+            "spec_tokens": spec_tokens if has_mtp else 0,
+            "loop_breaker": loop_breaker,
+            "environment": e,
+        })
+
+    # 0. Base = Lossless MTP K=3 + exact BF16 KV + exact activations
+    _add("base", "Base (Lossless MTP K=3 + BF16 KV)", act=base_act, kv="bf16", qsa_budget=2048, spec_tokens=3, env={
+        "KAILLM_ACT_QUANT_MTP": "u4_fp8" if has_fp8 else "u4",
+        "KAILLM_ACT_QUANT_MTP_MOE": "1",
+    })
+
+    # Progressive MTP drafter tiers (0.0000 KL under lossless verify; unlocks fast K=4..32!)
+    fast_mtp = {
+        "KAILLM_ACT_QUANT_MTP": "u4_fp8" if has_fp8 else "u4",
+        "KAILLM_ACT_QUANT_MTP_MOE": "1",
+        "KAILLM_QWEN4_MTP_MOE_QUANT": "q4_0",
+        "KAILLM_QWEN4_MTP_DENSE_MODE": "sym4_i8",
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "4",
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "256",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+    }
+    tiny_mtp = {
+        **fast_mtp,
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "2",
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "128",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u3",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "32768",
+    }
+    nano_mtp = {
+        **tiny_mtp,
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "0",  # shared-expert-only ultra-fast drafter!
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "64",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u2",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "16384",
+    }
+    lmhead_u4 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u4", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
+    lmhead_u3 = {"KAILLM_QWEN4_LMHEAD_QUANT": "u3", "KAILLM_T2_Q5_LM_HEAD": "1", "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
+    dense_fast = {"KAILLM_ACT_QUANT_DENSE_FP8": "prenorm" if has_fp8 else "off", "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "16"}
+
+    # Tier 1–3: Near-lossless to gentle (~1.25x - 1.8x over Base)
+    _add("p01_fast_mtp_kv8", "Fast MTP K=4 + 8-bit KV + i8 Act", kv=kv_8bit, spec_tokens=4, env={**fast_mtp, **dense_fast})
+    _add("p02_fast_mtp_k8v4_lm4", "Fast MTP K=5 + k8v4 + u4 lm_head", kv="k8v4", spec_tokens=5, env={**fast_mtp, **lmhead_u4, **dense_fast})
+    _add("p03_k4v2_qsa1024_k6", "Fast MTP K=6 + k4v2 + QSA1024 + prob=0.15", kv="k4v2", qsa_budget=1024, spec_tokens=6, env={
+        **fast_mtp, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "6", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.15", "KAILLM_QWEN4_MOE_MIN_K": "3",
+    })
+
+    # Tier 4–6: Medium (~2.0x - 3.8x over Base: dynamic MoE + mild/med lossy K=7..10 + GDN skip)
+    _add("p04_k4v2_topk5_mild_k7", "Tiny MTP K=7 + k4v2 + QSA512 + top_k=5 + mild lossy + hmm3", kv="k4v2", qsa_budget=512, spec_tokens=7, loop_breaker="hmm3", env={
+        **tiny_mtp, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "5", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.22", "KAILLM_QWEN4_MOE_MIN_K": "3",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "temp_only",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "1.8", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "1.8",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+    })
+    _add("p05_tq25_topk4_skip4gdn_k8", "Tiny MTP K=8 + tq25 + QSA512 + top_k=4 + skip 4 GDN + med lossy", kv="tq25", qsa_budget=512, spec_tokens=8, loop_breaker="hmm3", env={
+        **tiny_mtp, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.28", "KAILLM_QWEN4_MOE_MIN_K": "2",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "6",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "2.4", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "2.5",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "1.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+    })
+    _add("p06_tq25_topk4_skip10gdn_k10", "Tiny MTP K=10 + tq25 + QSA384 + top_k=4 + skip 10 GDN + Q4 dense", kv="tq25", qsa_budget=384, spec_tokens=10, loop_breaker="hmm3", env={
+        **tiny_mtp, **lmhead_u4, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.32", "KAILLM_QWEN4_MOE_MIN_K": "2",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "10",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "3.0", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "3.2",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "1.4", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+    })
+
+    # Tier 7–10: Aggressive to Ultra 10x+ (Nano MTP K=12..32 + whole-GDN skip 14..26 + trust-draft!)
+    _add("p07_nano_k12_skip14gdn_topk3", "Nano MTP K=12 + tq25 + QSA256 + top_k=3 + skip 14 GDN + trust-draft 0.70", kv="tq25", qsa_budget=256, spec_tokens=12, loop_breaker="hmm3", env={
+        **nano_mtp, **lmhead_u3, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.35", "KAILLM_QWEN4_MOE_MIN_K": "1",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "14",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "3.5", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "4.0",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "1.8", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL_CONF": "0.70",
+    })
+    _add("p08_nano_k16_skip18gdn_topk2", "Nano MTP K=16 + tq25 + QSA192 + top_k=2 + skip 18 GDN + trust-draft 0.55", kv="tq25", qsa_budget=192, spec_tokens=16, loop_breaker="strong", env={
+        **nano_mtp, **lmhead_u3, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.40", "KAILLM_QWEN4_MOE_MIN_K": "1",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "18",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "4.5", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "5.0",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "2.4", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL_CONF": "0.55",
+    })
+    _add("p09_nano_k20_skip22gdn_topk2", "Nano MTP K=20 + tq25 + QSA128 + top_k=2 + skip 22 GDN + trust-draft 0.40", kv="tq25", qsa_budget=128, spec_tokens=20, loop_breaker="strong", env={
+        **nano_mtp, **lmhead_u3, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.45", "KAILLM_QWEN4_MOE_MIN_K": "1",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "22",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "5.5", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "6.5",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "3.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL_CONF": "0.40",
+    })
+    _add("p10_nano_k24_skip24gdn_topk1", "Nano MTP K=24 + tq25 + QSA96 + top_k=1 + skip 24 GDN + trust-draft 0.25", kv="tq25", qsa_budget=96, spec_tokens=24, loop_breaker="strong", env={
+        **nano_mtp, **lmhead_u3, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "24",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:2",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "7.0", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "8.0",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "4.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL_CONF": "0.25",
+    })
+    _add("p11_ultra_k32_skip26gdn_topk1", "Ultra 10x+ Nano MTP K=32 + tq25 + QSA64 + top_k=1 + skip 26 GDN + trust-draft 0.0", kv="tq25", qsa_budget=64, spec_tokens=32, loop_breaker="strong", env={
+        **nano_mtp, **lmhead_u3, **dense_fast,
+        "KAILLM_T2_Q4_DENSE": "1",
+        "KAILLM_QWEN4_MOE_TOPK": "1", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "64",
+        "KAILLM_QWEN4_SKIP_GDN_LAYERS": "26",
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "all",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_SPEC_LOSSY_MODE": "all",
+        "KAILLM_T2_SPEC_LOSSY_BETA": "10.0", "KAILLM_T2_SPEC_LOSSY_MAX_GAP": "12.0",
+        "KAILLM_T2_SPEC_LOSSY_GREEDY_GAP": "6.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL_CONF": "0.0",
+    })
+    return pool
+
+
 def _fmt_num(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
     if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
         return "-"
@@ -755,6 +1161,8 @@ def _fmt_num(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
 
 
 def _lvl_tag(lvl: int) -> str:
+    if int(lvl) < 0:
+        return "Ref"
     return "Base" if int(lvl) == 0 else f"L{int(lvl)}"
 
 
@@ -766,18 +1174,28 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
     wt_bytes = int(model.get("vram_weight_bytes") or 0)
     wt_seg = f" | **Weights**: `{wt_bytes / _GIB:.2f} GiB`" if wt_bytes > 0 else ""
     entries = list(profile.get("levels") or [])
+    base_e = next((e for e in entries if int(e.get("level", -99)) == 0), None)
+    base_sp = (base_e.get("spec") or {}) if base_e else {}
+    base_k = int(base_sp.get("spec_tokens") or 0)
+    base_kv = str(base_sp.get("kv_mode") or "bf16")
+    base_name = str(base_e.get("name") or "base") if base_e else "base"
+    base_spec_desc = (
+        f"Lossless MTP `K={base_k}` + `{base_kv}` KV"
+        if base_k > 0
+        else f"`{base_name}` (no MTP) + `{base_kv}` KV"
+    )
 
     lines = [
         f"### {model.get('name', '?')} on {gpu.get('name', '?')} (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
         "",
         f"- **Format**: `{model.get('checkpoint_format', '?')}`{wt_seg} | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
-        "- **Baseline (`Base`)**: Lossless MTP (`K=3` where supported) + exact BF16 KV. Speedups are relative to `Base`.",
+        f"- **Baseline (`Base`)**: {base_spec_desc}. Speedups and `KLD (vs Base)` are relative to `Base`.",
         "",
         "#### Decode Speed & Quality (8k-in / 64k-out, tok/s)",
         "",
-        "| Level | Profile | Status | Decode B=1 | Decode B=2 | Decode B=4 | Decode B=8 | Token Efficiency | Effective Decode B=1 | Decode Speedup | EAR | KLD | Long KLD | LongCtx Acc | Short Val Acc | Pareto |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Level | Profile | Status | Decode B=1 | Decode B=2 | Decode B=4 | Decode B=8 | Token Efficiency | Effective Decode B=1 | Speedup vs Base | Speedup vs No-MTP | EAR (vs BF16) | KLD (vs Base) | Long KLD (vs Base) | LongCtx Acc | Short Val Acc | Pareto |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
 
     for e in entries:
@@ -805,7 +1223,7 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
             f"| {_lvl_tag(int(e['level']))} | `{e['name']}` | {status_str} | "
             f"{_fmt_dec('1')} | {_fmt_dec('2')} | {_fmt_dec('4')} | {_fmt_dec('8')} | "
             f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | {_fmt_num(eff_b1)} | "
-            f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | "
+            f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | {_fmt_num(e.get('speedup_vs_nomtp_b1'), '.2f', 'x')} | "
             f"{_fmt_num(ear_val, '.4f')} | {_fmt_num(dkl_val, '.4f')} | "
             f"{_fmt_num(e.get('kld_long'), '.4f')} | {_fmt_num(e.get('long_ctx_acc'), '.3f')} | "
             f"{_fmt_num(e.get('val_acc'), '.3f')} | {'★' if e.get('pareto_optimal') else ''} |"
@@ -821,13 +1239,21 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
     for e in entries:
         sp = e.get("spec") or {}
         pp_b = e.get("batch_pp_tok_s") or {}
-        pp1 = pp_b.get("1") if pp_b.get("1") is not None else e.get("pp8k_tok_s")
+        b_st = e.get("batch_status") or {}
+
+        def _fmt_pp(b_key: str) -> str:
+            st = b_st.get(b_key)
+            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+                return "KV-OOM"
+            val = pp_b.get(b_key) if pp_b.get(b_key) is not None else (e.get("pp8k_tok_s") if b_key == "1" else None)
+            return _fmt_num(val, ".0f") if val is not None else "-"
+
         vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
         spec_toks = sp.get("spec_tokens")
         lines.append(
             f"| {_lvl_tag(int(e['level']))} | "
-            f"{_fmt_num(pp1, '.0f')} | {_fmt_num(pp_b.get('2'), '.0f')} | "
-            f"{_fmt_num(pp_b.get('4'), '.0f')} | {_fmt_num(pp_b.get('8'), '.0f')} | "
+            f"{_fmt_pp('1')} | {_fmt_pp('2')} | "
+            f"{_fmt_pp('4')} | {_fmt_pp('8')} | "
             f"{_fmt_num(e.get('pp8k_speedup'), '.2f', 'x')} | "
             f"{_fmt_num(e.get('b1_4k_tok_s'))} | {_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | "
             f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
@@ -878,7 +1304,7 @@ def render_csv_table(profile: dict[str, Any]) -> str:
         "decode_b1_4k_tok_s", "decode_b1_tok_s", "decode_b2_tok_s", "decode_b4_tok_s", "decode_b8_tok_s",
         "unique_8gram_ratio", "chat_mtp_accept_rate", "chat_mtp_mean_accept_len", "chat_decode_tok_s",
         "raw_token_efficiency", "token_efficiency", "eff_decode_b1_tok_s", "eff_decode_b8_tok_s",
-        "decode_speedup_b1", "decode_speedup_b8",
+        "decode_speedup_b1", "decode_speedup_vs_nomtp_b1", "decode_speedup_b8",
         "mtp_accept_rate", "ear", "kld_raw", "kld_delta", "ear_long", "kld_long",
         "long_ctx_acc", "long_ctx_16k", "long_ctx_32k", "long_ctx_57k",
         "short_val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
@@ -930,6 +1356,7 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "eff_decode_b1_tok_s": eff_b.get("1", ""),
             "eff_decode_b8_tok_s": eff_b.get("8", ""),
             "decode_speedup_b1": e.get("speedup_b1", ""),
+            "decode_speedup_vs_nomtp_b1": e.get("speedup_vs_nomtp_b1", ""),
             "decode_speedup_b8": e.get("speedup_b8", ""),
             "mtp_accept_rate": e.get("mtp_accept_rate", ""),
             "ear": e.get("ear_short", ""),

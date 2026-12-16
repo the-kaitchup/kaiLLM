@@ -16,20 +16,22 @@ You are running the kaiLLM `--autotune` & 10-level `--trust-me-bro` discovery ca
 - Target Workload: Batch = 1, 2, 4, 8 at {PROMPT_TOKENS} in / {DECODE_TOKENS} out (default 8k in / 64k out, max-model-len 73728)
 
 Follow the 5-Phase kaiLLM Autotune Protocol in `docs/AUTOTUNE_AGENT_METHOD.md`:
-1. Phase 0 (Recon): Run `kaillm doctor` and `kaillm autotune {MODEL} --dry-run`. Verify checkpoint format (ITQ/GGUF/Humming), active VRAM weight bytes, MTP/Engram presence, native CUDA extensions (`_C_gguf` on sm_86, FP8 TC on sm_89+), and theoretical bandwidth ceiling (`BW_GBps / active_weight_GB`).
-2. Phase 1 (Amdahl Profile on L0): Serve L0 exact baseline (`--trust-me-bro 0`), capture PP8k and B=1/2/4/8 decode timings plus kernel breakdown (MoE GEMV/GEMM, attention + KV reads, recurrent/GDN state, lm_head, Engram, launch overhead). Identify the top 2 bottlenecks at B=1 and B=8 before tuning.
-3. Phase 2 (Candidate Ladder & Pruning): Sweep L0..L10 (`--trust-me-bro 0..10`), adapting architecture-specific knobs (act quant dtype, KV quant mode, sparse attention budget, MoE top-k, MTP draft length K, relaxed verification, loop-breaker, recurrent state dtype) to the GPU's compute capability and VRAM headroom. Mark infeasible OOM levels cleanly without wasting retries.
+1. Phase 0 (Recon): Run `kaillm doctor` and `kaillm autotune {MODEL} --dry-run`. Verify checkpoint format (ITQ/GGUF/Humming), active VRAM weight bytes, `lm_head` & dense weight dtypes, MTP/Engram presence, native CUDA extensions (`_C_gguf` on sm_86, FP8 TC on sm_89+), and theoretical bandwidth ceiling (`BW_GBps / active_weight_GB`).
+2. Phase 1 (Amdahl Profile on `Base` = Lossless MTP): Serve `Base` (`--trust-me-bro 0`, lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref`), capture real CUDA-graphed `PP8k` Prefill and `B=1/2/4/8` Decode microsecond breakdown (MTP draft `blk.40` + `lm_head` vs target verify: MoE routed, GDN dense/state, QSA attn/KV, target `lm_head`, shared expert, HC, Engram, rejection sampler). Identify the top bottlenecks before tuning.
+3. Phase 2 (Fast Candidate Screening & Geometric 10-Level Spacing): Run `probe_candidates.py` (~60–90s/candidate across 12–25 single-axis + stacked approximate levers: ultra-fast MTP drafter + shortlist `lm_head`, fused quantized KV, QSA budget pruning, decode-only MoE `top_k` / dynamic `prob_thresh` / `SKIP_MOE_LAYERS`, whole-layer `SKIP_GDN_LAYERS`, target `lm_head` & dense quant, and confidence-gated aggressive lossy speculation `K=4..32`). Run `autotune.select_spaced_10_levels()` (exact Uniform Log-Speedup DP) to drop flat/dominated configs and space **`L1..L10` geometrically** above `Base` all the way to **`L10 >= 10x`**!
 4. Phase 3 (3-Stage Quality & Token-Efficiency Gate):
-   - Stage 1A: Paired FP64 ΔKL@10 and EAR@10 with 95% bootstrap CI vs L0 & BF16 ref on fast teacher-forced suites (`hc2`, `hc2-L`, `voxel-dev`).
-   - Stage 1B: Long-context (16k–64k) paired KLD/EAR vs L0 + deterministic multi-needle passkey retrieval (exposes KV/RoPE/sink drift hidden by short prompts).
-   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, **Token Efficiency** (`L0_total_tokens / level_total_tokens`), and **Effective tok/s** (`raw_tok_s * token_efficiency`).
+   - Stage 1A: Paired FP64 ΔKL@10 (vs Base) and EAR@10 (vs BF16) with 95% bootstrap CI on fast teacher-forced suites (`hc2`, `hc2-L`, `voxel-dev`).
+   - Stage 1B: Long-context (16k / 32k / 57k) paired KLD/EAR vs Base + **60-point discriminative `LongCtx` suite** (`var_chain`, `ledger_agg`, `state_override`, `freq_audit` — replaces saturated single-needle!).
+   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, statistically gated **Token Efficiency** (`Base_tokens / level_tokens`, clamping upward noise when `loop_breaker=off` while enforcing CoT-inflation penalties `< 1.0`), and **Effective Decode tok/s** (`raw_tok_s * token_efficiency`).
    - Stage 3: Spot-check top 2–3 Pareto winners on a real downstream benchmark slice to rule out silent accuracy collapse.
-5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, record peak VRAM and MTP accept rate, extract the 2D Pareto frontier on `(effective_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output Markdown + CSV + HTML Pareto tables.
+5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, explicitly separating **Prefill (`PP8k` B=1..8)** and **Decode (`TG` B=1..8 + `Speedup vs Base` + `Speedup vs No-MTP`)**, extract the 2D Pareto frontier on `(effective_decode_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output **strictly one-value-per-cell**, plain-English Markdown + CSV + HTML Pareto tables.
 
 Hard Rules:
 - NEVER report a speed number from a run with `num_preemptions_total > 0` without flagging it invalid.
-- NEVER report raw tok/s without Token Efficiency and Effective tok/s (lossy tweaks that trigger verbose loops are net slower!).
-- NEVER silently enable lossy speculative acceptance on L0..L7 (`KAILLM_T2_LOSSY_SPEC=0` must be verified).
+- NEVER pack two values into one table cell (no slashes or parenthetical speedups inside numeric cells); separate Decode+Quality and Prefill tables cleanly.
+- NEVER count lossless MTP as a Trust-Me-Bro level: `Base` = Lossless MTP, `L1..L10` = 10 distinct geometrically spaced lossy levels with zero flat/redundant steps.
+- NEVER use BF16 for GDN/Mamba recurrent states (causes severe long-context CoT collapse; keep FP32 or FP16!).
+- NEVER report raw tok/s without statistically gated Token Efficiency and Effective Decode tok/s.
 - NEVER quantize sensitive control paths (routers, Hyper-Connections, sparse attention BF16 indexers, attention sinks) without explicit ablation proof.
 ```
 
@@ -70,27 +72,23 @@ Start L0 exact baseline (`--trust-me-bro 0`):
 
 ---
 
-### Phase 2 — Canonical 10-Level `--trust-me-bro` Ladder Design
-Each level `L0..L10` must be a **monotonic, interpretable, self-contained operating point**:
-
-| Level | Tier | Core Knobs Added | Quality Target |
-|---:|---|---|---|
-| **L0** | Exact | BF16 act, BF16 KV, QSA 2048, top-k 8, spec off | Reference (`ΔKL = 0.0000`, `EAR = 1.0000`) |
-| **L1** | Lossless | Lossless MTP `K=3` (`u4_fp8`/`u4` draft) | `ΔKL ≤ 0.0005`, `EAR ≥ 0.999` |
-| **L2** | Near-lossless | Safe MoE-only act quant (`fp8_row`/`fp8_moe` on `sm_89+`, `i8_row`/`i8_moe` on `sm_86`) + MTP `K=3` | `ΔKL ≤ 0.003`, `EAR ≥ 0.985` |
-| **L3** | Near-lossless | + post-RMSNorm dense FP8 (`sm_89+`) + **8-bit KV** (`fp8` on `sm_89+`, `k8v8` on `sm_86`, sink=16/recent=128) | `ΔKL ≤ 0.006`, `EAR ≥ 0.975`, Needle `100%` |
-| **L4** | Near-lossless | + **Asymmetric higher-K-bit KV** (`k8v4`, sink=16/recent=128) + lossless MTP `K=4` | `ΔKL ≤ 0.010`, `EAR ≥ 0.965`, Needle `≥ 95%` |
-| **L5** | Balanced | + Full safe act quant (`nolmhead`/`fp8_all`/`i8_all`, protecting HC/routers/indexers/lm_head) + **TurboQuant 4-bit KV (`tq4`)** + MTP `K=4` | `ΔKL ≤ 0.018`, `EAR ≥ 0.950`, Needle `≥ 95%` |
-| **L6** | Balanced | + **TurboQuant 3.5-bit KV (`tq35` w/ 1-bit QJL K residual)** + QSA budget `1536` + MTP `K=4` | `ΔKL ≤ 0.025`, `EAR ≥ 0.935`, Needle `≥ 90%` |
-| **L7** | Aggressive | + Aggressive act + `lm_head` quant (`sym5_i8` / `all` low `MIN_M`) + **Asymmetric K4V2 KV** (4.92×, beats symmetric TQ3 at same bytes) + QSA `1024` + decode-only mid-layer MoE `top_k=7` + lossless MTP `K=5` | `ΔKL ≤ 0.045`, `EAR ≥ 0.900`, Needle `≥ 85%` |
-| **L8** | Aggressive (Consensus-Ready) | + **Asymmetric K4V2 KV** + QSA `512` + decode-only mid-layer MoE `top_k=6` + **Mild anti-looping relaxed spec** (`K=5`, `beta=1.45`, `exact_period=24`) + `--loop-breaker hmm3` | Modest single-sample drop OK; coherent, TokEff `≥ 1.00x` |
-| **L9** | Extreme (Consensus-Ready) | + Decode-only mid-layer MoE `top_k=5` + **TQ2.5 KV (QJL)** + QSA `256` + **Medium relaxed spec** (`K=5..6`, `beta=2.0`) + `hmm3` | Strong multi-batch throughput for future `--consensus`; LoopRate `< 15%` |
-| **L10** | Extreme | Max act + mid-layer MoE `top_k=4` + **TQ2.5** + QSA `128` + guarded `--mamba-cache-dtype bfloat16` + **Aggressive relaxed spec** (`K=6..7`, `beta=3.2`) + `--loop-breaker strong` | Max preemption-free throughput; coherent non-looping output |
+### Phase 2 — Empirical Candidate Screening & Geometric 10-Level Ladder Discovery
+**Never hardcode 10 guessed levels without empirical spacing** (guessed ladders often produce flat clusters with `<5%` step gains). Instead:
+1. Define **`Base` (`--trust-me-bro 0`)** as **Lossless MTP (`K=3` where supported) + exact BF16 KV + exact activations** (optionally recording an exact `No-MTP Ref` for absolute speedup context).
+2. Run fast candidate screening (`probe_candidates.py`, ~60–90s/candidate: non-cached 8k Prefill, B=1/4/8 short Decode, 8-window Stage 1A ΔKL, and 16k 20-point `LongCtx`) over 12–25 orthogonal + stacked approximate configurations spanning:
+   - **Ultra-fast MTP drafting**: quantized `blk.40` (`Q4_0` + `sym4_i8` dense + `MTP_MOE_TOPK=4→0` + `MTP_QSA_BUDGET=256→64` + `MTP_LMHEAD_QUANT=u4→u2` + `MTP_LMHEAD_SHORTLIST=32768→16384`), unlocking `K=4..32`!
+   - **Single-launch fused KV compression**: `fp8`/`k8v8` → `k8v4` → `tq4` → `k4v2` → `tq25` (strictly faster than BF16, zero preemption at B=4/8!).
+   - **Target weight & activation bandwidth**: runtime `u4`/`u3` `lm_head` (critical on BF16 `lm_head` checkpoints like Dokidoki 20GB, with `LMHEAD_FP8_MIN_M >= 16`!), `prenorm` dense FP8 (`MIN_M=16`), `sym4_i8` GDN dense (keeping **GDN recurrent state FP32/FP16 — NEVER BF16!**).
+   - **Decode-only MoE & Layer Pruning** (prefill stays 100% `top_k=8`!): `MOE_TOPK` `7→1`, dynamic `MOE_PROB_THRESH` / `MOE_CUM_PROB`, `SKIP_MOE_LAYERS`, and whole-layer `SKIP_GDN_LAYERS` (`6..26` of 30 GDN layers while keeping QSA attention + edge layers intact!).
+   - **Progressive Anti-Looping Lossy Verification**: `K=6..32` with `NO_BI_GUARD=1`, relaxed `BETA`/`MAX_GAP`/`GREEDY_GAP`, confidence-gated trust-draft acceptance, and `--loop-breaker hmm3|strong`.
+3. Run **`autotune.select_spaced_10_levels()`** (exact Uniform Log-Speedup Dynamic Programming over the strict 2D Pareto frontier):
+   - Automatically filters out OOM, preempted, dominated, and CoT-inflated (`token_efficiency < 0.70`) configs.
+   - Anchors at `Base` and the fastest valid Pareto point (**target: `L10 >= 10x`**), drops flat/redundant clusters, and chooses **10 strictly monotonic levels `L1..L10`** with uniform geometric step ratios (flagging any remaining speed gaps to fill with intermediate probes!).
 
 **Architecture Adaptation Rules for Future Models**:
-- **No MTP head**: L1 becomes lossless prompt-lookup `ngram` / `suffix` (opt-in via `KAILLM_QWEN4_NGRAM_FALLBACK=1`) or exact pass-through; L8–L10 rely on KV compression + sparse budget + MoE top-k + loop-breaker instead of lossy MTP.
-- **Dense (non-MoE) models**: Replace MoE activation quant & MoE top-k knobs with post-RMSNorm FFN/QKV FP8/INT8, wider KV quantization steps (`fp8 → k8v4 → tq4 → tq35 → tq3 → tq25`), and sparse/Quest attention budgets.
-- **Ampere (`sm_80`/`sm_86`) vs Ada/Hopper/Blackwell (`sm_89+`)**: Automatically substitute `i8_row`/`i8_moe`/`i8_all` for `fp8_*`, `k8v8` (Hadamard INT8) for `fp8` KV, and `u4` for `u4_fp8` MTP draft.
+- **No MTP head**: `Base` is exact lossless serving; L1+ explores suffix/ngram prompt-lookup fallback alongside KV compression, `lm_head` runtime quant, sparse budget pruning, and decode-only MoE/layer skipping.
+- **Dense (non-MoE) models**: Replace MoE pruning knobs with post-RMSNorm FFN/QKV FP8/INT8, wider KV quantization steps, sparse attention budgets, and progressive depth/layer skipping.
+- **Ampere (`sm_80`/`sm_86`) vs Ada/Hopper/Blackwell (`sm_89+`)**: Automatically substitute `i8_row`/`i8_moe`/`i8_all` for `fp8_*`, `k8v8` for `fp8` KV, and `u4` for `u4_fp8` MTP draft.
 
 ---
 
@@ -99,27 +97,24 @@ Each level `L0..L10` must be a **monotonic, interpretable, self-contained operat
 Every feasible level is validated through three escalating stages (via `run_fast_val.py`):
 
 1. **Stage 1A — Short Teacher-Forced Fidelity (≈1–2 min/level)**:
-   - Compute exact FP64 top-10 renormalized **EAR@10** and **ΔKL@10** with **paired 95% bootstrap CI** against both L0 and BF16 references across `hc2`, `hc2-L`, and `voxel-dev`.
+   - Compute exact FP64 top-10 renormalized **EAR@10 (vs BF16)** and **ΔKL@10 (vs Base)** with **paired 95% bootstrap CI** across `hc2`, `hc2-L`, and `voxel-dev`.
    - Formula (exact match with `kindex-eval/score_fidelity.py`):
      $$\text{EAR}(p, q) = \min\!\Big(1, \sum_{i \in \text{top-}k} \min(p_i, q_i)\Big), \qquad \text{KLD}(p \| q) = \max\!\Big(0, \sum_{i \in \text{top-}k} p_i (\log p_i - \log q_i)\Big)$$
-2. **Stage 1B — Long-Context Fidelity & Needle Retrieval (≈2–3 min/level)**:
-   - Teacher-forced paired KLD/EAR at **16k, 32k, and 57k** prefix lengths (compared against L0's saved top-10 logprobs) — catches KV-quantization RoPE phase distortion and value-outlier collapse that short prompts completely miss!
-   - Deterministic multi-needle passkey retrieval at 16k/32k/57k (`needle_acc ∈ [0, 1]`).
+2. **Stage 1B — Long-Context Fidelity & 60-Point Discriminative `LongCtx` Suite (≈1–2 min/level)**:
+   - Teacher-forced paired `Long KLD` / `Long EAR` vs Base at **16k, 32k, and 57k** prefix lengths.
+   - **60-point deterministic `LongCtx` suite** (`4 families × {16k, 32k, 57k}`, replacing trivial single-needle which saturates at 100%):
+     - `var_chain` (4 pts/len): 8-hop out-of-order arithmetic pointer chain + decoy chains + mid-chain `OVERRIDE`.
+     - `ledger_agg` (4 pts/len): 20 scattered `LEDGER_EVENT` records across 5%–95% depth requiring exact count, sum, max-ID, and regional delta.
+     - `state_override` (6 pts/len): 6 chronological config keys across 5%–95% depth with lookalike decoys, `DRAFT_IGNORE`, late `SUPERSEDES`, and `REVERT` (preserving early 5%–15% `SET` recall).
+     - `freq_audit` (6 pts/len): 24 scattered `AUDIT_ERR` records across 5 classes + 8 `AUDIT_INFO` decoys requiring exact per-class counts and `most_frequent`.
 3. **Stage 2 — 34-Item Agentic, Schema, Tool & Loop Proxy (≈2–4 min/level)**:
    - **Suite A (12 items)**: Flat-key JSON schema compliance under strict formatting constraints.
    - **Suite B (10 items)**: Multi-turn mock-tool debugging episodes.
    - **Suite C (12 items)**: Concise multi-step reasoning tasks.
-   - Computes:
-     - `val_acc`: overall pass rate (`0..1`) and `val_acc_retention = val_acc / L0_val_acc`
-     - `loop_rate`: fraction of items hitting max_tokens truncation or repetitive reasoning loops
-     - `hesitation_count`: occurrences of `"Hmm"`, `"Wait"`, etc.
-     - **Token Efficiency**:
-       $$\text{TokenEfficiency}(L) = \frac{\text{TotalCompletionTokens}(L_0)}{\text{TotalCompletionTokens}(L)}$$
-     - **Effective Throughput**:
-       $$\text{Effective tok/s}(L, B) = \text{Raw tok/s}(L, B) \times \text{TokenEfficiency}(L)$$
-       *(If a level increases raw tok/s by +15% but bloats chain-of-thought length by +25%, its Token Efficiency is `0.80x` and Effective tok/s is `0.92x` — strictly slower for real users! Conversely, `--loop-breaker hmm3` cuts hesitation bloat and can achieve `TokenEfficiency > 1.05x`!)*
+   - Computes `val_acc`, `loop_rate`, `hmm`/`wait` hesitation counts, authentic natural-EOS `Chat MTP Len`, and **statistically gated Token Efficiency** (`Base_tokens / level_tokens`, with paired 95% bootstrap CI; upward bonuses `> 1.0` require active `loop_breaker` while significant CoT-inflation penalties `< 1.0` are always enforced!):
+     $$\text{Effective Decode tok/s}(L, B) = \text{Raw Decode tok/s}(L, B) \times \text{TokenEfficiency}(L)$$
 4. **Stage 3 — Targeted Real-Eval Spot Check**:
-   - Run the top 2–3 Pareto-optimal levels (e.g., balanced winner, fast winner, max-speed winner) on a full downstream benchmark slice (`kindex-eval` / coding / GPQA / long-context eval) before publishing final defaults.
+   - Run the top 2–3 Pareto-optimal levels on a full downstream benchmark slice (`kindex-eval` / coding / GPQA / long-context eval) before publishing final defaults.
 
 ---
 
