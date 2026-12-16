@@ -636,6 +636,48 @@ class TestQwen4RuntimeHooksBudgetAndMoETopK(unittest.TestCase):
         self.assertEqual(st._s_rot_cpu.shape, (256,))
         self.assertTrue(bool((st._s_rot_cpu.abs() == 1.0).all()))
 
+    def test_qsa_ring_capacity_alignment_across_all_modes_and_spec_k(self):
+        """Every (kv_mode, mamba_dtype, K in 0..8) produces a QSA ring capacity dividing block_size."""
+        # Realistic hybrid GDN+QSA block sizes:
+        # 16 (min), 544 (BF16 GDN), 1088 (FP32 GDN K=5 -> failed upstream 1088%12==8!),
+        # 1104 (FP32 GDN K=6), 1120, 2176, 4096.
+        mamba_page_sizes = (
+            1_114_112,  # BF16 GDN (~544 * 2048)
+            2_228_224,  # FP32 GDN K=5 (1088 * 2048 -> triggers upstream 1088 % 12 crash!)
+            2_260_992,  # FP32 GDN K=6 (1104 * 2048)
+            2_293_760,  # FP32 GDN K=7 (1120 * 2048)
+        )
+        compress_ratio = 4
+        for mode in qkv.CANONICAL_MODES:
+            cfg = qkv.build_qsa_kv_config(mode, head_dim=256)
+            # Test both BF16-sized hybrid block calculation (when --kv-cache-dtype auto)
+            # AND mode-sized block calculation.
+            for tok_bytes in (2 * 1024, 2 * cfg.slot_bytes):
+                for mamba_bytes in mamba_page_sizes:
+                    block_size = 16 * ((mamba_bytes + 16 * tok_bytes - 1) // (16 * tok_bytes))
+                    for k_spec in (0, 1, 2, 3, 4, 5, 6, 7, 8):
+                        cap = rp._qsa_ring_capacity(block_size, compress_ratio, k_spec)
+                        self.assertGreaterEqual(
+                            cap,
+                            compress_ratio + k_spec,
+                            f"mode={mode} bs={block_size} K={k_spec} cap={cap}",
+                        )
+                        self.assertEqual(cap % compress_ratio, 0, f"mode={mode} bs={block_size} K={k_spec} cap={cap}")
+                        self.assertEqual(
+                            block_size % cap,
+                            0,
+                            f"mode={mode} bs={block_size} K={k_spec} cap={cap} does not divide block_size",
+                        )
+                        self.assertEqual(math.lcm(block_size, cap), block_size)
+
+        # Explicit regression assertions for the exact live L7/L8 (1088, K=5) & L10 (544, K=7) cases:
+        self.assertEqual(rp._qsa_ring_capacity(1088, 4, 5), 16)
+        self.assertEqual(rp._qsa_ring_capacity(1088, 4, 6), 16)
+        self.assertEqual(rp._qsa_ring_capacity(544, 4, 7), 16)
+        self.assertEqual(rp._qsa_ring_capacity(1088, 4, 3), 8)
+        self.assertEqual(rp._qsa_ring_capacity(1088, 4, 4), 8)
+        self.assertEqual(rp._qsa_ring_capacity(1088, 4, 0), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

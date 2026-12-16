@@ -1627,6 +1627,35 @@ def _qsa_topk_compat(
     block_indices.copy_(torch.where(vis <= block_topk, cand_idx[:, :block_topk], picked))
 
 
+def _qsa_ring_capacity(block_size: int, compress_ratio: int, num_speculative_tokens: int) -> int:
+    """Return the smallest QSA raw-key ring capacity >= `compress_ratio + K` that
+    is a multiple of `compress_ratio` AND divides `block_size`.
+
+    Upstream `QSAKeyStateCache.get_kv_cache_spec` computes `round_up(compress_ratio + K, compress_ratio)`,
+    which yields `12` for `K in {5, 6, 7, 8}` (`compress_ratio=4`) and fails `block_size % 12 == 0`
+    whenever vLLM's hybrid Mamba/QSA planner picks a non-multiple-of-3 `block_size` (e.g. `1088` for
+    FP32 GDN or `544` for BF16 GDN). Stepping to the next divisor of `block_size` (e.g. `16`, matching
+    `Glm5NextTailCache`'s power-of-2 ring) satisfies every QSA ring invariant across all `(kv_mode, K)`.
+    """
+    cr = max(1, int(compress_ratio))
+    span = cr + max(0, int(num_speculative_tokens))
+    base = ((span + cr - 1) // cr) * cr
+    bs = int(block_size)
+    if bs > 0 and bs % base == 0:
+        return base
+    if bs > 0:
+        cand = base + cr
+        while cand <= bs:
+            if bs % cand == 0:
+                return cand
+            cand += cr
+        if bs % cr == 0:
+            return bs
+    groups = (span + cr - 1) // cr
+    pow2_groups = 1 << (groups - 1).bit_length() if groups > 1 else 1
+    return cr * pow2_groups
+
+
 def _patch_qsa_kv_quant() -> None:
     """Install Qwen4 QSA KV cache quantization (`KAILLM_QWEN4_KV_MODE`) & `KAILLM_QWEN4_QSA_BUDGET`.
 
@@ -1637,6 +1666,7 @@ def _patch_qsa_kv_quant() -> None:
       - When `KAILLM_QWEN4_KV_MODE` is unset or `bf16`, stock QSA executes untouched.
     """
     from vllm.forward_context import get_forward_context
+    from vllm.models.qwen4_exp.common import qsa_cache as cache_mod
     from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
     from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
     from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
@@ -1715,6 +1745,32 @@ def _patch_qsa_kv_quant() -> None:
 
         idx_ops._topk = _topk_compat_wrapper
         idx_ops._kaillm_topk_compat_patched = True
+
+    # 1c. QSAKeyStateCache.get_kv_cache_spec: guarantee ring capacity divides attention block_size
+    # for all speculative token counts K (fixes upstream K=5..8 capacity=12 vs block_size=1088/544).
+    key_state_cls = getattr(cache_mod, "QSAKeyStateCache", None)
+    if key_state_cls is not None and not getattr(key_state_cls, "_kaillm_ring_align_patched", False):
+        orig_ring_spec = key_state_cls.get_kv_cache_spec
+
+        @wraps(orig_ring_spec)
+        def ring_spec_aligned(self, vllm_config):
+            block_size = int(self.cache_config.block_size)
+            compress_ratio = int(self.compress_ratio)
+            num_spec = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)
+            capacity = _qsa_ring_capacity(block_size, compress_ratio, num_spec)
+            assert block_size % capacity == 0, (
+                f"QSA ring capacity {capacity} must divide the attention block size {block_size}"
+            )
+            return cache_mod.CircularBufferSpec(
+                block_size=capacity,
+                num_kv_heads=1,
+                head_size=self.head_size,
+                head_size_v=0,
+                dtype=self.dtype,
+            )
+
+        key_state_cls.get_kv_cache_spec = ring_spec_aligned
+        key_state_cls._kaillm_ring_align_patched = True
 
     # 2. Qwen4ExpQSAAttention.__init__: activate fp8 or custom packed quantized QSA KV mode.
     orig_qsa_init = qsa_mod.Qwen4ExpQSAAttention.__init__
