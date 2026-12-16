@@ -537,6 +537,13 @@ def _parse_moe_batch_top_e_config(config, prefix: str) -> tuple[int, int]:
 def _get_active_padding_mask(num_tokens: int, device: torch.device) -> torch.Tensor | None:
     """Return ForwardContext's static GPU `is_padding` bool mask `[num_tokens]` if active."""
     try:
+        try:
+            import vllm.envs as _venvs
+
+            if not getattr(_venvs, "VLLM_MOE_SKIP_PADDING", True):
+                return None
+        except Exception:
+            pass
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
         if not is_forward_context_available():

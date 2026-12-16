@@ -678,27 +678,25 @@ def _cached_i8_row_scales(w: torch.Tensor, qt: int, rows: int, cols: int) -> tor
     return val
 
 
-def _active_qwen4_batch_top_e(num_tokens: int) -> tuple[int, bool]:
-    """Return `(batch_top_e, tight_tile_bound)` if decode-only Qwen4 batch top-E is active."""
+def _active_qwen4_batch_top_e(num_tokens: int) -> int:
+    """Return `batch_top_e` if decode-only Qwen4 batch top-E is active on this pass."""
     raw = os.environ.get("KAILLM_QWEN4_MOE_BATCH_TOP_E", "").strip()
     if not raw:
-        return 0, False
+        return 0
     bte = int(raw)
     if bte <= 0:
-        return 0, False
+        return 0
     raw_dec = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "").strip()
     max_tok = int(raw_dec) if (raw_dec and int(raw_dec) > 0) else 512
     try:
         from ..qwen4.runtime_patches import _is_true_decode_pass
 
         if not _is_true_decode_pass(num_tokens, max_tok):
-            return 0, False
+            return 0
     except Exception:
         if num_tokens > max_tok:
-            return 0, False
-    raw_ke = os.environ.get("KAILLM_QWEN4_MOE_BATCH_TOP_E_KEEP_EDGES", "0").strip()
-    keep_edges = max(0, int(raw_ke)) if raw_ke else 0
-    return bte, (keep_edges == 0)
+            return 0
+    return bte
 
 
 def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
@@ -715,7 +713,7 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
     qt = int(quant_type)
     is_turing = blackwell.is_turing(dev)
 
-    bte, bte_tight = _active_qwen4_batch_top_e(T)
+    bte = _active_qwen4_batch_top_e(T)
     aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
     aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))
     decode_max_r = min(512, aq_min_r - 1) if aq_moe_mode and aq_moe_mode != "off" else 512
@@ -769,10 +767,9 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                 else (R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", default_bm8_r)))
             )
             bm_g = 8 if use_bm8 else 4
-            max_act = max(8, k, bte) if (bte > 0 and bte_tight) else None
-            perm32, t0, t1, te = build_grouped_tiles_small(
-                ids32, R, E, bm_g, max_active_experts=max_act
-            )
+            # Always keep full `max_tiles` bound (`max_active_experts=None`) here because
+            # unconsolidated layers (e.g. MTP `blk.40` or protected edges) share `run_iq_moe_cuda`.
+            perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, bm_g)
             max_tiles = te.shape[0]
             if qt in _SIMPLE_NAMES:
                 lib = _simple_lib(dev, qt)
@@ -1062,7 +1059,7 @@ def run_iq_moe_pair_fused(
         return None
     T, k = ids.shape
     R = T * k
-    bte, _ = _active_qwen4_batch_top_e(T)
+    bte = _active_qwen4_batch_top_e(T)
     if bte > 0 and R <= 2048:
         return None
     aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "384"))
