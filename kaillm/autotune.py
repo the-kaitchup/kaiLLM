@@ -1162,6 +1162,49 @@ def build_phase2b_probe_pool(
         "KAILLM_QWEN4_SKIP_PLE_ON_DECODE": "1",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
     })
+
+    # Full-Depth High-K Sharp-MTP candidates (#148): keep ALL 40 target layers (in-distribution
+    # layer-39 hidden states for blk.40!) + sharp Q4_0 MTP (top_k=4/8/2, u4-32k/16k) + 1-row
+    # TRUST_FAST_VERIFY + fp16 GDN SSM -> targets 6x-11x B=1 & 15x-25x B=4/8 with high LongCtx!
+    sharp_mtp_4 = {
+        **lossless_mtp,
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "4",
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "1024",
+        "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "32768",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.8",
+    }
+    sharp_mtp_8 = {
+        **sharp_mtp_4,
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "8",
+    }
+    sharp_mtp_2 = {
+        **sharp_mtp_4,
+        "KAILLM_QWEN4_MTP_MOE_TOPK": "2",
+        "KAILLM_QWEN4_MTP_QSA_BUDGET": "512",
+        "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": "16384",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "2.0",
+    }
+    _add("p13_full40_k15_mtp4_td", "Full-40L Sharp MTP(k4,u4-32k) K=15 + tq25 + QSA256 + top_k=4 + fp16 GDN + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="float16", env={
+        **sharp_mtp_4, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+    })
+    _add("p14_full40_k23_mtp4_td", "Full-40L Sharp MTP(k4,u4-32k) K=23 + tq25 + QSA256 + top_k=3 + fp16 GDN + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="float16", env={
+        **sharp_mtp_4, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+    })
+    _add("p15_full40_k31_mtp2_td", "Full-40L Sharp MTP(k2,u4-16k) K=31 + tq25 + QSA128 + top_k=2 + fp16 GDN + trust-draft", kv="tq25", qsa_budget=128, spec_tokens=31, loop_breaker="strong", mamba_ssm_cache_dtype="float16", env={
+        **sharp_mtp_2, **lmhead_u3, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "2", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+    })
+    _add("p16_full40_k23_mtp8_td", "Full-40L Max-Sharp MTP(k8,u4-32k) K=23 + tq25 + QSA256 + top_k=4 + fp16 GDN + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="float16", env={
+        **sharp_mtp_8, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+    })
     return pool
 
 
