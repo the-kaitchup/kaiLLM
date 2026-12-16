@@ -277,11 +277,14 @@ class _ShortlistLMHeadModule(torch.nn.Module):
 
     def __init__(self, quant_method: _QuantizedMTPLinearMethod, *, out_features: int) -> None:
         super().__init__()
+        from types import SimpleNamespace
+
         self.quant_method = quant_method
         self.num_embeddings_per_partition = int(out_features)
         self.org_vocab_size = int(out_features)
         self.vocab_size = int(out_features)
         self.tp_size = 1
+        self.shard_indices = SimpleNamespace(org_vocab_start_index=0, num_org_vocab_padding=0)
 
 
 class _QuantizedMTPMoEMethod(torch.nn.Module):
@@ -696,10 +699,12 @@ def maybe_build_mtp_shortlist_lm_head(
     mtp_module: torch.nn.Module,
     *,
     target_lm_head: torch.nn.Module | None = None,
+    shortlist_size: int | None = None,
+    quant_mode: str | None = None,
 ) -> dict | None:
-    """Build an L2-resident shortlisted and/or quantized draft `lm_head` on `Qwen4ExpMTP`.
+    """Build an L2-resident shortlisted and/or quantized draft `lm_head` on a Qwen4 drafter.
 
-    Controlled by:
+    Controlled by (unless overridden by `shortlist_size` / `quant_mode` kwargs):
       - `KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST`: shortlist vocab size (e.g. `8192`, `16384`, `32768`;
         `0` disables vocabulary shortlisting).
       - `KAILLM_QWEN4_MTP_LMHEAD_QUANT`: `u4|u3|u2|u4_fp8|u3_fp8|fp8` (defaults to `u4` when
@@ -707,9 +712,15 @@ def maybe_build_mtp_shortlist_lm_head(
     """
     if getattr(mtp_module, "_kaillm_mtp_shortlist_built", False):
         return None
-    raw_sl = os.environ.get("KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST", "0").strip()
-    shortlist_req = int(raw_sl) if raw_sl else 0
-    lm_qmode = os.environ.get("KAILLM_QWEN4_MTP_LMHEAD_QUANT", "").strip().lower()
+    if shortlist_size is not None:
+        shortlist_req = int(shortlist_size)
+    else:
+        raw_sl = os.environ.get("KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST", "0").strip()
+        shortlist_req = int(raw_sl) if raw_sl else 0
+    if quant_mode is not None:
+        lm_qmode = str(quant_mode).strip().lower()
+    else:
+        lm_qmode = os.environ.get("KAILLM_QWEN4_MTP_LMHEAD_QUANT", "").strip().lower()
     if lm_qmode in ("0", "off", "false", "none"):
         lm_qmode = ""
     if shortlist_req <= 0 and not lm_qmode:
@@ -933,11 +944,11 @@ def maybe_build_mtp_shortlist_lm_head(
 
     mtp_module._kaillm_mtp_shortlist_built = True
     mtp_module._kaillm_mtp_own_lm_head = True
+    mtp_module._kaillm_mtp_shortlist_needs_perm = bool(from_target)
     mtp_module.has_own_lm_head = True
     if shortlist_ids is not None:
         mtp_module.register_buffer("_kaillm_mtp_shortlist_ids", shortlist_ids, persistent=False)
         mtp_module._kaillm_mtp_shortlist_vocab = vocab_size
-        mtp_module._kaillm_mtp_shortlist_needs_perm = bool(from_target)
 
     torch.cuda.empty_cache()
     msg = (

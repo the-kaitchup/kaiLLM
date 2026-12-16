@@ -2239,6 +2239,434 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             rp._ACTIVE_STOCK_QSA_ATTNS.clear()
             rp._ACTIVE_STOCK_QSA_ATTNS.update(saved_stock)
 
+    def test_qwen4_dflash2_config_verifier_and_supports_eagle3(self):
+        """DFlash2 config verifier allows method='dflash', isolates GGUF draft load/KV, and exposes SupportsEagle3."""
+        try:
+            from vllm.config.load import LoadConfig
+            from vllm.model_executor.models import config as model_cfg_mod
+            from vllm.model_executor.models.interfaces import supports_eagle3
+            from vllm.models.qwen4_exp.nvidia import model as q4_mod
+        except ImportError:
+            self.skipTest("vllm qwen4_exp not installed in this Python env")
+
+        rp._patch_qwen4_dflash2()
+
+        # 1. Config verifier accepts method="dflash", defaults draft_load_config="auto" on GGUF & kv_cache_dtype="auto".
+        def _make_vcfg(method: str, load_format: str = "gguf", draft_lc=None, kv_dt=None):
+            text_cfg = SimpleNamespace(
+                hc_count=4,
+                ple_layer_ids=[],
+                indexer_n_heads=None,
+                mamba_ssm_dtype="float32",
+            )
+            mc = SimpleNamespace(
+                hf_config=text_cfg,
+                hf_text_config=text_cfg,
+                multimodal_config=None,
+            )
+            spec = SimpleNamespace(
+                method=method,
+                draft_load_config=draft_lc,
+                kv_cache_dtype=kv_dt,
+            )
+            return SimpleNamespace(
+                model_config=mc,
+                cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+                parallel_config=SimpleNamespace(
+                    use_sequence_parallel_moe=False,
+                    pipeline_parallel_size=1,
+                    enable_dbo=False,
+                    ubatch_size=1,
+                ),
+                load_config=LoadConfig(load_format=load_format),
+                speculative_config=spec,
+            )
+
+        vcfg_gguf = _make_vcfg("dflash", load_format="gguf")
+        model_cfg_mod.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vcfg_gguf)
+        self.assertEqual(vcfg_gguf.speculative_config.method, "dflash")
+        self.assertIsNotNone(vcfg_gguf.speculative_config.draft_load_config)
+        self.assertEqual(vcfg_gguf.speculative_config.draft_load_config.load_format, "auto")
+        self.assertEqual(vcfg_gguf.speculative_config.kv_cache_dtype, "auto")
+        self.assertEqual(vcfg_gguf.cache_config.mamba_ssm_cache_dtype, "float32")
+
+        # Explicit overrides & non-GGUF targets are respected.
+        vcfg_auto = _make_vcfg("dflash", load_format="auto", kv_dt="bfloat16")
+        model_cfg_mod.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vcfg_auto)
+        self.assertIsNone(vcfg_auto.speculative_config.draft_load_config)
+        self.assertEqual(vcfg_auto.speculative_config.kv_cache_dtype, "bfloat16")
+
+        # Unsupported methods still raise NotImplementedError.
+        vcfg_bad = _make_vcfg("eagle3", load_format="auto")
+        with self.assertRaises(NotImplementedError):
+            model_cfg_mod.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vcfg_bad)
+
+        # 2. Both Qwen4ExpForCausalLM and Qwen4ExpForConditionalGeneration satisfy SupportsEagle3.
+        dummy_inner = SimpleNamespace(layers=[SimpleNamespace() for _ in range(40)])
+        causal_inst = object.__new__(q4_mod.Qwen4ExpForCausalLM)
+        torch.nn.Module.__init__(causal_inst)
+        causal_inst.model = dummy_inner
+        self.assertTrue(supports_eagle3(causal_inst))
+        self.assertEqual(causal_inst.get_eagle3_default_aux_hidden_state_layers(), (2, 20, 37))
+
+        vlm_inst = object.__new__(q4_mod.Qwen4ExpForConditionalGeneration)
+        torch.nn.Module.__init__(vlm_inst)
+        vlm_inst.language_model = causal_inst
+        self.assertTrue(supports_eagle3(vlm_inst))
+        self.assertEqual(vlm_inst.get_eagle3_default_aux_hidden_state_layers(), (2, 20, 37))
+
+    def test_qwen4_dflash2_aux_taps_decode_skip_protection_and_residual_perm(self):
+        """Qwen4ExpModel captures exact attn_in_next taps, protects tapped layers from decode skip, and un-permutes ITQ."""
+        try:
+            from vllm.models.qwen4_exp.nvidia import model as q4_mod
+        except ImportError:
+            self.skipTest("vllm qwen4_exp not installed in this Python env")
+
+        rp._patch_qwen4_dflash2()
+
+        torch.manual_seed(17)
+        H = 16
+        HC = 4
+        N_LAYERS = 6
+        perm = torch.randperm(H, dtype=torch.int64)
+        inv_perm = torch.argsort(perm)
+
+        class _FakeHC(torch.nn.Module):
+            def __init__(self, idx: int):
+                super().__init__()
+                self.idx = idx
+                self.scale = float(idx + 1)
+
+            def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+                block_input = hidden_states[:, :H] + self.scale
+                return hidden_states + 0.1, block_input, prev_injection
+
+            def mix(self, hidden_states):
+                block_input = hidden_states[:, :H] + self.scale
+                return hidden_states + 0.1, block_input, torch.zeros_like(block_input)
+
+        class _FakeLayer(torch.nn.Module):
+            def __init__(self, idx: int):
+                super().__init__()
+                self.layer_idx = idx
+                self.attn_hyper_connection = _FakeHC(idx)
+                self.calls = 0
+
+            def forward(self, hidden_states, prev_block_output, prev_injection, positions, **kw):
+                self.calls += 1
+                if prev_block_output is not None:
+                    hidden_states, block_input, injection = self.attn_hyper_connection.combine_and_mix(
+                        hidden_states, prev_block_output, prev_injection
+                    )
+                else:
+                    hidden_states, block_input, injection = self.attn_hyper_connection.mix(
+                        hidden_states
+                    )
+                # Mutate block_input in-place afterwards to verify tap clone/index_select safety.
+                out = block_input.clone()
+                block_input.fill_(-999.0)
+                return hidden_states, out, injection
+
+        inner = object.__new__(q4_mod.Qwen4ExpModel)
+        torch.nn.Module.__init__(inner)
+        inner.config = SimpleNamespace(hidden_size=H, hc_count=HC)
+        inner.layers = torch.nn.ModuleList([_FakeLayer(i) for i in range(N_LAYERS)])
+        inner.start_layer = 0
+        inner.end_layer = N_LAYERS
+        inner.use_hc_sequence_parallel = False
+        inner.use_sequence_parallel = False
+        inner._mtp_hidden_buffer = None
+        inner.hyper_connection_mixer = _FakeHC(N_LAYERS)
+        inner._start_layer_ple_prefetch = lambda *a, **kw: None
+        inner.embed_input_ids = lambda ids: torch.arange(
+            ids.numel() * H, dtype=torch.float32
+        ).view(ids.numel(), H) * 0.01
+
+        # Attach decode-only skip to layer 2 (will be tapped!) and layer 3 (untapped).
+        rp._attach_decode_only_gdn_skip(inner.layers[2], skip_max_tokens=32)
+        rp._attach_decode_only_gdn_skip(inner.layers[3], skip_max_tokens=32)
+
+        causal = object.__new__(q4_mod.Qwen4ExpForCausalLM)
+        torch.nn.Module.__init__(causal)
+        causal.model = inner
+
+        ids = torch.tensor([1, 2, 3], dtype=torch.int64)
+        pos = torch.tensor([0, 1, 2], dtype=torch.int64)
+
+        with (
+            mock.patch.object(q4_mod, "get_pp_group", return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True)),
+            mock.patch.object(rp, "_is_true_decode_pass", return_value=True),
+        ):
+            # 1. No aux layers -> returns plain Tensor (no tuple!), both skip layers bypassed.
+            out_plain = inner.forward(ids, pos)
+            self.assertIsInstance(out_plain, torch.Tensor)
+            self.assertEqual(inner.layers[2].calls, 0)
+            self.assertEqual(inner.layers[3].calls, 0)
+
+            # 2. Arm aux taps on (2, 4): layer 2 MUST be protected from decode skip; layer 3 still skips!
+            causal.set_aux_hidden_state_layers((2, 4))
+            self.assertTrue(getattr(inner.layers[2], "_kaillm_aux_tap_protected", False))
+            self.assertFalse(getattr(inner.layers[3], "_kaillm_aux_tap_protected", False))
+
+            out_hs, aux_list = inner.forward(ids, pos)
+            self.assertEqual(inner.layers[2].calls, 1, "Tapped layer 2 must not be skipped on decode")
+            self.assertEqual(inner.layers[3].calls, 0, "Untapped layer 3 may still skip on decode")
+            self.assertEqual(len(aux_list), 2)
+            # Layer 0 (+0.1), layer 1 (+0.1) -> layer 2 sees x0 + 0.2, block_input = x0 + 0.2 + 3.0.
+            x0 = inner.embed_input_ids(ids)
+            expected_tap2 = x0 + 0.2 + 3.0
+            # Layer 2 ran (+0.1), layer 3 skipped (+0.0) -> layer 4 sees x0 + 0.3, block_input = x0 + 0.3 + 5.0.
+            expected_tap4 = x0 + 0.3 + 5.0
+            self.assertTrue(torch.allclose(aux_list[0], expected_tap2, atol=1e-5))
+            self.assertTrue(torch.allclose(aux_list[1], expected_tap4, atol=1e-5))
+
+            # 3. With Chimachima ITQ qwen4.residual_perm -> taps are un-permuted by inv_perm!
+            inner._kaillm_dflash_inv_perm = inv_perm
+            _, aux_unperm = inner.forward(ids, pos)
+            self.assertTrue(torch.allclose(aux_unperm[0], expected_tap2.index_select(-1, inv_perm), atol=1e-5))
+            self.assertTrue(torch.allclose(aux_unperm[1], expected_tap4.index_select(-1, inv_perm), atol=1e-5))
+
+            # 4. Disarm aux taps -> returns plain Tensor again with zero overhead.
+            causal.set_aux_hidden_state_layers(())
+            out_back = inner.forward(ids, pos)
+            self.assertIsInstance(out_back, torch.Tensor)
+
+    def test_qwen4_dflash2_load_draft_bridge_quant_isolation_and_shortlist(self):
+        """DFlashSpeculator.load_draft_model isolates quant_config, bridges residual_perm without mutating target, and supports shortlist."""
+        try:
+            from vllm.config.load import LoadConfig
+            from vllm.model_executor.layers.logits_processor import LogitsProcessor
+            from vllm.models.qwen4_exp.nvidia import model as q4_mod
+            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs_mod
+            from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec_mod
+        except ImportError:
+            self.skipTest("vllm dflash speculator not installed in this Python env")
+
+        from vllm.config import set_current_vllm_config
+        from vllm_gguf_plugin.qwen4.mtp_quant import _ShortlistLMHeadModule
+
+        rp._patch_conf_gate_deferred_topp()
+        rp._patch_qwen4_dflash2()
+
+        torch.manual_seed(23)
+        V, H, TOP_K = 32, 16, 4
+        perm = torch.randperm(H, dtype=torch.int64)
+        inv_perm = torch.argsort(perm)
+        w_embed_orig = torch.randn(V, H, dtype=torch.float32)
+        w_lm_orig = torch.randn(V, H, dtype=torch.float32)
+        # Chimachima target stores permuted weights along hidden dim!
+        w_embed_perm = w_embed_orig.index_select(-1, perm).contiguous()
+        w_lm_perm = w_lm_orig.index_select(-1, perm).contiguous()
+
+        class _LinearQM:
+            def __init__(self, w: torch.Tensor):
+                self.w = w
+
+            def apply(self, layer, x, bias=None):
+                out = x @ self.w.t()
+                if bias is not None:
+                    out = out + bias
+                return out
+
+        class _FakeEmbed(torch.nn.Module):
+            def __init__(self, w: torch.Tensor):
+                super().__init__()
+                self.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+
+            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                return self.weight[input_ids]
+
+        class _FakeLMHead(torch.nn.Module):
+            def __init__(self, w: torch.Tensor):
+                super().__init__()
+                self.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+                self.quant_method = _LinearQM(self.weight)
+                self.tp_size = 1
+                self.shard_indices = SimpleNamespace(org_vocab_start_index=0, num_org_vocab_padding=0)
+
+        target_embed = _FakeEmbed(w_embed_perm)
+        target_lm_head = _FakeLMHead(w_lm_perm)
+        target_inner = SimpleNamespace(embed_tokens=target_embed)
+        target_model = object.__new__(q4_mod.Qwen4ExpForCausalLM)
+        torch.nn.Module.__init__(target_model)
+        target_model.model = target_inner
+        target_model.lm_head = target_lm_head
+
+        # Fake DFlash2 draft model sharing target embed_tokens & target lm_head.
+        class _FakeDFlash2Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = target_embed
+                self.has_separate_mask_embedding = True
+                self.mask_token_id = 31
+                self.mask_embedding = torch.full((H,), 7.5, dtype=torch.float32)
+                self.input_embedding_scale = 2.0
+                self.candidate_selector = SimpleNamespace(top_k=TOP_K)
+
+            def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+                embeds = self.embed_tokens(input_ids)
+                is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
+                embeds = torch.where(is_mask, self.mask_embedding.to(embeds.dtype), embeds)
+                return embeds * self.input_embedding_scale
+
+        class _FakeDFlash2Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = _FakeDFlash2Inner()
+                self.lm_head = target_lm_head
+                self.has_own_embed_tokens = False
+                self.has_own_lm_head = False
+                self.config = SimpleNamespace(vocab_size=V)
+                with set_current_vllm_config(
+                    SimpleNamespace(model_config=SimpleNamespace(head_dtype=None))
+                ):
+                    self.candidate_logits_processor = LogitsProcessor(V, scale=1.0, soft_cap=None)
+                self.logits_processor = lambda lm_head, x, embedding_bias=None: lm_head.quant_method.apply(
+                    lm_head, x, bias=embedding_bias
+                )
+
+            def compute_candidates(self, hidden_states: torch.Tensor):
+                return self.candidate_logits_processor.get_top_k_tokens(
+                    self.lm_head, hidden_states, self.model.candidate_selector.top_k
+                )
+
+            def compute_logits(self, hidden_states: torch.Tensor):
+                return self.logits_processor(self.lm_head, hidden_states)
+
+        sentinel_target_qc = SimpleNamespace(name="GGUFConfig")
+        seen_qc_during_load = []
+
+        def _fake_load_dflash(tgt, vcfg):
+            seen_qc_during_load.append(vcfg.quant_config)
+            return _FakeDFlash2Model()
+
+        text_cfg = SimpleNamespace(
+            model_type="qwen4_exp_text",
+            hidden_size=H,
+            hc_count=4,
+            qwen4_residual_perm=perm.tolist(),
+        )
+        vcfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="chimachima.gguf",
+                hf_config=text_cfg,
+                hf_text_config=text_cfg,
+            ),
+            load_config=LoadConfig(load_format="gguf"),
+            quant_config=sentinel_target_qc,
+            speculative_config=SimpleNamespace(
+                method="dflash",
+                draft_load_config=None,
+                draft_model_config=SimpleNamespace(model="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16"),
+            ),
+        )
+        spec_inst = SimpleNamespace(vllm_config=vcfg)
+
+        saved_active = rp._DFLASH2_ACTIVE[0]
+        saved_ds = os.environ.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST")
+        try:
+            rp._DFLASH2_ACTIVE[0] = False
+            os.environ.pop("KAILLM_T2_SPEC_DIRECT_SHORTLIST", None)
+            with mock.patch.object(df_spec_mod, "load_dflash_model", side_effect=_fake_load_dflash):
+                draft = df_spec_mod.DFlashSpeculator.load_draft_model(spec_inst, target_model, set())
+
+            # 1. Target GGUF quant_config was isolated during draft load and restored afterwards.
+            self.assertEqual(len(seen_qc_during_load), 1)
+            self.assertIsNot(seen_qc_during_load[0], sentinel_target_qc)
+            self.assertIs(vcfg.quant_config, sentinel_target_qc)
+            self.assertEqual(vcfg.speculative_config.draft_load_config.load_format, "auto")
+            self.assertTrue(rp._DFLASH2_ACTIVE[0])
+            self.assertEqual(os.environ.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST"), "0")
+
+            # 2. Target embed_tokens & lm_head are completely UNMUTATED (rule #250/#251).
+            self.assertTrue(torch.equal(target_embed.weight, w_embed_perm))
+            self.assertTrue(torch.equal(target_lm_head.weight, w_lm_perm))
+            self.assertTrue(torch.equal(target_inner._kaillm_dflash_inv_perm, inv_perm))
+
+            # 3. Draft embed_input_ids un-permutes regular tokens BEFORE mask_embedding & scale!
+            toks = torch.tensor([2, 31, 5], dtype=torch.int64)
+            got_emb = draft.model.embed_input_ids(toks)
+            self.assertTrue(torch.allclose(got_emb[0], w_embed_orig[2] * 2.0, atol=1e-5))
+            self.assertTrue(torch.allclose(got_emb[1], torch.full((H,), 15.0), atol=1e-5))
+            self.assertTrue(torch.allclose(got_emb[2], w_embed_orig[5] * 2.0, atol=1e-5))
+
+            # 4. compute_candidates & compute_logits re-permute hidden_states for shared permuted lm_head!
+            h_unperm = torch.randn(3, H, dtype=torch.float32)
+            ref_logits = h_unperm @ w_lm_orig.t()
+            ref_vals, ref_ids = torch.topk(ref_logits, TOP_K, dim=-1)
+
+            got_ids, got_vals = draft.compute_candidates(h_unperm)
+            self.assertEqual(got_ids.dtype, torch.int64)
+            self.assertEqual(got_vals.dtype, torch.float32)
+            self.assertTrue(torch.equal(got_ids, ref_ids))
+            self.assertTrue(torch.allclose(got_vals, ref_vals, atol=1e-5))
+
+            got_logits = draft.compute_logits(h_unperm)
+            self.assertTrue(torch.allclose(got_logits, ref_logits, atol=1e-5))
+
+            # 5. Draft-only shortlist lm_head returns global int64 IDs & float32 vals without touching target_lm_head!
+            sl_ids = torch.tensor([1, 4, 7, 11, 15, 19, 23, 28], dtype=torch.int64)
+            sl_lm = _ShortlistLMHeadModule(_LinearQM(w_lm_perm.index_select(0, sl_ids)), out_features=sl_ids.numel())
+            draft.lm_head = sl_lm
+            draft._kaillm_mtp_shortlist_ids = sl_ids
+            draft._kaillm_mtp_shortlist_vocab = V
+            draft._kaillm_mtp_shortlist_needs_perm = True
+
+            sl_ref_vals, sl_ref_local = torch.topk(ref_logits.index_select(-1, sl_ids), TOP_K, dim=-1)
+            sl_ref_global = sl_ids.index_select(0, sl_ref_local.reshape(-1)).view_as(sl_ref_local)
+
+            got_sl_ids, got_sl_vals = draft.compute_candidates(h_unperm)
+            self.assertEqual(got_sl_ids.dtype, torch.int64)
+            self.assertEqual(got_sl_vals.dtype, torch.float32)
+            self.assertTrue(torch.equal(got_sl_ids, sl_ref_global))
+            self.assertTrue(torch.allclose(got_sl_vals, sl_ref_vals, atol=1e-5))
+            self.assertTrue(torch.equal(target_lm_head.weight, w_lm_perm))
+
+            # 6. _DFLASH2_ACTIVE[0]=True prevents verify_with_deferred_topp from dropping draft_logits under CONF_GATE=1.
+            called_orig = []
+            dummy_rs = SimpleNamespace(
+                use_block_verification=False,
+                fly_window_size=0,
+                synthetic_conditional_rates=None,
+                watermark_key=None,
+                sampler=SimpleNamespace(return_sampling_mask=False, logprobs_mode="raw_logprobs"),
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1"},
+                    clear=False,
+                ),
+                mock.patch.object(rs_mod, "rejection_sample", side_effect=AssertionError("defer_topp must not run for DFlash2")),
+            ):
+                # orig_verify is wrapped inside verify_with_deferred_topp; pass sentinel args & verify orig_verify path runs.
+                orig_wrapped = rs_mod.RejectionSampler._verify.__wrapped__
+                with mock.patch.object(
+                    rs_mod.RejectionSampler,
+                    "_verify",
+                    wraps=rs_mod.RejectionSampler._verify,
+                ):
+                    # Verify directly by calling the patched method with a mock sampler on dummy_rs.
+                    def _spy_apply(*a, **kw):
+                        called_orig.append(kw.get("skip_top_k_top_p", False))
+                        raise StopIteration("reached_orig_verify")
+
+                    dummy_rs.sampler.apply_sampling_params = _spy_apply
+                    with self.assertRaises(StopIteration):
+                        rs_mod.RejectionSampler._verify(
+                            dummy_rs,
+                            torch.zeros((1, 8)),
+                            torch.zeros((1, 8)),
+                            None, None, None, None, None, None, None, None, None,
+                        )
+                    self.assertEqual(called_orig, [False])
+        finally:
+            rp._DFLASH2_ACTIVE[0] = saved_active
+            if saved_ds is None:
+                os.environ.pop("KAILLM_T2_SPEC_DIRECT_SHORTLIST", None)
+            else:
+                os.environ["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = saved_ds
+
 
 if __name__ == "__main__":
     unittest.main()

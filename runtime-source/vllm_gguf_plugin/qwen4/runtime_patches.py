@@ -42,6 +42,7 @@ try:
 except ImportError:
     logger = logging.getLogger(__name__)
 _INSTALLED = False
+_DFLASH2_ACTIVE = [False]
 
 
 def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool:
@@ -827,7 +828,8 @@ def _attach_decode_only_gdn_skip(layer, skip_max_tokens: int) -> None:
         **kwargs,
     ):
         if (
-            _is_true_decode_pass(hidden_states.shape[0], skip_max_tokens)
+            not getattr(layer, "_kaillm_aux_tap_protected", False)
+            and _is_true_decode_pass(hidden_states.shape[0], skip_max_tokens)
             and prev_block_output is not None
             and prev_injection is not None
         ):
@@ -2620,6 +2622,7 @@ def _patch_conf_gate_deferred_topp() -> None:
         defer_topp = (
             conf_gate
             and not trust_all
+            and not _DFLASH2_ACTIVE[0]
             and direct_shortlist
             and defer_raw not in ("0", "false", "no", "off")
             and not self.use_block_verification
@@ -3384,6 +3387,461 @@ def _patch_qsa_kv_quant() -> None:
     qsa_mod._kaillm_kv_quant_patched = True
 
 
+class _UnpermEmbeddingWrapper(torch.nn.Module):
+    """Un-permute shared target embeddings for standalone drafters (e.g. DFlash2).
+
+    Wraps `target.embed_tokens` WITHOUT mutating target weights, applying
+    `inv_perm` BEFORE DFlash2's `mask_embedding` substitution and
+    `input_embedding_scale`. CUDA-graph and `torch.compile` safe.
+    """
+
+    def __init__(self, embed_tokens: torch.nn.Module, inv_perm: torch.Tensor) -> None:
+        super().__init__()
+        self.embed_tokens = embed_tokens
+        self.register_buffer("inv_perm", inv_perm, persistent=False)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = self.embed_tokens(input_ids)
+        inv_p = self.inv_perm
+        if inv_p.device != out.device:
+            inv_p = inv_p.to(out.device)
+        return out.index_select(-1, inv_p)
+
+
+def _resolve_module_device(mod: torch.nn.Module | None) -> torch.device | None:
+    if mod is None or not hasattr(mod, "parameters"):
+        return None
+    for p in mod.parameters():
+        if p.device.type != "meta":
+            return p.device
+    if hasattr(mod, "buffers"):
+        for b in mod.buffers():
+            if b.device.type != "meta":
+                return b.device
+    return None
+
+
+def _get_qwen4_inner_model(model: torch.nn.Module) -> torch.nn.Module:
+    parent = model.get_language_model() if hasattr(model, "get_language_model") else model
+    return getattr(parent, "model", parent)
+
+
+def _is_qwen4_exp_target(target_model: torch.nn.Module, vllm_config) -> bool:
+    for obj in (target_model, _get_qwen4_inner_model(target_model)):
+        if "qwen4exp" in type(obj).__name__.lower():
+            return True
+    tcfg = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    mtype = str(getattr(tcfg, "model_type", "") or "").lower()
+    return mtype in ("qwen4_exp", "qwen4_exp_text")
+
+
+def _wrap_hc_aux_tap(hc_mod: torch.nn.Module | None, model_ref: torch.nn.Module, tap_idx: int) -> None:
+    """Idempotently hook a HyperConnection mixer to record `attn_in_next` aux hidden states."""
+    if hc_mod is None or getattr(hc_mod, "_kaillm_aux_tap_wrapped", False):
+        return
+
+    def _capture_block_input(block_input: torch.Tensor) -> None:
+        taps = getattr(model_ref, "_kaillm_aux_taps", None)
+        if taps is None:
+            return
+        aux_layers = getattr(model_ref, "aux_hidden_state_layers", ())
+        if tap_idx not in aux_layers:
+            return
+        inv_perm = getattr(model_ref, "_kaillm_dflash_inv_perm", None)
+        if inv_perm is not None:
+            if inv_perm.device != block_input.device:
+                inv_perm = inv_perm.to(block_input.device)
+                model_ref._kaillm_dflash_inv_perm = inv_perm
+            taps[tap_idx] = block_input.index_select(-1, inv_perm)
+        else:
+            taps[tap_idx] = block_input.clone()
+
+    orig_cam = getattr(hc_mod, "combine_and_mix", None)
+    if orig_cam is not None:
+        @wraps(orig_cam)
+        def _cam_with_tap(*args, **kwargs):
+            out_hs, block_input, injection = orig_cam(*args, **kwargs)
+            _capture_block_input(block_input)
+            return out_hs, block_input, injection
+
+        hc_mod.combine_and_mix = _cam_with_tap
+
+    orig_mix = getattr(hc_mod, "mix", None)
+    if orig_mix is not None:
+        @wraps(orig_mix)
+        def _mix_with_tap(*args, **kwargs):
+            out_hs, block_input, injection = orig_mix(*args, **kwargs)
+            _capture_block_input(block_input)
+            return out_hs, block_input, injection
+
+        hc_mod.mix = _mix_with_tap
+
+    hc_mod._kaillm_aux_tap_wrapped = True
+
+
+def _patch_qwen4_dflash2() -> None:
+    """Enable DFlash / DFlash2 speculative decoding on Qwen4Exp targets.
+
+    Implements:
+    1. Config validation in `Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
+       to allow `method="dflash"`, auto-default `draft_load_config="auto"` on GGUF targets,
+       and auto-default `spec_config.kv_cache_dtype="auto"` so custom target KV modes never
+       leak into the DFlash2 drafter.
+    2. Full `SupportsEagle3` protocol on BOTH `Qwen4ExpForCausalLM` and
+       `Qwen4ExpForConditionalGeneration` with exact `attn_in_next` `[T, hidden_size]`
+       single-stream aux hidden state tapping (`(20, 24, 28, 32, 36)` for `target_layer_ids
+       = [19, 23, 27, 31, 35]`), decode-skip protection on tapped layers, and CUDA-graph
+       safe `(sample_hidden_states, [aux...])` returns from `Qwen4ExpModel.forward`.
+    3. `DFlashSpeculator.load_draft_model` hook: isolates draft `quant_config` from target
+       GGUF/Humming `quant_config`, bridges `qwen4.residual_perm` (Chimachima ITQ) across
+       aux taps + shared `embed_tokens` + shared `lm_head` WITHOUT mutating target weights,
+       guards `CONF_GATE` so DFlash2 keeps its fp32 top-16 `draft_logits`, and supports
+       optional speculator-only draft `lm_head` shortlisting/quantization via
+       `KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST` / `KAILLM_QWEN4_DFLASH_LMHEAD_QUANT`.
+    """
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.models import config as model_cfg_mod
+    from vllm.models.qwen4_exp.nvidia import model as model_mod
+
+    # 1. Config verifier: allow method="dflash" + isolate draft load/KV configs on GGUF targets.
+    q4_cfg_cls = getattr(model_cfg_mod, "Qwen4ExpForConditionalGenerationConfig", None)
+    if q4_cfg_cls is not None and not getattr(q4_cfg_cls, "_kaillm_dflash2_patched", False):
+        orig_verify = q4_cfg_cls.verify_and_update_config
+
+        @staticmethod
+        def verify_and_update_config_with_dflash(vllm_config) -> None:
+            spec_config = getattr(vllm_config, "speculative_config", None)
+            is_dflash = spec_config is not None and getattr(spec_config, "method", None) == "dflash"
+            if is_dflash:
+                # Run full upstream Qwen3.5 + Qwen4Exp validation while permitting "dflash".
+                spec_config.method = "ngram_gpu"
+                try:
+                    orig_verify(vllm_config)
+                finally:
+                    spec_config.method = "dflash"
+                load_cfg = getattr(vllm_config, "load_config", None)
+                load_fmt = str(getattr(load_cfg, "load_format", "") or "").lower()
+                if getattr(spec_config, "draft_load_config", None) is None and "gguf" in load_fmt:
+                    spec_config.draft_load_config = LoadConfig(load_format="auto")
+                if getattr(spec_config, "kv_cache_dtype", None) is None:
+                    spec_config.kv_cache_dtype = "auto"
+                return
+            orig_verify(vllm_config)
+
+        q4_cfg_cls.verify_and_update_config = verify_and_update_config_with_dflash
+        q4_cfg_cls._kaillm_dflash2_patched = True
+
+    # 2. SupportsEagle3 + attn_in_next aux hidden state taps on Qwen4ExpModel + wrappers.
+    if not getattr(model_mod, "_kaillm_dflash2_patched", False):
+
+        def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+            inner = _get_qwen4_inner_model(self)
+            layers_tuple = tuple(int(x) for x in layers)
+            inner.aux_hidden_state_layers = layers_tuple
+            mod_layers = getattr(inner, "layers", ())
+            for lyr in mod_layers:
+                if hasattr(lyr, "_kaillm_aux_tap_protected"):
+                    lyr._kaillm_aux_tap_protected = False
+            n_layers = len(mod_layers)
+            for idx in layers_tuple:
+                if 0 <= idx < n_layers:
+                    lyr = mod_layers[idx]
+                    lyr._kaillm_aux_tap_protected = True
+                    _wrap_hc_aux_tap(getattr(lyr, "attn_hyper_connection", None), inner, idx)
+                elif idx == n_layers:
+                    _wrap_hc_aux_tap(getattr(inner, "hyper_connection_mixer", None), inner, idx)
+            # Eagerly resolve & move qwen4.residual_perm inv_perm to target device BEFORE capture.
+            vcfg = getattr(inner, "_kaillm_vllm_config", None) or getattr(self, "_kaillm_vllm_config", None)
+            if vcfg is not None and layers_tuple:
+                tcfg = getattr(getattr(vcfg, "model_config", None), "hf_text_config", None)
+                hsize = int(getattr(tcfg, "hidden_size", 0) or 0)
+                hc = int(getattr(tcfg, "hc_count", 4) or 4)
+                _, inv_perm, _ = _load_qwen4_residual_perm_tensors(vcfg, hsize, hc)
+                if inv_perm is not None:
+                    dev = _resolve_module_device(inner)
+                    if dev is not None and inv_perm.device != dev:
+                        inv_perm = inv_perm.to(dev)
+                    inner._kaillm_dflash_inv_perm = inv_perm
+            logger.info(
+                "Qwen4Exp DFlash aux hidden state taps armed on layers %s (attn_in_next).",
+                layers_tuple,
+            )
+
+        def _get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+            inner = _get_qwen4_inner_model(self)
+            num_layers = len(getattr(inner, "layers", ()))
+            return (2, num_layers // 2, max(0, num_layers - 3))
+
+        for cls_name in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"):
+            cls = getattr(model_mod, cls_name, None)
+            if cls is None:
+                continue
+            if not hasattr(cls, "has_own_lm_head"):
+                cls.has_own_lm_head = False
+            if not hasattr(cls, "has_own_embed_tokens"):
+                cls.has_own_embed_tokens = False
+            cls.supports_eagle3 = True
+            cls.set_aux_hidden_state_layers = _set_aux_hidden_state_layers
+            cls.get_eagle3_default_aux_hidden_state_layers = _get_eagle3_default_aux_hidden_state_layers
+
+        orig_q4_forward = getattr(model_mod.Qwen4ExpModel, "forward", None)
+        if orig_q4_forward is not None:
+            @wraps(orig_q4_forward)
+            def _q4_forward_with_aux_taps(self, *args, **kwargs):
+                aux_layers = getattr(self, "aux_hidden_state_layers", ())
+                if not aux_layers:
+                    return orig_q4_forward(self, *args, **kwargs)
+                taps: dict[int, torch.Tensor] = {}
+                self._kaillm_aux_taps = taps
+                try:
+                    out = orig_q4_forward(self, *args, **kwargs)
+                finally:
+                    self._kaillm_aux_taps = None
+                if isinstance(out, torch.Tensor):
+                    if len(taps) != len(aux_layers):
+                        missing = [idx for idx in aux_layers if idx not in taps]
+                        raise RuntimeError(
+                            f"Qwen4Exp DFlash aux hidden state tap missing layers {missing} "
+                            f"(requested {aux_layers}, captured {sorted(taps)})."
+                        )
+                    return out, [taps[idx] for idx in aux_layers]
+                return out
+
+            model_mod.Qwen4ExpModel.forward = _q4_forward_with_aux_taps
+
+        model_mod._kaillm_dflash2_patched = True
+
+    # 3. DFlashSpeculator.load_draft_model: quant isolation, residual_perm bridge, optional draft shortlist.
+    try:
+        from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec_mod
+    except ImportError:
+        return
+
+    spec_cls = getattr(df_spec_mod, "DFlashSpeculator", None)
+    if spec_cls is None or getattr(spec_cls, "_kaillm_dflash2_patched", False):
+        return
+
+    orig_load_draft = spec_cls.load_draft_model
+
+    @wraps(orig_load_draft)
+    def load_draft_model_with_qwen4_bridge(
+        self,
+        target_model: torch.nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> torch.nn.Module:
+        vcfg = getattr(self, "vllm_config", None)
+        spec_cfg = getattr(vcfg, "speculative_config", None) if vcfg is not None else None
+        load_cfg = getattr(vcfg, "load_config", None) if vcfg is not None else None
+        if (
+            spec_cfg is not None
+            and getattr(spec_cfg, "draft_load_config", None) is None
+            and "gguf" in str(getattr(load_cfg, "load_format", "") or "").lower()
+        ):
+            spec_cfg.draft_load_config = LoadConfig(load_format="auto")
+
+        # Isolate target quant_config (GGUF/Humming) during draft model creation so
+        # `initialize_model` never mutates target's `packed_modules_mapping`.
+        swapped_quant = False
+        prev_quant = getattr(vcfg, "quant_config", None) if vcfg is not None else None
+        if vcfg is not None and spec_cfg is not None and prev_quant is not None:
+            draft_mc = getattr(spec_cfg, "draft_model_config", None)
+            draft_lc = getattr(spec_cfg, "draft_load_config", None) or load_cfg
+            draft_qc = None
+            if draft_mc is not None and draft_lc is not None:
+                try:
+                    from vllm.config.vllm import VllmConfig
+
+                    draft_qc = VllmConfig.get_quantization_config(draft_mc, draft_lc)
+                except Exception:  # noqa: BLE001 - mock/unit-test configs
+                    draft_qc = None
+            vcfg.quant_config = draft_qc
+            swapped_quant = True
+
+        try:
+            dflash_model = orig_load_draft(self, target_model, target_attn_layer_names)
+        finally:
+            if swapped_quant and vcfg is not None:
+                vcfg.quant_config = prev_quant
+
+        _DFLASH2_ACTIVE[0] = True
+        os.environ.setdefault("KAILLM_T2_SPEC_DIRECT_SHORTLIST", "0")
+
+        if not _is_qwen4_exp_target(target_model, vcfg):
+            return dflash_model
+
+        target_lm = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        target_inner = getattr(target_lm, "model", target_lm)
+        target_lm_head = getattr(target_lm, "lm_head", None) or getattr(target_model, "lm_head", None)
+
+        # Resolve Chimachima ITQ `qwen4.residual_perm` (None on GSQ-RCO / Dokidoki / BF16).
+        perm: torch.Tensor | None = None
+        inv_perm: torch.Tensor | None = None
+        if vcfg is not None:
+            tcfg = getattr(getattr(vcfg, "model_config", None), "hf_text_config", None)
+            hsize = int(getattr(tcfg, "hidden_size", 0) or 0)
+            hc = int(getattr(tcfg, "hc_count", 4) or 4)
+            perm, inv_perm, _ = _load_qwen4_residual_perm_tensors(vcfg, hsize, hc)
+
+        draft_dev = _resolve_module_device(dflash_model) or _resolve_module_device(target_inner)
+        target_dev = _resolve_module_device(target_inner) or draft_dev
+        if inv_perm is not None:
+            if target_dev is not None and inv_perm.device != target_dev:
+                target_inv = inv_perm.to(target_dev)
+            else:
+                target_inv = inv_perm
+            target_inner._kaillm_dflash_inv_perm = target_inv
+            if draft_dev is not None and inv_perm.device != draft_dev:
+                draft_inv = inv_perm.to(draft_dev)
+            else:
+                draft_inv = target_inv
+            # Wrap shared target embed_tokens WITHOUT mutating target_inner.embed_tokens.
+            draft_inner = getattr(dflash_model, "model", None)
+            if (
+                draft_inner is not None
+                and hasattr(draft_inner, "embed_tokens")
+                and not getattr(dflash_model, "has_own_embed_tokens", False)
+                and not isinstance(draft_inner.embed_tokens, _UnpermEmbeddingWrapper)
+            ):
+                draft_inner.embed_tokens = _UnpermEmbeddingWrapper(
+                    draft_inner.embed_tokens, draft_inv
+                )
+        if perm is not None:
+            if draft_dev is not None and perm.device != draft_dev:
+                perm = perm.to(draft_dev)
+            dflash_model._kaillm_dflash_perm = perm
+            logger.info(
+                "Qwen4 residual-stream permutation detected: enabled DFlash2 bridge (%d dims).",
+                perm.numel(),
+            )
+
+        # Record whether draft had its own unpermuted lm_head BEFORE optional draft shortlist.
+        dflash_model._kaillm_dflash_own_lm_head = bool(
+            getattr(dflash_model, "has_own_lm_head", False)
+        )
+
+        # Optional speculator-only draft lm_head shortlist/quantization (NEVER mutates target_lm_head).
+        df_sl_raw = os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", "0").strip()
+        df_sl_size = int(df_sl_raw) if df_sl_raw else 0
+        df_qm_raw = os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "").strip().lower()
+        if df_qm_raw in ("0", "off", "false", "none"):
+            df_qm_raw = ""
+        if df_sl_size > 0 or df_qm_raw:
+            from .mtp_quant import maybe_build_mtp_shortlist_lm_head
+
+            maybe_build_mtp_shortlist_lm_head(
+                dflash_model,
+                target_lm_head=target_lm_head,
+                shortlist_size=df_sl_size,
+                quant_mode=df_qm_raw,
+            )
+
+        # Wrap `compute_candidates` and `compute_logits` when permutation, shortlist, or bias is active.
+        need_head_wrap = (
+            perm is not None
+            or getattr(dflash_model, "_kaillm_mtp_shortlist_ids", None) is not None
+            or getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None) is not None
+        )
+        if need_head_wrap:
+            def _maybe_perm_hidden(hidden_states: torch.Tensor) -> torch.Tensor:
+                p = getattr(dflash_model, "_kaillm_dflash_perm", None)
+                if p is not None and (
+                    not getattr(dflash_model, "_kaillm_dflash_own_lm_head", False)
+                    or getattr(dflash_model, "_kaillm_mtp_shortlist_needs_perm", False)
+                ):
+                    if p.device != hidden_states.device:
+                        p = p.to(hidden_states.device)
+                        dflash_model._kaillm_dflash_perm = p
+                    return hidden_states.index_select(-1, p)
+                return hidden_states
+
+            orig_compute_cands = getattr(dflash_model, "compute_candidates", None)
+            if orig_compute_cands is not None and not getattr(
+                dflash_model, "_kaillm_dflash_cands_wrapped", False
+            ):
+                @wraps(orig_compute_cands)
+                def _compute_candidates_wrapped(hidden_states: torch.Tensor):
+                    hs = _maybe_perm_hidden(hidden_states)
+                    sl_ids = getattr(dflash_model, "_kaillm_mtp_shortlist_ids", None)
+                    if sl_ids is not None:
+                        if sl_ids.device != hs.device:
+                            sl_ids = sl_ids.to(hs.device)
+                        sbias = getattr(dflash_model.lm_head, "_kaillm_shortlist_bias", None)
+                        local_ids, vals = dflash_model.candidate_logits_processor.get_top_k_tokens(
+                            dflash_model.lm_head,
+                            hs,
+                            dflash_model.model.candidate_selector.top_k,
+                            embedding_bias=sbias,
+                        )
+                        global_ids = sl_ids.index_select(0, local_ids.reshape(-1)).view_as(
+                            local_ids
+                        ).to(torch.int64)
+                        return global_ids, vals
+                    bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
+                    if bias is not None:
+                        return dflash_model.candidate_logits_processor.get_top_k_tokens(
+                            dflash_model.lm_head,
+                            hs,
+                            dflash_model.model.candidate_selector.top_k,
+                            embedding_bias=bias,
+                        )
+                    return orig_compute_cands(hs)
+
+                dflash_model.compute_candidates = _compute_candidates_wrapped
+                dflash_model._kaillm_dflash_cands_wrapped = True
+
+            orig_compute_logits = getattr(dflash_model, "compute_logits", None)
+            if orig_compute_logits is not None and not getattr(
+                dflash_model, "_kaillm_dflash_logits_wrapped", False
+            ):
+                @wraps(orig_compute_logits)
+                def _compute_logits_wrapped(hidden_states: torch.Tensor):
+                    hs = _maybe_perm_hidden(hidden_states)
+                    sl_ids = getattr(dflash_model, "_kaillm_mtp_shortlist_ids", None)
+                    if sl_ids is not None:
+                        if sl_ids.device != hs.device:
+                            sl_ids = sl_ids.to(hs.device)
+                        sbias = getattr(dflash_model.lm_head, "_kaillm_shortlist_bias", None)
+                        logits_short = dflash_model.lm_head.quant_method.apply(
+                            dflash_model.lm_head, hs, bias=sbias
+                        )
+                        lp = getattr(dflash_model, "logits_processor", None)
+                        if lp is not None:
+                            if getattr(lp, "soft_cap", None) is not None:
+                                logits_short = torch.tanh(logits_short / lp.soft_cap) * lp.soft_cap
+                            if getattr(lp, "scale", 1.0) != 1.0:
+                                logits_short = logits_short * lp.scale
+                        full_vocab = int(
+                            getattr(dflash_model, "_kaillm_mtp_shortlist_vocab", 0)
+                            or getattr(getattr(dflash_model, "config", None), "vocab_size", 0)
+                            or logits_short.shape[-1]
+                        )
+                        full_logits = logits_short.new_full(
+                            (logits_short.shape[0], full_vocab), float("-inf")
+                        )
+                        full_logits.index_copy_(-1, sl_ids, logits_short)
+                        return full_logits
+                    bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
+                    if bias is not None and getattr(dflash_model, "logits_processor", None) is not None:
+                        return dflash_model.logits_processor(
+                            dflash_model.lm_head, hs, embedding_bias=bias
+                        )
+                    return orig_compute_logits(hs)
+
+                dflash_model.compute_logits = _compute_logits_wrapped
+                dflash_model._kaillm_dflash_logits_wrapped = True
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return dflash_model
+
+    spec_cls.load_draft_model = load_draft_model_with_qwen4_bridge
+    spec_cls._kaillm_dflash2_patched = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -3409,6 +3867,10 @@ def install() -> None:
         pass
     try:
         _patch_conf_gate_deferred_topp()
+    except ImportError:
+        pass
+    try:
+        _patch_qwen4_dflash2()
     except ImportError:
         pass
     try:
