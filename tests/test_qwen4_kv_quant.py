@@ -4044,6 +4044,157 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         except Exception:
             pass
 
+    def test_tiered_critical_token_modes_and_crit_gap(self):
+        """#404: KAILLM_T2_SPEC_CRIT_MODE=all|math_stop|stop + KAILLM_T2_SPEC_CRIT_GAP."""
+        import importlib.util
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        src = rsu_path.read_text(encoding="utf-8")
+
+        # 1. All 4 PROTECT_CRITICAL blocks wire lossy_crit_gap, 2-token repeat guard, and stop immunity
+        blocks = src.split("if PROTECT_CRITICAL:")[1:]
+        self.assertEqual(len(blocks), 4, f"Expected 4 PROTECT_CRITICAL blocks, got {len(blocks)}")
+        for idx, blk in enumerate(blocks):
+            head = blk[:2000]
+            self.assertIn("draft_sampled == prev_token", head, f"site {idx} missing prev_token guard")
+            self.assertIn("draft_sampled == prev2_token", head, f"site {idx} missing prev2_token guard")
+            self.assertIn("lossy_crit_gap > 0.0", head, f"site {idx} missing lossy_crit_gap")
+            self.assertIn("_is_stop_token", head, f"site {idx} missing stop-token immunity")
+            self.assertIn("allow_crit_relax", head, f"site {idx} missing allow_crit_relax")
+
+        # 2. Functional test of all|math_stop|stop mask builder & mode-keyed caching (when vLLM/triton present)
+        try:
+            spec = importlib.util.spec_from_file_location("_test_rsu_crit_modes", str(rsu_path))
+            rsu = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(rsu)
+        except Exception:
+            return
+
+        class _FakeTok:
+            all_special_ids = [0, 1]
+            added_tokens_decoder = {0: {"content": "<|im_end|>"}, 1: {"content": "</think>"}}
+
+            def get_vocab(self):
+                return {
+                    "<|im_end|>": 0,
+                    "</think>": 1,
+                    "7": 2,
+                    "\u012042": 3,
+                    "+": 4,
+                    "=": 5,
+                    ":": 6,
+                    "#": 7,
+                    '"': 8,
+                    "[": 9,
+                    "]": 10,
+                    "None": 11,
+                    "not": 12,
+                    "\u0120hello": 13,
+                    "<tool_call>": 14,
+                }
+
+        tok = _FakeTok()
+        m_all = rsu.build_critical_token_mask(16, tok, crit_mode="all")
+        m_math = rsu.build_critical_token_mask(16, tok, crit_mode="math_stop")
+        m_stop = rsu.build_critical_token_mask(16, tok, crit_mode="stop")
+
+        # Specials & stop tags protected in ALL 3 modes
+        for tid in (0, 1, 14):
+            self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_math[tid]), 1)
+            self.assertEqual(int(m_stop[tid]), 1)
+        # Digits & arithmetic ops protected in all & math_stop, NOT stop
+        for tid in (2, 3, 4, 5):
+            self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_math[tid]), 1)
+            self.assertEqual(int(m_stop[tid]), 0)
+        # Code/JSON delimiters & booleans protected ONLY in all (NOT math_stop or stop!)
+        for tid in (6, 7, 8, 9, 10, 11, 12):
+            self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_math[tid]), 0)
+            self.assertEqual(int(m_stop[tid]), 0)
+        # Plain prose unprotected in all 3 modes
+        self.assertEqual(int(m_all[13]), 0)
+        self.assertEqual(int(m_math[13]), 0)
+        self.assertEqual(int(m_stop[13]), 0)
+
+        # Mode-keyed registration & cache isolation
+        rsu.register_spec_critical_token_mask(m_all, crit_mode="all")
+        rsu.register_spec_critical_token_mask(m_math, crit_mode="math_stop")
+        rsu.register_spec_critical_token_mask(m_stop, crit_mode="stop")
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "all"), m_all))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "math_stop"), m_math))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "stop"), m_stop))
+
+    def test_pure_humming_dense_modes_and_qsa_warmup_fixes(self):
+        """#404/#405: pure activation-only Humming modes (0 weight mod) + QSA stride do_not_specialize + kai_moe_i4 mask."""
+        from vllm_gguf_plugin.quantization import humming as hm
+        from vllm_gguf_plugin.inkling import moe_i4_cuda as mi4
+
+        fake_packed = SimpleNamespace(bits=8, group_size=32, zero_points=None, shape=(64, 64))
+        dummy = torch.zeros((4, 4), dtype=torch.uint8)
+
+        with (
+            mock.patch.object(hm, "repack_gguf", return_value=fake_packed) as m_exact,
+            mock.patch.object(hm, "repack_gguf_to_sym", side_effect=AssertionError("FORBIDDEN weight re-quant!")) as m_sym,
+            mock.patch.object(hm, "repack_gguf_to_q4", side_effect=AssertionError("FORBIDDEN weight re-quant!")) as m_q4,
+        ):
+            # pure_i8_grp on Q8_0 (8) -> bit-exact repack_gguf + pure_humming_int8_grp
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE": "pure_i8_grp"}, clear=False):
+                _, eff_qt, aq = hm.repack_gguf_for_humming(dummy, 8, prefix="model.layers.0.self_attn.qkv_proj")
+                self.assertEqual(eff_qt, 8)
+                self.assertEqual(aq, "pure_humming_int8_grp")
+                # Non-symmetric Q4_K (12) & Q6_K (14) MUST fall through untouched (a_quant=None)
+                _, eff_q4k, aq_q4k = hm.repack_gguf_for_humming(dummy, 12, prefix="model.layers.0.mlp.shared_expert")
+                self.assertEqual(eff_q4k, 12)
+                self.assertIsNone(aq_q4k)
+                _, eff_q6k, aq_q6k = hm.repack_gguf_for_humming(dummy, 14, prefix="model.layers.0.self_attn.o_proj")
+                self.assertEqual(eff_q6k, 14)
+                self.assertIsNone(aq_q6k)
+            # pure_fp8_grp: Q4_0 (2) & Q5_0 (6) get fp8_grp; Q8_0 (8) cleanly falls back to int8_grp
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE": "pure_fp8_grp"}, clear=False):
+                self.assertEqual(hm.repack_gguf_for_humming(dummy, 2, prefix="blk.0.attn_q")[2], "pure_humming_fp8_grp")
+                self.assertEqual(hm.repack_gguf_for_humming(dummy, 6, prefix="blk.0.attn_q")[2], "pure_humming_fp8_grp")
+                self.assertEqual(hm.repack_gguf_for_humming(dummy, 8, prefix="blk.0.attn_q")[2], "pure_humming_int8_grp")
+            # _prenorm skips o_proj/out_proj/down_proj while keeping qkv/in_proj active
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE": "pure_i8_tok_prenorm"}, clear=False):
+                self.assertEqual(hm.repack_gguf_for_humming(dummy, 8, prefix="model.layers.0.linear_attn.in_proj")[2], "pure_humming_int8_tok")
+                self.assertIsNone(hm.repack_gguf_for_humming(dummy, 8, prefix="model.layers.0.linear_attn.out_proj")[2])
+                self.assertIsNone(hm.repack_gguf_for_humming(dummy, 8, prefix="model.layers.3.self_attn.o_proj")[2])
+            self.assertGreaterEqual(m_exact.call_count, 9)
+            self.assertEqual(m_sym.call_count, 0)
+            self.assertEqual(m_q4.call_count, 0)
+
+        # Verify pure_humming_* strips prefix, enforces hbs=0 & fp8_w_col=None in _build_humming_layer_from_packed
+        hm_src = Path(hm.__file__).read_text(encoding="utf-8")
+        self.assertIn('is_pure_aq = isinstance(a_quant, str) and a_quant.startswith("pure_humming_")', hm_src)
+        self.assertIn("hbs = 0 if is_pure_aq else", hm_src)
+        self.assertIn("not is_pure_aq", hm_src)
+
+        # Verify QSA splitk & merge kernels do_not_specialize strides
+        kvq_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "qsa_kv_quant.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"stride_q_row"', kvq_src)
+        self.assertIn('"stride_output_gate_row"', kvq_src)
+        self.assertIn('"stride_table_req"', kvq_src)
+
+        # Verify kai_moe_i4.cu subgroup warp mask (#401 P2)
+        cu_src = mi4.SOURCE.read_text(encoding="utf-8")
+        self.assertIn("0xffu << (threadIdx.x & 24)", cu_src)
+        self.assertNotIn("__shfl_xor_sync(0xffffffffu, amax", cu_src)
+
 
 if __name__ == "__main__":
     unittest.main()

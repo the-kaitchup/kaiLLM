@@ -481,6 +481,28 @@ def repack_gguf_for_humming(
         mode = dense_mode
     a_quant: str | None = None
 
+    # Pure activation-only Humming modes (`#375`/`#405`): STRICTLY bit-exact `repack_gguf()`
+    # on natively symmetric group_size=32 types (`Q4_0=2`, `Q5_0=6`, `Q8_0=8`; zero_points=None).
+    # NEVER re-quantizes weights, NEVER applies Hadamard rotation to weights, NEVER allocates shadow tensors.
+    _PURE_HM_MODES = frozenset({
+        "pure_i8_tok", "pure_i8_grp", "pure_fp8_tok", "pure_fp8_grp",
+        "pure_i8_tok_prenorm", "pure_i8_grp_prenorm",
+        "pure_fp8_tok_prenorm", "pure_fp8_grp_prenorm",
+    })
+    if mode in _PURE_HM_MODES:
+        packed = repack_gguf(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows)
+        eff_quant_type = qt_i
+        is_post_attn = any(tok in prefix for tok in ("o_proj", "out_proj", "down_proj"))
+        if qt_i in (2, 6, 8) and not (mode.endswith("_prenorm") and is_post_attn):
+            base_pure = mode.removesuffix("_prenorm")
+            is_grp = base_pure.endswith("_grp")
+            is_fp8_req = base_pure.startswith("pure_fp8") and qt_i in (2, 6)
+            if is_fp8_req:
+                a_quant = "pure_humming_fp8_grp" if is_grp else "pure_humming_fp8_tok"
+            else:
+                a_quant = "pure_humming_int8_grp" if is_grp else "pure_humming_int8_tok"
+        return packed, eff_quant_type, a_quant
+
     # Weight-precision-preserving symmetric bit widths for GGUF dense activation quantization:
     # preserves exact bit precision of Q4/IQ4 (4b), Q5 (5b), Q6 (6b), Q8 (8b) without down-quantizing!
     _PRES_BITS = {
@@ -598,25 +620,27 @@ def _build_humming_layer_from_packed(
         }
 
     cap = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
+    is_pure_aq = isinstance(a_quant, str) and a_quant.startswith("pure_humming_")
+    norm_aq = a_quant.removeprefix("pure_") if is_pure_aq else a_quant
     use_i8 = (
-        a_quant == "int8"
+        norm_aq == "int8"
         and packed.zero_points is None
         and packed.bits in (2, 3, 4, 5, 8)
         and device.type == "cuda"
         and cap >= (8, 0)
     )
     use_hm_aq = (
-        a_quant in ("humming_int8_tok", "humming_int8_grp", "humming_fp8_tok", "humming_fp8_grp")
+        norm_aq in ("humming_int8_tok", "humming_int8_grp", "humming_fp8_tok", "humming_fp8_grp")
         and packed.zero_points is None
         and packed.bits in (4, 5, 6, 8)
         and device.type == "cuda"
         and cap >= (7, 5)
     )
-    if use_hm_aq and a_quant.startswith("humming_fp8") and (cap < (8, 9) or packed.bits > 5):
+    if use_hm_aq and norm_aq.startswith("humming_fp8") and (cap < (8, 9) or packed.bits > 5):
         # Gracefully fall back to INT8 on Ampere (sm_80/86) or >5-bit weights
-        a_quant = "humming_int8_grp" if a_quant.endswith("_grp") else "humming_int8_tok"
-    eff_a_quant = "int8" if use_i8 else (a_quant if use_hm_aq else None)
-    hbs = int(os.environ.get("KAILLM_ACT_QUANT_DENSE_HADAMARD", "0") or "0") if use_hm_aq else 0
+        norm_aq = "humming_int8_grp" if norm_aq.endswith("_grp") else "humming_int8_tok"
+    eff_a_quant = "int8" if use_i8 else (norm_aq if use_hm_aq else None)
+    hbs = 0 if is_pure_aq else (int(os.environ.get("KAILLM_ACT_QUANT_DENSE_HADAMARD", "0") or "0") if use_hm_aq else 0)
     if hbs > 0 and (packed.shape[1] % hbs != 0 or (hbs & (hbs - 1)) != 0):
         hbs = 0
 
@@ -678,7 +702,13 @@ def _build_humming_layer_from_packed(
         q4_lm_env = os.environ.get("KAILLM_QWEN4_LMHEAD_QUANT", "").strip().lower()
         if q4_lm_env in ("u4_fp8", "u3_fp8") and cap >= (8, 9):
             fp8_dense_env = "lmhead"
-    if fp8_dense_env and fp8_dense_env not in ("0", "off", "false", "none") and device.type == "cuda" and cap >= (8, 0):
+    if (
+        not is_pure_aq
+        and fp8_dense_env
+        and fp8_dense_env not in ("0", "off", "false", "none")
+        and device.type == "cuda"
+        and cap >= (8, 0)
+    ):
         is_lm_head = ("lm_head" in prefix) or (packed.shape[0] >= 65536)
         is_post_attn = any(tok in prefix for tok in ("o_proj", "out_proj", "down_proj"))
         force_i8 = fp8_dense_env.startswith("int8_") or (cap < (8, 9))

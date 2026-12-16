@@ -2668,12 +2668,18 @@ def _patch_trust_draft_fast_verify() -> None:
             "yes",
             "on",
         )
-        fast_en = os.environ.get("KAILLM_T2_TRUST_FAST_VERIFY", "1").strip().lower() not in (
-            "0",
-            "off",
-            "false",
-            "no",
+        fast_raw = os.environ.get("KAILLM_T2_TRUST_FAST_VERIFY", "").strip().lower()
+        protect_stop_explicit = os.environ.get("KAILLM_T2_SPEC_PROTECT_STOP", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
+        if fast_raw:
+            fast_en = fast_raw not in ("0", "off", "false", "no")
+        else:
+            # Respect explicit `KAILLM_T2_SPEC_PROTECT_STOP=1` unless fast-verify is explicitly opted in.
+            fast_en = not protect_stop_explicit
         exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
         protect_crit = os.environ.get("KAILLM_T2_SPEC_PROTECT_CRITICAL", "0").strip().lower() in (
             "1",
@@ -3736,8 +3742,8 @@ def _patch_qsa_kv_quant() -> None:
                         results.extend(res)
                 ran_any = True
 
-        # Warm each distinct custom-packed (mode, slot_bytes, selection_width) bucket so
-        # differing target QSA_BUDGET vs MTP_QSA_BUDGET never trigger mid-batch Triton JIT.
+        # Warm each distinct custom-packed (mode, slot_bytes, shadow_cfg, selection_width) bucket so
+        # differing target/MTP/edge QSA budgets or shadow configs never trigger mid-batch Triton JIT.
         for (_mode, sb), states in _ACTIVE_QSA_KV_STATES.items():
             if not states:
                 continue
@@ -3762,23 +3768,32 @@ def _patch_qsa_kv_quant() -> None:
                     live_states = states
                 else:
                     continue
-            warm_kw = _extract_warm_kw(live_states)
-            bucket_attns = [
-                getattr(st, "_kaillm_qsa_attn", None)
-                for st in live_states
-                if getattr(st, "_kaillm_qsa_attn", None) is not None
-            ]
-            for sw in _collect_selection_widths(bucket_attns, selection_width):
-                res = warmup_qsa_kv_quant(
-                    bucket_kv,
-                    block_table,
-                    live_states,
-                    num_query_heads=num_query_heads,
-                    selection_width=sw,
-                    **warm_kw,
+            shadow_groups: dict[tuple[int, int], list[object]] = {}
+            for st in live_states:
+                st_cfg = getattr(st, "config", None)
+                skey = (
+                    int(getattr(st_cfg, "sink_tokens", 0) or 0),
+                    int(getattr(st_cfg, "recent_tokens", 0) or 0),
                 )
-                if res:
-                    results.extend(res)
+                shadow_groups.setdefault(skey, []).append(st)
+            for grp_states in shadow_groups.values():
+                warm_kw = _extract_warm_kw(grp_states)
+                bucket_attns = [
+                    getattr(st, "_kaillm_qsa_attn", None)
+                    for st in grp_states
+                    if getattr(st, "_kaillm_qsa_attn", None) is not None
+                ]
+                for sw in _collect_selection_widths(bucket_attns, selection_width):
+                    res = warmup_qsa_kv_quant(
+                        bucket_kv,
+                        block_table,
+                        grp_states,
+                        num_query_heads=num_query_heads,
+                        selection_width=sw,
+                        **warm_kw,
+                    )
+                    if res:
+                        results.extend(res)
             ran_any = True
 
         if ran_any:

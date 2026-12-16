@@ -27,17 +27,40 @@ _REGISTERED_STOP_IDS: tuple[int, ...] | None = None
 
 # Critical-token protection bitmask (uint8[vocab_size], ~248 KB on GPU) for
 # KAILLM_T2_SPEC_PROTECT_CRITICAL=1 / KAILLM_T2_SPEC_ACCEPT_NONCRIT=1:
-# protects digits, arithmetic/comparison ops, JSON/code/XML delimiters,
-# markdown/comment '#', booleans/negations, and special/stop tags.
+#   KAILLM_T2_SPEC_CRIT_MODE=all (default): digits + ops + JSON/code/XML delimiters + '#' + booleans + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=math_stop:     digits '0-9' + arithmetic ops '+-*/=%' + specials/stop/</think>/<|im_end|>
+#   KAILLM_T2_SPEC_CRIT_MODE=stop:          ONLY specials/stop/</think>/<|im_end|> (paired with 2-token repeat guard)
 _CRITICAL_TOKEN_CHARS: frozenset[str] = frozenset('0123456789+-*/=%<>{}[]":\\^#')
+_CRITICAL_MATH_CHARS: frozenset[str] = frozenset('0123456789+-*/=%')
 _CRITICAL_TOKEN_WORDS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "not", "no", "yes"}
 )
-_REGISTERED_CRITICAL_MASK_CPU: torch.Tensor | None = None
-_CRITICAL_MASK_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_CRITICAL_STOP_TAGS: frozenset[str] = frozenset(
+    {"</think>", "<think>", "<tool_call>", "</tool_call>"}
+)
+_REGISTERED_CRITICAL_MASKS_CPU: dict[str, torch.Tensor] = {}
+_CRITICAL_MASK_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
 
 
-def _is_critical_token_piece(piece: str, *, is_special: bool = False) -> bool:
+def _resolve_crit_mode(crit_mode: str | None = None) -> str:
+    raw = (
+        crit_mode
+        if crit_mode is not None
+        else os.environ.get("KAILLM_T2_SPEC_CRIT_MODE", "all")
+    )
+    mode = str(raw).strip().lower()
+    if mode in ("", "all", "full", "default"):
+        return "all"
+    if mode in ("math_stop", "math", "digits"):
+        return "math_stop"
+    if mode in ("stop", "stop_only", "special"):
+        return "stop"
+    return "all"
+
+
+def _is_critical_token_piece(
+    piece: str, *, is_special: bool = False, crit_mode: str = "all"
+) -> bool:
     if is_special:
         return True
     if not piece:
@@ -48,12 +71,29 @@ def _is_critical_token_piece(piece: str, *, is_special: bool = False) -> bool:
         .replace("\u010a", "\n")
         .replace("\u0109", "\t")
     )
+    mode = _resolve_crit_mode(crit_mode)
+    norm_s = norm.strip().lower()
+    if mode == "stop":
+        if (norm.startswith("<|") and norm.endswith("|>") and len(norm) >= 4) or (
+            norm_s in _CRITICAL_STOP_TAGS
+        ):
+            return True
+        return False
+    if mode == "math_stop":
+        if (norm.startswith("<|") and norm.endswith("|>") and len(norm) >= 4) or (
+            norm_s in _CRITICAL_STOP_TAGS
+        ):
+            return True
+        for ch in norm:
+            if ch in _CRITICAL_MATH_CHARS:
+                return True
+        return False
     if norm.startswith("<") and norm.endswith(">") and len(norm) >= 3:
         return True
     for ch in norm:
         if ch in _CRITICAL_TOKEN_CHARS:
             return True
-    if norm.strip().lower() in _CRITICAL_TOKEN_WORDS:
+    if norm_s in _CRITICAL_TOKEN_WORDS:
         return True
     return False
 
@@ -148,9 +188,12 @@ def _load_vocab_entries_from_source(tokenizer_or_path) -> tuple[dict[str, int], 
         return {}, set(), src
 
 
-def build_critical_token_mask(vocab_size: int, tokenizer_or_path=None) -> torch.Tensor:
-    """Build CPU `uint8[vocab_size]` mask marking digits, ops, delimiters, booleans, and specials."""
+def build_critical_token_mask(
+    vocab_size: int, tokenizer_or_path=None, crit_mode: str | None = None
+) -> torch.Tensor:
+    """Build CPU `uint8[vocab_size]` mask for `KAILLM_T2_SPEC_CRIT_MODE` (`all|math_stop|stop`)."""
     v = max(1, int(vocab_size))
+    mode = _resolve_crit_mode(crit_mode)
     mask = torch.zeros(v, dtype=torch.uint8)
     vocab_map, specials, src_label = _load_vocab_entries_from_source(tokenizer_or_path)
     for sid in specials:
@@ -158,14 +201,14 @@ def build_critical_token_mask(vocab_size: int, tokenizer_or_path=None) -> torch.
             mask[sid] = 1
     for piece, tid in vocab_map.items():
         if 0 <= tid < v and mask[tid] == 0:
-            if _is_critical_token_piece(piece, is_special=(tid in specials)):
+            if _is_critical_token_piece(piece, is_special=(tid in specials), crit_mode=mode):
                 mask[tid] = 1
     for sid in _resolve_protect_stop_ids(v):
         if 0 <= sid < v:
             mask[sid] = 1
     n_crit = int(mask.sum().item())
     print(
-        f"kaiLLM: built critical-token ConfGate mask: {n_crit}/{v} "
+        f"kaiLLM: built critical-token ConfGate mask (mode={mode}): {n_crit}/{v} "
         f"({100.0 * n_crit / v:.2f}%) from {src_label}",
         file=sys.stderr,
         flush=True,
@@ -173,28 +216,37 @@ def build_critical_token_mask(vocab_size: int, tokenizer_or_path=None) -> torch.
     return mask
 
 
-def register_spec_critical_token_mask(mask: torch.Tensor | None) -> torch.Tensor | None:
+def register_spec_critical_token_mask(
+    mask: torch.Tensor | None, crit_mode: str | None = None
+) -> torch.Tensor | None:
     """Pre-register CPU `uint8[vocab_size]` critical-token mask (avoids first-step I/O)."""
-    global _REGISTERED_CRITICAL_MASK_CPU
+    mode = _resolve_crit_mode(crit_mode)
     _CRITICAL_MASK_CACHE.clear()
     if mask is None:
-        _REGISTERED_CRITICAL_MASK_CPU = None
+        if crit_mode is None:
+            _REGISTERED_CRITICAL_MASKS_CPU.clear()
+        else:
+            _REGISTERED_CRITICAL_MASKS_CPU.pop(mode, None)
         return None
     cpu_mask = mask.detach().to(device="cpu", dtype=torch.uint8).contiguous()
-    _REGISTERED_CRITICAL_MASK_CPU = cpu_mask
+    _REGISTERED_CRITICAL_MASKS_CPU[mode] = cpu_mask
     return cpu_mask
 
 
-def _get_critical_token_mask(device: torch.device, vocab_size: int) -> torch.Tensor:
+def _get_critical_token_mask(
+    device: torch.device, vocab_size: int, crit_mode: str | None = None
+) -> torch.Tensor:
     idx = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
-    key = (idx, int(vocab_size))
+    mode = _resolve_crit_mode(crit_mode)
+    key = (idx, int(vocab_size), mode)
     cached = _CRITICAL_MASK_CACHE.get(key)
     if cached is not None:
         return cached
-    if _REGISTERED_CRITICAL_MASK_CPU is not None and int(_REGISTERED_CRITICAL_MASK_CPU.numel()) == int(vocab_size):
-        cpu_mask = _REGISTERED_CRITICAL_MASK_CPU
+    reg_mask = _REGISTERED_CRITICAL_MASKS_CPU.get(mode)
+    if reg_mask is not None and int(reg_mask.numel()) == int(vocab_size):
+        cpu_mask = reg_mask
     else:
-        cpu_mask = build_critical_token_mask(vocab_size)
+        cpu_mask = build_critical_token_mask(vocab_size, crit_mode=mode)
     dev_mask = cpu_mask.to(device=device, dtype=torch.uint8).contiguous()
     _CRITICAL_MASK_CACHE[key] = dev_mask
     return dev_mask
@@ -240,6 +292,16 @@ def _resolve_protect_stop_ids(vocab_size: int) -> tuple[int, int, int]:
     if v == 248320:
         return _QWEN4_DEFAULT_STOP_IDS
     return (-1, -1, -1)
+
+
+@triton.jit
+def _is_stop_token(tok, stop_tok_0, stop_tok_1, stop_tok_2, is_valid):
+    """Return True if `tok` matches any protected stop/`</think>` token ID."""
+    return is_valid & (
+        ((stop_tok_0 >= 0) & (tok == stop_tok_0))
+        | ((stop_tok_1 >= 0) & (tok == stop_tok_1))
+        | ((stop_tok_2 >= 0) & (tok == stop_tok_2))
+    )
 
 
 @triton.jit
@@ -927,6 +989,7 @@ def _rejection_kernel(
     crit_mask_ptr,
     vocab_size,
     lossy_noncrit_gap,
+    lossy_crit_gap,
     # [max_num_reqs, 128] int32 rolling token history (LOSSY_MODE only)
     lossy_hist_ptr,
     # [max_num_reqs] int64 last verified pos (LOSSY_MODE only)
@@ -1215,7 +1278,7 @@ def _rejection_kernel(
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
-                        if PROTECT_STOP:
+                        if PROTECT_STOP or PROTECT_CRITICAL:
                             target_max_logit_td = _compute_global_target_max(
                                 target_local_max_ptr,
                                 target_local_max_stride,
@@ -1223,6 +1286,7 @@ def _rejection_kernel(
                                 vocab_num_blocks,
                                 PADDED_VOCAB_NUM_BLOCKS,
                             )
+                        if PROTECT_STOP:
                             stop_hit_td = _target_wants_stop(
                                 target_logits_ptr,
                                 target_logits_stride,
@@ -1235,22 +1299,42 @@ def _rejection_kernel(
                                 stop_margin,
                             )
                             allow_relax = allow_relax & (~stop_hit_td)
+                        crit_gap_ok_td = tl.zeros((), dtype=tl.int1)
                         if PROTECT_CRITICAL:
-                            crit_hit_td = _is_critical_pair(
+                            crit_mask_hit_td = _is_critical_pair(
                                 crit_mask_ptr,
                                 vocab_size,
                                 target_argmax,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (
-                                is_valid_draft
-                                & (
-                                    (draft_sampled == prev_token)
-                                    | (draft_sampled == prev2_token)
-                                )
                             )
-                            allow_relax = allow_relax & (~crit_hit_td)
-                        accepted = (target_argmax == draft_sampled) | allow_relax
+                            rep2_hit_td = is_valid_draft & (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                            )
+                            allow_crit_relax_td = allow_relax & (~rep2_hit_td)
+                            if PROTECT_STOP:
+                                stop_pair_td = _is_stop_token(
+                                    draft_sampled, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                ) | _is_stop_token(
+                                    target_argmax, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                )
+                                allow_crit_relax_td = allow_crit_relax_td & (~stop_pair_td)
+                            target_logit_td = tl.load(
+                                target_logits_ptr
+                                + logit_idx * target_logits_stride
+                                + draft_sampled,
+                                mask=is_valid_draft & crit_mask_hit_td & (lossy_crit_gap > 0.0),
+                                other=float("-inf"),
+                            ).to(tl.float32)
+                            crit_gap_ok_td = (
+                                allow_crit_relax_td
+                                & crit_mask_hit_td
+                                & (lossy_crit_gap > 0.0)
+                                & (target_logit_td >= target_max_logit_td - lossy_crit_gap)
+                            )
+                            allow_relax = allow_relax & (~crit_mask_hit_td) & (~rep2_hit_td)
+                        accepted = (target_argmax == draft_sampled) | allow_relax | crit_gap_ok_td
                         hit_g5 = in_loop & is_valid_draft & (draft_sampled != target_argmax)
                         accepted = tl.where(hit_g5, False, accepted)
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
@@ -1356,23 +1440,37 @@ def _rejection_kernel(
                                 stop_margin,
                             )
                             allow_relax = allow_relax & (~stop_hit_g)
+                        crit_gap_ok_g = tl.zeros((), dtype=tl.int1)
                         if PROTECT_CRITICAL:
-                            crit_hit_g = _is_critical_pair(
+                            crit_mask_hit_g = _is_critical_pair(
                                 crit_mask_ptr,
                                 vocab_size,
                                 target_argmax,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (
-                                is_valid_draft
-                                & (
-                                    (draft_sampled == prev_token)
-                                    | (draft_sampled == prev2_token)
-                                )
                             )
-                            allow_relax = allow_relax & (~crit_hit_g)
-                        # When `in_loop` or `crit_hit_g` triggers, `allow_relax` is False so we
-                        # fall back cleanly to exact `target_argmax == draft_sampled` verification;
+                            rep2_hit_g = is_valid_draft & (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                            )
+                            allow_crit_relax_g = allow_relax & (~rep2_hit_g)
+                            if PROTECT_STOP:
+                                stop_pair_g = _is_stop_token(
+                                    draft_sampled, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                ) | _is_stop_token(
+                                    target_argmax, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                )
+                                allow_crit_relax_g = allow_crit_relax_g & (~stop_pair_g)
+                            crit_gap_ok_g = (
+                                allow_crit_relax_g
+                                & crit_mask_hit_g
+                                & (lossy_crit_gap > 0.0)
+                                & (target_logit >= target_max_logit - lossy_crit_gap)
+                            )
+                            allow_relax = allow_relax & (~crit_mask_hit_g) & (~rep2_hit_g)
+                        # When `in_loop` or `crit_mask_hit_g` triggers, `allow_relax` is False so we
+                        # fall back cleanly to exact `target_argmax == draft_sampled` verification
+                        # (or `lossy_crit_gap > 0` for non-stop, non-repeating critical tokens);
                         # NEVER hard-ban `target_argmax` on legitimate structured repeats.
                         if CONF_GATE:
                             greedy_target_lse = _compute_global_logsumexp(
@@ -1391,16 +1489,24 @@ def _rejection_kernel(
                                 tl.maximum(0.0, lossy_tight_gap),
                                 lossy_greedy_gap,
                             )
-                            accepted = (target_argmax == draft_sampled) | (
-                                allow_relax
-                                & (eff_greedy_gap > 0.0)
-                                & (target_logit >= target_max_logit - eff_greedy_gap)
+                            accepted = (
+                                (target_argmax == draft_sampled)
+                                | crit_gap_ok_g
+                                | (
+                                    allow_relax
+                                    & (eff_greedy_gap > 0.0)
+                                    & (target_logit >= target_max_logit - eff_greedy_gap)
+                                )
                             )
                         else:
-                            accepted = (target_argmax == draft_sampled) | (
-                                allow_relax
-                                & (lossy_greedy_gap > 0.0)
-                                & (target_logit >= target_max_logit - lossy_greedy_gap)
+                            accepted = (
+                                (target_argmax == draft_sampled)
+                                | crit_gap_ok_g
+                                | (
+                                    allow_relax
+                                    & (lossy_greedy_gap > 0.0)
+                                    & (target_logit >= target_max_logit - lossy_greedy_gap)
+                                )
                             )
                         if ACCEPT_NONCRIT:
                             noncrit_ok_g = (lossy_noncrit_gap < 0.0) | (
@@ -1664,7 +1770,7 @@ def _rejection_kernel(
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
-                        if PROTECT_STOP:
+                        if PROTECT_STOP or PROTECT_CRITICAL:
                             target_max_logit_tdn = _compute_global_target_max(
                                 target_local_max_ptr,
                                 target_local_max_stride,
@@ -1672,6 +1778,7 @@ def _rejection_kernel(
                                 vocab_num_blocks,
                                 PADDED_VOCAB_NUM_BLOCKS,
                             )
+                        if PROTECT_STOP:
                             stop_hit_tdn = _target_wants_stop(
                                 target_logits_ptr,
                                 target_logits_stride,
@@ -1684,6 +1791,7 @@ def _rejection_kernel(
                                 stop_margin,
                             )
                             allow_relax = allow_relax & (~stop_hit_tdn)
+                        crit_gap_ok_tdn = tl.zeros((), dtype=tl.int1)
                         if PROTECT_CRITICAL:
                             target_argmax_tdn = _compute_global_target_argmax(
                                 target_local_max_ptr,
@@ -1694,21 +1802,34 @@ def _rejection_kernel(
                                 vocab_num_blocks,
                                 PADDED_VOCAB_NUM_BLOCKS,
                             )
-                            crit_hit_tdn = _is_critical_pair(
+                            crit_mask_hit_tdn = _is_critical_pair(
                                 crit_mask_ptr,
                                 vocab_size,
                                 target_argmax_tdn,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (
-                                is_valid_draft
-                                & (
-                                    (draft_sampled == prev_token)
-                                    | (draft_sampled == prev2_token)
-                                )
                             )
-                            allow_relax = allow_relax & (~crit_hit_tdn)
-                        accepted = (exact_accept | allow_relax) & is_valid_draft
+                            rep2_hit_tdn = is_valid_draft & (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                            )
+                            allow_crit_relax_tdn = allow_relax & (~rep2_hit_tdn)
+                            if PROTECT_STOP:
+                                stop_pair_tdn = _is_stop_token(
+                                    draft_sampled, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                ) | _is_stop_token(
+                                    target_argmax_tdn, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                )
+                                allow_crit_relax_tdn = allow_crit_relax_tdn & (~stop_pair_tdn)
+                            target_max_logprob_tdn = target_max_logit_tdn - step_target_lse
+                            crit_gap_ok_tdn = (
+                                allow_crit_relax_tdn
+                                & crit_mask_hit_tdn
+                                & (lossy_crit_gap > 0.0)
+                                & (target_logprob >= target_max_logprob_tdn - lossy_crit_gap)
+                            )
+                            allow_relax = allow_relax & (~crit_mask_hit_tdn) & (~rep2_hit_tdn)
+                        accepted = (exact_accept | allow_relax | crit_gap_ok_tdn) & is_valid_draft
                         hit_g5 = in_loop & is_valid_draft & (target_logprob < -0.22314355)
                         accepted = tl.where(hit_g5, False, accepted)
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
@@ -1807,6 +1928,8 @@ def _rejection_kernel(
                                 stop_margin,
                             )
                             allow_relax = allow_relax & (~stop_hit_ng)
+                        target_max_logprob = target_max_logit - step_target_lse
+                        crit_gap_ok_ng = tl.zeros((), dtype=tl.int1)
                         if PROTECT_CRITICAL:
                             target_argmax_ng = _compute_global_target_argmax(
                                 target_local_max_ptr,
@@ -1817,21 +1940,32 @@ def _rejection_kernel(
                                 vocab_num_blocks,
                                 PADDED_VOCAB_NUM_BLOCKS,
                             )
-                            crit_hit_ng = _is_critical_pair(
+                            crit_mask_hit_ng = _is_critical_pair(
                                 crit_mask_ptr,
                                 vocab_size,
                                 target_argmax_ng,
                                 draft_sampled,
                                 is_valid_draft,
-                            ) | (
-                                is_valid_draft
-                                & (
-                                    (draft_sampled == prev_token)
-                                    | (draft_sampled == prev2_token)
-                                )
                             )
-                            allow_relax = allow_relax & (~crit_hit_ng)
-                        target_max_logprob = target_max_logit - step_target_lse
+                            rep2_hit_ng = is_valid_draft & (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                            )
+                            allow_crit_relax_ng = allow_relax & (~rep2_hit_ng)
+                            if PROTECT_STOP:
+                                stop_pair_ng = _is_stop_token(
+                                    draft_sampled, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                ) | _is_stop_token(
+                                    target_argmax_ng, stop_tok_0, stop_tok_1, stop_tok_2, is_valid_draft
+                                )
+                                allow_crit_relax_ng = allow_crit_relax_ng & (~stop_pair_ng)
+                            crit_gap_ok_ng = (
+                                allow_crit_relax_ng
+                                & crit_mask_hit_ng
+                                & (lossy_crit_gap > 0.0)
+                                & (target_logprob >= target_max_logprob - lossy_crit_gap)
+                            )
+                            allow_relax = allow_relax & (~crit_mask_hit_ng) & (~rep2_hit_ng)
                         is_high_conf = target_max_logprob >= lossy_log_conf_thr
                         eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
                         if CONF_GATE:
@@ -1868,9 +2002,9 @@ def _rejection_kernel(
                             exact_accept = exact_accept | conf_argmax_hit
                         # When `in_loop` triggers, `allow_relax` is False so we revert cleanly
                         # to exact speculative verification (`exact_accept`) without hard-banning.
-                        accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
-                            target_logprob > float("-inf")
-                        )
+                        accepted = (
+                            exact_accept | (allow_relax & relaxed_accept) | crit_gap_ok_ng
+                        ) & (target_logprob > float("-inf"))
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
@@ -2656,8 +2790,12 @@ def rejection_sample(
         lossy_noncrit_gap = float(
             os.environ.get("KAILLM_T2_SPEC_NONCRIT_GAP", "8.0") or "8.0"
         )
+        lossy_crit_gap = max(
+            0.0, float(os.environ.get("KAILLM_T2_SPEC_CRIT_GAP", "0.0") or "0.0")
+        )
+        crit_mode = _resolve_crit_mode()
         crit_mask = (
-            _get_critical_token_mask(target_logits.device, vocab_size)
+            _get_critical_token_mask(target_logits.device, vocab_size, crit_mode=crit_mode)
             if protect_critical
             else None
         )
@@ -2679,6 +2817,7 @@ def rejection_sample(
         accept_noncrit = False
         protect_critical = False
         lossy_noncrit_gap = 8.0
+        lossy_crit_gap = 0.0
         crit_mask = None
         lossy_hist = None
         lossy_last_pos = None
@@ -2739,6 +2878,7 @@ def rejection_sample(
         crit_mask,
         vocab_size,
         lossy_noncrit_gap,
+        lossy_crit_gap,
         lossy_hist,
         lossy_last_pos,
         lossy_ban_tok,

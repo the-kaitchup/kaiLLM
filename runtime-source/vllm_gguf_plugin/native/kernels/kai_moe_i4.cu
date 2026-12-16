@@ -76,9 +76,10 @@ kai_quant_i4_gs64_kernel(
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+  const unsigned group_mask = 0xffu << (threadIdx.x & 24);
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 4));
 
   const float sc = amax * (1.0f / 7.0f);
   const float inv_sc = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
@@ -133,9 +134,10 @@ kai_swiglu_quant_i4_gs64_f32_kernel(
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+  const unsigned group_mask = 0xffu << (threadIdx.x & 24);
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 4));
 
   const float sc = amax * (1.0f / 7.0f);
   const float inv_sc = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
