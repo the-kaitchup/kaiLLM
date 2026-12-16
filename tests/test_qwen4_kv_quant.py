@@ -3206,6 +3206,121 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertEqual(l_tap.calls, [8192])
         self.assertTrue(torch.allclose(h2, h0 + 1.0))
 
+    def test_multi_budget_qsa_warmup_and_dflash2_repeat_penalty(self) -> None:
+        """#329: warmup_qsa_quant warms distinct target & MTP QSA budgets; DFlash2 opt-in repeat penalty."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+        from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+        from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as df2_spec_mod
+
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+        from vllm_gguf_plugin.qwen4 import runtime_patches as rp
+
+        rp._patch_qsa_kv_quant()
+        rp._patch_qwen4_dflash2()
+
+        # 1. Multi-budget QSA warmup: target=512 + MTP=1024 in same (tq25, 176) bucket -> warms BOTH!
+        kv_t = torch.zeros((2, 2, 16, 176), dtype=torch.uint8)
+        bt = torch.zeros((1, 2), dtype=torch.int32)
+        st_tgt = SimpleNamespace(
+            _kaillm_qsa_attn=SimpleNamespace(
+                kv_cache=kv_t,
+                _kaillm_qsa_query_pre_rotated=True,
+                indexer=SimpleNamespace(token_topk=512, index_n_heads=8, index_head_dim=128, compress_ratio=4),
+            )
+        )
+        st_mtp = SimpleNamespace(
+            _kaillm_qsa_attn=SimpleNamespace(
+                kv_cache=kv_t,
+                _kaillm_qsa_query_pre_rotated=False,
+                indexer=SimpleNamespace(token_topk=1024, index_n_heads=8, index_head_dim=128, compress_ratio=4),
+            )
+        )
+        warm_calls = []
+
+        def _fake_warm(bucket_kv, block_table, states, *, num_query_heads, selection_width, **kw):
+            warm_calls.append((int(selection_width), kw.get("pre_rotate_modes")))
+            return [("tq25", 176, selection_width)]
+
+        prev_custom = dict(rp._ACTIVE_QSA_KV_STATES)
+        prev_stock = dict(rp._ACTIVE_STOCK_QSA_ATTNS)
+        try:
+            rp._ACTIVE_STOCK_QSA_ATTNS.clear()
+            rp._ACTIVE_QSA_KV_STATES.clear()
+            rp._ACTIVE_QSA_KV_STATES[("tq25", 176)] = [st_tgt, st_mtp]
+            with mock.patch.object(kvq, "warmup_qsa_kv_quant", side_effect=_fake_warm):
+                # Re-bind via patch on runtime_patches closure module reference if already imported
+                qsa_mod._kaillm_kv_quant_patched = False
+                rp._patch_qsa_kv_quant()
+                res = qsa_ops.warmup_qsa_sparse_paged_attention(
+                    kv_t, bt, num_query_heads=16, selection_width=512
+                )
+            self.assertEqual([w for w, _ in warm_calls], [512, 1024])
+            self.assertEqual(warm_calls[0][1], (True, False))
+            self.assertEqual(len(res), 2)
+        finally:
+            rp._ACTIVE_QSA_KV_STATES.clear()
+            rp._ACTIVE_QSA_KV_STATES.update(prev_custom)
+            rp._ACTIVE_STOCK_QSA_ATTNS.clear()
+            rp._ACTIVE_STOCK_QSA_ATTNS.update(prev_stock)
+
+        # 2. DFlash2 opt-in repeat penalty under TRUST_GREEDY=0 + TRUST_TEMP=0.7
+        seen_scores = []
+
+        class _FakeWalkCapture:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    seen_scores.append((args[0].clone(), float(args[4].max().item()), bool(kwargs["SAMPLE_PROBABILISTIC"])))
+                return _launch
+
+        cs_stub = SimpleNamespace(
+            num_steps=3,
+            top_k=2,
+            scores=torch.zeros((1, 3, 2)),
+            cached_candidate_ids=torch.zeros((1, 3, 2), dtype=torch.int64),
+            _cache_draft_logits=lambda *a, **kw: None,
+        )
+        # Step 0 candidates: [10, 20]; Step 1 candidates: [10, 30] -> (p=0,c=0) repeats 10!
+        # Step 2 candidates: [30, 10] -> (p=1,c=0) repeats 30 and (p=0,c=1) repeats 10!
+        cands = torch.tensor([[[10, 20], [10, 30], [30, 10]]], dtype=torch.int64)
+        sc = torch.zeros((1, 3, 2, 2), dtype=torch.float32)
+        spos = torch.zeros((3,), dtype=torch.int64)
+        imap = torch.zeros((3,), dtype=torch.int32)
+        temp = torch.tensor([1.0], dtype=torch.float32)
+        seeds = torch.zeros((1,), dtype=torch.int64)
+        dtoks = torch.zeros((1, 3), dtype=torch.int64)
+        dlog = torch.zeros((1, 3, 64), dtype=torch.float32)
+
+        with mock.patch.object(df2_spec_mod, "_selector_walk_kernel", _FakeWalkCapture()):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+                    "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+                    "KAILLM_QWEN4_DFLASH_TRUST_GREEDY": "0",
+                    "KAILLM_QWEN4_DFLASH_TRUST_TEMP": "0.7",
+                    "KAILLM_QWEN4_DFLASH_REPEAT_PENALTY": "2.5",
+                },
+                clear=False,
+            ):
+                df2_spec_mod.CandidateSampler.sample(
+                    cs_stub, cands, sc, 1, spos, imap, temp, seeds, dtoks, dlog, False
+                )
+        got_sc, got_t, got_prob = seen_scores[-1]
+        self.assertAlmostEqual(got_t, 0.7, places=5)
+        self.assertTrue(got_prob)
+        # Original caller scores untouched (no in-place mutation)
+        self.assertEqual(float(sc.abs().max().item()), 0.0)
+        # Step 0 untouched; Step 1 (0,0)=-2.5; Step 2 (0,1)=-2.5 and (1,0)=-2.5
+        self.assertEqual(float(got_sc[0, 0].abs().max().item()), 0.0)
+        self.assertAlmostEqual(float(got_sc[0, 1, 0, 0].item()), -2.5, places=5)
+        self.assertAlmostEqual(float(got_sc[0, 1, 0, 1].item()), 0.0, places=5)
+        self.assertAlmostEqual(float(got_sc[0, 2, 0, 1].item()), -2.5, places=5)
+        self.assertAlmostEqual(float(got_sc[0, 2, 1, 0].item()), -2.5, places=5)
+        self.assertAlmostEqual(float(got_sc[0, 2, 0, 0].item()), 0.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3393,8 +3393,13 @@ def _patch_qsa_kv_quant() -> None:
 
     def _extract_warm_kw(states: list[object]) -> dict[str, object]:
         warm_kw: dict[str, object] = {}
+        pre_rot_set: set[bool] = set()
         for st in states:
             attn_ref = getattr(st, "_kaillm_qsa_attn", None)
+            if attn_ref is not None:
+                pre_rot_set.add(bool(getattr(attn_ref, "_kaillm_qsa_query_pre_rotated", False)))
+            if warm_kw:
+                continue
             idx_ref = getattr(attn_ref, "indexer", None) if attn_ref is not None else None
             if idx_ref is None:
                 continue
@@ -3414,11 +3419,18 @@ def _patch_qsa_kv_quant() -> None:
                 warm_kw["comp_page_size"] = int(comp_t.shape[1])
             if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
                 warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
-            warm_kw["pre_rotate_modes"] = (
-                bool(getattr(attn_ref, "_kaillm_qsa_query_pre_rotated", False)),
-            )
-            break
+        if pre_rot_set:
+            warm_kw["pre_rotate_modes"] = tuple(sorted(pre_rot_set, reverse=True))
         return warm_kw
+
+    def _collect_selection_widths(attn_refs: list[object], default_width: int) -> list[int]:
+        widths: set[int] = set()
+        for attn_ref in attn_refs:
+            idx_ref = getattr(attn_ref, "indexer", None)
+            w = getattr(idx_ref, "token_topk", None) if idx_ref is not None else None
+            if isinstance(w, int) and w > 0:
+                widths.add(w)
+        return sorted(widths) if widths else [int(default_width)]
 
     @wraps(orig_warmup_qsa)
     def warmup_qsa_quant(kv_cache, block_table, *, num_query_heads, selection_width):
@@ -3426,23 +3438,30 @@ def _patch_qsa_kv_quant() -> None:
         results: list[object] = []
         ran_any = False
 
-        # Warm each distinct stock mode (e.g. bf16/fp8 edge layers alongside packed mid layers).
+        # Warm each distinct (stock mode, selection_width) pair (e.g. target vs MTP QSA budgets).
         for _stock_mode, attns in _ACTIVE_STOCK_QSA_ATTNS.items():
+            stock_kv = None
+            live_attns = []
             for attn_ref in reversed(attns):
-                stock_kv = getattr(attn_ref, "kv_cache", None)
-                if torch.is_tensor(stock_kv) and stock_kv.numel() > 0 and stock_kv.device == dev:
+                cand = getattr(attn_ref, "kv_cache", None)
+                if torch.is_tensor(cand) and cand.numel() > 0 and cand.device == dev:
+                    live_attns.append(attn_ref)
+                    if stock_kv is None:
+                        stock_kv = cand
+            if stock_kv is not None:
+                for sw in _collect_selection_widths(live_attns, selection_width):
                     res = orig_warmup_qsa(
                         stock_kv,
                         block_table,
                         num_query_heads=num_query_heads,
-                        selection_width=selection_width,
+                        selection_width=sw,
                     )
                     if res:
                         results.extend(res)
-                    ran_any = True
-                    break
+                ran_any = True
 
-        # Warm each distinct custom-packed (mode, slot_bytes) bucket with its own bound kv_cache.
+        # Warm each distinct custom-packed (mode, slot_bytes, selection_width) bucket so
+        # differing target QSA_BUDGET vs MTP_QSA_BUDGET never trigger mid-batch Triton JIT.
         for (_mode, sb), states in _ACTIVE_QSA_KV_STATES.items():
             if not states:
                 continue
@@ -3468,16 +3487,22 @@ def _patch_qsa_kv_quant() -> None:
                 else:
                     continue
             warm_kw = _extract_warm_kw(live_states)
-            res = warmup_qsa_kv_quant(
-                bucket_kv,
-                block_table,
-                live_states,
-                num_query_heads=num_query_heads,
-                selection_width=selection_width,
-                **warm_kw,
-            )
-            if res:
-                results.extend(res)
+            bucket_attns = [
+                getattr(st, "_kaillm_qsa_attn", None)
+                for st in live_states
+                if getattr(st, "_kaillm_qsa_attn", None) is not None
+            ]
+            for sw in _collect_selection_widths(bucket_attns, selection_width):
+                res = warmup_qsa_kv_quant(
+                    bucket_kv,
+                    block_table,
+                    live_states,
+                    num_query_heads=num_query_heads,
+                    selection_width=sw,
+                    **warm_kw,
+                )
+                if res:
+                    results.extend(res)
             ran_any = True
 
         if ran_any:
@@ -3749,6 +3774,12 @@ def _patch_qwen4_dflash2() -> None:
             )
             exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
             if trust_all and exact_per <= 0:
+                raw_drp = os.environ.get("KAILLM_QWEN4_DFLASH_REPEAT_PENALTY", "0").strip()
+                dflash_rpen = float(raw_drp) if raw_drp else 0.0
+                if dflash_rpen > 0.0 and candidate_ids.ndim == 3 and candidate_ids.shape[1] > 1:
+                    same_tok = candidate_ids[:, :-1, :, None] == candidate_ids[:, 1:, None, :]
+                    scores = scores.clone()
+                    scores[:, 1:] = scores[:, 1:] - same_tok.to(scores.dtype) * dflash_rpen
                 raw_dg = os.environ.get("KAILLM_QWEN4_DFLASH_TRUST_GREEDY", "1").strip().lower()
                 if raw_dg not in ("0", "false", "no", "off"):
                     return orig_cs_sample(
