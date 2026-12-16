@@ -502,9 +502,19 @@ class AutotuneTests(unittest.TestCase):
                     )
 
         pc = _load_module("probe_candidates", SCRIPTS_DIR / "probe_candidates.py")
-        argv = pc.build_probe_serve_argv(pool[1], model="/tmp/m.gguf", max_model_len=73728, max_num_seqs=8)
-        self.assertIn("--spec-tokens", argv)
-        self.assertNotIn("--num-speculative-tokens", argv)
+        if str(ROOT / "runtime-source") not in sys.path:
+            sys.path.insert(0, str(ROOT / "runtime-source"))
+        from vllm_gguf_plugin import serve as _serve
+        serve_parser = _serve.parser()
+        for c in pool:
+            argv = pc.build_probe_serve_argv(c, model="/tmp/m.gguf", max_model_len=73728, max_num_seqs=8)
+            self.assertIn("--spec-tokens", argv)
+            self.assertNotIn("--num-speculative-tokens", argv)
+            parsed = serve_parser.parse_args(argv[4:])
+            self.assertEqual(parsed.model, "/tmp/m.gguf")
+        # Also verify native --mamba-ssm-cache-dtype flag parses directly in serve.py!
+        parsed_ssm = serve_parser.parse_args(["/tmp/m.gguf", "--mamba-ssm-cache-dtype", "float16"])
+        self.assertEqual(parsed_ssm.mamba_ssm_cache_dtype, "float16")
         base = {"id": "base", "status": "ok", "batch_tok_s": {"1": 400.0}, "pp8k_tok_s": 10000.0, "preemptions": 0, "delta_kld_short": 0.0}
         c1 = {"id": "p01", "status": "ok", "batch_tok_s": {"1": 520.0}, "pp8k_tok_s": 12000.0, "preemptions": 0, "delta_kld_short": 0.002}
         sp = autotune.select_spaced_10_levels(base, [c1], n_levels=1)

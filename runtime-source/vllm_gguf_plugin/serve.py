@@ -91,7 +91,11 @@ def parser():
     )
     result.add_argument(
         "--mamba-cache-dtype", default=None, choices=("auto", "float32", "bfloat16", "float16"),
-        help="GDN/Mamba recurrent state dtype (default: auto/FP32; Qwen4 --trust-me-bro 10 uses guarded bfloat16)",
+        help="Mamba/GDN conv+recurrent cache dtype (default: auto)",
+    )
+    result.add_argument(
+        "--mamba-ssm-cache-dtype", default=None, choices=("auto", "float32", "bfloat16", "float16"),
+        help="GDN/Mamba SSM recurrent state dtype only (leaves conv state in model dtype; e.g. float16 for 2x smaller GDN ring)",
     )
     result.add_argument(
         "--kv-cache-dtype-skip-layers", metavar="LIST",
@@ -583,6 +587,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     eff_mamba_dtype = getattr(args, "mamba_cache_dtype", None) or (
         tmb_spec.mamba_cache_dtype if is_qwen4_tmb else "auto"
     )
+    eff_mamba_ssm_dtype = getattr(args, "mamba_ssm_cache_dtype", None)
+    if eff_mamba_ssm_dtype is None and is_qwen4_tmb:
+        eff_mamba_ssm_dtype = getattr(tmb_spec, "mamba_ssm_cache_dtype", None)
+    mamba_ssm_flags = (
+        ("--mamba-ssm-cache-dtype", eff_mamba_ssm_dtype)
+        if eff_mamba_ssm_dtype and eff_mamba_ssm_dtype != "auto" and "--mamba-ssm-cache-dtype" not in overrides
+        else ()
+    )
     command = [
         executable, "-m", "vllm.entrypoints.cli.main", "serve", effective_model,
         "--host", args.host, "--port", str(args.port),
@@ -590,6 +602,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         *(() if skip_triton_attn
           else ("--attention-config", json.dumps({"backend": "TRITON_ATTN"}))),   # packed KV: vLLM picks its backend
         "--kv-cache-dtype", vllm_kv_cache_dtype, "--mamba-cache-dtype", eff_mamba_dtype,
+        *mamba_ssm_flags,
         "--max-num-seqs", str(max_num_seqs),
         "--max-num-batched-tokens", str(args.max_num_batched_tokens),
         "--async-scheduling", "--long-prefill-token-threshold", "0",
