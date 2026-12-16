@@ -557,6 +557,7 @@ def annotate_pareto_and_derived(
     base_tokens = base.get("val_total_tokens") if base else None
     base_kld_short = float(base["kld_short"]) if (base and base.get("kld_short") is not None) else None
     base_ear_short = float(base["ear_short"]) if (base and base.get("ear_short") is not None) else None
+    base_ear_long = float(base["ear_long"]) if (base and base.get("ear_long") is not None) else None
 
     for e in entries:
         # Compute ΔKL@10 and EAR retention relative to L0 (so quantized checkpoints whose L0
@@ -572,7 +573,10 @@ def annotate_pareto_and_derived(
         if e.get("ear_short") is not None and base_ear_short is not None and base_ear_short > 0:
             ear_rets = [min(1.0, float(e["ear_short"]) / base_ear_short)]
             if e.get("ear_long") is not None:
-                ear_rets.append(float(e["ear_long"]))
+                if base_ear_long is not None and base_ear_long > 0:
+                    ear_rets.append(min(1.0, float(e["ear_long"]) / base_ear_long))
+                else:
+                    ear_rets.append(float(e["ear_long"]))
             e["ear_retention"] = round(min(ear_rets), 5)
         else:
             e["ear_retention"] = _entry_ear(e)
@@ -590,19 +594,27 @@ def annotate_pareto_and_derived(
         raw_tok_eff = round(float(raw_tok_eff), 4)
         e["raw_token_efficiency"] = raw_tok_eff
 
-        # Statistically gate token_efficiency so T=1.0 single-seed noise on lossless levels
-        # never inflates Pareto rankings: clamp to 1.0 when 1.0 lies inside paired 95% CI,
-        # OR when loop_breaker is off and |delta_kld_short| < 0.001.
+        # Statistically gate token_efficiency so T=1.0 single-seed noise never inflates
+        # Pareto rankings:
+        #   - L0 is always 1.000x
+        #   - Clamp to 1.0 when 1.0 lies inside paired 95% CI
+        #   - Clamp to 1.0 when lossless (loop_breaker=off and |dKL| < 0.001)
+        #   - Clamp upward bonus (> 1.0) to 1.0 whenever loop_breaker is off (only an active
+        #     loop-breaker can claim a verified >1.0x token-reduction bonus; significant CoT
+        #     inflation penalties < 1.0, e.g. L10's 0.589x, are ALWAYS preserved!).
         ci95 = e.get("token_efficiency_ci95")
         sp = e.get("spec") or {}
         lb = str(sp.get("loop_breaker") or "off").lower()
         dkl_s = e.get("delta_kld_short")
-        is_lossless_nolb = (lb in ("off", "none", "")) and (dkl_s is not None) and (abs(float(dkl_s)) < 0.001)
+        lb_off = lb in ("off", "none", "")
+        is_lossless_nolb = lb_off and (dkl_s is not None) and (abs(float(dkl_s)) < 0.001)
         if int(e["level"]) == 0:
             gated_eff = 1.0
         elif isinstance(ci95, dict) and ci95.get("n", 0) >= 2 and not bool(ci95.get("significant")):
             gated_eff = 1.0
         elif is_lossless_nolb:
+            gated_eff = 1.0
+        elif lb_off and raw_tok_eff > 1.0:
             gated_eff = 1.0
         else:
             gated_eff = raw_tok_eff
@@ -743,10 +755,12 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
     """Render a clean Markdown Pareto table across all evaluated levels."""
     gpu = profile.get("gpu") or {}
     model = profile.get("model") or {}
+    wt_bytes = int(model.get("vram_weight_bytes") or 0)
+    wt_seg = f" | **Weights**: `{wt_bytes / _GIB:.2f} GiB`" if wt_bytes > 0 else ""
     header = [
         f"### kaiLLM Autotune Pareto Table — `{model.get('name', '?')}` on `{gpu.get('name', '?')}` (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
         "",
-        f"- **Format**: `{model.get('checkpoint_format', '?')}` | **Weights**: `{model.get('vram_weight_bytes', 0) / _GIB:.2f} GiB` | "
+        f"- **Format**: `{model.get('checkpoint_format', '?')}`{wt_seg} | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
         "",
         "| Lvl | Name | Act / KV / QSA / TopK / Spec | Status | B=1 (4k) | B=1 (64k) | B=2 | B=4 | B=8 | ChatMTP | 8gDiv | TokEff (Raw) | Eff B=1 | PP8k | EAR@10 | ΔKL@10 | LongKL | Needle | ValAcc | VRAM GiB | Preempt | Pareto |",
@@ -810,7 +824,32 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
     footer = []
     if recs:
         rec_items = ", ".join(f"`{k}` → **L{v}**" for k, v in recs.items())
-        footer = ["", f"**Recommended operating points**: {rec_items}"]
+        footer = ["", f"**Recommended operating points (B=1)**: {rec_items}"]
+        # Also surface highest zero-preemption multi-batch (B=8 or B=4) operating points when distinct from B=1
+        entries = list(profile.get("levels") or [])
+        by_lvl = {int(e["level"]): e for e in entries}
+        for hi_b in (8, 4):
+            hi_valid = [
+                e for e in entries
+                if e.get("status") == "ok"
+                and _entry_batch_preemptions(e, hi_b) == 0
+                and _entry_batch_tok_s(e, hi_b, effective=True) is not None
+            ]
+            if not hi_valid:
+                continue
+            hi_recs = compute_recommended_tiers(profile, target_batch=hi_b)
+            # Filter out fallback levels that do not actually run zero-preemption at hi_b
+            hi_clean = {
+                k: v for k, v in hi_recs.items()
+                if k != "exact"
+                and v in by_lvl
+                and _entry_batch_preemptions(by_lvl[v], hi_b) == 0
+                and _entry_batch_tok_s(by_lvl[v], hi_b, effective=True) is not None
+            }
+            if hi_clean and any(hi_clean.get(k) != recs.get(k) for k in hi_clean):
+                hi_items = ", ".join(f"`{k}` → **L{v}**" for k, v in hi_clean.items())
+                footer.append(f"**Recommended operating points (B={hi_b}, zero-preemption)**: {hi_items}")
+            break
     return "\n".join(header + rows + footer) + "\n"
 
 

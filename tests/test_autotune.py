@@ -289,6 +289,88 @@ class AutotuneTests(unittest.TestCase):
             self.assertIn("<!DOCTYPE html>", html_txt)
             self.assertIn("★ Pareto", html_txt)
 
+    def test_near_lossless_upward_token_efficiency_clamp_and_b8_footer(self):
+        gpu = autotune.detect_gpu_profile(
+            gpu_override={"compute_capability": "12.0", "total_memory_MiB": 32768, "free_memory_MiB": 32500, "name": "RTX 5090"}
+        )
+        model = autotune.ModelProfile(
+            path="/tmp/chimachima.gguf",
+            name="Qwen4-35B-A3B-Chimachima-12GB",
+            slug="qwen4_chimachima",
+            architecture="qwen4exp",
+            checkpoint_format="itq",
+            vram_weight_bytes=0,
+            has_mtp=True,
+            mtp_layers=1,
+            has_engram=True,
+            ple_path=None,
+            language_model_only=True,
+        )
+        fam = model.as_family()
+        rows = [
+            # (lvl, b_map, b_st, b_pre, kld_s, kld_l, ear_s, acc, raw_te, ci_sig)
+            (0, {"1": 178.0, "8": 809.0}, {}, {"1": 0, "8": 1}, 0.0, 0.0, 0.9075, 0.735, 1.0, False),
+            (2, {"1": 482.6}, {"8": "kv_exceeds_vram"}, {"1": 0}, 0.0, 0.0023, 0.9078, 0.735, 1.22, True),
+            (4, {"1": 473.8, "8": 1560.9}, {}, {"1": 0, "8": 0}, 0.0013, 0.0022, 0.9070, 0.765, 1.35, True),
+            (9, {"1": 579.1, "8": 1982.3}, {}, {"1": 0, "8": 0}, 0.0309, 0.0207, 0.8920, 0.735, 0.84, False),
+            (10, {"1": 650.5, "8": 2195.1}, {}, {"1": 0, "8": 0}, 0.2522, 0.1443, 0.8126, 0.647, 0.589, True),
+        ]
+        entries = []
+        for lvl, b_map, b_st, b_pre, ks, kl, ear, acc, raw_te, sig in rows:
+            sp = tmb.resolve_trust_me_bro(lvl, family=fam, capability="12.0")
+            entries.append({
+                "level": lvl,
+                "name": sp.name,
+                "label": sp.label,
+                "risk_tier": sp.risk_tier,
+                "spec": sp.to_dict(),
+                "status": "ok",
+                "peak_vram_mib": 30000.0,
+                "preemptions": sum(b_pre.values()),
+                "batch_preemptions": b_pre,
+                "batch_status": b_st,
+                "batch_tok_s": b_map,
+                "kld_short": ks,
+                "ear_short": ear,
+                "kld_long": kl,
+                "ear_long": 1.0 if lvl == 0 else (0.998 if lvl <= 4 else 0.96),
+                "needle_acc": 1.0,
+                "val_acc": acc,
+                "raw_token_efficiency": raw_te,
+                "token_efficiency": raw_te if sig else 1.0,
+                "token_efficiency_ci95": {"n": 34, "significant": sig, "raw_tok_eff": raw_te},
+            })
+        autotune.annotate_pareto_and_derived(entries, target_batch=1)
+        by_lvl = {e["level"]: e for e in entries}
+        # L4 near-lossless (dKL=0.0013, loop_breaker=off) upward noise 1.35x clamped to 1.0x!
+        self.assertEqual(by_lvl[4]["token_efficiency"], 1.0)
+        self.assertAlmostEqual(by_lvl[4]["raw_token_efficiency"], 1.35, places=2)
+        # L9 (not significant on CI) gated to 1.0x -> Pareto & max_speed winner!
+        self.assertEqual(by_lvl[9]["token_efficiency"], 1.0)
+        self.assertTrue(by_lvl[9]["pareto_optimal"])
+        # L10 genuine CoT inflation (0.589x) preserved -> Eff B=1 = 383.1 < L9's 579.1 -> NOT Pareto!
+        self.assertAlmostEqual(by_lvl[10]["token_efficiency"], 0.589, places=3)
+        self.assertFalse(by_lvl[10]["pareto_optimal"])
+
+        prof = {
+            "schema_version": autotune.SCHEMA_VERSION,
+            "mode": "full",
+            "max_model_len": 73728,
+            "gpu": gpu.to_dict(),
+            "model": model.to_dict(),
+            "levels": entries,
+        }
+        prof["recommended_levels"] = autotune.compute_recommended_tiers(prof, target_batch=1)
+        self.assertEqual(prof["recommended_levels"]["near_lossless_kl005"], 2)
+        self.assertEqual(prof["recommended_levels"]["consensus_ready"], 9)
+        self.assertEqual(prof["recommended_levels"]["max_speed"], 9)
+
+        md = autotune.render_markdown_table(prof)
+        # Unknown weight (0 bytes) omitted cleanly; B=8 zero-preemption footer surfaces L4 over KV-OOM L2!
+        self.assertNotIn("0.00 GiB", md)
+        self.assertIn("Recommended operating points (B=8, zero-preemption)", md)
+        self.assertIn("`near_lossless_kl005` → **L4**", md)
+
 
 if __name__ == "__main__":
     unittest.main()
