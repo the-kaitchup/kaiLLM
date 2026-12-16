@@ -3171,3 +3171,133 @@ def update_qsa_draft_decode_metadata(
         w_active = (w < num_mapped) & (w < num_reqs)
         k_work[:, 0].copy_(torch.where(w_active, w, torch.full_like(w, -1)).to(torch.int32))
         k_work[:, 1].copy_(torch.where(w_active, torch.zeros_like(w), torch.full_like(w, -1)).to(torch.int32))
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _apply_draft_repeat_penalty_kernel(
+        logits_ptr,
+        logits_stride,
+        idx_mapping_ptr,
+        draft_step_ptr,
+        recent_buf_ptr,
+        vocab_size,
+        penalty,
+        WINDOW: tl.constexpr,
+    ) -> None:
+        tok_idx = tl.program_id(0)
+        req_state_idx = tl.load(idx_mapping_ptr + tok_idx).to(tl.int64)
+        if req_state_idx < 0:
+            return
+        step = tl.load(draft_step_ptr).to(tl.int64)
+        buf_base = recent_buf_ptr + req_state_idx * WINDOW
+        if step <= 0:
+            for j in tl.static_range(WINDOW):
+                tl.store(buf_base + j, tl.full((), -1, tl.int64))
+            return
+        prev_slot = (step - 1) % WINDOW
+        row_ptr = logits_ptr + tok_idx.to(tl.int64) * logits_stride
+        for j in tl.static_range(WINDOW):
+            prev_tok = tl.load(buf_base + j)
+            if (prev_tok >= 0) & (prev_tok < vocab_size):
+                pen = tl.where(j == prev_slot, penalty * 1.5, penalty)
+                cur_val = tl.load(row_ptr + prev_tok).to(tl.float32)
+                tl.store(row_ptr + prev_tok, (cur_val - pen).to(logits_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _record_draft_recent_token_kernel(
+        sampled_local_ptr,
+        idx_mapping_ptr,
+        draft_step_ptr,
+        recent_buf_ptr,
+        WINDOW: tl.constexpr,
+    ) -> None:
+        tok_idx = tl.program_id(0)
+        req_state_idx = tl.load(idx_mapping_ptr + tok_idx).to(tl.int64)
+        if req_state_idx < 0:
+            return
+        step = tl.load(draft_step_ptr).to(tl.int64)
+        tok = tl.load(sampled_local_ptr + tok_idx).to(tl.int64)
+        slot = step % WINDOW
+        tl.store(recent_buf_ptr + req_state_idx * WINDOW + slot, tok)
+
+
+def _normalize_draft_repeat_window(window: int) -> int:
+    w = int(window)
+    if w <= 4:
+        return 4
+    if w <= 8:
+        return 8
+    return 16
+
+
+def apply_draft_repeat_penalty(
+    logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    draft_step: torch.Tensor,
+    recent_buf: torch.Tensor,
+    penalty: float,
+) -> None:
+    """In-place CUDA-graph-safe anti-repeat logit penalty over the last `W` draft tokens."""
+    if penalty <= 0.0 or logits.shape[0] == 0:
+        return
+    num_tokens, vocab_size = logits.shape
+    window = _normalize_draft_repeat_window(int(recent_buf.shape[1]))
+    if HAS_TRITON and logits.is_cuda:
+        _apply_draft_repeat_penalty_kernel[(num_tokens,)](
+            logits,
+            logits.stride(0),
+            idx_mapping,
+            draft_step,
+            recent_buf,
+            vocab_size,
+            float(penalty),
+            WINDOW=window,
+            num_warps=1,
+        )
+        return
+    step = int(draft_step.item())
+    for t in range(num_tokens):
+        rs = int(idx_mapping[t].item())
+        if rs < 0:
+            continue
+        if step <= 0:
+            recent_buf[rs, :window].fill_(-1)
+            continue
+        prev_slot = (step - 1) % window
+        for j in range(window):
+            tok = int(recent_buf[rs, j].item())
+            if 0 <= tok < vocab_size:
+                pen = float(penalty) * 1.5 if j == prev_slot else float(penalty)
+                logits[t, tok] = logits[t, tok] - pen
+
+
+def record_draft_recent_token(
+    sampled_local: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    draft_step: torch.Tensor,
+    recent_buf: torch.Tensor,
+) -> None:
+    """CUDA-graph-safe ring-buffer record of the newly drafted local token index."""
+    num_tokens = sampled_local.shape[0]
+    if num_tokens == 0:
+        return
+    window = _normalize_draft_repeat_window(int(recent_buf.shape[1]))
+    if HAS_TRITON and sampled_local.is_cuda:
+        _record_draft_recent_token_kernel[(num_tokens,)](
+            sampled_local,
+            idx_mapping,
+            draft_step,
+            recent_buf,
+            WINDOW=window,
+            num_warps=1,
+        )
+        return
+    step = int(draft_step.item())
+    slot = step % window
+    for t in range(num_tokens):
+        rs = int(idx_mapping[t].item())
+        if rs < 0:
+            continue
+        recent_buf[rs, slot] = int(sampled_local[t].item())

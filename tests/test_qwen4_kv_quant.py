@@ -1260,6 +1260,164 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             self.assertTrue(torch.equal(meta_comp.slot_mapping, ref_slot2), f"comp slot step={step}")
             self.assertTrue(torch.equal(meta_comp.k_work_metadata, ref_kw), f"comp k_work step={step}")
 
+    def test_whole_layer_decode_skip_keep_n_and_qsa_skip(self):
+        """KAILLM_QWEN4_SKIP_DECODE_LAYERS=keep:N prioritizes QSA layers and protects 0 & N-1."""
+        layer_types = [
+            "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(40)
+        ]
+        cfg = SimpleNamespace(
+            num_hidden_layers=40,
+            full_attention_interval=4,
+            layer_types=layer_types,
+            ple_layer_ids=[],
+        )
+        # keep:6 with KEEP_EDGES=1 keeps {0, 39} + 4 evenly spaced QSA layers = 6 total (34 skipped)
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:6", "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1"},
+            clear=False,
+        ):
+            skip6 = rp._parse_layer_skip_set(
+                "KAILLM_QWEN4_SKIP_DECODE_LAYERS", cfg, layer_filter="all", protect_first_last=True
+            )
+        kept6 = sorted(set(range(40)) - skip6)
+        self.assertEqual(len(kept6), 6)
+        self.assertIn(0, kept6)
+        self.assertIn(39, kept6)
+        # All 4 middle kept layers must be QSA layers ((i + 1) % 4 == 0)
+        for idx in kept6[1:-1]:
+            self.assertEqual(layer_types[idx], "full_attention")
+
+        # Even with KEEP_EDGES=0, protect_first_last=True protects layer 0 and layer 39.
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "all", "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "0"},
+            clear=False,
+        ):
+            skip_all = rp._parse_layer_skip_set(
+                "KAILLM_QWEN4_SKIP_DECODE_LAYERS", cfg, layer_filter="all", protect_first_last=True
+            )
+        self.assertNotIn(0, skip_all)
+        self.assertNotIn(39, skip_all)
+        self.assertEqual(len(skip_all), 38)
+
+        # QSA-only skip never touches GDN layers and always protects layer 39.
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_SKIP_QSA_LAYERS": "count:6", "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1"},
+            clear=False,
+        ):
+            skip_qsa = rp._parse_layer_skip_set(
+                "KAILLM_QWEN4_SKIP_QSA_LAYERS", cfg, layer_filter="qsa", protect_first_last=True
+            )
+        self.assertEqual(len(skip_qsa), 6)
+        self.assertNotIn(39, skip_qsa)
+        for idx in skip_qsa:
+            self.assertEqual(layer_types[idx], "full_attention")
+
+    def test_in_drafter_repeat_penalty_and_recent_buffer(self):
+        """CUDA-graph-safe in-drafter anti-repeat clears on step 0, penalizes recent tokens, ignores padded rows."""
+        recent = torch.full((4, 8), 99, dtype=torch.int64)
+        idx_map = torch.tensor([1, 3, -1], dtype=torch.int32)
+        logits = torch.zeros((3, 16), dtype=torch.float32)
+
+        # Step 0 clears active slots (1, 3) to -1 and leaves logits untouched; padded slot (-1) skipped.
+        step0 = torch.tensor(0, dtype=torch.int64)
+        qkv.apply_draft_repeat_penalty(logits, idx_map, step0, recent, penalty=2.0)
+        self.assertTrue(torch.all(recent[1] == -1))
+        self.assertTrue(torch.all(recent[3] == -1))
+        self.assertTrue(torch.all(recent[0] == 99))
+        self.assertTrue(torch.all(logits == 0.0))
+
+        # Record step 0 sampled local tokens: req1->5, req3->7, padded->2 (ignored)
+        qkv.record_draft_recent_token(torch.tensor([5, 7, 2], dtype=torch.int64), idx_map, step0, recent)
+        self.assertEqual(int(recent[1, 0].item()), 5)
+        self.assertEqual(int(recent[3, 0].item()), 7)
+
+        # Step 1 penalizes previous token (slot 0) by 1.5x = -3.0!
+        step1 = torch.tensor(1, dtype=torch.int64)
+        qkv.apply_draft_repeat_penalty(logits, idx_map, step1, recent, penalty=2.0)
+        self.assertAlmostEqual(float(logits[0, 5].item()), -3.0, places=5)
+        self.assertAlmostEqual(float(logits[1, 7].item()), -3.0, places=5)
+        self.assertTrue(torch.all(logits[2] == 0.0))
+
+        # Record step 1 token req1->9, then step 2 penalizes token 9 by -3.0 and token 5 by -2.0.
+        qkv.record_draft_recent_token(torch.tensor([9, 11, 2], dtype=torch.int64), idx_map, step1, recent)
+        logits2 = torch.zeros((3, 16), dtype=torch.float32)
+        step2 = torch.tensor(2, dtype=torch.int64)
+        qkv.apply_draft_repeat_penalty(logits2, idx_map, step2, recent, penalty=2.0)
+        self.assertAlmostEqual(float(logits2[0, 9].item()), -3.0, places=5)
+        self.assertAlmostEqual(float(logits2[0, 5].item()), -2.0, places=5)
+
+    def test_trust_draft_fast_verify_plan_ngram8_and_finalize(self):
+        """Trust-draft 1-row fast verify accepts clean K=23 + 4-spaces, catches 6x/cycle/8-gram loops."""
+        import importlib.util
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        spec = importlib.util.spec_from_file_location("_test_rsu", str(rsu_path))
+        rsu = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(rsu)
+        except ImportError:
+            self.skipTest("vllm spec_decode dependencies not installed in this Python env")
+
+        # Req 0: clean 12-token chain INCLUDING 4 consecutive spaces (10,10,10,10) -> must ACCEPT all 12!
+        req0_toks = [100, 10, 10, 10, 10, 20, 21, 22, 23, 24, 25, 26, 27]  # anchor + 12 drafts
+        # Req 1: 6x repeat (50,50,50,50,50,50) -> must break at 6th identical token (draft idx 5) & ban 50!
+        req1_toks = [50, 50, 50, 50, 50, 50, 50, 60, 61, 62, 63, 64, 65]  # anchor=50 + 5x 50 hits rep6 at i=4!
+        # Req 2: 3-token cycle a,b,c,a,b,c,a -> must break at 7th token & ban a!
+        req2_toks = [70, 71, 72, 70, 71, 72, 70, 80, 81, 82, 83, 84, 85]
+
+        draft_sampled = torch.tensor(req0_toks + req1_toks + req2_toks, dtype=torch.int64)
+        cu = torch.tensor([0, 13, 26, 39], dtype=torch.int32)
+        pos = torch.cat([torch.arange(10, 23), torch.arange(10, 23), torch.arange(10, 23)]).to(torch.int64)
+        idx_map = torch.tensor([0, 1, 2], dtype=torch.int32)
+        logits_idx = torch.arange(100, 139, dtype=torch.int64)
+
+        with mock.patch.dict(os.environ, {"KAILLM_T2_TRUST_LOOP_NGRAM": "8"}, clear=False):
+            sampled, acc, ban, h_idx, r_pos, r_tok = rsu.trust_draft_fast_verify_plan(
+                draft_sampled, cu, pos, idx_map, logits_idx, num_speculative_steps=12, max_num_reqs=8
+            )
+        # Req 0: all 12 accepted (bonus row at end-1 -> logits_idx[12]=112, ban=-1)
+        self.assertEqual(int(acc[0].item()), 12)
+        self.assertEqual(int(ban[0].item()), -1)
+        self.assertEqual(int(h_idx[0].item()), 112)
+        # Req 1: anchor=50 + drafts i=0..3 (50,50,50,50) ok (5 total), i=4 is 6th 50 -> breaks & bans 50!
+        self.assertEqual(int(acc[1].item()), 4)
+        self.assertEqual(int(ban[1].item()), 50)
+        self.assertEqual(int(h_idx[1].item()), 113 + 4)
+        # Req 2: anchor=70, i=0(71), i=1(72), i=2(70), i=3(71), i=4(72), i=5(70) -> cyc3_rep fires at i=5, bans 70!
+        self.assertEqual(int(acc[2].item()), 5)
+        self.assertEqual(int(ban[2].item()), 70)
+
+        # Mask banned logits and finalize
+        logits_1 = torch.zeros((3, 128), dtype=torch.float32)
+        rsu.mask_banned_logits_(logits_1, ban)
+        self.assertEqual(float(logits_1[0, 50].item()), 0.0)
+        self.assertEqual(float(logits_1[1, 50].item()), float("-inf"))
+        self.assertEqual(float(logits_1[2, 70].item()), float("-inf"))
+
+        resampled = torch.tensor([99, 51, 73], dtype=torch.int64)
+        sampled_out, num_sampled = rsu.trust_draft_fast_finalize(
+            sampled, acc, resampled, cu, idx_map, draft_sampled, pos, max_num_reqs=8
+        )
+        self.assertEqual(int(num_sampled[0].item()), 13)
+        self.assertEqual(int(sampled_out[0, 12].item()), 99)
+        self.assertEqual(int(num_sampled[1].item()), 5)
+        self.assertEqual(int(sampled_out[1, 4].item()), 51)
+        self.assertEqual(int(num_sampled[2].item()), 6)
+        self.assertEqual(int(sampled_out[2, 5].item()), 73)
+
 
 if __name__ == "__main__":
     unittest.main()

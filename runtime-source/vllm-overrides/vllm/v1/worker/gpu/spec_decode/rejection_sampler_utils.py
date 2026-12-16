@@ -19,7 +19,7 @@ _LOSSY_HIST_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_lossy_hist(device: torch.device, max_num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
+    idx = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
     key = (idx, int(max_num_reqs))
     buf = _LOSSY_HIST_CACHE.get(key)
     if buf is None:
@@ -613,6 +613,7 @@ def _rejection_kernel(
     LOSSY_MODE: tl.constexpr,
     NO_BI_GUARD: tl.constexpr,
     TRUST_DRAFT_ALL: tl.constexpr,
+    TRUST_NGRAM8: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -652,6 +653,16 @@ def _rejection_kernel(
         hist_pm1 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 1) & 127))).to(tl.int64)
         hist_pm2 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 2) & 127))).to(tl.int64)
         hist_pm3 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 3) & 127))).to(tl.int64)
+        if TRUST_DRAFT_ALL and TRUST_NGRAM8:
+            s5 = (pos0 - 132 + idx128) & 127
+            s6 = (pos0 - 133 + idx128) & 127
+            s7 = (pos0 - 134 + idx128) & 127
+            hist_t5 = tl.where(is_new_req, -1, tl.load(hist_base + s5))
+            hist_t6 = tl.where(is_new_req, -1, tl.load(hist_base + s6))
+            hist_t7 = tl.where(is_new_req, -1, tl.load(hist_base + s7))
+            hist_pm4 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 4) & 127))).to(tl.int64)
+            hist_pm5 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 5) & 127))).to(tl.int64)
+            hist_pm6 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 6) & 127))).to(tl.int64)
 
     accepted_length = tl.zeros((), tl.int64)
     # Freeze the accepted prefix and recovery stats until the window is confirmed.
@@ -775,7 +786,88 @@ def _rejection_kernel(
                         & (draft_sampled == prev4_token)
                     )
                     if TRUST_DRAFT_ALL:
-                        in_loop = gram5_rep | rep4_same | pingpong5
+                        if TRUST_NGRAM8:
+                            prev5_token = tl.where(
+                                i == 0, hist_pm4,
+                                tl.where(
+                                    i == 1, hist_pm3,
+                                    tl.where(
+                                        i == 2, hist_pm2,
+                                        tl.where(
+                                            i == 3, hist_pm1,
+                                            tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 4), mask=i > 3, other=-1).to(tl.int64),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev6_token = tl.where(
+                                i == 0, hist_pm5,
+                                tl.where(
+                                    i == 1, hist_pm4,
+                                    tl.where(
+                                        i == 2, hist_pm3,
+                                        tl.where(
+                                            i == 3, hist_pm2,
+                                            tl.where(
+                                                i == 4, hist_pm1,
+                                                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 5), mask=i > 4, other=-1).to(tl.int64),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev7_token = tl.where(
+                                i == 0, hist_pm6,
+                                tl.where(
+                                    i == 1, hist_pm5,
+                                    tl.where(
+                                        i == 2, hist_pm4,
+                                        tl.where(
+                                            i == 3, hist_pm3,
+                                            tl.where(
+                                                i == 4, hist_pm2,
+                                                tl.where(
+                                                    i == 5, hist_pm1,
+                                                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 6), mask=i > 5, other=-1).to(tl.int64),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            p5_32 = prev5_token.to(tl.int32)
+                            p6_32 = prev6_token.to(tl.int32)
+                            p7_32 = prev7_token.to(tl.int32)
+                            gram8_rep = tl.sum(
+                                (
+                                    (idx128 >= 7)
+                                    & (hist_t7 == p7_32)
+                                    & (hist_t6 == p6_32)
+                                    & (hist_t5 == p5_32)
+                                    & (hist_t4 == p4_32)
+                                    & (hist_t3 == p3_32)
+                                    & (hist_t2 == p2_32)
+                                    & (hist_t1 == p1_32)
+                                    & (hist_t0 == c32)
+                                ).to(tl.int32)
+                            ) > 0
+                            rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
+                            pingpong6 = pingpong5 & (prev_token == prev5_token)
+                            cyc3_rep = (
+                                (draft_sampled == prev3_token)
+                                & (prev_token == prev4_token)
+                                & (prev2_token == prev5_token)
+                                & (draft_sampled == prev6_token)
+                            )
+                            cyc4_rep = (
+                                (draft_sampled == prev4_token)
+                                & (prev_token == prev5_token)
+                                & (prev2_token == prev6_token)
+                                & (prev3_token == prev7_token)
+                            )
+                            in_loop = gram8_rep | rep6_same | pingpong6 | cyc3_rep | cyc4_rep
+                        else:
+                            in_loop = gram5_rep | rep4_same | pingpong5
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
@@ -977,8 +1069,89 @@ def _rejection_kernel(
                     exact_accept = target_logprob > tl.log(u) + draft_logprob
                     if TRUST_DRAFT_ALL:
                         # Accept valid non-looping drafts even when target top-p/top-k masked
-                        # target_logprob to -inf; guard strictly with 5-gram / 4x-repeat / ping-pong.
-                        in_loop = gram5_rep | rep4_same | pingpong5
+                        # target_logprob to -inf; guard strictly with 8-gram/cycle or 5-gram loop detector.
+                        if TRUST_NGRAM8:
+                            prev5_token = tl.where(
+                                i == 0, hist_pm4,
+                                tl.where(
+                                    i == 1, hist_pm3,
+                                    tl.where(
+                                        i == 2, hist_pm2,
+                                        tl.where(
+                                            i == 3, hist_pm1,
+                                            tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 4), mask=i > 3, other=-1).to(tl.int64),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev6_token = tl.where(
+                                i == 0, hist_pm5,
+                                tl.where(
+                                    i == 1, hist_pm4,
+                                    tl.where(
+                                        i == 2, hist_pm3,
+                                        tl.where(
+                                            i == 3, hist_pm2,
+                                            tl.where(
+                                                i == 4, hist_pm1,
+                                                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 5), mask=i > 4, other=-1).to(tl.int64),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            prev7_token = tl.where(
+                                i == 0, hist_pm6,
+                                tl.where(
+                                    i == 1, hist_pm5,
+                                    tl.where(
+                                        i == 2, hist_pm4,
+                                        tl.where(
+                                            i == 3, hist_pm3,
+                                            tl.where(
+                                                i == 4, hist_pm2,
+                                                tl.where(
+                                                    i == 5, hist_pm1,
+                                                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 6), mask=i > 5, other=-1).to(tl.int64),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            p5_32 = prev5_token.to(tl.int32)
+                            p6_32 = prev6_token.to(tl.int32)
+                            p7_32 = prev7_token.to(tl.int32)
+                            gram8_rep = tl.sum(
+                                (
+                                    (idx128 >= 7)
+                                    & (hist_t7 == p7_32)
+                                    & (hist_t6 == p6_32)
+                                    & (hist_t5 == p5_32)
+                                    & (hist_t4 == p4_32)
+                                    & (hist_t3 == p3_32)
+                                    & (hist_t2 == p2_32)
+                                    & (hist_t1 == p1_32)
+                                    & (hist_t0 == c32)
+                                ).to(tl.int32)
+                            ) > 0
+                            rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
+                            pingpong6 = pingpong5 & (prev_token == prev5_token)
+                            cyc3_rep = (
+                                (draft_sampled == prev3_token)
+                                & (prev_token == prev4_token)
+                                & (prev2_token == prev5_token)
+                                & (draft_sampled == prev6_token)
+                            )
+                            cyc4_rep = (
+                                (draft_sampled == prev4_token)
+                                & (prev_token == prev5_token)
+                                & (prev2_token == prev6_token)
+                                & (prev3_token == prev7_token)
+                            )
+                            in_loop = gram8_rep | rep6_same | pingpong6 | cyc3_rep | cyc4_rep
+                        else:
+                            in_loop = gram5_rep | rep4_same | pingpong5
                         allow_relax = (~in_loop) & (
                             (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
@@ -1527,6 +1700,17 @@ def rejection_sample(
             watermarking_skip_mask_bytes = watermarking_skip_mask.view(torch.uint8)
         watermark_key_0 = watermark_key & 0xFFFFFFFF
         watermark_key_1 = watermark_key >> 32
+    trust_draft_all_early = (
+        os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+        and not use_block_verification
+        and synthetic_conditional_rates is None
+        and fly_window_size == 0
+    )
+    if trust_draft_all_early:
+        # Under TRUST_DRAFT_ALL, acceptance & loop-break target fallback never need draft_logits;
+        # dropping them skips K x vocab_size draft_logits HBM scans in stats/verify/resample.
+        draft_logits = None
     draft_logits_stride_0 = 0
     draft_logits_stride_1 = 0
     if has_draft_logits := draft_logits is not None:
@@ -1681,7 +1865,8 @@ def rejection_sample(
     default_lossy = "1" if tmb_level >= 2 else "0"
     lossy_env = os.environ.get("KAILLM_T2_LOSSY_SPEC", "").strip().lower()
     explicit_lossy = lossy_env in ("1", "true", "yes", "on")
-    trust_draft_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in ("1", "true", "yes", "on")
+    trust_draft_all = trust_draft_all_early
+    trust_ngram8 = int(os.environ.get("KAILLM_T2_TRUST_LOOP_NGRAM", "8") or "8") >= 8
     no_bi_guard = (
         trust_draft_all
         or os.environ.get("KAILLM_T2_SPEC_NO_BI_GUARD", "0").strip().lower() in ("1", "true", "yes", "on")
@@ -1796,6 +1981,7 @@ def rejection_sample(
         LOSSY_MODE=lossy_mode,
         NO_BI_GUARD=no_bi_guard,
         TRUST_DRAFT_ALL=trust_draft_all,
+        TRUST_NGRAM8=trust_ngram8,
         num_warps=1,
     )
 
@@ -1871,4 +2057,474 @@ def rejection_sample(
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
         LOSSY_MODE=lossy_mode,
     )
+    return sampled, num_sampled
+
+
+@triton.jit
+def _trust_draft_verify_plan_kernel(
+    # [num_reqs, num_speculative_steps + 1] int64
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs] int32
+    accepted_len_ptr,
+    # [num_reqs] int64
+    ban_tok_ptr,
+    # [num_reqs] int64
+    resample_hidden_idx_ptr,
+    # [num_reqs] int64
+    resample_pos_ptr,
+    # [num_reqs] int64
+    resample_tok_ptr,
+    # [num_logits] int64/int32
+    draft_sampled_ptr,
+    # [num_reqs + 1] int32
+    cu_num_logits_ptr,
+    # [num_logits] int64/int32
+    pos_ptr,
+    # [num_reqs] int32
+    idx_mapping_ptr,
+    # [num_logits] int64/int32
+    logits_indices_ptr,
+    # [max_num_reqs, 128] int32
+    lossy_hist_ptr,
+    # [max_num_reqs] int64
+    lossy_last_pos_ptr,
+    TRUST_NGRAM8: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
+    anchor_tok0 = tl.load(draft_sampled_ptr + start_idx).to(tl.int32)
+    last_p = tl.load(lossy_last_pos_ptr + req_state_idx)
+    hist_base = lossy_hist_ptr + req_state_idx * 128
+    hist_at_pos0 = tl.load(hist_base + (pos0 & 127))
+    is_new_req = (
+        (last_p < 0)
+        | (pos0 < last_p)
+        | (pos0 > last_p + 64)
+        | ((pos0 == last_p) & (hist_at_pos0 != anchor_tok0))
+    )
+    idx128 = tl.arange(0, 128)
+    if is_new_req:
+        tl.store(hist_base + idx128, tl.full((128,), -1, tl.int32))
+    s0 = (pos0 - 127 + idx128) & 127
+    s1 = (pos0 - 128 + idx128) & 127
+    s2 = (pos0 - 129 + idx128) & 127
+    s3 = (pos0 - 130 + idx128) & 127
+    s4 = (pos0 - 131 + idx128) & 127
+    hist_t0 = tl.where(is_new_req, -1, tl.load(hist_base + s0))
+    hist_t1 = tl.where(is_new_req, -1, tl.load(hist_base + s1))
+    hist_t2 = tl.where(is_new_req, -1, tl.load(hist_base + s2))
+    hist_t3 = tl.where(is_new_req, -1, tl.load(hist_base + s3))
+    hist_t4 = tl.where(is_new_req, -1, tl.load(hist_base + s4))
+    hist_pm1 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 1) & 127))).to(tl.int64)
+    hist_pm2 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 2) & 127))).to(tl.int64)
+    hist_pm3 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 3) & 127))).to(tl.int64)
+    if TRUST_NGRAM8:
+        s5 = (pos0 - 132 + idx128) & 127
+        s6 = (pos0 - 133 + idx128) & 127
+        s7 = (pos0 - 134 + idx128) & 127
+        hist_t5 = tl.where(is_new_req, -1, tl.load(hist_base + s5))
+        hist_t6 = tl.where(is_new_req, -1, tl.load(hist_base + s6))
+        hist_t7 = tl.where(is_new_req, -1, tl.load(hist_base + s7))
+        hist_pm4 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 4) & 127))).to(tl.int64)
+        hist_pm5 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 5) & 127))).to(tl.int64)
+        hist_pm6 = tl.where(is_new_req, -1, tl.load(hist_base + ((pos0 - 6) & 127))).to(tl.int64)
+
+    accepted_length = tl.zeros((), tl.int64)
+    ban_tok = tl.full((), -1, tl.int64)
+    verifying = True
+    for i in range(num_draft_tokens):
+        logit_idx = start_idx + i
+        draft_raw = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+        is_valid_draft = draft_raw >= 0
+        draft_sampled = tl.maximum(0, draft_raw)
+        verifying &= is_valid_draft
+        if verifying:
+            prev_token = tl.load(draft_sampled_ptr + logit_idx).to(tl.int64)
+            prev2_token = tl.where(
+                i == 0,
+                hist_pm1,
+                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 1), mask=i > 0, other=-1).to(tl.int64),
+            )
+            prev3_token = tl.where(
+                i == 0,
+                hist_pm2,
+                tl.where(
+                    i == 1,
+                    hist_pm1,
+                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 2), mask=i > 1, other=-1).to(tl.int64),
+                ),
+            )
+            prev4_token = tl.where(
+                i == 0,
+                hist_pm3,
+                tl.where(
+                    i == 1,
+                    hist_pm2,
+                    tl.where(
+                        i == 2,
+                        hist_pm1,
+                        tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 3), mask=i > 2, other=-1).to(tl.int64),
+                    ),
+                ),
+            )
+            c32 = draft_sampled.to(tl.int32)
+            p1_32 = prev_token.to(tl.int32)
+            p2_32 = prev2_token.to(tl.int32)
+            p3_32 = prev3_token.to(tl.int32)
+            p4_32 = prev4_token.to(tl.int32)
+            rep4_same = (
+                (draft_sampled == prev_token)
+                & (draft_sampled == prev2_token)
+                & (draft_sampled == prev3_token)
+            )
+            pingpong5 = (
+                (draft_sampled == prev2_token)
+                & (prev_token == prev3_token)
+                & (draft_sampled == prev4_token)
+            )
+            if TRUST_NGRAM8:
+                prev5_token = tl.where(
+                    i == 0, hist_pm4,
+                    tl.where(
+                        i == 1, hist_pm3,
+                        tl.where(
+                            i == 2, hist_pm2,
+                            tl.where(
+                                i == 3, hist_pm1,
+                                tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 4), mask=i > 3, other=-1).to(tl.int64),
+                            ),
+                        ),
+                    ),
+                )
+                prev6_token = tl.where(
+                    i == 0, hist_pm5,
+                    tl.where(
+                        i == 1, hist_pm4,
+                        tl.where(
+                            i == 2, hist_pm3,
+                            tl.where(
+                                i == 3, hist_pm2,
+                                tl.where(
+                                    i == 4, hist_pm1,
+                                    tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 5), mask=i > 4, other=-1).to(tl.int64),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                prev7_token = tl.where(
+                    i == 0, hist_pm6,
+                    tl.where(
+                        i == 1, hist_pm5,
+                        tl.where(
+                            i == 2, hist_pm4,
+                            tl.where(
+                                i == 3, hist_pm3,
+                                tl.where(
+                                    i == 4, hist_pm2,
+                                    tl.where(
+                                        i == 5, hist_pm1,
+                                        tl.load(draft_sampled_ptr + tl.maximum(0, logit_idx - 6), mask=i > 5, other=-1).to(tl.int64),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                p5_32 = prev5_token.to(tl.int32)
+                p6_32 = prev6_token.to(tl.int32)
+                p7_32 = prev7_token.to(tl.int32)
+                gram8_rep = tl.sum(
+                    (
+                        (idx128 >= 7)
+                        & (hist_t7 == p7_32)
+                        & (hist_t6 == p6_32)
+                        & (hist_t5 == p5_32)
+                        & (hist_t4 == p4_32)
+                        & (hist_t3 == p3_32)
+                        & (hist_t2 == p2_32)
+                        & (hist_t1 == p1_32)
+                        & (hist_t0 == c32)
+                    ).to(tl.int32)
+                ) > 0
+                rep6_same = rep4_same & (draft_sampled == prev4_token) & (draft_sampled == prev5_token)
+                pingpong6 = pingpong5 & (prev_token == prev5_token)
+                cyc3_rep = (
+                    (draft_sampled == prev3_token)
+                    & (prev_token == prev4_token)
+                    & (prev2_token == prev5_token)
+                    & (draft_sampled == prev6_token)
+                )
+                cyc4_rep = (
+                    (draft_sampled == prev4_token)
+                    & (prev_token == prev5_token)
+                    & (prev2_token == prev6_token)
+                    & (prev3_token == prev7_token)
+                )
+                in_loop = gram8_rep | rep6_same | pingpong6 | cyc3_rep | cyc4_rep
+            else:
+                gram5_rep = tl.sum(
+                    (
+                        (idx128 >= 4)
+                        & (hist_t4 == p4_32)
+                        & (hist_t3 == p3_32)
+                        & (hist_t2 == p2_32)
+                        & (hist_t1 == p1_32)
+                        & (hist_t0 == c32)
+                    ).to(tl.int32)
+                ) > 0
+                in_loop = gram5_rep | rep4_same | pingpong5
+
+            accepted = (~in_loop) & is_valid_draft
+            hit_loop = in_loop & is_valid_draft
+            ban_tok = tl.where(hit_loop, draft_sampled, ban_tok)
+            verifying = accepted
+            accepted_length += accepted
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
+
+    resample_idx = start_idx + accepted_length
+    tl.store(accepted_len_ptr + req_idx, accepted_length.to(tl.int32))
+    tl.store(ban_tok_ptr + req_idx, ban_tok)
+    tl.store(
+        resample_hidden_idx_ptr + req_idx,
+        tl.load(logits_indices_ptr + resample_idx).to(tl.int64),
+    )
+    tl.store(
+        resample_pos_ptr + req_idx,
+        tl.load(pos_ptr + resample_idx).to(tl.int64),
+    )
+    tl.store(
+        resample_tok_ptr + req_idx,
+        tl.load(draft_sampled_ptr + resample_idx).to(tl.int64),
+    )
+
+
+@triton.jit
+def _mask_banned_logits_kernel(
+    logits_ptr,
+    logits_stride,
+    ban_tok_ptr,
+    vocab_size,
+):
+    req_idx = tl.program_id(0)
+    ban_tok = tl.load(ban_tok_ptr + req_idx)
+    if (ban_tok >= 0) & (ban_tok < vocab_size):
+        tl.store(logits_ptr + req_idx * logits_stride + ban_tok, float("-inf"))
+
+
+@triton.jit
+def _trust_draft_finalize_kernel(
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    accepted_len_ptr,
+    resampled_tok_ptr,
+    cu_num_logits_ptr,
+    idx_mapping_ptr,
+    draft_sampled_ptr,
+    pos_ptr,
+    lossy_hist_ptr,
+    lossy_last_pos_ptr,
+):
+    req_idx = tl.program_id(0)
+    acc = tl.load(accepted_len_ptr + req_idx).to(tl.int64)
+    final_tok = tl.load(resampled_tok_ptr + req_idx).to(tl.int64)
+    tl.store(sampled_ptr + req_idx * sampled_stride + acc, final_tok)
+    n_emit = acc + 1
+    tl.store(num_sampled_ptr + req_idx, n_emit.to(tl.int32))
+
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    if req_state_idx >= 0:
+        start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+        pos0 = tl.load(pos_ptr + start_idx).to(tl.int64)
+        anchor_tok = tl.load(draft_sampled_ptr + start_idx).to(tl.int32)
+        hist_base = lossy_hist_ptr + req_state_idx * 128
+        tl.store(hist_base + (pos0 & 127), anchor_tok)
+        for k in range(n_emit):
+            tok = tl.load(sampled_ptr + req_idx * sampled_stride + k).to(tl.int32)
+            tl.store(hist_base + ((pos0 + 1 + k) & 127), tok)
+        tl.store(lossy_last_pos_ptr + req_state_idx, pos0 + n_emit)
+
+
+def trust_draft_fast_verify_plan(
+    draft_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    pos: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    logits_indices: torch.Tensor,
+    num_speculative_steps: int,
+    max_num_reqs: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Verify TRUST_DRAFT_ALL draft tokens BEFORE target `lm_head`, selecting only 1 row/req."""
+    num_reqs = cu_num_logits.shape[0] - 1
+    dev = draft_sampled.device
+    sampled = draft_sampled.new_empty((num_reqs, num_speculative_steps + 1), dtype=torch.int64)
+    accepted_len = draft_sampled.new_empty((num_reqs,), dtype=torch.int32)
+    ban_tok = draft_sampled.new_empty((num_reqs,), dtype=torch.int64)
+    resample_hidden_idx = draft_sampled.new_empty((num_reqs,), dtype=torch.int64)
+    resample_pos = draft_sampled.new_empty((num_reqs,), dtype=pos.dtype)
+    resample_tok = draft_sampled.new_empty((num_reqs,), dtype=draft_sampled.dtype)
+    trust_ngram8 = int(os.environ.get("KAILLM_T2_TRUST_LOOP_NGRAM", "8") or "8") >= 8
+    lossy_hist, lossy_last_pos = _get_lossy_hist(dev, max_num_reqs)
+
+    if dev.type == "cuda":
+        resample_pos_i64 = draft_sampled.new_empty((num_reqs,), dtype=torch.int64)
+        resample_tok_i64 = draft_sampled.new_empty((num_reqs,), dtype=torch.int64)
+        _trust_draft_verify_plan_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            accepted_len,
+            ban_tok,
+            resample_hidden_idx,
+            resample_pos_i64,
+            resample_tok_i64,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            logits_indices,
+            lossy_hist,
+            lossy_last_pos,
+            TRUST_NGRAM8=trust_ngram8,
+            num_warps=1,
+        )
+        return (
+            sampled,
+            accepted_len,
+            ban_tok,
+            resample_hidden_idx,
+            resample_pos_i64.to(pos.dtype),
+            resample_tok_i64.to(draft_sampled.dtype),
+        )
+
+    # Exact CPU reference path (for local unit testing without GPU).
+    for r in range(num_reqs):
+        rs = int(idx_mapping[r].item())
+        s = int(cu_num_logits[r].item())
+        e = int(cu_num_logits[r + 1].item())
+        nd = e - s - 1
+        pos0 = int(pos[s].item())
+        a0 = int(draft_sampled[s].item())
+        last_p = int(lossy_last_pos[rs].item())
+        hrow = lossy_hist[rs]
+        is_new = (
+            last_p < 0
+            or pos0 < last_p
+            or pos0 > last_p + 64
+            or (pos0 == last_p and int(hrow[pos0 & 127].item()) != a0)
+        )
+        if is_new:
+            hrow.fill_(-1)
+        hist = [int(hrow[(pos0 - 127 + j) & 127].item()) if not is_new else -1 for j in range(128)]
+        acc = 0
+        bt = -1
+        for i in range(nd):
+            d_raw = int(draft_sampled[s + i + 1].item())
+            if d_raw < 0:
+                break
+            seq_prev = [int(draft_sampled[s + i - k].item()) if i >= k else int(hrow[(pos0 - (k - i)) & 127].item()) for k in range(7)]
+            p1, p2, p3, p4, p5, p6, p7 = seq_prev
+            rep4 = (d_raw == p1) and (d_raw == p2) and (d_raw == p3)
+            pp5 = (d_raw == p2) and (p1 == p3) and (d_raw == p4)
+            if trust_ngram8:
+                g8 = any(
+                    hist[j] == d_raw and hist[j - 1] == p1 and hist[j - 2] == p2 and hist[j - 3] == p3
+                    and hist[j - 4] == p4 and hist[j - 5] == p5 and hist[j - 6] == p6 and hist[j - 7] == p7
+                    for j in range(7, 128)
+                )
+                r6 = rep4 and (d_raw == p4) and (d_raw == p5)
+                pp6 = pp5 and (p1 == p5)
+                c3 = (d_raw == p3) and (p1 == p4) and (p2 == p5) and (d_raw == p6)
+                c4 = (d_raw == p4) and (p1 == p5) and (p2 == p6) and (p3 == p7)
+                in_loop = g8 or r6 or pp6 or c3 or c4
+            else:
+                g5 = any(
+                    hist[j] == d_raw and hist[j - 1] == p1 and hist[j - 2] == p2
+                    and hist[j - 3] == p3 and hist[j - 4] == p4
+                    for j in range(4, 128)
+                )
+                in_loop = g5 or rep4 or pp5
+            if in_loop:
+                bt = d_raw
+                break
+            sampled[r, i] = d_raw
+            acc += 1
+        ridx = s + acc
+        accepted_len[r] = acc
+        ban_tok[r] = bt
+        resample_hidden_idx[r] = int(logits_indices[ridx].item())
+        resample_pos[r] = pos[ridx]
+        resample_tok[r] = draft_sampled[ridx]
+    return sampled, accepted_len, ban_tok, resample_hidden_idx, resample_pos, resample_tok
+
+
+def mask_banned_logits_(logits: torch.Tensor, ban_tok: torch.Tensor) -> None:
+    """In-place mask `logits[r, ban_tok[r]] = -inf` for rows with `ban_tok[r] >= 0`."""
+    num_reqs, vocab_size = logits.shape
+    if num_reqs == 0:
+        return
+    if logits.is_cuda:
+        _mask_banned_logits_kernel[(num_reqs,)](
+            logits,
+            logits.stride(0),
+            ban_tok,
+            vocab_size,
+            num_warps=1,
+        )
+        return
+    for r in range(num_reqs):
+        b = int(ban_tok[r].item())
+        if 0 <= b < vocab_size:
+            logits[r, b] = float("-inf")
+
+
+def trust_draft_fast_finalize(
+    sampled: torch.Tensor,
+    accepted_len: torch.Tensor,
+    resampled_tok: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    pos: torch.Tensor,
+    max_num_reqs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Commit the single resampled target token and update the shared rolling `lossy_hist`."""
+    num_reqs = sampled.shape[0]
+    num_sampled = accepted_len.new_empty((num_reqs,), dtype=torch.int32)
+    lossy_hist, lossy_last_pos = _get_lossy_hist(sampled.device, max_num_reqs)
+    if sampled.is_cuda:
+        _trust_draft_finalize_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            accepted_len,
+            resampled_tok,
+            cu_num_logits,
+            idx_mapping,
+            draft_sampled,
+            pos,
+            lossy_hist,
+            lossy_last_pos,
+            num_warps=1,
+        )
+        return sampled, num_sampled
+    for r in range(num_reqs):
+        acc = int(accepted_len[r].item())
+        sampled[r, acc] = int(resampled_tok[r].item())
+        n_emit = acc + 1
+        num_sampled[r] = n_emit
+        rs = int(idx_mapping[r].item())
+        if rs >= 0:
+            s = int(cu_num_logits[r].item())
+            p0 = int(pos[s].item())
+            lossy_hist[rs, p0 & 127] = int(draft_sampled[s].item())
+            for k in range(n_emit):
+                lossy_hist[rs, (p0 + 1 + k) & 127] = int(sampled[r, k].item())
+            lossy_last_pos[rs] = p0 + n_emit
     return sampled, num_sampled

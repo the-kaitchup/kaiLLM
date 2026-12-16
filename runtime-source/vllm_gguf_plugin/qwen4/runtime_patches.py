@@ -474,41 +474,80 @@ def _prune_routed_experts_tensor(
 
 
 def _parse_layer_skip_set(
-    env_var: str, config, *, gdn_only: bool = False
+    env_var: str,
+    config,
+    *,
+    gdn_only: bool = False,
+    layer_filter: str | None = None,
+    protect_first_last: bool = False,
+    allow_ple: bool = False,
 ) -> frozenset[int]:
-    """Parse decode-only layer skip spec (`all`, `every:N`, `count:M`, or comma list).
+    """Parse decode-only layer skip spec (`all`, `keep:N`, `every:N`, `count:M`, or comma list).
 
     Always protects edge layers (`KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES`, default `2`).
-    When `gdn_only=True`, restricts to `linear_attention` layers and ALWAYS protects PLE
-    layers (`(layer_idx + 1) in config.ple_layer_ids`) and QSA layers.
+    When `protect_first_last=True` (whole-layer decode skips), layers `0` and `num_layers - 1`
+    are ALWAYS protected even when `KEEP_EDGES=0`.
+    `layer_filter`: `"gdn"` (or `gdn_only=True`), `"qsa"`, or `"all"`.
     """
     raw = os.environ.get(env_var, "").strip().lower()
     if not raw or raw in ("0", "off", "false", "none"):
         return frozenset()
     num_layers = int(getattr(config, "num_hidden_layers", 40))
     keep_edges = _get_keep_edges()
+    if protect_first_last:
+        keep_edges = max(1, keep_edges)
     ple_ids = set(int(x) for x in (getattr(config, "ple_layer_ids", None) or ()))
     layer_types = getattr(config, "layer_types", None)
     full_interval = max(1, int(getattr(config, "full_attention_interval", 4) or 4))
+    filt = layer_filter if layer_filter is not None else ("gdn" if gdn_only else "all")
+
+    def _is_gdn_layer(i: int) -> bool:
+        if layer_types is not None and i < len(layer_types):
+            return layer_types[i] == "linear_attention"
+        return (i + 1) % full_interval != 0
 
     eligible: list[int] = []
     for i in range(num_layers):
         if i < keep_edges or i >= num_layers - keep_edges:
             continue
-        if gdn_only:
-            if (i + 1) in ple_ids:
-                continue
-            if layer_types is not None and i < len(layer_types):
-                if layer_types[i] != "linear_attention":
-                    continue
-            elif (i + 1) % full_interval == 0:
-                continue
+        if (not allow_ple) and (gdn_only or protect_first_last) and ((i + 1) in ple_ids):
+            continue
+        is_gdn = _is_gdn_layer(i)
+        if filt == "gdn" and not is_gdn:
+            continue
+        if filt == "qsa" and is_gdn:
+            continue
         eligible.append(i)
 
     if not eligible:
         return frozenset()
     if raw == "all":
         return frozenset(eligible)
+    if raw.startswith("keep:"):
+        keep_n = int(raw.split(":", 1)[1].strip())
+        if keep_n <= 0:
+            return frozenset(eligible)
+        eligible_set = set(eligible)
+        # Mandatory kept layers are everything outside `eligible` (edges + protected PLE).
+        mandatory = num_layers - len(eligible)
+        need = max(0, keep_n - mandatory)
+        if need >= len(eligible):
+            return frozenset()
+        kept: set[int] = set()
+        if need > 0:
+            # Prefer evenly spaced QSA layers first so decode still attends over full prefill KV.
+            elig_qsa = [i for i in eligible if not _is_gdn_layer(i)]
+            elig_gdn = [i for i in eligible if _is_gdn_layer(i)]
+            q_take = min(need, len(elig_qsa))
+            if q_take > 0:
+                for k in range(q_take):
+                    kept.add(elig_qsa[int((k + 0.5) * len(elig_qsa) / q_take)])
+            g_take = need - len(kept)
+            if g_take > 0 and elig_gdn:
+                g_take = min(g_take, len(elig_gdn))
+                for k in range(g_take):
+                    kept.add(elig_gdn[int((k + 0.5) * len(elig_gdn) / g_take)])
+        return frozenset(i for i in eligible_set if i not in kept)
     if raw.startswith("every:"):
         step = int(raw.split(":", 1)[1].strip())
         if step < 1:
@@ -951,18 +990,41 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     model_mod.HyperConnectionConfig = prev
             else:
                 res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
-            if (
-                not _is_mtp_prefix(prefix)
-                and layer_type == "linear_attention"
-                and getattr(self, "ple", None) is None
-            ):
-                config = vllm_config.model_config.hf_text_config
-                skip_gdn = _parse_layer_skip_set("KAILLM_QWEN4_SKIP_GDN_LAYERS", config, gdn_only=True)
-                lidx = getattr(self, "layer_idx", None)
-                if lidx is None:
-                    lidx = _extract_layer_idx(prefix)
-                if lidx is not None and lidx in skip_gdn:
-                    _attach_decode_only_gdn_skip(self, _resolve_decode_skip_max_tokens())
+            if not _is_mtp_prefix(prefix):
+                skip_ple = os.environ.get("KAILLM_QWEN4_SKIP_PLE_ON_DECODE", "0").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+                if getattr(self, "ple", None) is None or skip_ple:
+                    config = vllm_config.model_config.hf_text_config
+                    skip_decode = _parse_layer_skip_set(
+                        "KAILLM_QWEN4_SKIP_DECODE_LAYERS",
+                        config,
+                        layer_filter="all",
+                        protect_first_last=True,
+                        allow_ple=skip_ple,
+                    )
+                    skip_gdn = _parse_layer_skip_set(
+                        "KAILLM_QWEN4_SKIP_GDN_LAYERS",
+                        config,
+                        gdn_only=True,
+                        protect_first_last=True,
+                        allow_ple=skip_ple,
+                    )
+                    skip_qsa = _parse_layer_skip_set(
+                        "KAILLM_QWEN4_SKIP_QSA_LAYERS",
+                        config,
+                        layer_filter="qsa",
+                        protect_first_last=True,
+                        allow_ple=skip_ple,
+                    )
+                    lidx = getattr(self, "layer_idx", None)
+                    if lidx is None:
+                        lidx = _extract_layer_idx(prefix)
+                    if lidx is not None and lidx in (skip_decode | skip_gdn | skip_qsa):
+                        _attach_decode_only_gdn_skip(self, _resolve_decode_skip_max_tokens())
             return res
 
         @wraps(orig_model_init)
@@ -1941,6 +2003,23 @@ def _patch_mtp_draft_cudagraphs() -> None:
     if not getattr(base_cls, "_kaillm_shortlist_sample_patched", False):
         orig_sample_draft = base_cls.sample_draft
 
+        def _get_draft_recent_buf(spec_self, device: torch.device) -> torch.Tensor:
+            from .qsa_kv_quant import _normalize_draft_repeat_window
+
+            raw_w = os.environ.get("KAILLM_QWEN4_MTP_REPEAT_WINDOW", "8").strip()
+            win = _normalize_draft_repeat_window(int(raw_w) if raw_w else 8)
+            max_reqs = int(getattr(spec_self, "max_num_reqs", 128) or 128)
+            buf = getattr(spec_self, "_kaillm_draft_recent_buf", None)
+            if (
+                buf is None
+                or buf.device != device
+                or buf.shape[0] < max_reqs
+                or buf.shape[1] != win
+            ):
+                buf = torch.full((max_reqs, win), -1, dtype=torch.int64, device=device)
+                spec_self._kaillm_draft_recent_buf = buf
+            return buf
+
         @wraps(orig_sample_draft)
         def sample_draft_with_shortlist(
             self,
@@ -1954,60 +2033,281 @@ def _patch_mtp_draft_cudagraphs() -> None:
             spec_step_idx=0,
             num_steps=1,
         ):
+            from .qsa_kv_quant import apply_draft_repeat_penalty, record_draft_recent_token
+
             draft_model = getattr(self, "model", None)
             shortlist_ids = getattr(draft_model, "_kaillm_mtp_shortlist_ids", None)
+            trust_draft_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            raw_rpen = os.environ.get("KAILLM_QWEN4_MTP_REPEAT_PENALTY", "0").strip()
+            repeat_pen = float(raw_rpen) if raw_rpen else 0.0
+
             if shortlist_ids is None:
-                return orig_sample_draft(
-                    self,
-                    hidden_states,
-                    sample_src_positions,
-                    idx_mapping,
-                    temperature,
-                    seeds,
-                    draft_step,
-                    draft_logits,
-                    spec_step_idx=spec_step_idx,
-                    num_steps=num_steps,
-                )
+                if repeat_pen <= 0.0 and not (trust_draft_all and self.draft_watermarker is None):
+                    return orig_sample_draft(
+                        self,
+                        hidden_states,
+                        sample_src_positions,
+                        idx_mapping,
+                        temperature,
+                        seeds,
+                        draft_step,
+                        draft_logits,
+                        spec_step_idx=spec_step_idx,
+                        num_steps=num_steps,
+                    )
+                logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+                use_rpen = repeat_pen > 0.0 and (draft_logits is None or trust_draft_all)
+                recent_buf = _get_draft_recent_buf(self, logits.device) if use_rpen else None
+                if use_rpen and recent_buf is not None:
+                    apply_draft_repeat_penalty(logits, idx_mapping, draft_step, recent_buf, repeat_pen)
+                if draft_logits is not None:
+                    use_fast_td = trust_draft_all and self.draft_watermarker is None
+                    sampler = (
+                        base_spec_mod.gumbel_sample
+                        if self.draft_watermarker is None
+                        else partial(self.draft_watermarker.sample, num_steps=num_steps)
+                    )
+                    sampled = sampler(
+                        logits,
+                        idx_mapping,
+                        temperature,
+                        seeds,
+                        sample_src_positions,
+                        apply_temperature=True,
+                        is_drafting=True,
+                        logits_cache=None if use_fast_td else draft_logits,
+                        logits_cache_col=None if use_fast_td else draft_step,
+                        use_fp64=self.use_fp64_gumbel,
+                    )
+                else:
+                    sampled = logits.argmax(dim=-1)
+                if use_rpen and recent_buf is not None:
+                    record_draft_recent_token(sampled, idx_mapping, draft_step, recent_buf)
+                self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+                return sampled
+
             logits_short = self.compute_draft_logits(hidden_states, spec_step_idx)
             if shortlist_ids.device != logits_short.device:
                 shortlist_ids = shortlist_ids.to(logits_short.device)
                 draft_model._kaillm_mtp_shortlist_ids = shortlist_ids
-            if draft_logits is not None:
-                vocab_size = int(getattr(draft_model, "_kaillm_mtp_shortlist_vocab", self.vocab_size))
-                full_logits = torch.full(
-                    (logits_short.shape[0], vocab_size),
-                    float("-inf"),
-                    dtype=logits_short.dtype,
-                    device=logits_short.device,
+            # Fast direct-shortlist sampling (15x smaller than full 248k vocab):
+            # skips allocating/scattering full_logits and writing draft_logits under TRUST_DRAFT_ALL!
+            if draft_logits is None or (trust_draft_all and self.draft_watermarker is None):
+                recent_buf = (
+                    _get_draft_recent_buf(self, logits_short.device) if repeat_pen > 0.0 else None
                 )
-                full_logits.index_copy_(1, shortlist_ids, logits_short)
-                sampler = (
-                    base_spec_mod.gumbel_sample
-                    if self.draft_watermarker is None
-                    else partial(self.draft_watermarker.sample, num_steps=num_steps)
-                )
-                sampled = sampler(
-                    full_logits,
-                    idx_mapping,
-                    temperature,
-                    seeds,
-                    sample_src_positions,
-                    apply_temperature=True,
-                    is_drafting=True,
-                    logits_cache=draft_logits,
-                    logits_cache_col=draft_step,
-                    use_fp64=self.use_fp64_gumbel,
-                )
-                self._maybe_predict_acceptance(full_logits, idx_mapping, draft_step)
+                if recent_buf is not None:
+                    apply_draft_repeat_penalty(
+                        logits_short, idx_mapping, draft_step, recent_buf, repeat_pen
+                    )
+                if draft_logits is not None:
+                    local_idx = base_spec_mod.gumbel_sample(
+                        logits_short,
+                        idx_mapping,
+                        temperature,
+                        seeds,
+                        sample_src_positions,
+                        apply_temperature=True,
+                        is_drafting=True,
+                        logits_cache=None,
+                        logits_cache_col=None,
+                        use_fp64=self.use_fp64_gumbel,
+                    )
+                else:
+                    local_idx = logits_short.argmax(dim=-1)
+                if recent_buf is not None:
+                    record_draft_recent_token(local_idx, idx_mapping, draft_step, recent_buf)
+                sampled = shortlist_ids.index_select(0, local_idx)
+                self._maybe_predict_acceptance(logits_short, idx_mapping, draft_step)
                 return sampled
-            local_idx = logits_short.argmax(dim=-1)
-            sampled = shortlist_ids.index_select(0, local_idx)
-            self._maybe_predict_acceptance(logits_short, idx_mapping, draft_step)
+
+            vocab_size = int(getattr(draft_model, "_kaillm_mtp_shortlist_vocab", self.vocab_size))
+            full_logits = torch.full(
+                (logits_short.shape[0], vocab_size),
+                float("-inf"),
+                dtype=logits_short.dtype,
+                device=logits_short.device,
+            )
+            full_logits.index_copy_(1, shortlist_ids, logits_short)
+            sampler = (
+                base_spec_mod.gumbel_sample
+                if self.draft_watermarker is None
+                else partial(self.draft_watermarker.sample, num_steps=num_steps)
+            )
+            sampled = sampler(
+                full_logits,
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=draft_logits,
+                logits_cache_col=draft_step,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            self._maybe_predict_acceptance(full_logits, idx_mapping, draft_step)
             return sampled
 
         base_cls.sample_draft = sample_draft_with_shortlist
         base_cls._kaillm_shortlist_sample_patched = True
+
+
+def _patch_trust_draft_fast_verify() -> None:
+    """Bypass `(K+1)`-row target `lm_head` & `apply_sampling_params` under `TRUST_DRAFT_ALL`.
+
+    When `KAILLM_T2_LOSSY_ACCEPT_ALL=1` and `KAILLM_T2_SPEC_EXACT_PERIOD=0` (with no logprobs,
+    grammar, watermarking, or block verification), draft acceptance depends exclusively on the
+    rolling anti-loop history, so only 1 target logit row per request (bonus or loop-broken
+    fallback) is ever needed — cutting target `lm_head` & top-p/top-k work by `(K+1)x`!
+    """
+    from vllm.v1.worker.gpu import model_runner as mr_mod
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+    from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu_mod
+
+    if not hasattr(rsu_mod, "trust_draft_fast_verify_plan"):
+        return
+    runner_cls = mr_mod.GPUModelRunner
+    if getattr(runner_cls, "_kaillm_trust_fast_verify_patched", False):
+        return
+    orig_sample = runner_cls.sample
+
+    @wraps(orig_sample)
+    def sample_with_trust_fast_verify(self, hidden_states, input_batch, grammar_output):
+        trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        fast_en = os.environ.get("KAILLM_T2_TRUST_FAST_VERIFY", "1").strip().lower() not in (
+            "0",
+            "off",
+            "false",
+            "no",
+        )
+        exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
+        rej = getattr(self, "rejection_sampler", None)
+        samp = getattr(self, "sampler", None)
+        if (
+            trust_all
+            and fast_en
+            and exact_per <= 0
+            and getattr(self, "batch_sharder", None) is None
+            and grammar_output is None
+            and input_batch.num_reqs > 0
+            and input_batch.num_draft_tokens > 0
+            and rej is not None
+            and samp is not None
+            and not rej.use_block_verification
+            and rej.fly_window_size == 0
+            and rej.synthetic_conditional_rates is None
+            and rej.watermark_key is None
+            and not rej.enable_adaptive_verification
+            and not samp.return_sampling_mask
+            and not samp.compute_nans
+            and samp.sampling_states.max_num_logprobs(input_batch.idx_mapping_np) == NO_LOGPROBS
+        ):
+            draft_sampled, pos = gather_draft_sampled(
+                input_batch.input_ids,
+                input_batch.positions,
+                input_batch.logits_indices,
+                input_batch.expanded_idx_mapping,
+                input_batch.expanded_local_pos,
+                samp.req_states.prefill_len.gpu,
+            )
+            max_num_reqs = int(samp.sampling_states.temperature.gpu.shape[0])
+            (
+                sampled,
+                accepted_len,
+                ban_tok,
+                resample_hidden_idx,
+                resample_pos,
+                resample_tok,
+            ) = rsu_mod.trust_draft_fast_verify_plan(
+                draft_sampled,
+                input_batch.cu_num_logits,
+                pos,
+                input_batch.idx_mapping,
+                input_batch.logits_indices,
+                rej.num_speculative_steps,
+                max_num_reqs,
+            )
+            # Compute target lm_head ONLY on the 1 needed row per request ([B, H] vs [B*(K+1), H]).
+            sample_hidden_1 = hidden_states.index_select(0, resample_hidden_idx)
+            logits_1 = self.model.compute_logits(sample_hidden_1)
+            zero_local_pos = torch.zeros(
+                input_batch.num_reqs,
+                dtype=input_batch.expanded_local_pos.dtype,
+                device=logits_1.device,
+            )
+            processed_logits = samp.apply_sampling_params(
+                logits_1,
+                input_batch.idx_mapping,
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+                resample_pos,
+                resample_tok,
+                zero_local_pos,
+                input_batch.seq_lens_cpu_upper_bound.numpy()[: input_batch.num_reqs],
+                skip_top_k_top_p=True,
+            )
+            rsu_mod.mask_banned_logits_(processed_logits, ban_tok)
+            processed_logits = samp.sampling_states.apply_top_k_top_p(
+                processed_logits,
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+            )
+            resampled_tok = gumbel_sample(
+                processed_logits,
+                input_batch.idx_mapping,
+                samp.sampling_states.temperature.gpu,
+                samp.sampling_states.seeds.gpu,
+                resample_pos,
+                apply_temperature=False,
+                is_drafting=False,
+                use_fp64=samp.use_fp64_gumbel,
+            )
+            sampled, num_sampled = rsu_mod.trust_draft_fast_finalize(
+                sampled,
+                accepted_len,
+                resampled_tok,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                draft_sampled,
+                pos,
+                max_num_reqs,
+            )
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                num_sampled,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                samp.req_states.prefill_len.gpu,
+            )
+            sampler_output = SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                sampling_mask_tensors=None,
+            )
+            return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+        return orig_sample(self, hidden_states, input_batch, grammar_output)
+
+    runner_cls.sample = sample_with_trust_fast_verify
+    runner_cls._kaillm_trust_fast_verify_patched = True
 
 
 def _resolve_qsa_budget_override(config, prefix: str = "") -> int | None:
@@ -2633,6 +2933,10 @@ def install() -> None:
         _patch_mtp_draft_cudagraphs()
     except ImportError:
         # vLLM without the model runner v2 target-dependent speculator.
+        pass
+    try:
+        _patch_trust_draft_fast_verify()
+    except ImportError:
         pass
     try:
         from . import prefill_metrics
