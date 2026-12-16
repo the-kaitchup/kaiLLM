@@ -1083,29 +1083,35 @@ def build_phase2b_probe_pool(
     _add("p04_k4v2_topk5_mild_k7", "Fast MTP K=7 + k4v2 + QSA512 + top_k=5 + mild lossy + hmm3", kv="k4v2", qsa_budget=512, spec_tokens=7, loop_breaker="hmm3", env={
         **fast_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "5", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.22", "KAILLM_QWEN4_MOE_MIN_K": "3",
-        "KAILLM_T2_LOSSY_SPEC": "1",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.18", "KAILLM_QWEN4_MOE_MIN_K": "3",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
         "KAILLM_T2_SPEC_BETA": "1.8", "KAILLM_T2_SPEC_MAX_GAP": "1.8",
-        "KAILLM_T2_SPEC_GREEDY_GAP": "0.5", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_SPEC_CONF_THR": "0.85", "KAILLM_T2_SPEC_TIGHT_GAP": "0.35",
+        "KAILLM_T2_SPEC_GREEDY_GAP": "0.5",
     })
     _add("p05_tq25_topk4_skip6gdn_k8", "Tiny MTP K=8 + tq25 + QSA512 + top_k=4 + skip 6 GDN + med lossy", kv="tq25", qsa_budget=512, spec_tokens=8, loop_breaker="hmm3", env={
         **tiny_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.28", "KAILLM_QWEN4_MOE_MIN_K": "2",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.22", "KAILLM_QWEN4_MOE_MIN_K": "2",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:6",
-        "KAILLM_T2_LOSSY_SPEC": "1",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
         "KAILLM_T2_SPEC_BETA": "2.4", "KAILLM_T2_SPEC_MAX_GAP": "2.5",
-        "KAILLM_T2_SPEC_GREEDY_GAP": "1.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_SPEC_CONF_THR": "0.86", "KAILLM_T2_SPEC_TIGHT_GAP": "0.45",
+        "KAILLM_T2_SPEC_GREEDY_GAP": "1.0",
     })
     _add("p06_tq25_topk4_skip10gdn_k10", "Tiny MTP K=10 + tq25 + QSA384 + top_k=4 + skip 10 GDN + Q4 dense", kv="tq25", qsa_budget=384, spec_tokens=10, loop_breaker="hmm3", env={
         **tiny_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.32", "KAILLM_QWEN4_MOE_MIN_K": "2",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.25", "KAILLM_QWEN4_MOE_MIN_K": "2",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:10",
-        "KAILLM_T2_LOSSY_SPEC": "1",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
         "KAILLM_T2_SPEC_BETA": "3.0", "KAILLM_T2_SPEC_MAX_GAP": "3.2",
-        "KAILLM_T2_SPEC_GREEDY_GAP": "1.4", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_SPEC_CONF_THR": "0.88", "KAILLM_T2_SPEC_TIGHT_GAP": "0.55",
+        "KAILLM_T2_SPEC_GREEDY_GAP": "1.4",
     })
 
     # Tier 7–10: Aggressive to Ultra >=10x (u4 shortlist K=12..23 for B=8 KV fit & quality + K=31 ceiling!)
@@ -1113,11 +1119,13 @@ def build_phase2b_probe_pool(
         **tiny_mtp, **lmhead_u4, **dense_fast,
         "KAILLM_ACT_QUANT_DENSE": "sym4_i8",
         "KAILLM_QWEN4_MOE_TOPK": "3", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
-        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.35", "KAILLM_QWEN4_MOE_MIN_K": "1",
+        "KAILLM_QWEN4_MOE_PROB_THRESH": "0.25", "KAILLM_QWEN4_MOE_MIN_K": "2",
         "KAILLM_QWEN4_SKIP_GDN_LAYERS": "count:12",
-        "KAILLM_T2_LOSSY_SPEC": "1",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
         "KAILLM_T2_SPEC_BETA": "4.0", "KAILLM_T2_SPEC_MAX_GAP": "4.5",
-        "KAILLM_T2_SPEC_GREEDY_GAP": "2.0", "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
+        "KAILLM_T2_SPEC_CONF_THR": "0.90", "KAILLM_T2_SPEC_TIGHT_GAP": "0.60",
+        "KAILLM_T2_SPEC_GREEDY_GAP": "1.5",
     })
     _add("p08_nano_k15_keep16_topk3_td", "Nano u4-16k MTP K=15 + tq25 + QSA256 + keep:16 layers + top_k=3 + trust-draft", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="strong", env={
         **nano_mtp_u4, **lmhead_u4, **dense_fast,
