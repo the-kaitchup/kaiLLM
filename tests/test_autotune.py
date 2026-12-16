@@ -174,8 +174,14 @@ class AutotuneTests(unittest.TestCase):
             md = autotune.render_markdown_table(loaded)
             csv_txt = autotune.render_csv_table(loaded)
             self.assertIn("| L5 |", md)
+            self.assertIn("| Base |", md)
+            self.assertIn("Decode Speed & Quality", md)
+            self.assertIn("Prefill Speed, Runtime Health & Configuration", md)
+            self.assertIn("LongCtx Acc", md)
             self.assertIn("★", md)
             self.assertIn("token_efficiency", csv_txt)
+            self.assertIn("prefill_b1_tok_s", csv_txt)
+            self.assertIn("long_ctx_acc", csv_txt)
             self.assertIn("tq4_full_act", csv_txt)
 
     def test_cli_autotune_dry_run_and_render_only(self):
@@ -368,8 +374,58 @@ class AutotuneTests(unittest.TestCase):
         md = autotune.render_markdown_table(prof)
         # Unknown weight (0 bytes) omitted cleanly; B=8 zero-preemption footer surfaces L4 over KV-OOM L2!
         self.assertNotIn("0.00 GiB", md)
-        self.assertIn("Recommended operating points (B=8, zero-preemption)", md)
+        self.assertIn("Recommended operating points (Decode B=8, zero-preemption)", md)
         self.assertIn("`near_lossless_kl005` → **L4**", md)
+
+    def test_long_ctx_60pt_suite_generation_and_grading(self):
+        fv = _load_module("run_fast_val", SCRIPTS_DIR / "run_fast_val.py")
+        hay_ids = list(range(1, 20000))
+        # Deterministic word-level mock tokenizer/detokenizer for offline unit test
+        vocab: dict[str, int] = {}
+        rev: dict[int, str] = {}
+
+        def _tok(txt: str) -> list[int]:
+            out = []
+            for w in txt.split(" "):
+                if w not in vocab:
+                    tid = 100000 + len(vocab)
+                    vocab[w] = tid
+                    rev[tid] = w
+                out.append(vocab[w])
+            return out
+
+        def _detok(ids: list[int]) -> str:
+            return " ".join(rev.get(i, f"h{i}") for i in ids)
+
+        total_pts = 0
+        for L in (16384, 32768, 57344):
+            for fam in fv.LONG_CTX_FAMILIES:
+                spec = fv._build_long_ctx_spec(fam, L)
+                total_pts += spec["points"]
+                prompt = fv._scatter_spec_into_prompt(spec, hay_ids, tokenize_fn=_tok, detokenize_fn=_detok)
+                self.assertIsNotNone(prompt)
+                # Every expected record must survive scattering into the prompt
+                for _, rec in spec["placements"]:
+                    self.assertIn(rec, prompt)
+
+                # Perfect JSON response (even wrapped in prose + markdown fence) scores full points
+                resp_ok = "Step-by-step check complete.\n```json\n" + json.dumps(spec["expected"]) + "\n```"
+                g_ok = fv.grade_long_ctx_response(fam, spec["expected"], resp_ok)
+                self.assertEqual(g_ok["earned"], spec["points"])
+                self.assertEqual(g_ok["total"], spec["points"])
+
+                # Partial corruption earns exact partial credit
+                bad = dict(spec["expected"])
+                first_k = next(iter(bad))
+                bad[first_k] = -999999 if isinstance(bad[first_k], int) else "WRONG"
+                g_part = fv.grade_long_ctx_response(fam, spec["expected"], json.dumps(bad))
+                self.assertEqual(g_part["earned"], spec["points"] - 1)
+
+                # Truncated/unparseable response scores 0 cleanly
+                g_zero = fv.grade_long_ctx_response(fam, spec["expected"], "Thinking... truncated before JSON")
+                self.assertEqual(g_zero["earned"], 0)
+        # Exactly 60 partial-credit points across 3 lengths x 4 families (20 per length)!
+        self.assertEqual(total_pts, 60)
 
 
 if __name__ == "__main__":

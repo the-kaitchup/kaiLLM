@@ -548,9 +548,10 @@ def annotate_pareto_and_derived(
     *,
     target_batch: int = 1,
 ) -> list[dict[str, Any]]:
-    """Compute token-efficiency adjusted throughput, speedups vs L0, and 2D Pareto frontier."""
+    """Compute token-efficiency adjusted throughput, Prefill/Decode speedups vs Base, and 2D Pareto frontier."""
     by_level = {int(e["level"]): e for e in entries}
     base = by_level.get(0)
+    base_pp8k = float(base["pp8k_tok_s"]) if (base and base.get("pp8k_tok_s")) else None
     base_b1 = _entry_batch_tok_s(base, 1, effective=False) if base else None
     base_b8 = _entry_batch_tok_s(base, 8, effective=False) if base else None
     base_acc = base.get("val_acc") if base else None
@@ -629,6 +630,8 @@ def annotate_pareto_and_derived(
 
         eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
         eff_b8 = _entry_batch_tok_s(e, 8, effective=True)
+        pp8k_val = float(e["pp8k_tok_s"]) if e.get("pp8k_tok_s") else None
+        e["pp8k_speedup"] = round(pp8k_val / base_pp8k, 3) if (pp8k_val and base_pp8k) else None
         e["speedup_b1"] = round(eff_b1 / base_b1, 3) if (eff_b1 and base_b1) else None
         e["speedup_b8"] = round(eff_b8 / base_b8, 3) if (eff_b8 and base_b8) else None
 
@@ -751,82 +754,94 @@ def _fmt_num(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
     return f"{val:{fmt}}{suffix}"
 
 
+def _lvl_tag(lvl: int) -> str:
+    return "Base" if int(lvl) == 0 else f"L{int(lvl)}"
+
+
 def render_markdown_table(profile: dict[str, Any]) -> str:
-    """Render a clean Markdown Pareto table across all evaluated levels."""
+    """Render clean Markdown Pareto tables with strictly one value per cell,
+    plain English headers, and explicit Prefill vs Decode separation."""
     gpu = profile.get("gpu") or {}
     model = profile.get("model") or {}
     wt_bytes = int(model.get("vram_weight_bytes") or 0)
     wt_seg = f" | **Weights**: `{wt_bytes / _GIB:.2f} GiB`" if wt_bytes > 0 else ""
-    header = [
-        f"### kaiLLM Autotune Pareto Table — `{model.get('name', '?')}` on `{gpu.get('name', '?')}` (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
+    entries = list(profile.get("levels") or [])
+
+    lines = [
+        f"### {model.get('name', '?')} on {gpu.get('name', '?')} (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
         "",
         f"- **Format**: `{model.get('checkpoint_format', '?')}`{wt_seg} | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
+        "- **Baseline (`Base`)**: Lossless MTP (`K=3` where supported) + exact BF16 KV. Speedups are relative to `Base`.",
         "",
-        "| Lvl | Name | Act / KV / QSA / TopK / Spec | Status | B=1 (4k) | B=1 (64k) | B=2 | B=4 | B=8 | ChatMTP | 8gDiv | TokEff (Raw) | Eff B=1 | PP8k | EAR@10 | ΔKL@10 | LongKL | Needle | ValAcc | VRAM GiB | Preempt | Pareto |",
-        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "#### Decode Speed & Quality (8k-in / 64k-out, tok/s)",
+        "",
+        "| Level | Profile | Status | Decode B=1 | Decode B=2 | Decode B=4 | Decode B=8 | Token Efficiency | Effective Decode B=1 | Decode Speedup | EAR | KLD | Long KLD | LongCtx Acc | Short Val Acc | Pareto |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
-    rows = []
-    for e in profile.get("levels") or []:
-        sp = e.get("spec") or {}
-        cfg_str = (
-            f"`{sp.get('activation_quant', '-')}` / `{sp.get('kv_mode', '-')}` / "
-            f"{sp.get('qsa_budget', '-')} / k{sp.get('moe_topk', '-')} / "
-            f"{'off' if not sp.get('spec_tokens') else 'K' + str(sp.get('spec_tokens'))}"
-        )
+
+    for e in entries:
         raw_b = e.get("batch_tok_s") or {}
-        b_pre = e.get("batch_preemptions") or {}
         b_st = e.get("batch_status") or {}
 
-        def _fmt_b(b_key: str) -> str:
+        def _fmt_dec(b_key: str) -> str:
             st = b_st.get(b_key)
             if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
                 return "KV-OOM"
             val = raw_b.get(b_key)
-            if val is None:
-                return "-"
-            s = _fmt_num(val)
-            if int(b_pre.get(b_key) or 0) > 0:
-                return f"{s}*"
-            return s
+            return _fmt_num(val) if val is not None else "-"
 
         eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
-        vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
         ear_val = e.get("ear_short") if e.get("ear_short") is not None else _entry_ear(e)
         dkl_val = e.get("delta_kld_short") if e.get("delta_kld_short") is not None else e.get("kld_short")
-        tok_eff_g = e.get("token_efficiency", 1.0)
-        tok_eff_r = e.get("raw_token_efficiency", tok_eff_g)
-        tok_eff_cell = (
-            f"{_fmt_num(tok_eff_g, '.3f', 'x')} ({_fmt_num(tok_eff_r, '.2f', 'x')})"
-            if tok_eff_r is not None and abs(float(tok_eff_r) - float(tok_eff_g)) >= 0.005
-            else _fmt_num(tok_eff_g, ".3f", "x")
-        )
         status_str = str(e.get("status", "?"))
         if status_str == "planned":
             feas = e.get("feasibility") or {}
             if feas.get("feasible") is False:
-                status_str = "planned (OOM)"
+                status_str = "planned-oom"
             elif feas.get("max_feasible_batch"):
-                status_str = f"planned (<=B{feas['max_feasible_batch']})"
-        rows.append(
-            f"| L{e['level']} | `{e['name']}` | {cfg_str} | {status_str} | "
-            f"{_fmt_num(e.get('b1_4k_tok_s'))} | {_fmt_b('1')} | {_fmt_b('2')} | "
-            f"{_fmt_b('4')} | {_fmt_b('8')} | "
-            f"{_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | {_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
-            f"{tok_eff_cell} | {_fmt_num(eff_b1)} | "
-            f"{_fmt_num(e.get('pp8k_tok_s'), '.0f')} | {_fmt_num(ear_val, '.4f')} | "
-            f"{_fmt_num(dkl_val, '.4f')} | {_fmt_num(e.get('kld_long'), '.4f')} | "
-            f"{_fmt_num(e.get('needle_acc'), '.2f')} | {_fmt_num(e.get('val_acc'), '.3f')} | "
-            f"{_fmt_num(vram_gib, '.2f')} | {e.get('preemptions', 0)} | "
-            f"{'★' if e.get('pareto_optimal') else ''} |"
+                status_str = f"planned-B{feas['max_feasible_batch']}"
+        lines.append(
+            f"| {_lvl_tag(int(e['level']))} | `{e['name']}` | {status_str} | "
+            f"{_fmt_dec('1')} | {_fmt_dec('2')} | {_fmt_dec('4')} | {_fmt_dec('8')} | "
+            f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | {_fmt_num(eff_b1)} | "
+            f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | "
+            f"{_fmt_num(ear_val, '.4f')} | {_fmt_num(dkl_val, '.4f')} | "
+            f"{_fmt_num(e.get('kld_long'), '.4f')} | {_fmt_num(e.get('long_ctx_acc'), '.3f')} | "
+            f"{_fmt_num(e.get('val_acc'), '.3f')} | {'★' if e.get('pareto_optimal') else ''} |"
         )
+
+    lines.extend([
+        "",
+        "#### Prefill Speed, Runtime Health & Configuration (8k-in, tok/s)",
+        "",
+        "| Level | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Decode B=1 (4k) | Chat MTP Len | 8-Gram Diversity | Raw Token Efficiency | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Spec Tokens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|",
+    ])
+    for e in entries:
+        sp = e.get("spec") or {}
+        pp_b = e.get("batch_pp_tok_s") or {}
+        pp1 = pp_b.get("1") if pp_b.get("1") is not None else e.get("pp8k_tok_s")
+        vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
+        spec_toks = sp.get("spec_tokens")
+        lines.append(
+            f"| {_lvl_tag(int(e['level']))} | "
+            f"{_fmt_num(pp1, '.0f')} | {_fmt_num(pp_b.get('2'), '.0f')} | "
+            f"{_fmt_num(pp_b.get('4'), '.0f')} | {_fmt_num(pp_b.get('8'), '.0f')} | "
+            f"{_fmt_num(e.get('pp8k_speedup'), '.2f', 'x')} | "
+            f"{_fmt_num(e.get('b1_4k_tok_s'))} | {_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | "
+            f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
+            f"{_fmt_num(e.get('raw_token_efficiency', e.get('token_efficiency', 1.0)), '.3f')} | "
+            f"{_fmt_num(vram_gib, '.2f')} | {int(e.get('preemptions') or 0)} | "
+            f"`{sp.get('activation_quant', '-')}` | `{sp.get('kv_mode', '-')}` | "
+            f"{sp.get('qsa_budget', '-')} | {sp.get('moe_topk', '-')} | "
+            f"{0 if not spec_toks else int(spec_toks)} |"
+        )
+
     recs = profile.get("recommended_levels") or {}
-    footer = []
     if recs:
-        rec_items = ", ".join(f"`{k}` → **L{v}**" for k, v in recs.items())
-        footer = ["", f"**Recommended operating points (B=1)**: {rec_items}"]
-        # Also surface highest zero-preemption multi-batch (B=8 or B=4) operating points when distinct from B=1
-        entries = list(profile.get("levels") or [])
+        rec_items = ", ".join(f"`{k}` → **{_lvl_tag(v)}**" for k, v in recs.items())
+        lines.extend(["", f"**Recommended operating points (Decode B=1)**: {rec_items}"])
         by_lvl = {int(e["level"]): e for e in entries}
         for hi_b in (8, 4):
             hi_valid = [
@@ -838,7 +853,6 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
             if not hi_valid:
                 continue
             hi_recs = compute_recommended_tiers(profile, target_batch=hi_b)
-            # Filter out fallback levels that do not actually run zero-preemption at hi_b
             hi_clean = {
                 k: v for k, v in hi_recs.items()
                 if k != "exact"
@@ -847,23 +861,27 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
                 and _entry_batch_tok_s(by_lvl[v], hi_b, effective=True) is not None
             }
             if hi_clean and any(hi_clean.get(k) != recs.get(k) for k in hi_clean):
-                hi_items = ", ".join(f"`{k}` → **L{v}**" for k, v in hi_clean.items())
-                footer.append(f"**Recommended operating points (B={hi_b}, zero-preemption)**: {hi_items}")
+                hi_items = ", ".join(f"`{k}` → **{_lvl_tag(v)}**" for k, v in hi_clean.items())
+                lines.append(f"**Recommended operating points (Decode B={hi_b}, zero-preemption)**: {hi_items}")
             break
-    return "\n".join(header + rows + footer) + "\n"
+    return "\n".join(lines) + "\n"
 
 
 def render_csv_table(profile: dict[str, Any]) -> str:
-    """Render a machine-readable CSV table of all evaluated levels."""
+    """Render a machine-readable CSV table of all evaluated levels (strictly one value per cell)."""
     buf = io.StringIO()
     cols = [
-        "gpu", "compute_capability", "model", "format", "level", "name", "risk_tier",
+        "gpu", "compute_capability", "model", "format", "level", "level_tag", "name", "risk_tier",
         "activation_quant", "kv_mode", "qsa_budget", "moe_topk", "spec_mode", "spec_tokens",
-        "loop_breaker", "status", "b1_4k_tok_s", "b1_tok_s", "b2_tok_s", "b4_tok_s", "b8_tok_s",
+        "loop_breaker", "status",
+        "prefill_b1_tok_s", "prefill_b2_tok_s", "prefill_b4_tok_s", "prefill_b8_tok_s", "prefill_speedup",
+        "decode_b1_4k_tok_s", "decode_b1_tok_s", "decode_b2_tok_s", "decode_b4_tok_s", "decode_b8_tok_s",
         "unique_8gram_ratio", "chat_mtp_accept_rate", "chat_mtp_mean_accept_len", "chat_decode_tok_s",
-        "raw_token_efficiency", "token_efficiency", "eff_b1_tok_s", "eff_b8_tok_s", "speedup_b1", "speedup_b8",
-        "pp8k_tok_s", "mtp_accept_rate", "ear_short", "kld_short", "delta_kld_short", "ear_long", "kld_long",
-        "needle_acc", "val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
+        "raw_token_efficiency", "token_efficiency", "eff_decode_b1_tok_s", "eff_decode_b8_tok_s",
+        "decode_speedup_b1", "decode_speedup_b8",
+        "mtp_accept_rate", "ear", "kld_raw", "kld_delta", "ear_long", "kld_long",
+        "long_ctx_acc", "long_ctx_16k", "long_ctx_32k", "long_ctx_57k",
+        "short_val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
         "preemptions", "pareto_optimal",
     ]
     writer = csv.DictWriter(buf, fieldnames=cols)
@@ -874,12 +892,15 @@ def render_csv_table(profile: dict[str, Any]) -> str:
         sp = e.get("spec") or {}
         raw_b = e.get("batch_tok_s") or {}
         eff_b = e.get("batch_effective_tok_s") or {}
+        pp_b = e.get("batch_pp_tok_s") or {}
+        lc_len = e.get("long_ctx_by_len") or {}
         writer.writerow({
             "gpu": gpu.get("name", ""),
             "compute_capability": gpu.get("compute_capability", ""),
             "model": model.get("name", ""),
             "format": model.get("checkpoint_format", ""),
             "level": e.get("level"),
+            "level_tag": _lvl_tag(int(e["level"])),
             "name": e.get("name"),
             "risk_tier": sp.get("risk_tier", ""),
             "activation_quant": sp.get("activation_quant", ""),
@@ -890,30 +911,37 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "spec_tokens": sp.get("spec_tokens", ""),
             "loop_breaker": sp.get("loop_breaker", ""),
             "status": e.get("status", ""),
-            "b1_4k_tok_s": e.get("b1_4k_tok_s", ""),
-            "b1_tok_s": raw_b.get("1", ""),
-            "b2_tok_s": raw_b.get("2", ""),
-            "b4_tok_s": raw_b.get("4", ""),
-            "b8_tok_s": raw_b.get("8", ""),
+            "prefill_b1_tok_s": pp_b.get("1", e.get("pp8k_tok_s", "")),
+            "prefill_b2_tok_s": pp_b.get("2", ""),
+            "prefill_b4_tok_s": pp_b.get("4", ""),
+            "prefill_b8_tok_s": pp_b.get("8", ""),
+            "prefill_speedup": e.get("pp8k_speedup", ""),
+            "decode_b1_4k_tok_s": e.get("b1_4k_tok_s", ""),
+            "decode_b1_tok_s": raw_b.get("1", ""),
+            "decode_b2_tok_s": raw_b.get("2", ""),
+            "decode_b4_tok_s": raw_b.get("4", ""),
+            "decode_b8_tok_s": raw_b.get("8", ""),
             "unique_8gram_ratio": e.get("unique_8gram_ratio", ""),
             "chat_mtp_accept_rate": e.get("chat_mtp_accept_rate", ""),
             "chat_mtp_mean_accept_len": e.get("chat_mtp_mean_accept_len", ""),
             "chat_decode_tok_s": e.get("chat_decode_tok_s", ""),
             "raw_token_efficiency": e.get("raw_token_efficiency", ""),
             "token_efficiency": e.get("token_efficiency", ""),
-            "eff_b1_tok_s": eff_b.get("1", ""),
-            "eff_b8_tok_s": eff_b.get("8", ""),
-            "speedup_b1": e.get("speedup_b1", ""),
-            "speedup_b8": e.get("speedup_b8", ""),
-            "pp8k_tok_s": e.get("pp8k_tok_s", ""),
+            "eff_decode_b1_tok_s": eff_b.get("1", ""),
+            "eff_decode_b8_tok_s": eff_b.get("8", ""),
+            "decode_speedup_b1": e.get("speedup_b1", ""),
+            "decode_speedup_b8": e.get("speedup_b8", ""),
             "mtp_accept_rate": e.get("mtp_accept_rate", ""),
-            "ear_short": e.get("ear_short", ""),
-            "kld_short": e.get("kld_short", ""),
-            "delta_kld_short": e.get("delta_kld_short", ""),
+            "ear": e.get("ear_short", ""),
+            "kld_raw": e.get("kld_short", ""),
+            "kld_delta": e.get("delta_kld_short", ""),
             "ear_long": e.get("ear_long", ""),
             "kld_long": e.get("kld_long", ""),
-            "needle_acc": e.get("needle_acc", ""),
-            "val_acc": e.get("val_acc", ""),
+            "long_ctx_acc": e.get("long_ctx_acc", ""),
+            "long_ctx_16k": lc_len.get("16384", ""),
+            "long_ctx_32k": lc_len.get("32768", ""),
+            "long_ctx_57k": lc_len.get("57344", ""),
+            "short_val_acc": e.get("val_acc", ""),
             "val_acc_retention": e.get("val_acc_retention", ""),
             "loop_rate": e.get("loop_rate", ""),
             "peak_vram_mib": e.get("peak_vram_mib", ""),
@@ -1138,7 +1166,9 @@ def run_autotune(
             "ear_short": None,
             "kld_long": None,
             "ear_long": None,
-            "needle_acc": None,
+            "long_ctx_acc": None,
+            "long_ctx_by_len": None,
+            "long_ctx_by_family": None,
             "val_acc": None,
             "val_total_tokens": None,
             "val_acc_retention": None,
@@ -1220,6 +1250,20 @@ def run_autotune(
                         entry["batch_tok_s"] = sdata.get("batch_tok_s") or {}
                         entry["batch_per_req_tok_s"] = sdata.get("batch_per_req_tok_s") or {}
                         entry["pp8k_tok_s"] = sdata.get("pp8k_tok_s")
+                        entry["batch_pp_tok_s"] = sdata.get("batch_pp_tok_s") or {}
+                        entry["b1_4k_tok_s"] = sdata.get("b1_4k_tok_s")
+                        entry["unique_8gram_ratio"] = sdata.get("unique_8gram_ratio")
+                        batches_raw = sdata.get("batches") or {}
+                        entry["batch_preemptions"] = {
+                            str(bk): int(bv["preemptions"] or 0)
+                            for bk, bv in batches_raw.items()
+                            if isinstance(bv, dict) and "preemptions" in bv
+                        }
+                        entry["batch_status"] = {
+                            str(bk): str(bv["status"])
+                            for bk, bv in batches_raw.items()
+                            if isinstance(bv, dict) and bv.get("status")
+                        }
                         if sdata.get("peak_vram_mib"):
                             peak_vram = max(peak_vram, float(sdata["peak_vram_mib"]))
                     else:
@@ -1259,9 +1303,17 @@ def run_autotune(
                         entry["ear_short"] = vdata.get("ear_short")
                         entry["kld_long"] = vdata.get("kld_long")
                         entry["ear_long"] = vdata.get("ear_long")
-                        entry["needle_acc"] = vdata.get("needle_acc")
+                        entry["long_ctx_acc"] = vdata.get("long_ctx_acc")
+                        entry["long_ctx_by_len"] = vdata.get("long_ctx_by_len")
+                        entry["long_ctx_by_family"] = vdata.get("long_ctx_by_family")
                         entry["val_acc"] = vdata.get("val_acc")
                         entry["val_total_tokens"] = vdata.get("val_total_tokens")
+                        entry["raw_token_efficiency"] = vdata.get("raw_token_efficiency")
+                        entry["token_efficiency"] = vdata.get("token_efficiency")
+                        entry["token_efficiency_ci95"] = vdata.get("token_efficiency_ci95")
+                        entry["chat_decode_tok_s"] = vdata.get("chat_decode_tok_s")
+                        entry["chat_mtp_accept_rate"] = vdata.get("chat_mtp_accept_rate")
+                        entry["chat_mtp_mean_accept_len"] = vdata.get("chat_mtp_mean_accept_len")
                         entry["loop_rate"] = vdata.get("loop_rate")
 
                 m_after = _scrape_metrics(base_url)
