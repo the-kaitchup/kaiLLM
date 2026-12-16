@@ -1607,6 +1607,69 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             _, ids_prd = experts_prune.router.select_experts(x_dec)
             self.assertTrue(bool((ids_prd == -1).any()), "Pure decode must prune low-weight experts")
 
+    def test_lossy_spec_shortlist_repeat_penalty_applied_before_draft_logits_cache(self):
+        """#178: KAILLM_QWEN4_MTP_REPEAT_PENALTY applies on LOSSY_ACCEPT_ALL=0 shortlist before draft_logits."""
+        try:
+            from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
+        except ImportError:
+            self.skipTest("vllm speculator not installed in this Python env")
+
+        rp._patch_mtp_draft_cudagraphs()
+        seen_logits = []
+
+        def _fake_gumbel(logits, idx_mapping, temperature, seeds, sample_src_positions, **kw):
+            seen_logits.append(logits.clone())
+            return logits.argmax(dim=-1)
+
+        class _DummySpec:
+            vocab_size = 16
+            max_num_reqs = 4
+            draft_watermarker = None
+            use_fp64_gumbel = False
+
+            def __init__(self):
+                self.model = SimpleNamespace(
+                    _kaillm_mtp_shortlist_ids=torch.tensor([2, 5, 9, 12], dtype=torch.int64),
+                    _kaillm_mtp_shortlist_vocab=16,
+                )
+
+            def compute_draft_logits(self, hidden_states, spec_step_idx):
+                # Shortlist col 1 (global token 5) leads col 2 (global token 9) by +1.0
+                return torch.tensor([[0.0, 2.0, 1.0, 0.0]], dtype=torch.float32)
+
+            def _maybe_predict_acceptance(self, *a, **kw):
+                pass
+
+        spec_obj = _DummySpec()
+        idx_map = torch.tensor([0], dtype=torch.int32)
+        dummy_cache = torch.zeros((1, 4, 16), dtype=torch.float32)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_LOSSY_ACCEPT_ALL": "0", "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.5"},
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_fake_gumbel),
+        ):
+            t0 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                spec_obj, torch.zeros((1, 4)), torch.zeros((1,), dtype=torch.int64),
+                idx_map, torch.ones((4,)), torch.zeros((4,), dtype=torch.int64),
+                torch.tensor(0, dtype=torch.int64), dummy_cache,
+            )
+            t1 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                spec_obj, torch.zeros((1, 4)), torch.zeros((1,), dtype=torch.int64),
+                idx_map, torch.ones((4,)), torch.zeros((4,), dtype=torch.int64),
+                torch.tensor(1, dtype=torch.int64), dummy_cache,
+            )
+
+        # Step 0 picks global token 5 (logit 2.0 > 1.0) and records global id 5.
+        self.assertEqual(int(t0[0].item()), 5)
+        self.assertAlmostEqual(float(seen_logits[0][0, 5].item()), 2.0, places=5)
+        # Step 1 penalizes global token 5 by 1.5*1.5 = -2.25 BEFORE gumbel_sample/logits_cache -> 2.0-2.25=-0.25 < 1.0 -> picks 9!
+        self.assertAlmostEqual(float(seen_logits[1][0, 5].item()), -0.25, places=5)
+        self.assertEqual(int(t1[0].item()), 9)
+
 
 if __name__ == "__main__":
     unittest.main()

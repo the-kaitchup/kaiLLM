@@ -2139,7 +2139,7 @@ def _patch_mtp_draft_cudagraphs() -> None:
                         num_steps=num_steps,
                     )
                 logits = self.compute_draft_logits(hidden_states, spec_step_idx)
-                use_rpen = repeat_pen > 0.0 and (draft_logits is None or trust_draft_all)
+                use_rpen = repeat_pen > 0.0
                 recent_buf = _get_draft_recent_buf(self, logits.device) if use_rpen else None
                 if use_rpen and recent_buf is not None:
                     apply_draft_repeat_penalty(logits, idx_mapping, draft_step, recent_buf, repeat_pen)
@@ -2212,6 +2212,13 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 device=logits_short.device,
             )
             full_logits.index_copy_(1, shortlist_ids, logits_short)
+            recent_buf = (
+                _get_draft_recent_buf(self, full_logits.device) if repeat_pen > 0.0 else None
+            )
+            if recent_buf is not None:
+                apply_draft_repeat_penalty(
+                    full_logits, idx_mapping, draft_step, recent_buf, repeat_pen
+                )
             sampler = (
                 base_spec_mod.gumbel_sample
                 if self.draft_watermarker is None
@@ -2229,6 +2236,8 @@ def _patch_mtp_draft_cudagraphs() -> None:
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
             )
+            if recent_buf is not None:
+                record_draft_recent_token(sampled, idx_mapping, draft_step, recent_buf)
             self._maybe_predict_acceptance(full_logits, idx_mapping, draft_step)
             return sampled
 

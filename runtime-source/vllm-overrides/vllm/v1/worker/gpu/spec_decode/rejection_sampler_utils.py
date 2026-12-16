@@ -887,7 +887,9 @@ def _rejection_kernel(
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
-                            in_loop = gram5_rep | rep4_same | pingpong5
+                            rep3_same = (draft_sampled == prev_token) & (draft_sampled == prev2_token)
+                            pingpong4 = (draft_sampled == prev2_token) & (prev_token == prev3_token)
+                            in_loop = gram5_rep | rep3_same | pingpong4
                         else:
                             in_loop = (
                                 (draft_sampled == prev_token)
@@ -1183,7 +1185,9 @@ def _rejection_kernel(
                         ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                     else:
                         if NO_BI_GUARD:
-                            in_loop = gram5_rep | rep4_same | pingpong5
+                            rep3_same = (draft_sampled == prev_token) & (draft_sampled == prev2_token)
+                            pingpong4 = (draft_sampled == prev2_token) & (prev_token == prev3_token)
+                            in_loop = gram5_rep | rep3_same | pingpong4
                         else:
                             in_loop = (
                                 (draft_sampled == prev_token)
