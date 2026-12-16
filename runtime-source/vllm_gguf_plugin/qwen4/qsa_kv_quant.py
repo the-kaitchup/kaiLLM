@@ -2925,3 +2925,249 @@ def warmup_qsa_kv_quant(
             if pre_rot:
                 warmed.append((cfg.mode, cfg.slot_bytes, num_splits))
     return tuple(warmed)
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_reqs", "num_tokens", "max_num_work"])
+    def _update_qsa_draft_decode_metadata_kernel(
+        query_start_loc_ptr,
+        seq_lens_ptr,
+        common_slot_mapping_ptr,
+        block_table_ptr,
+        token_to_req_ptr,
+        logical_positions_ptr,
+        visible_blocks_ptr,
+        slot_mapping_ptr,
+        k_work_metadata_ptr,
+        block_table_stride_0: tl.constexpr,
+        block_table_stride_1: tl.constexpr,
+        num_reqs,
+        num_tokens,
+        max_num_work,
+        storage_block_size: tl.constexpr,
+        compress_ratio: tl.constexpr,
+        circular_buffer_size: tl.constexpr,
+        num_block_table_columns: tl.constexpr,
+        HAS_K_WORK: tl.constexpr,
+        UPDATE_SLOT_MAPPING: tl.constexpr,
+        CHECK_COMMON_SLOT: tl.constexpr,
+        TOKEN_BLOCK_SIZE: tl.constexpr,
+        WORK_BLOCK_SIZE: tl.constexpr,
+    ) -> None:
+        pid = tl.program_id(0)
+        # Live active request count on GPU from query_start_loc[num_reqs]
+        # (handles padded FULL CUDA graphs without any host-device sync!).
+        num_mapped_tokens = tl.load(query_start_loc_ptr + num_reqs)
+
+        token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
+        store_mask = token_idx < num_tokens
+        active = (token_idx < num_mapped_tokens) & (token_idx < num_reqs)
+
+        # In uniform 1-token draft decode, active token_idx == req_idx (query_len == 1).
+        safe_req = tl.where(active, token_idx, 0)
+        seq_len = tl.load(seq_lens_ptr + safe_req, mask=active, other=0)
+        logical_position = tl.where(active, seq_len - 1, -1)
+
+        tl.store(
+            token_to_req_ptr + token_idx,
+            tl.where(active, token_idx, 0).to(tl.int32),
+            mask=store_mask,
+        )
+        tl.store(
+            logical_positions_ptr + token_idx,
+            logical_position.to(tl.int64),
+            mask=store_mask,
+        )
+        visible_blocks = tl.where(
+            active,
+            tl.maximum(
+                0,
+                tl.minimum(
+                    (logical_position + 1) // compress_ratio,
+                    seq_len // compress_ratio,
+                ),
+            ),
+            0,
+        ).to(tl.int32)
+        tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+
+        if UPDATE_SLOT_MAPPING:
+            if circular_buffer_size > 0:
+                valid = active & (logical_position >= 0) & (num_block_table_columns > 0)
+                physical_block = tl.load(
+                    block_table_ptr + safe_req.to(tl.int64) * block_table_stride_0,
+                    mask=valid,
+                    other=-1,
+                ).to(tl.int64)
+                valid &= physical_block > 0
+                slot = physical_block * circular_buffer_size + (
+                    logical_position.to(tl.int64) % circular_buffer_size
+                )
+            else:
+                compressed_position = (
+                    tl.maximum(logical_position, 0).to(tl.int64) // compress_ratio
+                )
+                logical_block = compressed_position // storage_block_size
+                valid = (
+                    active
+                    & (logical_position >= 0)
+                    & ((logical_position + 1) % compress_ratio == 0)
+                    & (logical_block < num_block_table_columns)
+                )
+                physical_block = tl.load(
+                    block_table_ptr
+                    + safe_req.to(tl.int64) * block_table_stride_0
+                    + logical_block * block_table_stride_1,
+                    mask=valid,
+                    other=-1,
+                ).to(tl.int64)
+                valid &= physical_block >= 0
+                if CHECK_COMMON_SLOT:
+                    valid &= (
+                        tl.load(common_slot_mapping_ptr + token_idx, mask=active, other=-1)
+                        >= 0
+                    )
+                slot = physical_block * storage_block_size + (
+                    compressed_position % storage_block_size
+                )
+            tl.store(
+                slot_mapping_ptr + token_idx,
+                tl.where(valid, slot, -1).to(tl.int64),
+                mask=store_mask,
+            )
+
+        if HAS_K_WORK:
+            work = pid * WORK_BLOCK_SIZE + tl.arange(0, WORK_BLOCK_SIZE)
+            in_bounds = work < max_num_work
+            # Every active 1-token decode request has work_counts[r] == max(num_groups, 1) == 1,
+            # so work item w maps 1:1 to (request=w, work_in_request=0) for w < num_mapped_tokens.
+            w_active = in_bounds & (work < num_mapped_tokens) & (work < num_reqs)
+            tl.store(
+                k_work_metadata_ptr + work * 2,
+                tl.where(w_active, work, -1).to(tl.int32),
+                mask=in_bounds,
+            )
+            tl.store(
+                k_work_metadata_ptr + work * 2 + 1,
+                tl.where(w_active, 0, -1).to(tl.int32),
+                mask=in_bounds,
+            )
+
+
+def update_qsa_draft_decode_metadata(
+    metadata,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int,
+    common_slot_mapping: torch.Tensor | None = None,
+) -> None:
+    """In-place CUDA-graph-capturable refresh of `QSAForwardMetadata` between draft decode steps.
+
+    Matches `QSAMetadataBuilder.build()` bit-for-bit for uniform 1-token draft decode (including
+    padded FULL CUDA graphs) with zero host-device syncs, unlocking vLLM's fused multi-step
+    draft CUDA graph (`_generate_fused_drafts`) for `QWEN4_EXP_EXP_QSA_STATE`.
+    """
+    num_tokens = int(metadata.num_actual_tokens)
+    num_reqs = int(metadata.query_start_loc.shape[0]) - 1
+    if num_reqs <= 0:
+        return
+    k_work = metadata.k_work_metadata
+    has_k_work = bool(
+        circular_buffer_size == 0
+        and compress_ratio != 1
+        and k_work is not None
+        and k_work.ndim == 2
+        and k_work.shape[0] > 0
+    )
+    max_num_work = int(k_work.shape[0]) if has_k_work else 0
+    update_slot = bool(circular_buffer_size > 0 or compress_ratio != 1)
+    block_table = metadata.block_table
+
+    if HAS_TRITON and metadata.seq_lens.is_cuda:
+        num_token_blocks = (num_tokens + 127) // 128
+        num_work_blocks = (max_num_work + 255) // 256 if has_k_work else 0
+        grid = (max(num_token_blocks, num_work_blocks, 1),)
+        csm_arg = common_slot_mapping if common_slot_mapping is not None else metadata.slot_mapping
+        k_work_arg = k_work if has_k_work else metadata.token_to_req
+        _update_qsa_draft_decode_metadata_kernel[grid](
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            csm_arg,
+            block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            k_work_arg,
+            block_table.stride(0),
+            block_table.stride(1),
+            num_reqs,
+            num_tokens,
+            max_num_work,
+            storage_block_size=int(storage_block_size),
+            compress_ratio=int(compress_ratio),
+            circular_buffer_size=int(circular_buffer_size),
+            num_block_table_columns=int(block_table.shape[1]),
+            HAS_K_WORK=has_k_work,
+            UPDATE_SLOT_MAPPING=update_slot,
+            CHECK_COMMON_SLOT=(common_slot_mapping is not None),
+            TOKEN_BLOCK_SIZE=128,
+            WORK_BLOCK_SIZE=256,
+            num_warps=4,
+        )
+        return
+
+    # CPU / non-Triton exact reference implementation (also unit-tested against _build_qsa_metadata_torch).
+    dev = metadata.seq_lens.device
+    num_mapped = int(metadata.query_start_loc[num_reqs].item())
+    tok = torch.arange(num_tokens, dtype=torch.int64, device=dev)
+    active = (tok < num_mapped) & (tok < num_reqs)
+    safe_req = torch.where(active, tok, torch.zeros_like(tok))
+    seq_len = metadata.seq_lens.index_select(0, safe_req).to(torch.int64)
+    lpos = torch.where(active, seq_len - 1, torch.full_like(seq_len, -1))
+    metadata.token_to_req.copy_(torch.where(active, tok, torch.zeros_like(tok)).to(torch.int32))
+    metadata.logical_positions.copy_(lpos)
+    vis = torch.where(
+        active,
+        torch.minimum((lpos + 1) // compress_ratio, seq_len // compress_ratio).clamp_min(0),
+        torch.zeros_like(lpos),
+    ).to(torch.int32)
+    metadata.visible_blocks.copy_(vis)
+    if update_slot:
+        ncols = int(block_table.shape[1])
+        if circular_buffer_size > 0:
+            valid = active & (lpos >= 0) & (ncols > 0)
+            pblk = (
+                block_table[safe_req, 0].to(torch.int64)
+                if ncols > 0
+                else torch.full_like(lpos, -1)
+            )
+            valid = valid & (pblk > 0)
+            slots = pblk * circular_buffer_size + lpos.clamp_min(0).remainder(circular_buffer_size)
+        else:
+            cpos = lpos.clamp_min(0) // compress_ratio
+            lblk = cpos // storage_block_size
+            valid = (
+                active
+                & (lpos >= 0)
+                & ((lpos + 1).remainder(compress_ratio) == 0)
+                & (lblk < ncols)
+            )
+            safe_lblk = lblk.clamp(0, max(ncols - 1, 0))
+            pblk = (
+                block_table[safe_req, safe_lblk].to(torch.int64)
+                if ncols > 0
+                else torch.full_like(lpos, -1)
+            )
+            valid = valid & (pblk >= 0)
+            if common_slot_mapping is not None:
+                valid = valid & (common_slot_mapping[:num_tokens] >= 0)
+            slots = pblk * storage_block_size + cpos.remainder(storage_block_size)
+        metadata.slot_mapping.copy_(torch.where(valid, slots, torch.full_like(slots, -1)))
+    if has_k_work:
+        w = torch.arange(max_num_work, dtype=torch.int64, device=dev)
+        w_active = (w < num_mapped) & (w < num_reqs)
+        k_work[:, 0].copy_(torch.where(w_active, w, torch.full_like(w, -1)).to(torch.int32))
+        k_work[:, 1].copy_(torch.where(w_active, torch.zeros_like(w), torch.full_like(w, -1)).to(torch.int32))

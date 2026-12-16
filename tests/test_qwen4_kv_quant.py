@@ -1140,6 +1140,126 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertTrue(hasattr(shared_head, "gguf_compact"))
         self.assertTrue(mtp_shared._kaillm_mtp_shortlist_needs_perm)
 
+    def test_qsa_draft_decode_metadata_inplace_update_matches_upstream(self):
+        """Fix 2: in-place draft decode metadata update matches upstream _build_qsa_metadata_torch bit-for-bit."""
+        try:
+            from vllm.models.qwen4_exp.common import qsa_cache as qc
+            from vllm.v1.attention.backend import CommonAttentionMetadata
+        except ImportError:
+            self.skipTest("vllm qsa_cache not installed in this Python env")
+
+        # Padded FULL CUDA graph: num_reqs_padded=4, num_active=2 -> query_start_loc=[0, 1, 2, 2, 2]
+        num_reqs_padded = 4
+        num_tokens = 4
+        qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32)
+        t2r_cache = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
+        seq_lens = torch.tensor([15, 20, 0, 0], dtype=torch.int32)
+        # Raw circular ring block table (null block 0 for padded rows!)
+        raw_bt = torch.tensor([[3, 0], [5, 0], [0, 0], [0, 0]], dtype=torch.int32)
+        # Compressed cache block table (2 columns of 16 compressed states each)
+        comp_bt = torch.tensor([[7, 9], [4, 6], [0, 0], [0, 0]], dtype=torch.int32)
+        common_slots = torch.tensor([100, 200, -1, -1], dtype=torch.int64)
+
+        for step in range(6):
+            cur_seq = seq_lens.clone()
+            # Also advance padded rows (as vLLM's `_update_draft_inputs_kernel` does inside
+            # captured FULL CUDA graphs!) to verify padded rows stay masked via query_start_loc.
+            cur_seq += step
+            # 1. Circular buffer (QSAKeyStateCache, circular_buffer_size=16, compress_ratio=1)
+            cam_raw = CommonAttentionMetadata(
+                query_start_loc=qsl,
+                query_start_loc_cpu=qsl.clone(),
+                seq_lens=cur_seq,
+                num_reqs=num_reqs_padded,
+                num_actual_tokens=num_tokens,
+                max_query_len=1,
+                max_seq_len=64,
+                block_table_tensor=raw_bt,
+                slot_mapping=common_slots,
+            )
+            cam_raw._token_to_req_indices_cache = t2r_cache
+            ref_t2r, ref_lpos, ref_vis, ref_slot = qc._build_qsa_metadata_torch(
+                cam_raw,
+                torch.empty(num_tokens, dtype=torch.int32),
+                torch.empty(num_tokens, dtype=torch.int64),
+                torch.empty(num_tokens, dtype=torch.int32),
+                torch.empty(num_tokens, dtype=torch.int64),
+                storage_block_size=16,
+                compress_ratio=1,
+                circular_buffer_size=16,
+            )
+            meta_raw = SimpleNamespace(
+                query_start_loc=qsl,
+                seq_lens=cur_seq,
+                block_table=raw_bt,
+                token_to_req=torch.full((num_tokens,), -99, dtype=torch.int32),
+                logical_positions=torch.full((num_tokens,), -99, dtype=torch.int64),
+                visible_blocks=torch.full((num_tokens,), -99, dtype=torch.int32),
+                slot_mapping=torch.full((num_tokens,), -99, dtype=torch.int64),
+                k_work_metadata=torch.empty((0, 2), dtype=torch.int32),
+                num_actual_tokens=num_tokens,
+            )
+            qkv.update_qsa_draft_decode_metadata(
+                meta_raw,
+                storage_block_size=16,
+                compress_ratio=1,
+                circular_buffer_size=16,
+                common_slot_mapping=common_slots,
+            )
+            self.assertTrue(torch.equal(meta_raw.token_to_req, ref_t2r), f"raw t2r step={step}")
+            self.assertTrue(torch.equal(meta_raw.logical_positions, ref_lpos), f"raw lpos step={step}")
+            self.assertTrue(torch.equal(meta_raw.visible_blocks, ref_vis), f"raw vis step={step}")
+            self.assertTrue(torch.equal(meta_raw.slot_mapping, ref_slot), f"raw slot step={step}")
+
+            # 2. Compressed cache (QSACompressedKeyCache, compress_ratio=4, storage_block_size=4)
+            cam_comp = CommonAttentionMetadata(
+                query_start_loc=qsl,
+                query_start_loc_cpu=qsl.clone(),
+                seq_lens=cur_seq,
+                num_reqs=num_reqs_padded,
+                num_actual_tokens=num_tokens,
+                max_query_len=1,
+                max_seq_len=64,
+                block_table_tensor=comp_bt,
+                slot_mapping=common_slots,
+            )
+            cam_comp._token_to_req_indices_cache = t2r_cache
+            ref_kw = torch.full((num_reqs_padded, 2), -99, dtype=torch.int32)
+            ref_t2r2, ref_lpos2, ref_vis2, ref_slot2 = qc._build_qsa_metadata_torch(
+                cam_comp,
+                torch.empty(num_tokens, dtype=torch.int32),
+                torch.empty(num_tokens, dtype=torch.int64),
+                torch.empty(num_tokens, dtype=torch.int32),
+                torch.empty(num_tokens, dtype=torch.int64),
+                storage_block_size=4,
+                compress_ratio=4,
+                circular_buffer_size=0,
+                k_work_metadata_buffer=ref_kw,
+            )
+            meta_comp = SimpleNamespace(
+                query_start_loc=qsl,
+                seq_lens=cur_seq,
+                block_table=comp_bt,
+                token_to_req=torch.full((num_tokens,), -99, dtype=torch.int32),
+                logical_positions=torch.full((num_tokens,), -99, dtype=torch.int64),
+                visible_blocks=torch.full((num_tokens,), -99, dtype=torch.int32),
+                slot_mapping=torch.full((num_tokens,), -99, dtype=torch.int64),
+                k_work_metadata=torch.full((num_reqs_padded, 2), -99, dtype=torch.int32),
+                num_actual_tokens=num_tokens,
+            )
+            qkv.update_qsa_draft_decode_metadata(
+                meta_comp,
+                storage_block_size=4,
+                compress_ratio=4,
+                circular_buffer_size=0,
+                common_slot_mapping=common_slots,
+            )
+            self.assertTrue(torch.equal(meta_comp.token_to_req, ref_t2r2), f"comp t2r step={step}")
+            self.assertTrue(torch.equal(meta_comp.logical_positions, ref_lpos2), f"comp lpos step={step}")
+            self.assertTrue(torch.equal(meta_comp.visible_blocks, ref_vis2), f"comp vis step={step}")
+            self.assertTrue(torch.equal(meta_comp.slot_mapping, ref_slot2), f"comp slot step={step}")
+            self.assertTrue(torch.equal(meta_comp.k_work_metadata, ref_kw), f"comp k_work step={step}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2289,6 +2289,45 @@ def _patch_qsa_kv_quant() -> None:
         key_state_cls.get_kv_cache_spec = ring_spec_aligned
         key_state_cls._kaillm_ring_align_patched = True
 
+    # 1d. QSAMetadataBuilder in-place draft decode metadata update: unlocks vLLM's fused
+    # single-graph multi-step drafting (`_generate_fused_drafts`) for QWEN4_EXP_EXP_QSA_STATE,
+    # eliminating K eager Python metadata rebuilds (~13-15 ms/step at K=15..31!).
+    qsa_meta_builder_cls = getattr(cache_mod, "QSAMetadataBuilder", None)
+    if (
+        qsa_meta_builder_cls is not None
+        and not getattr(qsa_meta_builder_cls, "_kaillm_draft_meta_update_patched", False)
+        and os.environ.get("KAILLM_QWEN4_FUSED_DRAFT_META", "1").strip().lower()
+        not in ("0", "off", "false", "no")
+    ):
+        from .qsa_kv_quant import update_qsa_draft_decode_metadata
+
+        orig_qsa_meta_build = qsa_meta_builder_cls.build
+
+        @wraps(orig_qsa_meta_build)
+        def _qsa_meta_build_recording(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            meta = orig_qsa_meta_build(
+                self, common_prefix_len, common_attn_metadata, fast_build=fast_build
+            )
+            meta._kaillm_common_slot_mapping = common_attn_metadata.slot_mapping
+            return meta
+
+        def _qsa_update_draft_decode_metadata(self, metadata) -> None:
+            circular_sz = (
+                int(self.kv_cache_spec.block_size) if getattr(self, "is_circular_buffer", False) else 0
+            )
+            update_qsa_draft_decode_metadata(
+                metadata,
+                storage_block_size=int(self.storage_block_size),
+                compress_ratio=int(self.compress_ratio),
+                circular_buffer_size=circular_sz,
+                common_slot_mapping=getattr(metadata, "_kaillm_common_slot_mapping", None),
+            )
+
+        qsa_meta_builder_cls.supports_draft_decode_metadata_update = True
+        qsa_meta_builder_cls.build = _qsa_meta_build_recording
+        qsa_meta_builder_cls.update_draft_decode_metadata = _qsa_update_draft_decode_metadata
+        qsa_meta_builder_cls._kaillm_draft_meta_update_patched = True
+
     # 2. Qwen4ExpQSAAttention.__init__: activate fp8 or custom packed quantized QSA KV mode.
     orig_qsa_init = qsa_mod.Qwen4ExpQSAAttention.__init__
 

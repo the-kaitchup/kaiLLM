@@ -764,18 +764,36 @@ def _rejection_kernel(
                             & (hist_t0 == c32)
                         ).to(tl.int32)
                     ) > 0
-                    in_loop = (
+                    rep4_same = (
                         (draft_sampled == prev_token)
-                        | (draft_sampled == prev2_token)
-                        | bi_rep
-                        | tri_rep
+                        & (draft_sampled == prev2_token)
+                        & (draft_sampled == prev3_token)
                     )
-                    allow_relax = (~in_loop) & (TRUST_DRAFT_ALL | (~is_new_req)) & (
-                        (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                    pingpong5 = (
+                        (draft_sampled == prev2_token)
+                        & (prev_token == prev3_token)
+                        & (draft_sampled == prev4_token)
                     )
                     if TRUST_DRAFT_ALL:
+                        in_loop = gram5_rep | rep4_same | pingpong5
+                        allow_relax = (~in_loop) & (
+                            (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                        )
                         accepted = (target_argmax == draft_sampled) | allow_relax
+                        hit_g5 = in_loop & is_valid_draft
                     else:
+                        if NO_BI_GUARD:
+                            in_loop = gram5_rep | rep4_same | pingpong5
+                        else:
+                            in_loop = (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                                | bi_rep
+                                | tri_rep
+                            )
+                        allow_relax = (~in_loop) & (~is_new_req) & (
+                            (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                        )
                         target_logit = tl.load(
                             target_logits_ptr
                             + logit_idx * target_logits_stride
@@ -795,7 +813,7 @@ def _rejection_kernel(
                             & (lossy_greedy_gap > 0.0)
                             & (target_logit >= target_max_logit - lossy_greedy_gap)
                         )
-                    hit_g5 = gram5_rep & is_valid_draft
+                        hit_g5 = gram5_rep & is_valid_draft
                     accepted = tl.where(hit_g5, False, accepted)
                     ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
@@ -946,21 +964,39 @@ def _rejection_kernel(
                             & (hist_t0 == c32)
                         ).to(tl.int32)
                     ) > 0
-                    in_loop = (
+                    rep4_same = (
                         (draft_sampled == prev_token)
-                        | (draft_sampled == prev2_token)
-                        | bi_rep
-                        | tri_rep
+                        & (draft_sampled == prev2_token)
+                        & (draft_sampled == prev3_token)
                     )
-                    allow_relax = (~in_loop) & (TRUST_DRAFT_ALL | (~is_new_req)) & (
-                        (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                    pingpong5 = (
+                        (draft_sampled == prev2_token)
+                        & (prev_token == prev3_token)
+                        & (draft_sampled == prev4_token)
                     )
                     exact_accept = target_logprob > tl.log(u) + draft_logprob
                     if TRUST_DRAFT_ALL:
-                        accepted = (exact_accept | allow_relax) & (
-                            target_logprob > float("-inf")
+                        # Accept valid non-looping drafts even when target top-p/top-k masked
+                        # target_logprob to -inf; guard strictly with 5-gram / 4x-repeat / ping-pong.
+                        in_loop = gram5_rep | rep4_same | pingpong5
+                        allow_relax = (~in_loop) & (
+                            (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                         )
+                        accepted = (exact_accept | allow_relax) & is_valid_draft
+                        hit_g5 = in_loop & is_valid_draft
                     else:
+                        if NO_BI_GUARD:
+                            in_loop = gram5_rep | rep4_same | pingpong5
+                        else:
+                            in_loop = (
+                                (draft_sampled == prev_token)
+                                | (draft_sampled == prev2_token)
+                                | bi_rep
+                                | tri_rep
+                            )
+                        allow_relax = (~in_loop) & (~is_new_req) & (
+                            (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
+                        )
                         target_max_logit = _compute_global_target_max(
                             target_local_max_ptr,
                             target_local_max_stride,
@@ -983,7 +1019,7 @@ def _rejection_kernel(
                         accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
                             target_logprob > float("-inf")
                         )
-                    hit_g5 = gram5_rep & is_valid_draft & (target_logprob < -0.05)
+                        hit_g5 = gram5_rep & is_valid_draft & (target_logprob < -0.05)
                     accepted = tl.where(hit_g5, False, accepted)
                     ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
                 else:
