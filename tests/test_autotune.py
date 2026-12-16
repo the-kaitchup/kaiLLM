@@ -487,11 +487,17 @@ class AutotuneTests(unittest.TestCase):
             pool = autotune.build_phase2b_probe_pool(family=fam, capability=cap)
             self.assertGreaterEqual(len(pool), 12)
             self.assertEqual(pool[0]["id"], "base")
-            # Confirm LMHEAD_FP8_MIN_M >= 16 everywhere (never 1!)
+            self.assertNotIn("KAILLM_ACT_QUANT_MTP", pool[0]["environment"])
+            # Confirm LMHEAD_FP8_MIN_M >= 16 and KAILLM_QWEN4_KV_MODE everywhere (never QSA_KV_DTYPE!)
             for c in pool:
                 self.assertGreaterEqual(int(c["environment"]["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
+                self.assertIn("KAILLM_QWEN4_KV_MODE", c["environment"])
+                self.assertNotIn("KAILLM_QWEN4_QSA_KV_DTYPE", c["environment"])
 
         pc = _load_module("probe_candidates", SCRIPTS_DIR / "probe_candidates.py")
+        argv = pc.build_probe_serve_argv(pool[1], model="/tmp/m.gguf", max_model_len=73728, max_num_seqs=8)
+        self.assertIn("--spec-tokens", argv)
+        self.assertNotIn("--num-speculative-tokens", argv)
         base = {"id": "base", "status": "ok", "batch_tok_s": {"1": 400.0}, "pp8k_tok_s": 10000.0, "preemptions": 0, "delta_kld_short": 0.0}
         c1 = {"id": "p01", "status": "ok", "batch_tok_s": {"1": 520.0}, "pp8k_tok_s": 12000.0, "preemptions": 0, "delta_kld_short": 0.002}
         sp = autotune.select_spaced_10_levels(base, [c1], n_levels=1)

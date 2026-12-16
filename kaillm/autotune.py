@@ -1003,7 +1003,7 @@ def build_phase2b_probe_pool(
         env: dict[str, str] | None = None,
     ) -> None:
         e = {
-            "KAILLM_QWEN4_QSA_KV_DTYPE": kv,
+            "KAILLM_QWEN4_KV_MODE": kv,
             "KAILLM_QWEN4_QSA_BUDGET": str(qsa_budget),
             "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16",
             "KAILLM_T2_I8_MOE": "0",
@@ -1022,11 +1022,8 @@ def build_phase2b_probe_pool(
             "environment": e,
         })
 
-    # 0. Base = Lossless MTP K=3 + exact BF16 KV + exact activations
-    _add("base", "Base (Lossless MTP K=3 + BF16 KV)", act=base_act, kv="bf16", qsa_budget=2048, spec_tokens=3, env={
-        "KAILLM_ACT_QUANT_MTP": "u4_fp8" if has_fp8 else "u4",
-        "KAILLM_ACT_QUANT_MTP_MOE": "1",
-    })
+    # 0. Base = Vanilla Lossless MTP K=3 + exact BF16 KV + exact activations (no MTP down-quant!)
+    _add("base", "Base (Lossless MTP K=3 + BF16 KV)", act=base_act, kv="bf16", qsa_budget=2048, spec_tokens=3, env={})
 
     # Progressive MTP drafter tiers (0.0000 KL under lossless verify; unlocks fast K=4..32!)
     fast_mtp = {
@@ -1868,7 +1865,7 @@ def run_autotune_cli(args: Any, forwarded: list[str]) -> int:
         target_batch=int(getattr(args, "target_batch", 1) or 1),
     )
     print(f"Profile cache: {cpath}")
-    print(f"Selected level: L{sel['level']} ({sel['reason']})")
+    print(f"Selected level: {_lvl_tag(sel['level'])} ({sel['reason']})")
 
     if getattr(args, "apply", False) and not getattr(args, "dry_run", False):
         serve_argv = [
