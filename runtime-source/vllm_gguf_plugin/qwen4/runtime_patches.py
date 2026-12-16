@@ -583,7 +583,7 @@ def _consolidate_router_logits_batch_top_e(
     """
     num_tokens, num_experts = int(router_logits.shape[0]), int(router_logits.shape[-1])
     eff_e = max(int(min_experts), int(top_e))
-    if num_tokens <= 1 or eff_e >= num_experts:
+    if num_tokens <= 1 or eff_e >= num_experts or (num_tokens * int(min_experts) <= eff_e):
         return router_logits
     probs = torch.softmax(router_logits.float(), dim=-1)
     is_pad = _get_active_padding_mask(num_tokens, router_logits.device)
@@ -831,6 +831,8 @@ def _disable_skipped_gdn_kv_cache_spec(layer) -> None:
     def _gdn_get_kv_cache_spec_skipped(vllm_config):
         if getattr(layer, "_kaillm_aux_tap_protected", False):
             return orig_get_spec(vllm_config)
+        if getattr(lin_attn, "_kai_deferred", None) is not None:
+            lin_attn._kai_deferred = None
         return None
 
     lin_attn.get_kv_cache_spec = _gdn_get_kv_cache_spec_skipped

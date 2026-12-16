@@ -243,6 +243,20 @@ def can_fuse_qwen4_itq_pair(gu, dn, k: int, dtype: torch.dtype = torch.bfloat16)
     )
 
 
+def _should_use_grouped_tiles(R: int, batch_top_e: int, num_experts: int) -> bool:
+    """Use grouped empty-expert-skipping tiles only when tokens actually share experts.
+
+    Requires `R >= max(24, batch_top_e + (batch_top_e >> 1))` (>=1.5 rows/active-expert and
+    past small-R split-K regimes) so B=1 decode (`R <= batch_top_e`, e.g. S1/S2) stays on
+    fast `gemv_sk2`/`gemv_all_fast` without wasted tile-build + un-split-K GEMV overhead.
+    """
+    return (
+        batch_top_e > 0
+        and num_experts <= 256
+        and R >= max(24, batch_top_e + (batch_top_e >> 1))
+    )
+
+
 def run_fused_qwen4_itq_pair(
     gu: ITQExpertStage,
     dn: ITQExpertStage,
@@ -273,7 +287,7 @@ def run_fused_qwen4_itq_pair(
     decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
     if R <= decode_cap:
         grouped_tiles = None
-        if batch_top_e > 0 and gu.E <= 256 and R >= 16:
+        if _should_use_grouped_tiles(R, batch_top_e, gu.E):
             bm_g = 8 if (R >= batch_top_e * 3 or R >= 64) else 4
             perm32, t0, t1, te = build_grouped_tiles_small(
                 ids32, R, gu.E, bm_g, max_active_experts=batch_top_e

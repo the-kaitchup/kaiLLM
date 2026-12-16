@@ -3336,6 +3336,325 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertAlmostEqual(float(got_sc[0, 2, 1, 0].item()), -2.5, places=5)
         self.assertAlmostEqual(float(got_sc[0, 2, 0, 0].item()), 0.0, places=5)
 
+    def test_bte_b1_fast_path_skip_and_grouped_tiles_threshold(self):
+        """#344: skip router consolidation when T*top_k<=BTE and gate grouped_tiles on expert sharing."""
+        from vllm_gguf_plugin.qwen4 import moe as q4_moe
+
+        # 1. Router consolidation fast-path skip when num_tokens * min_experts <= eff_e
+        logits_s1 = torch.randn((5, 256))
+        out_s1 = rp._consolidate_router_logits_batch_top_e(logits_s1, top_e=64, min_experts=7)
+        self.assertIs(out_s1, logits_s1)  # 5 * 7 = 35 <= 64 -> exact fast-path skip!
+
+        logits_s2 = torch.randn((7, 256))
+        out_s2 = rp._consolidate_router_logits_batch_top_e(logits_s2, top_e=48, min_experts=6)
+        self.assertIs(out_s2, logits_s2)  # 7 * 6 = 42 <= 48 -> exact fast-path skip!
+
+        # 9 * 4 = 36 > 32 -> MUST still consolidate!
+        logits_s3 = torch.randn((9, 256))
+        out_s3 = rp._consolidate_router_logits_batch_top_e(logits_s3, top_e=32, min_experts=4)
+        self.assertIsNot(out_s3, logits_s3)
+        self.assertEqual(int(torch.isfinite(out_s3[0]).sum().item()), 32)
+
+        # B=2 on S2: 14 * 6 = 84 > 48 -> MUST still consolidate!
+        logits_s2_b2 = torch.randn((14, 256))
+        out_s2_b2 = rp._consolidate_router_logits_batch_top_e(logits_s2_b2, top_e=48, min_experts=6)
+        self.assertIsNot(out_s2_b2, logits_s2_b2)
+        self.assertEqual(int(torch.isfinite(out_s2_b2[0]).sum().item()), 48)
+
+        # 2. _should_use_grouped_tiles threshold: >= max(24, BTE + BTE//2)
+        self.assertFalse(q4_moe._should_use_grouped_tiles(35, 64, 256))   # S1 B=1
+        self.assertFalse(q4_moe._should_use_grouped_tiles(70, 64, 256))   # S1 B=2 (1.09 rows/expert)
+        self.assertTrue(q4_moe._should_use_grouped_tiles(140, 64, 256))   # S1 B=4 (2.19 rows/expert)
+        self.assertFalse(q4_moe._should_use_grouped_tiles(42, 48, 256))   # S2 B=1
+        self.assertTrue(q4_moe._should_use_grouped_tiles(84, 48, 256))    # S2 B=2 (1.75 rows/expert)
+        self.assertFalse(q4_moe._should_use_grouped_tiles(36, 32, 256))   # S3 B=1
+        self.assertTrue(q4_moe._should_use_grouped_tiles(72, 32, 256))    # S3 B=2 (2.25 rows/expert)
+        self.assertTrue(q4_moe._should_use_grouped_tiles(39, 16, 256))    # S6 B=1 (2.44 rows/expert)
+        self.assertTrue(q4_moe._should_use_grouped_tiles(26, 8, 256))     # S9 B=1 (3.25 rows/expert)
+        self.assertFalse(q4_moe._should_use_grouped_tiles(16, 16, 256))   # tiny R < 24 -> split-K
+        self.assertFalse(q4_moe._should_use_grouped_tiles(256, 0, 256))   # batch_top_e=0 -> off
+        self.assertFalse(q4_moe._should_use_grouped_tiles(256, 32, 512))  # E > 256 -> unsupported
+
+    def test_multi_seq_gdn_single_slot_epochs_spec_and_mixed_batch(self):
+        """#343: Multi-sequence KAILLM_GDN_SINGLE_SLOT=1 (per-slot epochs, PLE+GDN spec, mixed batch)."""
+        try:
+            from dataclasses import dataclass, replace
+            from vllm.v1.kv_cache_interface import MambaSpec
+            from vllm_gguf_plugin import gdn_deferred, gdn_spec
+        except ImportError:
+            self.skipTest("vllm triton / MambaSpec not available in this Python environment")
+
+        # 1. Per-slot epoch allocation & selective invalidation
+        prev_epoch = gdn_deferred._EPOCH
+        gdn_deferred._EPOCH = None
+        try:
+            ctx = gdn_deferred.make_context(
+                H=16, K=128, HV=32, V=128, maxt=7, dtype=torch.bfloat16,
+                device=torch.device("cpu"), single_slot=True, max_reqs=8,
+            )
+            self.assertEqual(ctx["max_reqs"], 8)
+            self.assertEqual(tuple(ctx["k"].shape), (2, 8, 7, 16 * 128))
+            self.assertEqual(tuple(ctx["v"].shape), (2, 8, 7, 32 * 128))
+            self.assertEqual(tuple(ctx["book_cuda"].shape), (8, 32, 4))
+            ep = gdn_deferred.epoch(torch.device("cpu"), max_reqs=8)
+            self.assertEqual(ep.tolist(), [1] * 8)
+
+            gdn_deferred.invalidate(2)
+            self.assertEqual(ep.tolist(), [1, 1, 2, 1, 1, 1, 1, 1])
+
+            gdn_deferred.invalidate([0, 5, 5, -1, 99])
+            self.assertEqual(ep.tolist(), [2, 1, 2, 1, 1, 2, 1, 1])
+
+            gdn_deferred.invalidate()
+            self.assertEqual(ep.tolist(), [3, 2, 3, 2, 2, 3, 2, 2])
+
+            # supports() validation for batched max_reqs=8
+            B, T_req = 3, 7
+            qkv = torch.zeros((B * T_req, 2 * 16 * 128 + 32 * 128), dtype=torch.bfloat16)
+            a_t = torch.zeros((B * T_req, 32), dtype=torch.bfloat16)
+            b_t = torch.zeros((B * T_req, 32), dtype=torch.bfloat16)
+            st = torch.zeros((16, 32, 128, 128), dtype=torch.float32)
+            s_idx = torch.ones((B, 1), dtype=torch.int32).expand(B, T_req)
+            cu = torch.tensor([0, 7, 14, 21], dtype=torch.int32)
+            out_t = torch.zeros((B * T_req, 32, 128), dtype=torch.bfloat16)
+            r_idx = torch.tensor([1, 4, 7], dtype=torch.int32)
+            self.assertFalse(gdn_deferred.supports(ctx, qkv, a_t, b_t, st, s_idx, cu, out_t, req_indices=None))
+            self.assertTrue(gdn_deferred.supports(ctx, qkv, a_t, b_t, st, s_idx, cu, out_t, req_indices=r_idx))
+            self.assertFalse(gdn_deferred.supports(ctx, qkv, a_t, b_t, st, s_idx, cu, out_t, req_indices=r_idx[:2]))
+        finally:
+            gdn_deferred._EPOCH = prev_epoch
+
+        # 2. _patch_mamba_spec_single_slot zeroes num_speculative_blocks on 'none', preserves on 'align'
+        class _FakeMambaLayer:
+            def __init__(self, mode: str, nspec: int):
+                self.mode = mode
+                self.nspec = nspec
+
+            def get_kv_cache_spec(self, vllm_config):
+                return MambaSpec(
+                    shapes=((8192, 9), (32, 128, 128)),
+                    dtypes=(torch.bfloat16, torch.float32),
+                    block_size=73728,
+                    mamba_cache_mode=self.mode,
+                    num_speculative_blocks=self.nspec,
+                )
+
+        gdn_spec._patch_mamba_spec_single_slot(_FakeMambaLayer)
+        spec_none = _FakeMambaLayer("none", 6).get_kv_cache_spec(None)
+        spec_align = _FakeMambaLayer("align", 6).get_kv_cache_spec(None)
+        self.assertEqual(spec_none.num_speculative_blocks, 0)
+        self.assertEqual(spec_align.num_speculative_blocks, 6)
+
+        # 3. _disable_skipped_gdn_kv_cache_spec frees _kai_deferred on dead skipped layers, keeps on aux-protected
+        class _FakeLinAttn:
+            def __init__(self):
+                self._kai_deferred = {"sentinel": True}
+
+            def get_kv_cache_spec(self, vllm_config):
+                return "spec"
+
+        dead_layer = SimpleNamespace(linear_attn=_FakeLinAttn(), _kaillm_aux_tap_protected=False)
+        prot_layer = SimpleNamespace(linear_attn=_FakeLinAttn(), _kaillm_aux_tap_protected=True)
+        rp._disable_skipped_gdn_kv_cache_spec(dead_layer)
+        rp._disable_skipped_gdn_kv_cache_spec(prot_layer)
+        self.assertIsNone(dead_layer.linear_attn.get_kv_cache_spec(None))
+        self.assertIsNone(dead_layer.linear_attn._kai_deferred)
+        self.assertEqual(prot_layer.linear_attn.get_kv_cache_spec(None), "spec")
+        self.assertIsNotNone(prot_layer.linear_attn._kai_deferred)
+
+        # 4. _run_mixed_prefill_and_deferred_spec splits spec + prefill cleanly and restores forward_context
+        @dataclass
+        class _FakeGDNMD:
+            num_prefills: int
+            num_prefill_tokens: int
+            num_decodes: int
+            num_decode_tokens: int
+            num_spec_decodes: int
+            num_spec_decode_tokens: int
+            num_actual_tokens: int
+            spec_sequence_masks: torch.Tensor | None
+            spec_sequence_masks_cpu: torch.Tensor | None
+            spec_token_indx: torch.Tensor | None
+            non_spec_token_indx: torch.Tensor | None
+            spec_state_indices_tensor: torch.Tensor | None
+            spec_query_start_loc: torch.Tensor | None
+
+        recorded = {}
+        md = _FakeGDNMD(
+            num_prefills=1,
+            num_prefill_tokens=2,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=1,
+            num_spec_decode_tokens=3,
+            num_actual_tokens=5,
+            spec_sequence_masks=torch.tensor([True, False]),
+            spec_sequence_masks_cpu=torch.tensor([True, False]),
+            spec_token_indx=torch.tensor([0, 2, 4], dtype=torch.int64),
+            non_spec_token_indx=torch.tensor([1, 3], dtype=torch.int64),
+            spec_state_indices_tensor=torch.ones((1, 3), dtype=torch.int32),
+            spec_query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        )
+        md._kai_spec_req_idx = torch.tensor([5], dtype=torch.int32)
+        current, current_md = [None], [None]
+
+        class _FakeLayer:
+            prefix = "model.layers.0.linear_attn"
+
+            def _forward_core_decode_spec_fused_norm(
+                self, mixed_qkv, b, a, output_gate, core_attn_out, attn_metadata
+            ):
+                recorded["spec_req_idx"] = getattr(attn_metadata, "_kai_spec_req_idx", None)
+                recorded["spec_num_prefills"] = attn_metadata.num_prefills
+                recorded["cur_md_is_spec"] = current_md[0] is attn_metadata
+                core_attn_out.fill_(11.0)
+
+            def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+                fc_md = fake_raw[self.prefix]
+                recorded["ns_spec_masks"] = fc_md.spec_sequence_masks
+                recorded["ns_num_spec"] = fc_md.num_spec_decodes
+                core_attn_out.fill_(22.0)
+
+            def _rms_norm_gated_cuda(self, x, g, out):
+                out.copy_(x * 2.0)
+
+        fake_raw = {"model.layers.0.linear_attn": md}
+        fake_fc = SimpleNamespace(attn_metadata=fake_raw)
+        with mock.patch("vllm.forward_context.get_forward_context", return_value=fake_fc):
+            out = torch.zeros((6, 4, 8), dtype=torch.float32)
+            gdn_spec._run_mixed_prefill_and_deferred_spec(
+                _FakeLayer(),
+                torch.zeros((6, 32)),
+                torch.zeros((6, 4)),
+                torch.zeros((6, 4)),
+                torch.zeros((6, 4, 8)),
+                out,
+                md,
+                current,
+                current_md,
+            )
+        self.assertIs(fake_raw["model.layers.0.linear_attn"], md)  # restored in finally
+        self.assertIsNone(current[0])
+        self.assertIsNone(current_md[0])
+        self.assertEqual(recorded["spec_req_idx"].tolist(), [5])
+        self.assertEqual(recorded["spec_num_prefills"], 0)
+        self.assertTrue(recorded["cur_md_is_spec"])
+        self.assertIsNone(recorded["ns_spec_masks"])
+        self.assertEqual(recorded["ns_num_spec"], 0)
+        # Rows 0,2,4 got spec (11.0); rows 1,3 got prefill*2 (44.0); trailing pad row 5 stayed 0.0
+        self.assertEqual(float(out[0].mean().item()), 11.0)
+        self.assertEqual(float(out[1].mean().item()), 44.0)
+        self.assertEqual(float(out[2].mean().item()), 11.0)
+        self.assertEqual(float(out[3].mean().item()), 44.0)
+        self.assertEqual(float(out[4].mean().item()), 11.0)
+        self.assertEqual(float(out[5].mean().item()), 0.0)
+
+        # 5. _install_req_tracking + _install_builder_hooks: add_request, prefill epoch, staged CUDA-graph, update_block_table, capture
+        import numpy as np
+        from vllm.v1.attention.backends import gdn_attn
+        from vllm.v1.worker.gpu.model_states import mamba_hybrid
+
+        class _FakeMambaState:
+            def __init__(self):
+                self.prepared = []
+
+            def add_request(self, req_index, new_req_data):
+                return req_index
+
+            def prepare_attn(self, input_batch, *args, **kwargs):
+                self.prepared.append((gdn_spec._STEP_STATE["req_idx"], gdn_spec._STEP_STATE["in_capture"]))
+                return "ok"
+
+        class _FakeGDNBuilder:
+            def __init__(self):
+                self.num_spec = 6
+                self.decode_cudagraph_max_bs = 56
+                self.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=8))
+                self.spec_state_indices_tensor = torch.zeros((56, 7), dtype=torch.int32)
+
+            def build(self, staged: bool, num_spec: int, num_prefills: int = 0):
+                if staged:
+                    idx = self.spec_state_indices_tensor[:4]
+                    idx[:num_spec].fill_(9)
+                    idx[num_spec:].fill_(0)
+                else:
+                    idx = torch.tensor([[11], [12]][:num_spec], dtype=torch.int32)
+                masks = torch.tensor([True] * num_spec + [False] * num_prefills)
+                return _FakeGDNMD(
+                    num_prefills=num_prefills,
+                    num_prefill_tokens=num_prefills * 4,
+                    num_decodes=0,
+                    num_decode_tokens=0,
+                    num_spec_decodes=num_spec,
+                    num_spec_decode_tokens=num_spec * 7,
+                    num_actual_tokens=num_spec * 7 + num_prefills * 4,
+                    spec_sequence_masks=masks,
+                    spec_sequence_masks_cpu=masks,
+                    spec_token_indx=None,
+                    non_spec_token_indx=None,
+                    spec_state_indices_tensor=idx,
+                    spec_query_start_loc=None,
+                )
+
+            def update_block_table(self, metadata, blk_table, slot_mapping):
+                return replace(metadata, spec_state_indices_tensor=blk_table[: metadata.num_spec_decodes])
+
+            def build_for_cudagraph_capture(self):
+                return self.build(staged=True, num_spec=4, num_prefills=0)
+
+        prev_epoch2 = gdn_deferred._EPOCH
+        gdn_deferred._EPOCH = None
+        try:
+            ep2 = gdn_deferred.epoch(torch.device("cpu"), max_reqs=8)
+            with (
+                mock.patch.object(mamba_hybrid, "MambaHybridModelState", _FakeMambaState),
+                mock.patch.object(gdn_attn, "GDNAttentionMetadataBuilder", _FakeGDNBuilder),
+            ):
+                gdn_spec._install_req_tracking(gdn_deferred)
+                gdn_spec._install_builder_hooks(single=True)
+
+                ms = _FakeMambaState()
+                ms.add_request(3, None)
+                self.assertEqual(ep2.tolist(), [1, 1, 1, 2, 1, 1, 1, 1])
+
+                # Mixed prefill (slot 6) + spec-decode (slots 2, 5): ONLY slot 6 epoch bumps!
+                ib = SimpleNamespace(
+                    is_prefilling_np=np.array([False, True, False]),
+                    prefill_runs_as_decode_np=None,
+                    idx_mapping_np=np.array([2, 6, 5], dtype=np.int64),
+                    idx_mapping=torch.tensor([2, 6, 5], dtype=torch.int64),
+                )
+                ms.prepare_attn(ib, for_capture=False)
+                self.assertEqual(ep2.tolist(), [1, 1, 1, 2, 1, 1, 2, 1])
+                self.assertIsNone(gdn_spec._STEP_STATE["req_idx"])  # restored after prepare_attn!
+
+                # Capture does NOT bump epochs and sets _kai_spec_req_idx to all -1
+                bldr = _FakeGDNBuilder()
+                md_cap = bldr.build_for_cudagraph_capture()
+                self.assertEqual(md_cap._kai_spec_req_idx.tolist(), [-1, -1, -1, -1])
+                self.assertEqual(ep2.tolist(), [1, 1, 1, 2, 1, 1, 2, 1])
+
+                # Staged CUDA graph replay with 2 real reqs (slots 4, 7) padded to 4
+                gdn_spec._STEP_STATE["req_idx"] = torch.tensor([4, 7], dtype=torch.int64)
+                gdn_spec._STEP_STATE["in_capture"] = False
+                try:
+                    md_stg = bldr.build(staged=True, num_spec=2, num_prefills=0)
+                    self.assertEqual(md_stg._kai_spec_req_idx.tolist(), [4, 7, -1, -1])
+                    # Same persistent buffer address as capture!
+                    self.assertEqual(md_stg._kai_spec_req_idx.data_ptr(), md_cap._kai_spec_req_idx.data_ptr())
+                    # update_block_table propagates _kai_spec_req_idx and widens 2-col blk_table from col 0
+                    blk_wide = torch.tensor([[21, 99], [22, 88]], dtype=torch.int32)
+                    md_upd = bldr.update_block_table(md_stg, blk_wide, None)
+                    self.assertEqual(md_upd._kai_spec_req_idx.tolist(), [4, 7, -1, -1])
+                    self.assertEqual(tuple(md_upd.spec_state_indices_tensor.shape), (2, 7))
+                    self.assertEqual(md_upd.spec_state_indices_tensor[0].tolist(), [21] * 7)
+                    self.assertEqual(md_upd.spec_state_indices_tensor[1].tolist(), [22] * 7)
+                finally:
+                    gdn_spec._STEP_STATE["req_idx"] = None
+                    gdn_spec._STEP_STATE["in_capture"] = False
+        finally:
+            gdn_deferred._EPOCH = prev_epoch2
+
 
 if __name__ == "__main__":
     unittest.main()

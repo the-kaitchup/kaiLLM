@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// kaiLLM: deferred-commit Gated DeltaNet update for speculative verification (batch 1) with the gated RMSNorm fused.
+// kaiLLM: deferred-commit Gated DeltaNet update for speculative verification (batch 1..N) with gated RMSNorm fused.
 //
-// Same algorithm and bookkeeping as gdn_deferred.py's Triton kernel (side buffers double-buffered by parity, one book
-// entry per program, a global epoch for invalidation, single-slot in-place mode), written for latency: one CTA per
-// value head, 512 threads, a 4-lane group per value row holding 32 state columns in registers, so each token's two
-// dot products over K = 128 need two shuffles.  The CTA owns the whole head, so the gated RMSNorm over V runs in the
-// same launch.  K = V = 128 (Qwen3.5 / Qwen3.8 GDN), up to 16 tokens.
+// Same algorithm and bookkeeping as gdn_deferred.py's Triton kernel (side buffers double-buffered by parity, per-slot
+// bookkeeping and per-slot epochs for invalidation, single-slot in-place mode), written for latency: one CTA per
+// (value head, request), 512 threads, a 4-lane group per value row holding 32 state columns in registers, so each
+// token's two dot products over K = 128 need two shuffles.  The CTA owns the whole head, so the gated RMSNorm over V
+// runs in the same launch.  K = V = 128 (Qwen3.5 / Qwen3.8 / Qwen4 GDN), up to 16 tokens.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -127,14 +127,15 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
     const __nv_bfloat16* __restrict__ b, long stride_b,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     S* __restrict__ state, long stride_slot,
-    const int* __restrict__ state_indices, int num_indices,
+    const int* __restrict__ state_indices, long stride_indices, long stride_col, int num_indices,
     const int* __restrict__ cu_seqlens, const int* __restrict__ num_accepted,
+    const int* __restrict__ req_indices,
     const __nv_bfloat16* __restrict__ z, long stride_z, const float* __restrict__ norm_w, float eps, int sigmoid_gate,
     __nv_bfloat16* __restrict__ out,
     __nv_bfloat16* __restrict__ side_k, __nv_bfloat16* __restrict__ side_v,
     __nv_bfloat16* __restrict__ side_a, __nv_bfloat16* __restrict__ side_b,
     int* __restrict__ book, const int* __restrict__ epoch_ptr,
-    int H, int HV, int maxt, float scale) {
+    int H, int HV, int maxt, int max_reqs, float scale) {
   // Inputs of every token staged once (the sequential token loop then only reads shared memory):
   // current tokens: normalized q / k (fp32), v (fp32); replayed tokens: normalized k, v.  o_s aliases the replay keys.
   __shared__ __align__(16) float qs[MAXT][K];
@@ -146,6 +147,7 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
   float (*o_s)[V] = rk;   // replay keys are dead once the replay is done
 
   const int hv = blockIdx.x;
+  const int req = blockIdx.y;
   const int G = HV / H;
   const int h = hv / G;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -153,22 +155,29 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
   const int my_row = r0 + row_of_lane(lane);
   const int k0 = lane * 4;
 
-  const long bos = cu_seqlens[0];
-  const int T = cu_seqlens[1] - static_cast<int>(bos);
+  const long bos = cu_seqlens[req];
+  const int T = cu_seqlens[req + 1] - static_cast<int>(bos);
   if (T <= 0) return;
-  const int accepted = num_accepted[0];
-  const int cur_epoch = *epoch_ptr;
-  int* bk = book + hv * 4;
+  const int r_slot = (req_indices != nullptr) ? req_indices[req] : 0;
+  if (r_slot < 0 || r_slot >= max_reqs) {
+    // padded or capture-dummy row: zero outputs without touching any live request's bookkeeping
+    for (int i = tid; i < T * V; i += THREADS) out[((bos + i / V) * HV + hv) * V + (i % V)] = __float2bfloat16(0.f);
+    return;
+  }
+  const int accepted = num_accepted[req];
+  const int cur_epoch = epoch_ptr[r_slot];
+  int* bk = book + (static_cast<long>(r_slot) * HV + hv) * 4;
   const long base = bk[0];
   const int n_prev = bk[1];
   bool valid = (bk[2] == cur_epoch) && (n_prev > 0) && (base > 0);
   const int par = valid ? bk[3] : 0;
+  const int* s_row = state_indices + static_cast<long>(req) * stride_indices;
   long dst;
   if (SINGLE_SLOT) {
-    dst = state_indices[0];
+    dst = s_row[0];
     valid = valid && (base == dst);
   } else {
-    dst = (accepted > 0 && accepted <= num_indices) ? state_indices[accepted - 1] : 0;
+    dst = (accepted > 0 && accepted <= num_indices) ? s_row[static_cast<long>(accepted - 1) * stride_col] : 0;
   }
   if (dst <= 0) {  // padding / dummy run: zero outputs, invalidate this program's side buffers
     for (int i = tid; i < T * V; i += THREADS) out[((bos + i / V) * HV + hv) * V + (i % V)] = __float2bfloat16(0.f);
@@ -185,7 +194,7 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
   for (int t = warp; t < T; t += THREADS / 32) {
     const long r = bos + t;
     const __nv_bfloat16* p = qkv + r * stride_qkv;
-    const long woff = static_cast<long>(w_par) * maxt + t;
+    const long woff = (static_cast<long>(w_par) * max_reqs + r_slot) * maxt + t;
     float qv[4], kv[4];
     load4(p + h * K + k0, qv);
     load4(p + (H + h) * K + k0, kv);
@@ -221,7 +230,7 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
     }
   }
   for (int t = warp; t < n_rec; t += THREADS / 32) {
-    const long off = static_cast<long>(par) * maxt + t;
+    const long off = (static_cast<long>(par) * max_reqs + r_slot) * maxt + t;
     float kv[4];
     load4(side_k + off * (H * K) + h * K + k0, kv);
     const float rk_ = rsqrtf(warp_sum(kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3]) + 1e-6f);
@@ -330,35 +339,40 @@ __global__ void __launch_bounds__(THREADS, 1) gdn_deferred_kernel(
 
 extern "C" int kai_gdn_deferred(
     const void* qkv, long stride_qkv, const void* a, long stride_a, const void* b, long stride_b,
-    const void* a_log, const void* dt_bias, void* state, long stride_slot, const void* state_indices, int num_indices,
-    const void* cu_seqlens, const void* num_accepted, const void* z, long stride_z, const void* norm_w, float eps,
-    int sigmoid_gate, void* out, void* side_k, void* side_v, void* side_a, void* side_b, void* book,
-    const void* epoch, int H, int HV, int maxt, float scale, int single_slot, int state_fp32, void* stream) {
-  if (maxt > MAXT || HV % H) return static_cast<int>(cudaErrorInvalidValue);
+    const void* a_log, const void* dt_bias, void* state, long stride_slot, const void* state_indices,
+    long stride_indices, long stride_col, int num_indices, const void* cu_seqlens, const void* num_accepted,
+    const void* req_indices, const void* z, long stride_z, const void* norm_w, float eps, int sigmoid_gate,
+    void* out, void* side_k, void* side_v, void* side_a, void* side_b, void* book, const void* epoch,
+    int H, int HV, int maxt, int num_requests, int max_reqs, float scale, int single_slot, int state_fp32,
+    void* stream) {
+  if (maxt > MAXT || max_reqs <= 0 || HV % H) return static_cast<int>(cudaErrorInvalidValue);
+  if (num_requests <= 0) return 0;
   auto s = static_cast<cudaStream_t>(stream);
+  dim3 grid(HV, num_requests);
 #define KAI_GDN_ARGS                                                                                           \
   static_cast<const __nv_bfloat16*>(qkv), stride_qkv, static_cast<const __nv_bfloat16*>(a), stride_a,           \
       static_cast<const __nv_bfloat16*>(b), stride_b, static_cast<const float*>(a_log),                         \
       static_cast<const float*>(dt_bias), static_cast<STATE_T*>(state), stride_slot,                            \
-      static_cast<const int*>(state_indices), num_indices, static_cast<const int*>(cu_seqlens),                 \
-      static_cast<const int*>(num_accepted), static_cast<const __nv_bfloat16*>(z), stride_z,                     \
-      static_cast<const float*>(norm_w), eps, sigmoid_gate, static_cast<__nv_bfloat16*>(out),                    \
+      static_cast<const int*>(state_indices), stride_indices, stride_col, num_indices,                          \
+      static_cast<const int*>(cu_seqlens), static_cast<const int*>(num_accepted),                               \
+      static_cast<const int*>(req_indices), static_cast<const __nv_bfloat16*>(z), stride_z,                     \
+      static_cast<const float*>(norm_w), eps, sigmoid_gate, static_cast<__nv_bfloat16*>(out),                   \
       static_cast<__nv_bfloat16*>(side_k), static_cast<__nv_bfloat16*>(side_v),                                 \
-      static_cast<__nv_bfloat16*>(side_a), static_cast<__nv_bfloat16*>(side_b), static_cast<int*>(book),         \
-      static_cast<const int*>(epoch), H, HV, maxt, scale
+      static_cast<__nv_bfloat16*>(side_a), static_cast<__nv_bfloat16*>(side_b), static_cast<int*>(book),        \
+      static_cast<const int*>(epoch), H, HV, maxt, max_reqs, scale
   if (state_fp32) {
 #define STATE_T float
     if (single_slot)
-      gdn_deferred_kernel<true, float><<<HV, THREADS, 0, s>>>(KAI_GDN_ARGS);
+      gdn_deferred_kernel<true, float><<<grid, THREADS, 0, s>>>(KAI_GDN_ARGS);
     else
-      gdn_deferred_kernel<false, float><<<HV, THREADS, 0, s>>>(KAI_GDN_ARGS);
+      gdn_deferred_kernel<false, float><<<grid, THREADS, 0, s>>>(KAI_GDN_ARGS);
 #undef STATE_T
   } else {
 #define STATE_T __nv_bfloat16
     if (single_slot)
-      gdn_deferred_kernel<true, __nv_bfloat16><<<HV, THREADS, 0, s>>>(KAI_GDN_ARGS);
+      gdn_deferred_kernel<true, __nv_bfloat16><<<grid, THREADS, 0, s>>>(KAI_GDN_ARGS);
     else
-      gdn_deferred_kernel<false, __nv_bfloat16><<<HV, THREADS, 0, s>>>(KAI_GDN_ARGS);
+      gdn_deferred_kernel<false, __nv_bfloat16><<<grid, THREADS, 0, s>>>(KAI_GDN_ARGS);
 #undef STATE_T
   }
 #undef KAI_GDN_ARGS
