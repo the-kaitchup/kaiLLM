@@ -84,7 +84,7 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual(specs[0].activation_quant, "none")
                 self.assertNotIn("KAILLM_ACT_QUANT_MTP", specs[0].environment)
 
-                # L2..L3: Full-40L Confidence-Gated Direct-Shortlist with exact_period > 0
+                # L2..L3: Full-40L Confidence-Gated Direct-Shortlist with exact_period > 0 + Fix A/B stop/wait guards
                 for lvl in (2, 3):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
@@ -92,13 +92,17 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CONF_GATE"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_DIRECT_SHORTLIST"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_NO_BI_GUARD"), "1")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_STOP"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_WAIT_PENALTY"), "1.5")
                     self.assertGreater(int(env.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0")), 0)
 
-                # L4..L10: Progressive depth-skipped Trust-Draft
+                # L4..L10: Progressive depth-skipped Trust-Draft + Fix A/B stop/wait guards
                 for lvl in range(4, 11):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_ACCEPT_ALL"), "1")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_STOP"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_WAIT_PENALTY"), "1.8")
                 for lvl in (9, 10):
                     self.assertEqual(specs[lvl].environment.get("KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES"), "1")
                 self.assertEqual(specs[10].environment.get("KAILLM_QWEN4_SKIP_PLE_ON_DECODE"), "1")

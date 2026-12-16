@@ -369,6 +369,7 @@ def _confgate_env(
         "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
         "KAILLM_T2_SPEC_EXACT_PERIOD": exact_period,
+        "KAILLM_T2_SPEC_PROTECT_STOP": "1",
         "KAILLM_T2_SPEC_CONF_THR": conf_thr,
         "KAILLM_T2_SPEC_TIGHT_GAP": tight_gap,
         "KAILLM_T2_SPEC_MAX_GAP": max_gap,
@@ -384,6 +385,7 @@ def _trust_draft_env() -> dict[str, str]:
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
         "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_PROTECT_STOP": "1",
     }
 
 
@@ -490,12 +492,16 @@ def resolve_qwen4_level(
         lmhead_quant: str | None,
         shortlist: int | None,
         repeat_penalty: str,
+        wait_penalty: str | None = None,
     ) -> dict[str, str]:
         cfg: dict[str, str] = {
             "KAILLM_QWEN4_MTP_MOE_TOPK": str(moe_topk),
             "KAILLM_QWEN4_MTP_QSA_BUDGET": str(qsa_budget),
             "KAILLM_QWEN4_MTP_REPEAT_PENALTY": repeat_penalty,
         }
+        if wait_penalty and float(wait_penalty) > 0.0:
+            # Speculator-only draft hesitation bias (ZERO target weight or logit modification!).
+            cfg["KAILLM_QWEN4_MTP_WAIT_PENALTY"] = str(wait_penalty)
         if _ALLOW_DRAFT_QUANT:
             cfg.update({
                 "KAILLM_ACT_QUANT_MTP": mtp_quant,
@@ -628,7 +634,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_confgate_gentle",
             spec_tokens=6,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0"),
+            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0", wait_penalty="1.5"),
             verify_env=_confgate_env(
                 conf_thr="0.80", tight_gap="0.15", max_gap="1.25", greedy_gap="0.35", beta="1.8", exact_period="16"
             ),
@@ -654,7 +660,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_confgate_balanced",
             spec_tokens=8,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0"),
+            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0", wait_penalty="1.5"),
             verify_env=_confgate_env(
                 conf_thr="0.85", tight_gap="0.25", max_gap="1.8", greedy_gap="0.65", beta="2.5", exact_period="12"
             ),
@@ -682,7 +688,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=10,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:30"},
         )
@@ -705,7 +711,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=12,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:24"},
         )
@@ -728,7 +734,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=15,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:18"},
         )
@@ -751,7 +757,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=17,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:12"},
         )
@@ -774,7 +780,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=20,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:9"},
         )
@@ -797,7 +803,7 @@ def resolve_qwen4_level(
             spec_mode="mtp_trust_draft",
             spec_tokens=23,
             loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5"),
+            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
             verify_env=_trust_draft_env(),
             extra_env={
                 "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:6",
@@ -823,7 +829,7 @@ def resolve_qwen4_level(
         spec_mode="mtp_trust_draft",
         spec_tokens=31,
         loop_breaker="strong",
-        mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=64, lmhead_quant="u3", shortlist=16384, repeat_penalty="2.5"),
+        mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=64, lmhead_quant="u3", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
         verify_env=_trust_draft_env(),
         extra_env={
             "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:4",

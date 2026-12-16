@@ -600,13 +600,14 @@ def _auto_kv_cache_bytes(
             estimate = (adj_min, adj_tgt)
 
         # Accurate per-speculator VRAM pricing:
-        #   - `mtp`: 1344 MiB (<=26 GiB) / 768 MiB (>26 GiB) scratch
+        #   - `mtp`: 1792 MiB (<=26 GiB) / 768 MiB (>26 GiB) scratch (prevents 10-30 MiB OOM
+        #     on 24 GiB RTX 3090 during 57k prefill under PM-KVQ + K=6..31 MTP CUDA graphs!)
         #   - `dflash`: ~400 MiB W4A16 / ~810 MiB BF16 weights + 5x sw=2048 BF16 KV + 256 MiB scratch
         #   - `ngram_gpu` / `ngram` / `none`: 0 MiB drafter VRAM!
         spec_vram = 0
         if not (_has_flag(forwarded, "--dspark") or _has_flag(forwarded, "--dspine")):
             if active_spec_method == "mtp":
-                spec_vram = (1344 * _MIB if effective_per_gpu <= 26 * _GIB else 768 * _MIB) * stages
+                spec_vram = (1792 * _MIB if effective_per_gpu <= 26 * _GIB else 768 * _MIB) * stages
             elif active_spec_method == "dflash":
                 max_seqs_raw = _flag_value(forwarded, "--max-num-seqs")
                 max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
