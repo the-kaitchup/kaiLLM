@@ -251,6 +251,35 @@ class TrustMeBro10Tests(unittest.TestCase):
         for lvl in range(0, 11):
             self.assertIn(f"| L{lvl} |", md)
 
+    def test_serve_prepends_cu13_nvrtc_and_high_k_exact_cudagraphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site_dir = Path(tmp) / "site-packages"
+            cu13_lib = site_dir / "nvidia" / "cu13" / "lib64"
+            cu13_lib.mkdir(parents=True)
+            env = {"LD_LIBRARY_PATH": "/usr/local/cuda/lib64"}
+            serve._prepend_nvrtc_lib_dirs(env, extra_site_roots=[site_dir])
+            parts = env["LD_LIBRARY_PATH"].split(":")
+            self.assertEqual(parts[0], str(cu13_lib.resolve()))
+            self.assertEqual(parts[-1], "/usr/local/cuda/lib64")
+            # Idempotent on repeated call (no duplicate entries)
+            serve._prepend_nvrtc_lib_dirs(env, extra_site_roots=[site_dir])
+            self.assertEqual(env["LD_LIBRARY_PATH"].split(":").count(str(cu13_lib.resolve())), 1)
+
+        # High-K (K=24, B=8) FULL_DECODE_ONLY captures exact {1..8} | {q*25} (16 graphs, zero padding!)
+        fam = {
+            "architecture": "qwen4exp", "format": "gguf", "itq": True,
+            "mtp_layers": 1, "speculation": "mtp", "cudagraph_mode": "FULL_DECODE_ONLY",
+            "environment": {},
+        }
+        selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
+        args = serve.parser().parse_args([
+            "/tmp/fake.gguf", "--max-model-len", "73728", "--max-num-seqs", "8",
+            "--spec-tokens", "24", "--compute-capability", "12.0",
+        ])
+        prep = serve.prepare_command(args, selected, family=fam)
+        caps = prep["capture_sizes"]
+        self.assertEqual(caps, [1, 2, 3, 4, 5, 6, 7, 8, 25, 50, 75, 100, 125, 150, 175, 200])
+
 
 if __name__ == "__main__":
     unittest.main()

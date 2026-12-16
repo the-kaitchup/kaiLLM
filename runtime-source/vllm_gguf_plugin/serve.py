@@ -257,6 +257,63 @@ def chat_options(args, family, forwarded):
     return command
 
 
+def _prepend_nvrtc_lib_dirs(
+    environment: dict[str, str],
+    *,
+    extra_site_roots: list[Path] | None = None,
+) -> None:
+    """Prepend venv/pip CUDA 13 / NVRTC shared-library directories to LD_LIBRARY_PATH.
+
+    Humming invokes pip-installed `nvidia/cu13/lib64/libnvrtc.so.13`, which dlopens
+    `libnvrtc-builtins.so.13.0` from the same directory. On CUDA 12 hosts where
+    `/usr/local/cuda/lib64` has only CUDA 12 builtins, prepending `nvidia/cu13/lib64`
+    prevents `NVRTC_ERROR_BUILTIN_OPERATION_FAILURE` without requiring root ldconfig.
+    """
+    if IS_WINDOWS:
+        return
+    roots: list[Path] = []
+    if extra_site_roots:
+        roots.extend(Path(r) for r in extra_site_roots)
+    else:
+        roots.append(Path(__file__).resolve().parents[1])
+        try:
+            import sysconfig
+
+            paths = sysconfig.get_paths()
+            for key in ("platlib", "purelib"):
+                if paths.get(key):
+                    roots.append(Path(paths[key]))
+        except Exception:
+            pass
+        try:
+            import site
+
+            for sp in site.getsitepackages():
+                roots.append(Path(sp))
+        except Exception:
+            pass
+
+    existing = [p for p in environment.get("LD_LIBRARY_PATH", "").split(":") if p]
+    seen = set(existing)
+    prepend: list[str] = []
+    rel_subs = (
+        ("nvidia", "cu13", "lib64"),
+        ("nvidia", "cu13", "lib"),
+        ("nvidia", "cuda_nvrtc", "lib"),
+        ("nvidia", "cuda_nvrtc", "lib64"),
+    )
+    for root in roots:
+        for sub in rel_subs:
+            cand = root.joinpath(*sub)
+            if cand.is_dir():
+                c_str = str(cand.resolve())
+                if c_str not in seen:
+                    seen.add(c_str)
+                    prepend.append(c_str)
+    if prepend:
+        environment["LD_LIBRARY_PATH"] = ":".join(prepend + existing)
+
+
 def prepare_command(args, selected, executable=sys.executable, family=None):
     """Build CLI arguments without importing the model runtime.
 
@@ -628,6 +685,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["KAILLM_CONSENSUS_EARLY_STOP"] = "1" if getattr(args, "consensus_early_stop", True) else "0"
         environment["KAILLM_CONSENSUS_TOP_LOGPROBS"] = str(consensus_top_lp)
         environment["KAILLM_CONSENSUS_SPEC_ACTIVE"] = "1" if (spec is not None and tokens > 0) else "0"
+    _prepend_nvrtc_lib_dirs(environment)
     return {
         "command": command, "environment": environment,
         "num_speculative_tokens": tokens, "capture_sizes": captures,

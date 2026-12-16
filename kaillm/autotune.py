@@ -1365,7 +1365,7 @@ def render_csv_table(profile: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
-def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 420.0) -> tuple[bool, str | None]:
+def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 720.0) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout_s
     health_url = f"{base_url}/health"
     while time.monotonic() < deadline:
