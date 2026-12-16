@@ -155,6 +155,17 @@ def _qwen4_itq_prefill(
             )
             del w_fp4, w_mxs
             continue
+        if mode == "int4_row":
+            from ..inkling.moe_i4_cuda import moe_dense_i4_gs64_itq, quantize_i4_gs64
+
+            w_i4, w_i4s = quantize_i4_gs64(w8_c)
+            del w8_c
+            moe_dense_i4_gs64_itq(
+                q_or_xr, xs, w_i4, w_i4s, st.wscale[e0:e1], sorted_ids, expert_ids,
+                st.m, k if shared else 1, R, block_m=block_m, out=out, e_start=e0,
+            )
+            del w_i4, w_i4s
+            continue
         if mode == "int8_row":
             moe_dense_i8_row(
                 q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, expert_ids,
@@ -359,6 +370,8 @@ def run_fused_qwen4_itq_pair(
         mode = _default_prefill_mode(dev).strip().lower()
         if mode in ("mxfp4", "fp4", "fp4_row", "nvfp4", "nvfp4_row"):
             mode = "mxfp4_row"
+        elif mode in ("int4", "i4", "i4_row"):
+            mode = "int4_row"
         block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
         sorted_ids, expert_ids, _ = moe_align_block_size(ids.to(torch.int32), block_m, gu.E)
         aligned = (sorted_ids, expert_ids, block_m)
@@ -368,7 +381,12 @@ def run_fused_qwen4_itq_pair(
             xin, bf16 = xin.float(), 0
         cap = torch.cuda.get_device_capability(dev)
         if mode == "mxfp4_row" and cap < (10, 0):
-            mode = "fp8_row" if cap >= (8, 9) else "int8_row"
+            mode = "fp8_row" if cap >= (8, 9) else ("int4_row" if cap >= (8, 0) else "int8_row")
+        elif mode == "int4_row":
+            if cap >= (10, 0):
+                mode = "mxfp4_row"
+            elif cap < (8, 0) or cap >= (9, 0):
+                mode = "int8_row"
         if mode in ("fp8_128", "fp8_row") and cap < (8, 9):
             mode = "int8_row" if mode == "fp8_row" else "int8_128"
         if mode == "mxfp4_row":
@@ -402,6 +420,34 @@ def run_fused_qwen4_itq_pair(
                 del xq_dn, xs_dn
                 return out
             y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "mxfp4_row", aligned=aligned)
+            del xq_dn, xs_dn
+        elif mode == "int4_row":
+            from ..inkling.moe_i4_cuda import quantize_i4_gs64
+
+            xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
+            _check(
+                lib.itq_prep_fast_bf16(
+                    xin.data_ptr(), bf16, None, gu.su.data_ptr(), xr_gu.data_ptr(),
+                    T, gu.n, xin.stride(0), gu.block_in, stream,
+                ),
+                "prep_fast_bf16_int4",
+            )
+            xq_gu, xs_gu = quantize_i4_gs64(xr_gu)
+            del xr_gu
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int4_row", aligned=aligned)
+            del xq_gu, xs_gu
+            xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
+            _check(
+                flib.itq_moe_qwen4_post_swiglu_prep(
+                    y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, ids32.data_ptr(),
+                    dn.su.data_ptr(), xr_dn.data_ptr(), None, R, 2, stream,
+                ),
+                "qwen4_post_swiglu_prep_bf16_int4",
+            )
+            del y_gu
+            xq_dn, xs_dn = quantize_i4_gs64(xr_dn)
+            del xr_dn
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int4_row", aligned=aligned)
             del xq_dn, xs_dn
         elif mode == "int8_128":
             xq_gu = torch.empty((T, gu.n), dtype=torch.int8, device=dev)

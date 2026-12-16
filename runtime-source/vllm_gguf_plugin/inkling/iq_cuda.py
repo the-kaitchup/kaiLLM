@@ -1055,7 +1055,15 @@ def run_iq_moe_pair_fused(
     if os.environ.get("KAILLM_ACT_QUANT_MOE_FUSED_PAIR", "1") == "0":
         return None
     aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
-    if aq_moe_mode not in ("i8_row", "i8_hybrid", "i8_blk128", "fp8_row", "fp8_hybrid", "fp8_blk128"):
+    if aq_moe_mode in ("mxfp4", "fp4", "fp4_row", "nvfp4", "nvfp4_row"):
+        aq_moe_mode = "mxfp4_row"
+    elif aq_moe_mode in ("int4", "i4", "i4_row"):
+        aq_moe_mode = "int4_row"
+    if aq_moe_mode not in (
+        "i8_row", "i8_hybrid", "i8_blk128",
+        "fp8_row", "fp8_hybrid", "fp8_blk128",
+        "mxfp4_row", "int4_row",
+    ):
         return None
     T, k = ids.shape
     R = T * k
@@ -1077,9 +1085,27 @@ def run_iq_moe_pair_fused(
 
     E = w13.shape[0]
     stream = torch.cuda.current_stream(dev).cuda_stream
-    # Resolve effective mode (auto-degrade FP8 -> INT8 on Ampere sm_80/86)
-    use_fp8 = aq_moe_mode.startswith("fp8_") and cap >= (8, 9)
-    use_i8 = not use_fp8
+    # Resolve effective mode across Ampere (sm_80/86 int4/int8), Ada/Hopper (sm_89/90 fp8/int4),
+    # and Blackwell (sm_100/120 mxfp4/fp8).
+    use_mxfp4 = (
+        (aq_moe_mode == "mxfp4_row" and cap >= (10, 0))
+        or (aq_moe_mode == "int4_row" and cap >= (10, 0))
+    ) and (hidden % 32 == 0 and inter % 32 == 0)
+    use_i4 = (
+        not use_mxfp4
+        and (
+            (aq_moe_mode == "int4_row" and (8, 0) <= cap < (9, 0))
+            or (aq_moe_mode == "mxfp4_row" and (8, 0) <= cap < (8, 9))
+        )
+        and (hidden % 64 == 0 and inter % 64 == 0)
+    )
+    use_fp8 = (
+        not use_mxfp4
+        and not use_i4
+        and (aq_moe_mode.startswith("fp8_") or aq_moe_mode == "mxfp4_row")
+        and cap >= (8, 9)
+    )
+    use_i8 = not (use_mxfp4 or use_i4 or use_fp8)
     w13_blk128 = aq_moe_mode.endswith("_blk128")
     w2_blk128 = aq_moe_mode.endswith("_blk128") or aq_moe_mode.endswith("_hybrid")
 
@@ -1093,11 +1119,32 @@ def run_iq_moe_pair_fused(
 
     # Stage 1: w13 in sorted expert order (scatter_y=False -> h_sorted [R, 2*inter] FP32)
     rows13 = 2 * inter
-    e_chunk13 = default_expert_chunk(dev, E, rows=rows13, cols=hidden, use_fp8=True)
+    e_chunk13 = default_expert_chunk(dev, E, rows=rows13, cols=hidden, use_fp8=(not use_i4))
     h_sorted = torch.empty((R, rows13), dtype=torch.float32, device=dev)
     tables13 = get_iq_table_tensors(dev) if qt13_i in _IQ256_INFO else None
 
-    if use_fp8:
+    if use_mxfp4:
+        from .itq_moe_prefill import quantize_mxfp4_gs32
+        from .moe_triton import grouped_moe_triton_mxfp4, swiglu_and_quant_mxfp4_gs32
+
+        pre13 = _cached_fp8_prescale(w13, qt13_i, rows13, hidden)
+        x_q, x_sc = quantize_mxfp4_gs32(x)
+        w13_buf = get_fp8_workspace(dev, e_chunk13, rows13, hidden)
+        suf13 = "decode_fp8_chunk"
+        rinv13 = None
+    elif use_i4:
+        from .moe_i4_cuda import (
+            grouped_moe_cuda_i4_gs64,
+            quantize_i4_gs64,
+            swiglu_and_quant_i4_gs64_f32,
+        )
+
+        pre13 = 1.0
+        x_q, x_sc = quantize_i4_gs64(x)
+        w13_buf = get_fp16_workspace(dev, e_chunk13, rows13, hidden)
+        suf13 = "decode_fp16_chunk"
+        rinv13 = None
+    elif use_fp8:
         pre13 = _cached_fp8_prescale(w13, qt13_i, rows13, hidden)
         x_q, x_sc = quantize_fp8_blk128(x) if w13_blk128 else quantize_fp8_rowwise(x)
         w13_buf = get_fp8_workspace(dev, e_chunk13, rows13, hidden)
@@ -1118,7 +1165,23 @@ def run_iq_moe_pair_fused(
             w13, qt13_i, offs, w_chunk, e_start, e_count, rows13, hidden,
             pre13, suf13, use_i8, rinv13, tables13, dev, stream,
         )
-        if use_fp8:
+        if use_mxfp4:
+            w_fp4, w_mxs = quantize_mxfp4_gs32(w_chunk)
+            grouped_moe_triton_mxfp4(
+                x_q, x_sc, w_fp4, w_mxs, perm32, t0, t1, te,
+                top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
+                scalar_scale=1.0 / pre13, bm=bm, out=h_sorted,
+            )
+            del w_fp4, w_mxs
+        elif use_i4:
+            w_i4, w_i4s = quantize_i4_gs64(w_chunk)
+            grouped_moe_cuda_i4_gs64(
+                x_q, x_sc, w_i4, w_i4s, perm32, t0, t1, te,
+                top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
+                scalar_scale=1.0, bm=bm, out=h_sorted,
+            )
+            del w_i4, w_i4s
+        elif use_fp8:
             fn = grouped_moe_triton_fp8_blk128 if w13_blk128 else grouped_moe_triton_fp8
             fn(
                 x, w_chunk, perm32, t0, t1, te,
@@ -1135,18 +1198,32 @@ def run_iq_moe_pair_fused(
     del x_q, x_sc
 
     # Stage 2: Single-pass fused SwiGLU + quantize directly on sorted h_sorted!
-    if use_fp8:
+    if use_mxfp4:
+        h_q, h_sc = swiglu_and_quant_mxfp4_gs32(h_sorted)
+    elif use_i4:
+        h_q, h_sc = swiglu_and_quant_i4_gs64_f32(h_sorted)
+    elif use_fp8:
         h_q, h_sc = swiglu_and_quant_fp8_blk128(h_sorted) if w2_blk128 else swiglu_and_quant_fp8_row(h_sorted)
     else:
         h_q, h_sc = swiglu_and_quant_i8_blk128(h_sorted) if w2_blk128 else swiglu_and_quant_i8_row(h_sorted)
     del h_sorted
 
     # Stage 3: w2 reading sorted h_q sequentially + fused weighted FP32 atomic_add into [T, hidden]!
-    e_chunk2 = default_expert_chunk(dev, E, rows=hidden, cols=inter, use_fp8=True)
+    e_chunk2 = default_expert_chunk(dev, E, rows=hidden, cols=inter, use_fp8=(not use_i4))
     out_f32 = torch.zeros((T, hidden), dtype=torch.float32, device=dev)
     tables2 = get_iq_table_tensors(dev) if qt2_i in _IQ256_INFO else None
 
-    if use_fp8:
+    if use_mxfp4:
+        pre2 = _cached_fp8_prescale(w2, qt2_i, hidden, inter)
+        w2_buf = get_fp8_workspace(dev, e_chunk2, hidden, inter)
+        suf2 = "decode_fp8_chunk"
+        rinv2 = None
+    elif use_i4:
+        pre2 = 1.0
+        w2_buf = get_fp16_workspace(dev, e_chunk2, hidden, inter)
+        suf2 = "decode_fp16_chunk"
+        rinv2 = None
+    elif use_fp8:
         pre2 = _cached_fp8_prescale(w2, qt2_i, hidden, inter)
         w2_buf = get_fp8_workspace(dev, e_chunk2, hidden, inter)
         suf2 = "decode_fp8_chunk"
@@ -1165,7 +1242,25 @@ def run_iq_moe_pair_fused(
             w2, qt2_i, offs, w_chunk, e_start, e_count, hidden, inter,
             pre2, suf2, use_i8, rinv2, tables2, dev, stream,
         )
-        if use_fp8:
+        if use_mxfp4:
+            w_fp4, w_mxs = quantize_mxfp4_gs32(w_chunk)
+            grouped_moe_triton_mxfp4(
+                h_q, h_sc, w_fp4, w_mxs, perm32, t0, t1, te,
+                top_k=k, shared_x=False, x_is_sorted=True, scatter_y=False,
+                scalar_scale=1.0 / pre2, bm=bm, out=out_f32,
+                topk_weights=w32, atomic_reduce=True,
+            )
+            del w_fp4, w_mxs
+        elif use_i4:
+            w_i4, w_i4s = quantize_i4_gs64(w_chunk)
+            grouped_moe_cuda_i4_gs64(
+                h_q, h_sc, w_i4, w_i4s, perm32, t0, t1, te,
+                top_k=k, shared_x=False, x_is_sorted=True, scatter_y=False,
+                scalar_scale=1.0, bm=bm, out=out_f32,
+                topk_weights=w32, atomic_reduce=True,
+            )
+            del w_i4, w_i4s
+        elif use_fp8:
             fn = grouped_moe_triton_fp8_blk128 if w2_blk128 else grouped_moe_triton_fp8
             fn(
                 h_q, w_chunk, perm32, t0, t1, te,

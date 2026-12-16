@@ -3960,6 +3960,90 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             en_off, _, _ = rp._parse_qsa_prefill_window_config(token_topk=2048, compress_ratio=4)
             self.assertFalse(en_off)
 
+    def test_phase2_int4_gs64_and_gguf_mxfp4_kernels(self):
+        """#389 Phase 2: sm_86 INT4 gs=64 MMA quant/SwiGLU/GEMM + sm_120 GSQ-RCO MXFP4 Triton."""
+        from vllm_gguf_plugin.inkling import moe_i4_cuda as mi4
+        from vllm_gguf_plugin.inkling import itq_moe_prefill as imp
+
+        # 1. Exact gs=64 signed INT4 round-trip across ALL 15 levels [-7..+7] at all 8 nibble slots
+        levels = torch.arange(-7, 8, dtype=torch.float32)  # 15 values
+        row_exact = torch.cat([levels.repeat(4), torch.tensor([0.0, 7.0, -7.0, 3.0])])  # 64 elems
+        row_scaled = row_exact * 2.5
+        row_zero = torch.zeros_like(row_exact)
+        x_in = torch.stack([row_exact, row_scaled, row_zero], dim=0)  # [3, 64]
+        q_i32, sc = mi4.quantize_i4_gs64(x_in)
+        self.assertEqual(tuple(q_i32.shape), (3, 8))
+        self.assertEqual(tuple(sc.shape), (3, 1))
+        self.assertTrue(torch.allclose(mi4.dequantize_i4_gs64(q_i32, sc), x_in, atol=1e-5))
+        self.assertEqual(float(sc[2, 0].item()), 0.0)
+        self.assertTrue(torch.all(q_i32[2] == 0))
+
+        # 2. 3D ephemeral weight chunk + Gaussian FWHT GEMM accuracy (> 0.99 cosine!)
+        torch.manual_seed(7)
+        x_g = torch.randn(16, 256, dtype=torch.bfloat16)
+        w_i8 = torch.randint(-6, 7, (4, 32, 256), dtype=torch.int8)
+        xq, xsc = mi4.quantize_i4_gs64(x_g)
+        wq, wsc = mi4.quantize_i4_gs64(w_i8)
+        self.assertEqual(tuple(wq.shape), (4, 32, 32))
+        self.assertEqual(tuple(wsc.shape), (4, 32, 4))
+        ref = x_g.float() @ w_i8[0].float().t()
+        approx = mi4.dequantize_i4_gs64(xq, xsc) @ mi4.dequantize_i4_gs64(wq[0], wsc[0]).t()
+        cos = torch.nn.functional.cosine_similarity(ref.flatten(), approx.flatten(), dim=0).item()
+        self.assertGreater(cos, 0.99, f"Expected INT4 gs=64 FWHT GEMM cosine > 0.99, got {cos}")
+
+        # 3. Fused SwiGLU + gs=64 INT4 matches reference silu(g) * u
+        h = torch.randn(8, 256, dtype=torch.float32)  # inter=128
+        hq, hsc = mi4.swiglu_and_quant_i4_gs64_f32(h)
+        ref_act = torch.nn.functional.silu(h[:, :128]) * h[:, 128:]
+        rq, rsc = mi4.quantize_i4_gs64(ref_act)
+        self.assertTrue(torch.equal(hq, rq))
+        self.assertTrue(torch.allclose(hsc, rsc, atol=1e-6))
+
+        # 4. Verify CUDA source & supports_int4_mma arch gating
+        self.assertTrue(mi4.SOURCE.is_file())
+        cu_src = mi4.SOURCE.read_text(encoding="utf-8")
+        self.assertIn("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32", cu_src)
+        for cap, want in [((7, 5), False), ((8, 0), True), ((8, 6), True), ((8, 9), True), ((9, 0), False), ((12, 0), False)]:
+            with (
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "get_device_capability", return_value=cap),
+            ):
+                self.assertEqual(mi4.supports_int4_mma(torch.device("cpu")), want, f"cap={cap}")
+
+        # 5. GGUF fused SwiGLU+MXFP4 CPU match + sm_120 Triton PTX check for grouped_moe_mxfp4
+        try:
+            import triton
+            from triton.backends.compiler import GPUTarget
+            from vllm_gguf_plugin.inkling import moe_triton as mt
+
+            mq, msc = mt.swiglu_and_quant_mxfp4_gs32(h)
+            rmq, rmsc = imp.quantize_mxfp4_gs32(ref_act)
+            self.assertTrue(torch.equal(mq, rmq))
+            self.assertTrue(torch.equal(msc, rmsc))
+
+            if hasattr(triton.language, "dot_scaled"):
+                tgt = GPUTarget("cuda", 120, 64)
+                src = triton.compiler.ASTSource(
+                    fn=mt._grouped_moe_mxfp4_kernel,
+                    signature={
+                        "X_Q": "*u8", "X_SC": "*u8", "W_Q": "*u8", "W_SC": "*u8",
+                        "Y": "*fp32", "PERM": "*i32", "TILE_ROW0": "*i32", "TILE_ROW_END": "*i32",
+                        "TILE_EXPERT": "*i32", "TOPK_WEIGHTS": "*fp32", "SCALAR_SCALE": "fp32",
+                        "R": "i32", "N": "i32", "K": "i32", "stride_xm": "i32",
+                        "stride_xsm": "i32", "stride_ym": "i32",
+                    },
+                    constexprs={
+                        "TOP_K": 8, "SHARED_X": False, "X_IS_SORTED": True, "SCATTER_Y": False,
+                        "HAS_SCALAR_SCALE": True, "K_EVEN": True, "BM": 64, "BN": 128, "BK": 128,
+                        "ATOMIC_REDUCE": True,
+                    },
+                )
+                ptx = triton.compile(src, target=tgt).asm["ptx"]
+                self.assertIn("kind::mxf4nvf4", ptx)
+                self.assertNotIn(".f32.bf16.bf16.f32", ptx)
+        except ImportError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()

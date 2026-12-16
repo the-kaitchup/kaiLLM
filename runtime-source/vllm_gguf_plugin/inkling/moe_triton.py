@@ -1259,3 +1259,241 @@ def swiglu_and_quant_fp8_blk128(h: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         return out, sc
     v = torch.nn.functional.silu(h[:, :inter].float()) * h[:, inter:].float()
     return quantize_fp8_blk128(v)
+
+
+# ============================================================================
+# Blackwell (sm_100/sm_120) OCP MXFP4 (E2M1 + UE8M0 gs=32) grouped MoE & fused
+# SwiGLU+MXFP4 kernels for GSQ-RCO GGUF `run_iq_moe_pair_fused` (`mxfp4_row`).
+# ============================================================================
+
+@triton.jit
+def _swiglu_quant_mxfp4_gs32_kernel(
+    H,
+    OUT_Q,          # uint8 [R, inter // 2]
+    OUT_SC,         # uint8 [R, inter // 32]
+    INTER,
+    stride_h,
+    stride_q,
+    stride_s,
+    BLOCK_G: tl.constexpr,  # groups of 32 (16 => 512 elements)
+):
+    row = tl.program_id(0)
+    g_blk = tl.program_id(1)
+    g_offs = g_blk * BLOCK_G + tl.arange(0, BLOCK_G)
+    num_g = INTER // 32
+    g_mask = g_offs < num_g
+    lane = tl.arange(0, 32)
+    k_offs = g_offs[:, None] * 32 + lane[None, :]
+    base = H + row.to(tl.int64) * stride_h
+    g = tl.load(base + k_offs, mask=g_mask[:, None], other=0.0).to(tl.float32)
+    u = tl.load(base + INTER + k_offs, mask=g_mask[:, None], other=0.0).to(tl.float32)
+    v = (g * tl.sigmoid(g)) * u
+
+    amax = tl.max(tl.abs(v), axis=1)
+    raw = tl.maximum(amax * (1.0 / 6.0), 1.17549435e-38).to(tl.float32)
+    raw_bits = raw.to(tl.int32, bitcast=True)
+    exp_i = ((raw_bits + 0x007FFFFF) >> 23)
+    exp_i = tl.minimum(tl.maximum(exp_i, 1), 253).to(tl.int32)
+    exp_u8 = tl.where(amax > 0.0, exp_i, 127).to(tl.uint8)
+    inv_bits = ((254 - exp_i) << 23).to(tl.int32)
+    inv_scale = tl.where(amax > 0.0, inv_bits.to(tl.float32, bitcast=True), 0.0).to(tl.float32)
+
+    sv = v * inv_scale[:, None]
+    sign_bit = tl.where(sv < 0.0, 8, 0).to(tl.uint8)
+    av = tl.abs(sv)
+    mag = tl.where(
+        av <= 0.25, 0,
+        tl.where(
+            av < 0.75, 1,
+            tl.where(
+                av <= 1.25, 2,
+                tl.where(
+                    av < 1.75, 3,
+                    tl.where(
+                        av <= 2.5, 4,
+                        tl.where(
+                            av < 3.5, 5,
+                            tl.where(av <= 5.0, 6, 7),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).to(tl.uint8)
+    nib = sign_bit | mag
+    nib2 = tl.reshape(nib, (BLOCK_G, 16, 2))
+    lo, hi = tl.split(nib2)
+    packed = (lo & 0x0F) | (hi << 4)
+
+    p_offs = g_offs[:, None] * 16 + tl.arange(0, 16)[None, :]
+    tl.store(OUT_Q + row.to(tl.int64) * stride_q + p_offs, packed, mask=g_mask[:, None])
+    tl.store(OUT_SC + row.to(tl.int64) * stride_s + g_offs, exp_u8, mask=g_mask)
+
+
+def swiglu_and_quant_mxfp4_gs32(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass SwiGLU + OCP MXFP4 (E2M1 + UE8M0 gs=32): `h[R, 2*I]` -> `(q_u8[R, I//2], sc_u8[R, I//32])`."""
+    from .itq_moe_prefill import quantize_mxfp4_gs32
+
+    R, two_i = h.shape
+    inter = two_i // 2
+    if inter % 32 != 0:
+        raise ValueError(f"MXFP4 gs=32 SwiGLU requires inter % 32 == 0, got {inter}")
+    if h.is_cuda:
+        out_q = torch.empty((R, inter // 2), dtype=torch.uint8, device=h.device)
+        out_sc = torch.empty((R, inter // 32), dtype=torch.uint8, device=h.device)
+        if R > 0:
+            block_g = 16
+            grid = (R, triton.cdiv(inter // 32, block_g))
+            _swiglu_quant_mxfp4_gs32_kernel[grid](
+                h, out_q, out_sc, inter, h.stride(0), out_q.stride(0), out_sc.stride(0),
+                BLOCK_G=block_g, num_warps=4,
+            )
+        return out_q, out_sc
+    v = torch.nn.functional.silu(h[:, :inter].float()) * h[:, inter:].float()
+    return quantize_mxfp4_gs32(v)
+
+
+@triton.jit
+def _grouped_moe_mxfp4_kernel(
+    X_Q, X_SC, W_Q, W_SC, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
+    TOPK_WEIGHTS, SCALAR_SCALE,
+    R, N, K, stride_xm, stride_xsm, stride_ym,
+    TOP_K: tl.constexpr,
+    SHARED_X: tl.constexpr,
+    X_IS_SORTED: tl.constexpr,
+    SCATTER_Y: tl.constexpr,
+    HAS_SCALAR_SCALE: tl.constexpr,
+    K_EVEN: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    ATOMIC_REDUCE: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(N, BN)
+    num_pid_m = tl.num_programs(0) // num_pid_n
+    GROUP_M: tl.constexpr = 4
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    e = tl.load(TILE_EXPERT + pid_m)
+    if e < 0:
+        return
+
+    row0 = tl.load(TILE_ROW0 + pid_m)
+    row_end = tl.load(TILE_ROW_END + pid_m)
+    offs_m = row0 + tl.arange(0, BM)
+    m_mask = offs_m < row_end
+    row_safe = tl.where(m_mask, offs_m, 0)
+
+    if X_IS_SORTED:
+        x_row = row_safe.to(tl.int64)
+        if SCATTER_Y or ATOMIC_REDUCE:
+            slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64)
+        else:
+            slot = row_safe.to(tl.int64)
+    else:
+        slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64)
+        if SHARED_X:
+            x_row = slot // TOP_K
+        else:
+            x_row = slot
+
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    k_half = K // 2
+    k_g = K // 32
+    w_base = W_Q + e.to(tl.int64) * (N * k_half) + offs_n[:, None].to(tl.int64) * k_half
+    ws_base = W_SC + e.to(tl.int64) * (N * k_g) + offs_n[:, None].to(tl.int64) * k_g
+    x_base = X_Q + x_row[:, None] * stride_xm
+    xs_base = X_SC + x_row[:, None] * stride_xsm
+    offs_kp = tl.arange(0, BK // 2)
+    offs_ks = tl.arange(0, BK // 32)
+
+    for k0 in range(0, K, BK):
+        kp = (k0 // 2) + offs_kp
+        ks = (k0 // 32) + offs_ks
+        if K_EVEN:
+            x_tile = tl.load(x_base + kp[None, :], mask=m_mask[:, None], other=0)
+            xs_tile = tl.load(xs_base + ks[None, :], mask=m_mask[:, None], other=127)
+            w_tile = tl.load(w_base + kp[None, :], mask=n_mask[:, None], other=0)
+            ws_tile = tl.load(ws_base + ks[None, :], mask=n_mask[:, None], other=127)
+        else:
+            kp_mask = kp < k_half
+            ks_mask = ks < k_g
+            x_tile = tl.load(x_base + kp[None, :], mask=m_mask[:, None] & kp_mask[None, :], other=0)
+            xs_tile = tl.load(xs_base + ks[None, :], mask=m_mask[:, None] & ks_mask[None, :], other=127)
+            w_tile = tl.load(w_base + kp[None, :], mask=n_mask[:, None] & kp_mask[None, :], other=0)
+            ws_tile = tl.load(ws_base + ks[None, :], mask=n_mask[:, None] & ks_mask[None, :], other=127)
+        acc = tl.dot_scaled(x_tile, xs_tile, "e2m1", tl.trans(w_tile), ws_tile, "e2m1", acc=acc)
+
+    if HAS_SCALAR_SCALE:
+        acc = acc * SCALAR_SCALE
+
+    if ATOMIC_REDUCE:
+        tw = tl.load(TOPK_WEIGHTS + slot, mask=m_mask, other=0.0).to(tl.float32)
+        acc = acc * tw[:, None]
+        tok = slot // TOP_K
+        tl.atomic_add(Y + tok[:, None] * stride_ym + offs_n[None, :], acc, mask=m_mask[:, None] & n_mask[None, :])
+    else:
+        y_row = slot if SCATTER_Y else row_safe.to(tl.int64)
+        tl.store(Y + y_row[:, None] * stride_ym + offs_n[None, :], acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+def grouped_moe_triton_mxfp4(
+    x_fp4: torch.Tensor,
+    x_sc: torch.Tensor,
+    w_fp4: torch.Tensor,
+    w_sc: torch.Tensor,
+    perm32: torch.Tensor,
+    tile_row0: torch.Tensor,
+    tile_row_end: torch.Tensor,
+    tile_expert: torch.Tensor,
+    *,
+    top_k: int,
+    shared_x: bool,
+    x_is_sorted: bool,
+    scatter_y: bool,
+    scalar_scale: float = 1.0,
+    bm: int = 64,
+    out: torch.Tensor | None = None,
+    topk_weights: torch.Tensor | None = None,
+    atomic_reduce: bool = False,
+) -> torch.Tensor:
+    """Blackwell MXFP4xMXFP4 Tensor-Core grouped MoE GEMM (`mma.m16n8k64.kind::mxf4nvf4`)."""
+    K = int(x_fp4.shape[1]) * 2
+    R = int(perm32.shape[0])
+    _, N, _ = w_fp4.shape
+    if out is None:
+        out = torch.empty((R, N), dtype=torch.float32, device=x_fp4.device)
+    num_pid_m = int(tile_expert.shape[0])
+    BN = 128
+    BK = 128
+    num_pid_n = triton.cdiv(N, BN)
+    grid = (num_pid_m * num_pid_n,)
+    has_sc = (scalar_scale != 1.0)
+    _grouped_moe_mxfp4_kernel[grid](
+        x_fp4, x_sc, w_fp4, w_sc, out, perm32, tile_row0, tile_row_end, tile_expert,
+        topk_weights if (atomic_reduce and topk_weights is not None) else out,
+        float(scalar_scale),
+        R, N, K, x_fp4.stride(0), x_sc.stride(0), out.stride(0),
+        TOP_K=top_k,
+        SHARED_X=shared_x,
+        X_IS_SORTED=x_is_sorted,
+        SCATTER_Y=scatter_y,
+        HAS_SCALAR_SCALE=has_sc,
+        K_EVEN=(K % BK == 0),
+        BM=bm,
+        BN=BN,
+        BK=BK,
+        ATOMIC_REDUCE=atomic_reduce,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out
