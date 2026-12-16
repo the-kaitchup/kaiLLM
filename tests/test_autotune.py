@@ -161,9 +161,11 @@ class AutotuneTests(unittest.TestCase):
         for lvl in (0, 1, 3, 5, 8):
             self.assertTrue(by_lvl[lvl]["pareto_optimal"], f"Expected L{lvl} Pareto-optimal")
 
-        # L8 loop-breaker reduced tokens 10k -> 9k -> tok_eff = 1.1111x -> eff B=1 = 305.56 tok/s
-        self.assertGreater(by_lvl[8]["token_efficiency"], 1.10)
-        self.assertGreater(by_lvl[8]["batch_effective_tok_s"]["1"], 300.0)
+        # L8 generated fewer tokens (9k vs 10k -> raw 1.111x), BUT strict penalty semantics cap
+        # token_efficiency at <= 1.000 (no bonus for short/premature stops!) -> eff B=1 = 275.0 tok/s
+        self.assertAlmostEqual(by_lvl[8]["raw_token_efficiency"], 10000 / 9000, places=3)
+        self.assertEqual(by_lvl[8]["token_efficiency"], 1.0)
+        self.assertAlmostEqual(by_lvl[8]["batch_effective_tok_s"]["1"], 275.0, places=1)
 
         # Budget-constrained selection
         self.assertEqual(autotune.select_best_level(prof, max_kld=0.001)["level"], 1)
@@ -187,8 +189,10 @@ class AutotuneTests(unittest.TestCase):
             csv_txt = autotune.render_csv_table(loaded)
             self.assertIn("| L5 |", md)
             self.assertIn("| Base |", md)
-            self.assertIn("Decode Speed & Quality", md)
-            self.assertIn("Prefill Speed, Runtime Health & Configuration", md)
+            self.assertIn("Effective Decode Speed & Quality", md)
+            self.assertIn("Raw Decode, Prefill Speed, Runtime Health & Configuration", md)
+            self.assertIn("Effective Decode B=1", md)
+            self.assertIn("Raw Decode B=1", md)
             self.assertIn("LongCtx Acc", md)
             self.assertIn("★", md)
             self.assertIn("token_efficiency", csv_txt)
@@ -256,11 +260,16 @@ class AutotuneTests(unittest.TestCase):
         ci_noisy = fv.paired_token_efficiency_ci(noisy_items, base_items)
         self.assertFalse(ci_noisy["significant"])
         self.assertEqual(ci_noisy["gated_tok_eff"], 1.0)
-        # Consistent 25% token reduction (e.g. loop-breaker) -> significant & preserved!
+        # Consistent 25% token reduction -> NEVER gets >1.0x bonus (strictly capped at 1.000!)
         tight_items = [{"id": f"t{i}", "completion_tokens": int((1000 + (i % 3) * 100) * 0.75)} for i in range(20)]
         ci_tight = fv.paired_token_efficiency_ci(tight_items, base_items)
-        self.assertTrue(ci_tight["significant"])
-        self.assertGreater(ci_tight["gated_tok_eff"], 1.30)
+        self.assertGreater(ci_tight["raw_tok_eff"], 1.30)
+        self.assertEqual(ci_tight["gated_tok_eff"], 1.0)
+        # Consistent 35% token inflation -> strictly penalized (< 0.75)!
+        bloated_items = [{"id": f"t{i}", "completion_tokens": int((1000 + (i % 3) * 100) * 1.35)} for i in range(20)]
+        ci_bloated = fv.paired_token_efficiency_ci(bloated_items, base_items)
+        self.assertTrue(ci_bloated["significant"])
+        self.assertLess(ci_bloated["gated_tok_eff"], 0.75)
 
     def test_host_ram_cgroup_detection_and_engram_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,7 +339,7 @@ class AutotuneTests(unittest.TestCase):
             (0, {"1": 178.0, "8": 809.0}, {}, {"1": 0, "8": 1}, 0.0, 0.0, 0.9075, 0.735, 1.0, False),
             (2, {"1": 482.6}, {"8": "kv_exceeds_vram"}, {"1": 0}, 0.0, 0.0023, 0.9078, 0.735, 1.22, True),
             (4, {"1": 473.8, "8": 1560.9}, {}, {"1": 0, "8": 0}, 0.0013, 0.0022, 0.9070, 0.765, 1.35, True),
-            (9, {"1": 579.1, "8": 1982.3}, {}, {"1": 0, "8": 0}, 0.0309, 0.0207, 0.8920, 0.735, 0.84, False),
+            (9, {"1": 579.1, "8": 1982.3}, {}, {"1": 0, "8": 0}, 0.0309, 0.0207, 0.8920, 0.735, 1.25, True),
             (10, {"1": 650.5, "8": 2195.1}, {}, {"1": 0, "8": 0}, 0.2522, 0.1443, 0.8126, 0.647, 0.589, True),
         ]
         entries = []
@@ -360,15 +369,21 @@ class AutotuneTests(unittest.TestCase):
                 "val_acc": acc,
                 "raw_token_efficiency": raw_te,
                 "token_efficiency": raw_te if sig else 1.0,
-                "token_efficiency_ci95": {"n": 34, "significant": sig, "raw_tok_eff": raw_te},
+                "token_efficiency_ci95": {
+                    "n": 34,
+                    "significant": sig,
+                    "raw_tok_eff": raw_te,
+                    "ci95_hi": 0.72 if raw_te < 0.7 else 1.40,
+                },
             })
         autotune.annotate_pareto_and_derived(entries, target_batch=1)
         by_lvl = {e["level"]: e for e in entries}
-        # L4 near-lossless (dKL=0.0013, loop_breaker=off) upward noise 1.35x clamped to 1.0x!
+        # L4 upward noise 1.35x strictly capped at 1.0x!
         self.assertEqual(by_lvl[4]["token_efficiency"], 1.0)
         self.assertAlmostEqual(by_lvl[4]["raw_token_efficiency"], 1.35, places=2)
-        # L9 (not significant on CI) gated to 1.0x -> Pareto & max_speed winner!
+        # L9 (even with loop_breaker=strong & raw_te=1.25x!) strictly capped at 1.0x -> Eff B=1 = 579.1!
         self.assertEqual(by_lvl[9]["token_efficiency"], 1.0)
+        self.assertAlmostEqual(by_lvl[9]["batch_effective_tok_s"]["1"], 579.1, places=1)
         self.assertTrue(by_lvl[9]["pareto_optimal"])
         # L10 genuine CoT inflation (0.589x) preserved -> Eff B=1 = 383.1 < L9's 579.1 -> NOT Pareto!
         self.assertAlmostEqual(by_lvl[10]["token_efficiency"], 0.589, places=3)

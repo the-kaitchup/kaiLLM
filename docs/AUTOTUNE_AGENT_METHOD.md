@@ -22,7 +22,7 @@ Follow the 5-Phase kaiLLM Autotune Protocol in `docs/AUTOTUNE_AGENT_METHOD.md`:
 4. Phase 3 (3-Stage Quality & Token-Efficiency Gate):
    - Stage 1A: Paired FP64 ΔKL@10 (vs Base) and EAR@10 (vs BF16) with 95% bootstrap CI on fast teacher-forced suites (`hc2`, `hc2-L`, `voxel-dev`).
    - Stage 1B: Long-context (16k / 32k / 57k) paired KLD/EAR vs Base + **60-point discriminative `LongCtx` suite** (`var_chain`, `ledger_agg`, `state_override`, `freq_audit` — replaces saturated single-needle!).
-   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, statistically gated **Token Efficiency** (`Base_tokens / level_tokens`, clamping upward noise when `loop_breaker=off` while enforcing CoT-inflation penalties `< 1.0`), and **Effective Decode tok/s** (`raw_tok_s * token_efficiency`).
+   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, strict penalty-only **Token Efficiency** (`min(1.0, Base_tokens / level_tokens)` — NEVER grants a `>1.0x` speedup bonus for shorter/truncated outputs, ALWAYS penalizes token inflation!), and **Effective Decode tok/s** (`raw_tok_s * token_efficiency`).
    - Stage 3: Spot-check top 2–3 Pareto winners on a real downstream benchmark slice to rule out silent accuracy collapse.
 5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, explicitly separating **Prefill (`PP8k` B=1..8)** and **Decode (`TG` B=1..8 + `Speedup vs Base` + `Speedup vs No-MTP`)**, extract the 2D Pareto frontier on `(effective_decode_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output **strictly one-value-per-cell**, plain-English Markdown + CSV + HTML Pareto tables.
 
@@ -31,7 +31,7 @@ Hard Rules:
 - NEVER pack two values into one table cell (no slashes or parenthetical speedups inside numeric cells); separate Decode+Quality and Prefill tables cleanly.
 - NEVER count lossless MTP as a Trust-Me-Bro level: `Base` = Lossless MTP, `L1..L10` = 10 distinct geometrically spaced lossy levels with zero flat/redundant steps.
 - NEVER use BF16 for GDN/Mamba recurrent states (causes severe long-context CoT collapse; keep FP32 or FP16!).
-- NEVER report raw tok/s without statistically gated Token Efficiency and Effective Decode tok/s.
+- NEVER report raw tok/s without strict penalty-only Token Efficiency (`<= 1.0`) and Effective Decode tok/s (`Raw × min(1.0, Token Efficiency)`).
 - NEVER quantize sensitive control paths (routers, Hyper-Connections, sparse attention BF16 indexers, attention sinks) without explicit ablation proof.
 ```
 
@@ -127,8 +127,8 @@ Every feasible level is validated through three escalating stages (via `run_fast
    - **Suite A (12 items)**: Flat-key JSON schema compliance under strict formatting constraints.
    - **Suite B (10 items)**: Multi-turn mock-tool debugging episodes.
    - **Suite C (12 items)**: Concise multi-step reasoning tasks.
-   - Computes `val_acc`, `loop_rate`, `hmm`/`wait` hesitation counts, authentic natural-EOS `Chat MTP Len`, and **statistically gated Token Efficiency** (`Base_tokens / level_tokens`, with paired 95% bootstrap CI; upward bonuses `> 1.0` require active `loop_breaker` while significant CoT-inflation penalties `< 1.0` are always enforced!):
-     $$\text{Effective Decode tok/s}(L, B) = \text{Raw Decode tok/s}(L, B) \times \text{TokenEfficiency}(L)$$
+   - Computes `val_acc`, `loop_rate`, `hmm`/`wait` hesitation counts, authentic natural-EOS `Chat MTP Len`, and **strict penalty-only Token Efficiency** (`min(1.0, Base_tokens / level_tokens)` — never grants a `>1.0x` speedup bonus for shorter/truncated outputs even when `loop_breaker` is enabled, while strictly penalizing token inflation `< 1.0`):
+     $$\text{Effective Decode tok/s}(L, B) = \text{Raw Decode tok/s}(L, B) \times \min\!\Big(1.0,\ \text{TokenEfficiency}(L)\Big)$$
 4. **Stage 3 — Targeted Real-Eval Spot Check**:
    - Run the top 2–3 Pareto-optimal levels on a full downstream benchmark slice (`kindex-eval` / coding / GPQA / long-context eval) before publishing final defaults.
 

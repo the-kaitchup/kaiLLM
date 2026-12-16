@@ -546,7 +546,7 @@ def _entry_batch_tok_s(entry: dict[str, Any], batch: int, *, effective: bool = T
     val = raw_map.get(key)
     if val is None:
         return None
-    eff = float(entry.get("token_efficiency") or 1.0) if effective else 1.0
+    eff = min(1.0, float(entry.get("token_efficiency") or 1.0)) if effective else 1.0
     return float(val) * eff
 
 
@@ -555,13 +555,15 @@ def annotate_pareto_and_derived(
     *,
     target_batch: int = 1,
 ) -> list[dict[str, Any]]:
-    """Compute token-efficiency adjusted throughput, Prefill/Decode speedups vs Base (and No-MTP Ref), and 2D Pareto frontier."""
+    """Compute token-efficiency penalized throughput, Prefill/Decode speedups vs Base (and No-MTP Ref), and 2D Pareto frontier."""
     by_level = {int(e["level"]): e for e in entries}
     base = by_level.get(0)
     ref = by_level.get(-1)
     ref_b1 = _entry_batch_tok_s(ref, 1, effective=False) if ref else None
     base_pp8k = float(base["pp8k_tok_s"]) if (base and base.get("pp8k_tok_s")) else None
     base_b1 = _entry_batch_tok_s(base, 1, effective=False) if base else None
+    base_b2 = _entry_batch_tok_s(base, 2, effective=False) if base else None
+    base_b4 = _entry_batch_tok_s(base, 4, effective=False) if base else None
     base_b8 = _entry_batch_tok_s(base, 8, effective=False) if base else None
     base_acc = base.get("val_acc") if base else None
     base_tokens = base.get("val_total_tokens") if base else None
@@ -604,31 +606,33 @@ def annotate_pareto_and_derived(
         raw_tok_eff = round(float(raw_tok_eff), 4)
         e["raw_token_efficiency"] = raw_tok_eff
 
-        # Statistically gate token_efficiency so T=1.0 single-seed noise never inflates
-        # Pareto rankings:
-        #   - L0 is always 1.000x
-        #   - Clamp to 1.0 when 1.0 lies inside paired 95% CI
-        #   - Clamp to 1.0 when lossless (loop_breaker=off and |dKL| < 0.001)
-        #   - Clamp upward bonus (> 1.0) to 1.0 whenever loop_breaker is off (only an active
-        #     loop-breaker can claim a verified >1.0x token-reduction bonus; significant CoT
-        #     inflation penalties < 1.0, e.g. L10's 0.589x, are ALWAYS preserved!).
+        # Strict penalty semantics for token_efficiency (<= 1.0 ALWAYS!):
+        #   - Base (level=0) & Ref (level=-1) are always 1.000
+        #   - Mathematically lossless configs (loop_breaker=off and |dKL| < 0.001) stay 1.000
+        #   - NEVER grant a >1.0x speedup bonus for generating fewer tokens (premature EOS,
+        #     truncation, or loop-breaker cutoffs), even when loop_breaker is enabled!
+        #   - ALWAYS enforce token-inflation penalties (< 1.0): any plan generating more tokens
+        #     than Base is penalized via min(1.0, Base_tokens / level_tokens) whenever either
+        #     statistically significant (CI upper bound < 1.0), >10% token inflation (< 0.90),
+        #     or no paired CI is available.
         ci95 = e.get("token_efficiency_ci95")
         sp = e.get("spec") or {}
         lb = str(sp.get("loop_breaker") or "off").lower()
         dkl_s = e.get("delta_kld_short")
         lb_off = lb in ("off", "none", "")
         is_lossless_nolb = lb_off and (dkl_s is not None) and (abs(float(dkl_s)) < 0.001)
-        if int(e["level"]) <= 0:
-            gated_eff = 1.0
-        elif isinstance(ci95, dict) and ci95.get("n", 0) >= 2 and not bool(ci95.get("significant")):
-            gated_eff = 1.0
-        elif is_lossless_nolb:
-            gated_eff = 1.0
-        elif lb_off and raw_tok_eff > 1.0:
-            gated_eff = 1.0
+        if int(e["level"]) <= 0 or is_lossless_nolb:
+            penalized_eff = 1.0
+        elif isinstance(ci95, dict) and ci95.get("n", 0) >= 2:
+            ci_hi = float(ci95.get("ci95_hi") if ci95.get("ci95_hi") is not None else 1.0)
+            sig_penalty = (ci_hi < 1.0) or (bool(ci95.get("significant")) and raw_tok_eff < 1.0)
+            if sig_penalty or raw_tok_eff < 0.90:
+                penalized_eff = min(1.0, raw_tok_eff)
+            else:
+                penalized_eff = 1.0
         else:
-            gated_eff = raw_tok_eff
-        e["token_efficiency"] = round(float(gated_eff), 4)
+            penalized_eff = min(1.0, raw_tok_eff)
+        e["token_efficiency"] = round(min(1.0, float(penalized_eff)), 4)
 
         raw_batches = e.get("batch_tok_s") or {}
         e["batch_effective_tok_s"] = {
@@ -638,10 +642,14 @@ def annotate_pareto_and_derived(
         }
 
         eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
+        eff_b2 = _entry_batch_tok_s(e, 2, effective=True)
+        eff_b4 = _entry_batch_tok_s(e, 4, effective=True)
         eff_b8 = _entry_batch_tok_s(e, 8, effective=True)
         pp8k_val = float(e["pp8k_tok_s"]) if e.get("pp8k_tok_s") else None
         e["pp8k_speedup"] = round(pp8k_val / base_pp8k, 3) if (pp8k_val and base_pp8k) else None
         e["speedup_b1"] = round(eff_b1 / base_b1, 3) if (eff_b1 and base_b1) else None
+        e["speedup_b2"] = round(eff_b2 / base_b2, 3) if (eff_b2 and base_b2) else None
+        e["speedup_b4"] = round(eff_b4 / base_b4, 3) if (eff_b4 and base_b4) else None
         e["speedup_vs_nomtp_b1"] = round(eff_b1 / ref_b1, 3) if (eff_b1 and ref_b1) else None
         e["speedup_b8"] = round(eff_b8 / base_b8, 3) if (eff_b8 and base_b8) else None
 
@@ -1607,26 +1615,27 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
         "",
         f"- **Format**: `{model.get('checkpoint_format', '?')}`{wt_seg} | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
-        f"- **Baseline (`Base`)**: {base_spec_desc}. Speedups and `KLD (vs Base)` are relative to `Base`.",
+        f"- **Baseline (`Base`)**: {base_spec_desc}. Token Efficiency is strictly a penalty (`<= 1.000`): `Effective Decode = Raw Decode × Token Efficiency`, and all speedups and Pareto rankings use Effective Decode.",
         "",
-        "#### Decode Speed & Quality (8k-in / 64k-out, tok/s)",
+        "#### Effective Decode Speed & Quality (8k-in / 64k-out, Token-Efficiency Penalized, tok/s)",
         "",
-        "| Level | Profile | Status | Decode B=1 | Decode B=2 | Decode B=4 | Decode B=8 | Token Efficiency | Effective Decode B=1 | Speedup vs Base | Speedup vs No-MTP | EAR (vs BF16) | KLD (vs Base) | Long KLD (vs Base) | LongCtx Acc | Short Val Acc | Pareto |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Level | Profile | Status | Token Efficiency | Effective Decode B=1 | Effective Decode B=2 | Effective Decode B=4 | Effective Decode B=8 | Effective Speedup vs Base | Effective Speedup vs No-MTP | EAR (vs BF16) | KLD (vs Base) | Long KLD (vs Base) | LongCtx Acc | Short Val Acc | Pareto |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
 
     for e in entries:
-        raw_b = e.get("batch_tok_s") or {}
+        eff_b = e.get("batch_effective_tok_s") or {}
         b_st = e.get("batch_status") or {}
 
-        def _fmt_dec(b_key: str) -> str:
+        def _fmt_eff_dec(b_key: str) -> str:
             st = b_st.get(b_key)
             if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
                 return "KV-OOM"
-            val = raw_b.get(b_key)
+            val = eff_b.get(b_key)
+            if val is None:
+                val = _entry_batch_tok_s(e, int(b_key), effective=True)
             return _fmt_num(val) if val is not None else "-"
 
-        eff_b1 = _entry_batch_tok_s(e, 1, effective=True)
         ear_val = e.get("ear_short") if e.get("ear_short") is not None else _entry_ear(e)
         dkl_val = e.get("delta_kld_short") if e.get("delta_kld_short") is not None else e.get("kld_short")
         status_str = str(e.get("status", "?"))
@@ -1638,8 +1647,8 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
                 status_str = f"planned-B{feas['max_feasible_batch']}"
         lines.append(
             f"| {_lvl_tag(int(e['level']))} | `{e['name']}` | {status_str} | "
-            f"{_fmt_dec('1')} | {_fmt_dec('2')} | {_fmt_dec('4')} | {_fmt_dec('8')} | "
-            f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | {_fmt_num(eff_b1)} | "
+            f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | "
+            f"{_fmt_eff_dec('1')} | {_fmt_eff_dec('2')} | {_fmt_eff_dec('4')} | {_fmt_eff_dec('8')} | "
             f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | {_fmt_num(e.get('speedup_vs_nomtp_b1'), '.2f', 'x')} | "
             f"{_fmt_num(ear_val, '.4f')} | {_fmt_num(dkl_val, '.4f')} | "
             f"{_fmt_num(e.get('kld_long'), '.4f')} | {_fmt_num(e.get('long_ctx_acc'), '.3f')} | "
@@ -1648,15 +1657,23 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "#### Prefill Speed, Runtime Health & Configuration (8k-in, tok/s)",
+        "#### Raw Decode, Prefill Speed, Runtime Health & Configuration (8k-in / 64k-out, tok/s)",
         "",
-        "| Level | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Decode B=1 (4k) | Chat MTP Len | 8-Gram Diversity | Raw Token Efficiency | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Spec Tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|",
+        "| Level | Raw Decode B=1 | Raw Decode B=2 | Raw Decode B=4 | Raw Decode B=8 | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Raw Token Efficiency | Chat Decode | Chat MTP Len | 8-Gram Diversity | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Spec Tokens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|",
     ])
     for e in entries:
         sp = e.get("spec") or {}
+        raw_b = e.get("batch_tok_s") or {}
         pp_b = e.get("batch_pp_tok_s") or {}
         b_st = e.get("batch_status") or {}
+
+        def _fmt_raw_dec(b_key: str) -> str:
+            st = b_st.get(b_key)
+            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+                return "KV-OOM"
+            val = raw_b.get(b_key)
+            return _fmt_num(val) if val is not None else "-"
 
         def _fmt_pp(b_key: str) -> str:
             st = b_st.get(b_key)
@@ -1669,12 +1686,13 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
         spec_toks = sp.get("spec_tokens")
         lines.append(
             f"| {_lvl_tag(int(e['level']))} | "
+            f"{_fmt_raw_dec('1')} | {_fmt_raw_dec('2')} | {_fmt_raw_dec('4')} | {_fmt_raw_dec('8')} | "
             f"{_fmt_pp('1')} | {_fmt_pp('2')} | "
             f"{_fmt_pp('4')} | {_fmt_pp('8')} | "
             f"{_fmt_num(e.get('pp8k_speedup'), '.2f', 'x')} | "
-            f"{_fmt_num(e.get('b1_4k_tok_s'))} | {_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | "
-            f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
             f"{_fmt_num(e.get('raw_token_efficiency', e.get('token_efficiency', 1.0)), '.3f')} | "
+            f"{_fmt_num(e.get('chat_decode_tok_s'))} | {_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | "
+            f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
             f"{_fmt_num(vram_gib, '.2f')} | {int(e.get('preemptions') or 0)} | "
             f"`{sp.get('activation_quant', '-')}` | `{sp.get('kv_mode', '-')}` | "
             f"{sp.get('qsa_budget', '-')} | {sp.get('moe_topk', '-')} | "
@@ -1720,8 +1738,9 @@ def render_csv_table(profile: dict[str, Any]) -> str:
         "prefill_b1_tok_s", "prefill_b2_tok_s", "prefill_b4_tok_s", "prefill_b8_tok_s", "prefill_speedup",
         "decode_b1_4k_tok_s", "decode_b1_tok_s", "decode_b2_tok_s", "decode_b4_tok_s", "decode_b8_tok_s",
         "unique_8gram_ratio", "chat_mtp_accept_rate", "chat_mtp_mean_accept_len", "chat_decode_tok_s",
-        "raw_token_efficiency", "token_efficiency", "eff_decode_b1_tok_s", "eff_decode_b8_tok_s",
-        "decode_speedup_b1", "decode_speedup_vs_nomtp_b1", "decode_speedup_b8",
+        "raw_token_efficiency", "token_efficiency",
+        "eff_decode_b1_tok_s", "eff_decode_b2_tok_s", "eff_decode_b4_tok_s", "eff_decode_b8_tok_s",
+        "decode_speedup_b1", "decode_speedup_b2", "decode_speedup_b4", "decode_speedup_vs_nomtp_b1", "decode_speedup_b8",
         "mtp_accept_rate", "ear", "kld_raw", "kld_delta", "ear_long", "kld_long",
         "long_ctx_acc", "long_ctx_16k", "long_ctx_32k", "long_ctx_57k",
         "short_val_acc", "val_acc_retention", "loop_rate", "peak_vram_mib",
@@ -1771,8 +1790,12 @@ def render_csv_table(profile: dict[str, Any]) -> str:
             "raw_token_efficiency": e.get("raw_token_efficiency", ""),
             "token_efficiency": e.get("token_efficiency", ""),
             "eff_decode_b1_tok_s": eff_b.get("1", ""),
+            "eff_decode_b2_tok_s": eff_b.get("2", ""),
+            "eff_decode_b4_tok_s": eff_b.get("4", ""),
             "eff_decode_b8_tok_s": eff_b.get("8", ""),
             "decode_speedup_b1": e.get("speedup_b1", ""),
+            "decode_speedup_b2": e.get("speedup_b2", ""),
+            "decode_speedup_b4": e.get("speedup_b4", ""),
             "decode_speedup_vs_nomtp_b1": e.get("speedup_vs_nomtp_b1", ""),
             "decode_speedup_b8": e.get("speedup_b8", ""),
             "mtp_accept_rate": e.get("mtp_accept_rate", ""),
