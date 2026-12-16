@@ -1404,6 +1404,56 @@ def build_phase2b_probe_pool(
         "KAILLM_T2_SPEC_MAX_GAP": "12.0", "KAILLM_T2_SPEC_GREEDY_GAP": "12.0",
         "KAILLM_T2_SPEC_BETA": "12.0",
     })
+
+    # Tight-Gap ConfGate sweet-spot candidates (#195): keep TIGHT_GAP=0.0 (100% exact on
+    # confident digits/vars/tags) AND cap MAX_GAP=1.5..3.0 / GREEDY_GAP=0.8..2.0 so uncertain
+    # tokens only accept plausible 10-30%-relative phrasing (never 0.25% garbage!) on the
+    # 85%-LongCtx Full-40L MOE_TOPK=4 backbone (+ gentle every:4 MoE skip in p36).
+    _add("p33_confgate75_gap15_k10_topk4", "Tight ConfGate(0.75, tight=0, gap=1.5/0.8) + Direct-Shortlist K=10 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=256, spec_tokens=10, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_4, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_CONF_THR": "0.75", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "1.5", "KAILLM_T2_SPEC_GREEDY_GAP": "0.8",
+        "KAILLM_T2_SPEC_BETA": "2.0",
+    })
+    _add("p34_confgate82_gap22_k15_topk4", "Tight ConfGate(0.82, tight=0, gap=2.2/1.4) + Direct-Shortlist K=15 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=256, spec_tokens=15, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **clean_mtp_4_16k, **lmhead_u4, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_CONF_THR": "0.82", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "2.2", "KAILLM_T2_SPEC_GREEDY_GAP": "1.4",
+        "KAILLM_T2_SPEC_BETA": "3.0",
+    })
+    _add("p35_confgate88_gap30_k23_topk4", "Tight ConfGate(0.88, tight=0, gap=3.0/2.0) + Direct-Shortlist K=23 + Full-40L top_k=4 + tq25", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_2, **lmhead_u3, **dense_fast,
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_CONF_THR": "0.88", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "3.0", "KAILLM_T2_SPEC_GREEDY_GAP": "2.0",
+        "KAILLM_T2_SPEC_BETA": "4.0",
+    })
+    _add("p36_confgate90_gap30_k23_skipmoe4", "Tight ConfGate(0.90, tight=0, gap=3.0/2.0) + Direct-Shortlist K=23 + SKIP_MOE every:4 (top_k=4)", kv="tq25", qsa_budget=128, spec_tokens=23, loop_breaker="hmm3", mamba_ssm_cache_dtype="auto", env={
+        **nuc_mtp_2, **lmhead_u3, **dense_fast,
+        "KAILLM_QWEN4_SKIP_MOE_LAYERS": "every:4",
+        "KAILLM_QWEN4_MOE_TOPK": "4", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "256",
+        "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "1.25",
+        "KAILLM_T2_LOSSY_SPEC": "1", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+        "KAILLM_T2_SPEC_CONF_GATE": "1", "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+        "KAILLM_T2_SPEC_NO_BI_GUARD": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+        "KAILLM_T2_SPEC_CONF_THR": "0.90", "KAILLM_T2_SPEC_TIGHT_GAP": "0.0",
+        "KAILLM_T2_SPEC_MAX_GAP": "3.0", "KAILLM_T2_SPEC_GREEDY_GAP": "2.0",
+        "KAILLM_T2_SPEC_BETA": "4.0",
+    })
     return pool
 
 
