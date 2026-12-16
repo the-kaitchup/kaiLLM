@@ -528,8 +528,10 @@ def resolve_serving_plan(
                 plan_act = "fp8_row"
             else:
                 plan_act = "i8_row"
+            # Keep MIN_R=2048 (matching c025896 iq_cuda.py) so B=4/8 K=4..31 stays on
+            # direct packed-weight grouped_bm8 GEMV instead of all-256-expert TC prefill (#430).
             if capability and cap_t >= (12, 0):
-                extra_env["KAILLM_ACT_QUANT_MOE_MIN_R"] = "256"
+                extra_env["KAILLM_ACT_QUANT_MOE_MIN_R"] = "2048"
         if canon_plan == "max-speed":
             trust_me_bro_default = 1
 
@@ -711,5 +713,5 @@ def resolve_activation_quant(
         result["resolved"] = "i8_row"
         result["environment"]["KAILLM_ACT_QUANT_MOE"] = "i8_row"
     result["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"] = "1"
-    result["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"] = "384"
+    result["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"] = "2048"
     return result

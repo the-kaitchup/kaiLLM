@@ -83,7 +83,7 @@ class ActQuantTests(unittest.TestCase):
                 {
                     "KAILLM_ACT_QUANT_MOE": "i8_row",
                     "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
-                    "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
+                    "KAILLM_ACT_QUANT_MOE_MIN_R": "2048",
                     "KAILLM_ACT_QUANT_MTP": "u4",
                     "KAILLM_ACT_QUANT_MTP_MOE": "1",
                 },
@@ -97,7 +97,7 @@ class ActQuantTests(unittest.TestCase):
                 {
                     "KAILLM_ACT_QUANT_MOE": "i8_row",
                     "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
-                    "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
+                    "KAILLM_ACT_QUANT_MOE_MIN_R": "2048",
                     "KAILLM_ACT_QUANT_MTP": "u4_fp8",
                     "KAILLM_ACT_QUANT_MTP_MOE": "1",
                 },
@@ -286,7 +286,7 @@ class ActQuantTests(unittest.TestCase):
         self.assertEqual(bal_d["plan"], "balanced")
         self.assertEqual(bal_d["resolved"], "i8_row")
         self.assertEqual(bal_d["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"], "1")
-        self.assertEqual(bal_d["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
+        self.assertEqual(bal_d["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "2048")
 
         bal_c = act_quant.resolve_serving_plan("balanced", family=chima, capability="12.0")
         self.assertEqual(bal_c["resolved"], "int8_row")
@@ -300,15 +300,15 @@ class ActQuantTests(unittest.TestCase):
         fast_sm120 = act_quant.resolve_serving_plan("speed", family=dondon, capability="12.0")
         self.assertEqual(fast_sm120["plan"], "fast")
         self.assertEqual(fast_sm120["resolved"], "i8_row")
-        self.assertEqual(fast_sm120["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "256")
+        self.assertEqual(fast_sm120["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "2048")
 
         fast_sm90 = act_quant.resolve_serving_plan("fast", family=dondon, capability="9.0")
         self.assertEqual(fast_sm90["resolved"], "fp8_row")
-        self.assertEqual(fast_sm90["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
+        self.assertEqual(fast_sm90["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "2048")
 
         fast_sm86 = act_quant.resolve_serving_plan("fast", family=dondon, capability="8.6")
         self.assertEqual(fast_sm86["resolved"], "i8_row")
-        self.assertEqual(fast_sm86["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
+        self.assertEqual(fast_sm86["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "2048")
         self.assertIsNone(fast_sm86["fallback_reason"])
 
         # max-speed / ultra enables trust_me_bro_default=1
