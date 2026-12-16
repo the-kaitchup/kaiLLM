@@ -427,6 +427,8 @@ def resolve_qwen4_level(
     # Qwen4 Phase 2B env vars remain the sole source of truth.
     base_guards: dict[str, str] = {
         "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
+        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
         "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16",
         "KAILLM_T2_Q4_DENSE": "0",
         "KAILLM_T2_Q4_LMHEAD": "0",
@@ -476,14 +478,11 @@ def resolve_qwen4_level(
 
     act_mode = _act_fast()
 
-    # Shared prefill dense FP8 activation acceleration on sm_89+ (non-humming); off on Ampere sm_86.
-    # Pure activation-side precision (weights remain 100% original checkpoint dtype!).
-    dense_fast: dict[str, str] = {}
-    if fmt != "humming":
-        dense_fast = {
-            "KAILLM_ACT_QUANT_DENSE_FP8": "prenorm" if has_fp8 else "off",
-            "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "16",
-        }
+    # Target dense weights stay 100% untouched (zero FP8/INT8 dense weight shadows).
+    dense_fast: dict[str, str] = {
+        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
+        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
+    }
 
     def _mtp_env(
         *,

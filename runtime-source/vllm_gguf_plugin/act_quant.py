@@ -468,13 +468,11 @@ def resolve_activation_quant(
             result["model_override"] = str(overlay)
         return result
 
-    # Shared Round 3.5 GGUF/ITQ accelerations (strictly exact BF16 KV):
-    #   - Smooth post-RMSNorm FP8 dense (`prenorm`, M>=256, sm_89+): 4.4x less KL than all-dense FP8.
+    # Shared GGUF/ITQ speculator-only accelerations (zero target weight modification!):
+    #   - Target dense weights stay 100% untouched (NO `KAILLM_ACT_QUANT_DENSE_FP8` weight shadow).
     #   - Lossless MTP draft quantization (`u4_fp8` on sm_89+, `u4` on Ampere; + FP8/INT8 MTP MoE):
     #     0.0000 KL via exact target verification, freeing ~1.9 GB BF16 draft weights.
     if has_fp8:
-        result["environment"]["KAILLM_ACT_QUANT_DENSE_FP8"] = "prenorm"
-        result["environment"]["KAILLM_ACT_QUANT_DENSE_FP8_MIN_M"] = "256"
         result["environment"]["KAILLM_ACT_QUANT_MTP"] = "u4_fp8"
     else:
         result["environment"]["KAILLM_ACT_QUANT_MTP"] = "u4"

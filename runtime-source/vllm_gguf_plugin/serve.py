@@ -704,6 +704,9 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     elif arch == "qwen4exp" and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
         environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
         environment.pop("KAILLM_QWEN4_KV_EDGE_MODE", None)
+    if prefix_caching and environment.get("KAILLM_GDN_SINGLE_SLOT") == "1":
+        # Single-slot GDN requires `--no-enable-prefix-caching`; safely disable if prefix caching is on.
+        environment["KAILLM_GDN_SINGLE_SLOT"] = "0"
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:

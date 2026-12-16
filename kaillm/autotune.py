@@ -1105,7 +1105,7 @@ def build_phase2b_probe_pool(
     # Target weights are NEVER modified (weight quantization/shortlisting is strictly draft-only!).
     lmhead_u4 = {"KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
     lmhead_u3 = {"KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16"}
-    dense_fast = {"KAILLM_ACT_QUANT_DENSE_FP8": "prenorm" if has_fp8 else "off", "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "16"}
+    dense_fast = {"KAILLM_ACT_QUANT_DENSE_FP8": "off", "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0"}
 
     # Tier 1–3: Near-lossless to gentle (lossless verify: full MTP top_k=8 / QSA=1024 for max accept!)
     _add("p01_fast_mtp_kv8", "Lossless Q4 MTP K=4 + 8-bit KV + i8 Act", kv=kv_8bit, spec_tokens=4, env={**lossless_mtp, **dense_fast})

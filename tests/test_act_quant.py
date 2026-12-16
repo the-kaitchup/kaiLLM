@@ -98,12 +98,11 @@ class ActQuantTests(unittest.TestCase):
                     "KAILLM_ACT_QUANT_MOE": "i8_row",
                     "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
                     "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
-                    "KAILLM_ACT_QUANT_DENSE_FP8": "prenorm",
-                    "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "256",
                     "KAILLM_ACT_QUANT_MTP": "u4_fp8",
                     "KAILLM_ACT_QUANT_MTP_MOE": "1",
                 },
             )
+            self.assertNotIn("KAILLM_ACT_QUANT_DENSE_FP8", res["environment"])
             self.assertIsNone(res["fallback_reason"])
 
         # fp8_row succeeds on Hopper/Blackwell, safely degrades to i8_row on Ampere
@@ -111,7 +110,7 @@ class ActQuantTests(unittest.TestCase):
         self.assertEqual(hopper["resolved"], "fp8_row")
         self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE"], "fp8_row")
         self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"], "1")
-        self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_DENSE_FP8"], "prenorm")
+        self.assertNotIn("KAILLM_ACT_QUANT_DENSE_FP8", hopper["environment"])
         self.assertIsNone(hopper["fallback_reason"])
 
         ampere = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.6")
@@ -148,8 +147,6 @@ class ActQuantTests(unittest.TestCase):
                 "KAILLM_ITQ_PREFILL_MODE": "fp8_row",
                 "KAILLM_ITQ_PREFILL_E_CHUNK": "128",
                 "KAILLM_ITQ_MOE_DECODE_ROWS": "1536",
-                "KAILLM_ACT_QUANT_DENSE_FP8": "prenorm",
-                "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "256",
                 "KAILLM_ACT_QUANT_MTP": "u4_fp8",
                 "KAILLM_ACT_QUANT_MTP_MOE": "1",
             },
