@@ -3716,6 +3716,11 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                 )
                 mask_tj = rsu.build_critical_token_mask(20, td)
                 self.assertTrue(torch.equal(mask_tj, mask))
+                # P1 (#362): passing a sibling .gguf file path resolves parent tokenizer.json
+                gguf_stub = Path(td) / "model.gguf"
+                gguf_stub.write_bytes(b"GGUF")
+                mask_gguf = rsu.build_critical_token_mask(20, str(gguf_stub))
+                self.assertTrue(torch.equal(mask_gguf, mask))
 
             with tempfile.TemporaryDirectory() as td2:
                 (Path(td2) / "vocab.json").write_text(
@@ -3742,6 +3747,13 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             self.assertIn("PROTECT_CRITICAL", src)
             self.assertIn("ACCEPT_NONCRIT", src)
             self.assertIn("lossy_noncrit_gap", src)
+            # P0 (#362): stochastic branch of _compute_local_logits_stats_kernel MUST write target_local_argmax_ptr!
+            stats_src = getattr(rsu._compute_local_logits_stats_kernel, "src", None) or inspect.getsource(
+                getattr(rsu._compute_local_logits_stats_kernel, "fn", rsu._compute_local_logits_stats_kernel)
+            )
+            else_idx = stats_src.index("else:")
+            self.assertIn("target_local_argmax_ptr", stats_src[else_idx:])
+            self.assertIn("return_indices=True", stats_src[else_idx:])
 
         # 2. True self.ple module bypass (decode-only vs prefill+decode)
         class _FakePLE:

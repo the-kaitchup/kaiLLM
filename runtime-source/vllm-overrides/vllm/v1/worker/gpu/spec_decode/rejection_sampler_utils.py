@@ -92,7 +92,8 @@ def _load_vocab_entries_from_source(tokenizer_or_path) -> tuple[dict[str, int], 
 
     src = str(tokenizer_or_path)
     p = Path(src)
-    tok_json = p if (p.is_file() and p.name == "tokenizer.json") else (p / "tokenizer.json")
+    search_dir = p.parent if p.is_file() else p
+    tok_json = p if (p.is_file() and p.name == "tokenizer.json") else (search_dir / "tokenizer.json")
     if tok_json.is_file():
         try:
             data = json.loads(tok_json.read_text(encoding="utf-8"))
@@ -116,13 +117,13 @@ def _load_vocab_entries_from_source(tokenizer_or_path) -> tuple[dict[str, int], 
         except Exception:
             pass
 
-    vocab_json = p / "vocab.json" if p.is_dir() else None
+    vocab_json = search_dir / "vocab.json" if search_dir.is_dir() else None
     if vocab_json is not None and vocab_json.is_file():
         try:
             vocab_raw = json.loads(vocab_json.read_text(encoding="utf-8"))
             vocab_map = {str(k): int(v) for k, v in vocab_raw.items()}
             specials = set()
-            cfg_json = p / "tokenizer_config.json"
+            cfg_json = search_dir / "tokenizer_config.json"
             if cfg_json.is_file():
                 tcfg = json.loads(cfg_json.read_text(encoding="utf-8"))
                 for k, v in (tcfg.get("added_tokens_decoder") or {}).items():
@@ -614,13 +615,30 @@ def _compute_local_logits_stats_kernel(
                 target_sumexp,
             )
     else:
-        # Get local target max and summed exponentials.
+        # Get local target max, argmax (used by PROTECT_CRITICAL on stochastic
+        # requests with zero extra HBM reads), and summed exponentials.
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
             mask=mask,
             other=float("-inf"),
         ).to(tl.float32)
-        target_max, target_sumexp = _compute_max_and_sumexp(target_logits)
+        target_max, target_idx = tl.max(target_logits, axis=0, return_indices=True)
+        shifted = tl.where(
+            target_max > float("-inf"),
+            target_logits - target_max,
+            float("-inf"),
+        )
+        target_sumexp = tl.where(
+            target_max > float("-inf"),
+            tl.sum(tl.exp(shifted)),
+            0.0,
+        )
+        tl.store(
+            target_local_argmax_ptr
+            + logit_idx * target_local_argmax_stride
+            + block_idx,
+            block_idx * BLOCK_SIZE + target_idx,
+        )
         tl.store(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             target_max,
