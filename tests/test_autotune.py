@@ -156,6 +156,11 @@ class AutotuneTests(unittest.TestCase):
         fn = autotune.estimate_level_feasibility(sp_ng, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
         self.assertLess(fd["est_kv_1seq_gib"], fm["est_kv_1seq_gib"])
         self.assertGreater(fn["est_available_kv_gib"], fd["est_available_kv_gib"])
+        # Verify KAILLM_GDN_SINGLE_SLOT=1 halves GDN recurrent state VRAM!
+        sp_gdn1 = replace(sp_mtp, environment={**sp_mtp.environment, "KAILLM_GDN_SINGLE_SLOT": "1"})
+        fg1 = autotune.estimate_level_feasibility(sp_gdn1, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
+        self.assertLess(fg1["est_gdn_gib"], fm["est_gdn_gib"] * 0.55)
+        self.assertGreater(fg1["est_available_kv_gib"], fm["est_available_kv_gib"])
 
     def test_pareto_frontier_token_efficiency_and_budget_selection(self):
         prof = _synthetic_profile()
@@ -523,28 +528,45 @@ class AutotuneTests(unittest.TestCase):
         self.assertTrue(len(res_gap["gaps"]) >= 1)
 
     def test_phase2b_probe_pool_and_probe_script_markdown(self):
-        for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0")):
+        forbidden_target_keys = (
+            "KAILLM_QWEN4_QSA_KV_DTYPE",
+            "KAILLM_QWEN4_LMHEAD_QUANT",
+            "KAILLM_T2_Q5_LM_HEAD",
+            "KAILLM_ACT_QUANT_DENSE",
+            "KAILLM_ACT_QUANT_LMHEAD",
+            "KAILLM_QWEN4_SKIP_MOE_LAYERS",
+            "KAILLM_QWEN4_SKIP_MOE_PREFILL",
+            "KAILLM_QWEN4_MOE_BATCH_TOP_E",
+            "KAILLM_QWEN4_MOE_PROB_THRESH",
+            "KAILLM_QWEN4_MOE_CUM_PROB",
+            "KAILLM_QWEN4_MOE_PRUNE_PREFILL",
+            "KAILLM_QWEN4_SKIP_DECODE_LAYERS",
+            "KAILLM_QWEN4_SKIP_LAYERS_PREFILL",
+            "KAILLM_QWEN4_SKIP_GDN_LAYERS",
+            "KAILLM_QWEN4_SKIP_QSA_LAYERS",
+            "KAILLM_QWEN4_SKIP_PLE_ON_DECODE",
+            "KAILLM_QWEN4_SKIP_PLE_PREFILL",
+        )
+        for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0"), ("humming", "8.6")):
             fam = {"architecture": "qwen4exp", "format": "humming" if fmt == "humming" else "gguf",
                    "humming": fmt == "humming", "itq": fmt == "itq", "mtp_layers": 0 if fmt == "humming" else 1}
             pool = autotune.build_phase2b_probe_pool(family=fam, capability=cap)
             self.assertGreaterEqual(len(pool), 12)
             self.assertEqual(pool[0]["id"], "base")
             self.assertNotIn("KAILLM_ACT_QUANT_MTP", pool[0]["environment"])
-            # Confirm LMHEAD_FP8_MIN_M >= 16, KAILLM_QWEN4_KV_MODE everywhere, and ZERO target weight quant!
+            # Confirm 100% #375/#376 compliance: ZERO target weight mod, ZERO target pruning, full top_k=8!
             for c in pool:
-                self.assertGreaterEqual(int(c["environment"]["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
-                self.assertIn("KAILLM_QWEN4_KV_MODE", c["environment"])
-                self.assertNotIn("KAILLM_QWEN4_QSA_KV_DTYPE", c["environment"])
-                self.assertNotIn("KAILLM_QWEN4_LMHEAD_QUANT", c["environment"])
-                self.assertNotIn("KAILLM_T2_Q5_LM_HEAD", c["environment"])
-                self.assertNotIn("KAILLM_ACT_QUANT_DENSE", c["environment"])
+                env = c["environment"]
+                self.assertGreaterEqual(int(env["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
+                self.assertIn("KAILLM_QWEN4_KV_MODE", env)
+                self.assertEqual(env.get("KAILLM_ACT_QUANT_DENSE_FP8"), "off")
+                self.assertEqual(env.get("KAILLM_ACT_QUANT_DENSE_HADAMARD"), "0")
+                self.assertEqual(env.get("KAILLM_QWEN4_MOE_TOPK"), "8")
+                self.assertEqual(env.get("KAILLM_T2_Q4_DENSE"), "0")
+                self.assertEqual(env.get("KAILLM_T2_Q4_LMHEAD"), "0")
+                for fk in forbidden_target_keys:
+                    self.assertNotIn(fk, env, f"Forbidden target flag {fk} in {c['id']}")
                 self.assertLessEqual(int(c["spec_tokens"]), 31)
-                gdn_skip = c["environment"].get("KAILLM_QWEN4_SKIP_GDN_LAYERS")
-                if gdn_skip:
-                    self.assertTrue(
-                        gdn_skip == "all" or gdn_skip.startswith(("count:", "every:")),
-                        f"Invalid GDN skip spec: {gdn_skip!r}",
-                    )
 
         pc = _load_module("probe_candidates", SCRIPTS_DIR / "probe_candidates.py")
         if str(ROOT / "runtime-source") not in sys.path:
