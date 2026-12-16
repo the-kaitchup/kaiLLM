@@ -687,7 +687,9 @@ def resolve_activation_quant(
         else:
             result["resolved"] = "int8_row"
             result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "int8_row"
-        result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "1536"
+        # Raising DECODE_ROWS to 2048 keeps up to B=8 K=31 (R=2048) on grouped ITQ GEMV
+        # instead of falling off a cliff into dense all-256-expert TC prefill (#425).
+        result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "2048"
         if capability and parse_capability(capability) >= (9, 0):
             result["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"] = "128"
         return result

@@ -127,7 +127,7 @@ class ActQuantTests(unittest.TestCase):
             auto_sm86["environment"],
             {
                 "KAILLM_ITQ_PREFILL_MODE": "int8_row",
-                "KAILLM_ITQ_MOE_DECODE_ROWS": "1536",
+                "KAILLM_ITQ_MOE_DECODE_ROWS": "2048",
                 "KAILLM_ACT_QUANT_MTP": "u4",
                 "KAILLM_ACT_QUANT_MTP_MOE": "1",
             },
@@ -136,7 +136,7 @@ class ActQuantTests(unittest.TestCase):
         fp8_sm80 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.0")
         self.assertEqual(fp8_sm80["resolved"], "int8_row")
         self.assertEqual(fp8_sm80["environment"]["KAILLM_ITQ_PREFILL_MODE"], "int8_row")
-        self.assertEqual(fp8_sm80["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "1536")
+        self.assertEqual(fp8_sm80["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "2048")
         self.assertIsNotNone(fp8_sm80["fallback_reason"])
 
         fp8_sm120 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="12.0")
@@ -146,7 +146,7 @@ class ActQuantTests(unittest.TestCase):
             {
                 "KAILLM_ITQ_PREFILL_MODE": "fp8_row",
                 "KAILLM_ITQ_PREFILL_E_CHUNK": "128",
-                "KAILLM_ITQ_MOE_DECODE_ROWS": "1536",
+                "KAILLM_ITQ_MOE_DECODE_ROWS": "2048",
                 "KAILLM_ACT_QUANT_MTP": "u4_fp8",
                 "KAILLM_ACT_QUANT_MTP_MOE": "1",
             },
@@ -291,7 +291,7 @@ class ActQuantTests(unittest.TestCase):
         bal_c = act_quant.resolve_serving_plan("balanced", family=chima, capability="12.0")
         self.assertEqual(bal_c["resolved"], "int8_row")
         self.assertEqual(bal_c["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"], "128")
-        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "1536")
+        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "2048")
 
         bal_k = act_quant.resolve_serving_plan("balanced", family=doki, capability="12.0")
         self.assertEqual(bal_k["resolved"], "i8_moe")
