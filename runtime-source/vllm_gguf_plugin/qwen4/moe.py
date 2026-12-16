@@ -458,6 +458,10 @@ class Qwen4ITQExperts(nn.Module):
         self.itq_gate_up: ITQExpertStage | None = None
         self.itq_down: ITQExpertStage | None = None
         self.comp = None
+        # Optional decode-only dynamic expert pruning hook: (weights, ids) -> (weights, ids)
+        self._kaillm_prune_fn = None
+        self._kaillm_prune_max_tokens: int = 0
+        self._kaillm_skip_decode_max_tokens: int = 0
 
     def _route_logits(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
@@ -497,12 +501,27 @@ class Qwen4ITQExperts(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return torch.empty_like(hidden_states)
+        skip_max = int(getattr(self, "_kaillm_skip_decode_max_tokens", 0) or 0)
+        if skip_max > 0 and hidden_states.shape[0] <= skip_max:
+            out = torch.zeros_like(hidden_states)
+            if self.comp is not None:
+                out = self.comp(out.float(), hidden_states.float(), 0).to(hidden_states.dtype)
+            return out
         if router_logits is None:
             topk_weights, topk_ids = self._route(hidden_states)
         elif router_logits.shape[-1] == self.E and self.E != self.D:
             topk_weights, topk_ids = self._route_logits(router_logits)
         else:
             topk_weights, topk_ids = self._route(router_logits)
+        prune_fn = getattr(self, "_kaillm_prune_fn", None)
+        prune_max = int(getattr(self, "_kaillm_prune_max_tokens", 0) or 0)
+        if (
+            prune_fn is not None
+            and prune_max > 0
+            and hidden_states.shape[0] <= prune_max
+            and hidden_states.shape[0] * int(topk_ids.shape[1]) <= DECODE_ROWS
+        ):
+            topk_weights, topk_ids = prune_fn(topk_weights, topk_ids)
         gu = self.itq_gate_up
         dn = self.itq_down
         if gu is None or dn is None:
@@ -511,15 +530,18 @@ class Qwen4ITQExperts(nn.Module):
             hidden_states.is_cuda
             and not blackwell.is_turing(hidden_states)
             and blackwell.enabled(hidden_states)
-            and can_fuse_qwen4_itq_pair(gu, dn, self.top_k, hidden_states.dtype)
+            and can_fuse_qwen4_itq_pair(gu, dn, int(topk_ids.shape[1]), hidden_states.dtype)
         ):
             out = run_fused_qwen4_itq_pair(gu, dn, hidden_states, topk_ids, topk_weights)
         else:
             T = hidden_states.shape[0]
-            h = gu.run(hidden_states, topk_ids, shared=True)
+            k_act = int(topk_ids.shape[1])
+            safe_ids = topk_ids.clamp(min=0)
+            h = gu.run(hidden_states, safe_ids, shared=True)
             act = _apply_swiglu(h, self.I, hidden_states.dtype)
-            y = dn.run(act, topk_ids, shared=False)
-            out = (y.view(T, self.top_k, self.D) * topk_weights.unsqueeze(-1)).sum(dim=1)
+            y = dn.run(act, safe_ids, shared=False)
+            w_eff = torch.where(topk_ids >= 0, topk_weights, torch.zeros_like(topk_weights))
+            out = (y.view(T, k_act, self.D) * w_eff.unsqueeze(-1)).sum(dim=1)
         if self.comp is not None:
             out = self.comp(out, hidden_states.float(), 0)
         return out.to(hidden_states.dtype)

@@ -611,6 +611,8 @@ def _rejection_kernel(
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     LOSSY_MODE: tl.constexpr,
+    NO_BI_GUARD: tl.constexpr,
+    TRUST_DRAFT_ALL: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -631,7 +633,7 @@ def _rejection_kernel(
         is_new_req = (
             (last_p < 0)
             | (pos0 < last_p)
-            | (pos0 > last_p + 32)
+            | (pos0 > last_p + 64)
             | ((pos0 == last_p) & (hist_at_pos0 != anchor_tok0))
         )
         idx128 = tl.arange(0, 128)
@@ -739,9 +741,11 @@ def _rejection_kernel(
                     p2_32 = prev2_token.to(tl.int32)
                     p3_32 = prev3_token.to(tl.int32)
                     p4_32 = prev4_token.to(tl.int32)
-                    bi_rep = tl.sum(
-                        ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
-                    ) > 0
+                    bi_rep = False if NO_BI_GUARD else (
+                        tl.sum(
+                            ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
+                        ) > 0
+                    )
                     tri_rep = tl.sum(
                         (
                             (idx128 >= 2)
@@ -766,28 +770,31 @@ def _rejection_kernel(
                         | bi_rep
                         | tri_rep
                     )
-                    allow_relax = (~in_loop) & (~is_new_req) & (
+                    allow_relax = (~in_loop) & (TRUST_DRAFT_ALL | (~is_new_req)) & (
                         (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                     )
-                    target_logit = tl.load(
-                        target_logits_ptr
-                        + logit_idx * target_logits_stride
-                        + draft_sampled,
-                        mask=is_valid_draft,
-                        other=float("-inf"),
-                    ).to(tl.float32)
-                    target_max_logit = _compute_global_target_max(
-                        target_local_max_ptr,
-                        target_local_max_stride,
-                        logit_idx,
-                        vocab_num_blocks,
-                        PADDED_VOCAB_NUM_BLOCKS,
-                    )
-                    accepted = (target_argmax == draft_sampled) | (
-                        allow_relax
-                        & (lossy_greedy_gap > 0.0)
-                        & (target_logit >= target_max_logit - lossy_greedy_gap)
-                    )
+                    if TRUST_DRAFT_ALL:
+                        accepted = (target_argmax == draft_sampled) | allow_relax
+                    else:
+                        target_logit = tl.load(
+                            target_logits_ptr
+                            + logit_idx * target_logits_stride
+                            + draft_sampled,
+                            mask=is_valid_draft,
+                            other=float("-inf"),
+                        ).to(tl.float32)
+                        target_max_logit = _compute_global_target_max(
+                            target_local_max_ptr,
+                            target_local_max_stride,
+                            logit_idx,
+                            vocab_num_blocks,
+                            PADDED_VOCAB_NUM_BLOCKS,
+                        )
+                        accepted = (target_argmax == draft_sampled) | (
+                            allow_relax
+                            & (lossy_greedy_gap > 0.0)
+                            & (target_logit >= target_max_logit - lossy_greedy_gap)
+                        )
                     hit_g5 = gram5_rep & is_valid_draft
                     accepted = tl.where(hit_g5, False, accepted)
                     ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
@@ -916,9 +923,11 @@ def _rejection_kernel(
                     p2_32 = prev2_token.to(tl.int32)
                     p3_32 = prev3_token.to(tl.int32)
                     p4_32 = prev4_token.to(tl.int32)
-                    bi_rep = tl.sum(
-                        ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
-                    ) > 0
+                    bi_rep = False if NO_BI_GUARD else (
+                        tl.sum(
+                            ((idx128 >= 104) & (hist_t1 == p1_32) & (hist_t0 == c32)).to(tl.int32)
+                        ) > 0
+                    )
                     tri_rep = tl.sum(
                         (
                             (idx128 >= 2)
@@ -943,32 +952,37 @@ def _rejection_kernel(
                         | bi_rep
                         | tri_rep
                     )
-                    allow_relax = (~in_loop) & (~is_new_req) & (
+                    allow_relax = (~in_loop) & (TRUST_DRAFT_ALL | (~is_new_req)) & (
                         (lossy_exact_period <= 0) | ((pos % lossy_exact_period) != 0)
                     )
                     exact_accept = target_logprob > tl.log(u) + draft_logprob
-                    target_max_logit = _compute_global_target_max(
-                        target_local_max_ptr,
-                        target_local_max_stride,
-                        logit_idx,
-                        vocab_num_blocks,
-                        PADDED_VOCAB_NUM_BLOCKS,
-                    )
-                    target_max_logprob = target_max_logit - step_target_lse
-                    is_high_conf = target_max_logprob >= lossy_log_conf_thr
-                    eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
-                    eff_log_beta = tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta)
-                    relaxed_accept = (
-                        (target_logprob + eff_log_beta > tl.log(u) + draft_logprob)
-                        | ((~is_high_conf) & (target_logprob >= lossy_log_min_p))
-                        | (
-                            (eff_gap >= 0.0)
-                            & (target_logprob >= target_max_logprob - eff_gap)
+                    if TRUST_DRAFT_ALL:
+                        accepted = (exact_accept | allow_relax) & (
+                            target_logprob > float("-inf")
                         )
-                    )
-                    accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
-                        target_logprob > float("-inf")
-                    )
+                    else:
+                        target_max_logit = _compute_global_target_max(
+                            target_local_max_ptr,
+                            target_local_max_stride,
+                            logit_idx,
+                            vocab_num_blocks,
+                            PADDED_VOCAB_NUM_BLOCKS,
+                        )
+                        target_max_logprob = target_max_logit - step_target_lse
+                        is_high_conf = target_max_logprob >= lossy_log_conf_thr
+                        eff_gap = tl.where(is_high_conf, lossy_tight_gap, lossy_max_gap)
+                        eff_log_beta = tl.where(is_high_conf, 0.5 * lossy_log_beta, lossy_log_beta)
+                        relaxed_accept = (
+                            (target_logprob + eff_log_beta > tl.log(u) + draft_logprob)
+                            | ((~is_high_conf) & (target_logprob >= lossy_log_min_p))
+                            | (
+                                (eff_gap >= 0.0)
+                                & (target_logprob >= target_max_logprob - eff_gap)
+                            )
+                        )
+                        accepted = (exact_accept | (allow_relax & relaxed_accept)) & (
+                            target_logprob > float("-inf")
+                        )
                     hit_g5 = gram5_rep & is_valid_draft & (target_logprob < -0.05)
                     accepted = tl.where(hit_g5, False, accepted)
                     ban_tok = tl.where(hit_g5, draft_sampled, ban_tok)
@@ -1629,9 +1643,20 @@ def rejection_sample(
         except ValueError:
             tmb_level = 0
     default_lossy = "1" if tmb_level >= 2 else "0"
+    lossy_env = os.environ.get("KAILLM_T2_LOSSY_SPEC", "").strip().lower()
+    explicit_lossy = lossy_env in ("1", "true", "yes", "on")
+    trust_draft_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in ("1", "true", "yes", "on")
+    no_bi_guard = (
+        trust_draft_all
+        or os.environ.get("KAILLM_T2_SPEC_NO_BI_GUARD", "0").strip().lower() in ("1", "true", "yes", "on")
+    )
+    lossy_requested = (
+        trust_draft_all
+        or explicit_lossy
+        or (tmb_level >= 1 and (lossy_env if lossy_env else default_lossy) == "1")
+    )
     lossy_mode = (
-        tmb_level >= 1
-        and os.environ.get("KAILLM_T2_LOSSY_SPEC", default_lossy) == "1"
+        lossy_requested
         and not use_block_verification
         and synthetic_conditional_rates is None
         and fly_window_size == 0
@@ -1731,6 +1756,8 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         FLY_WINDOW_SIZE=fly_window_size,
         LOSSY_MODE=lossy_mode,
+        NO_BI_GUARD=no_bi_guard,
+        TRUST_DRAFT_ALL=trust_draft_all,
         num_warps=1,
     )
 

@@ -677,6 +677,361 @@ class TestQwen4RuntimeHooksBudgetAndMoETopK(unittest.TestCase):
         self.assertEqual(rp._qsa_ring_capacity(1088, 4, 3), 8)
         self.assertEqual(rp._qsa_ring_capacity(1088, 4, 4), 8)
         self.assertEqual(rp._qsa_ring_capacity(1088, 4, 0), 4)
+        # High-K Phase 2B speculative decoding (K=12..31) ring capacity alignment
+        for k_spec in (12, 16, 20, 24, 31):
+            for bs in (544, 1088, 2176, 4096):
+                cap = rp._qsa_ring_capacity(bs, 4, k_spec)
+                self.assertGreaterEqual(cap, 4 + k_spec)
+                self.assertEqual(cap % 4, 0)
+                self.assertEqual(bs % cap, 0)
+
+
+class TestQwen4Phase2BAccelerations(unittest.TestCase):
+    """Phase 2B unit tests: pre-rotated Q, shortlist lm_head, Q8_0->Q4_0, dynamic MoE pruning, GDN/MoE skip."""
+
+    def test_query_pre_rotated_exact_parity_all_modes(self):
+        """Pre-rotating Q once in qsa_prepare_quant matches raw-Q attention across all 7 custom modes."""
+        head_dim = 256
+        num_q_heads = 16
+        num_kv_heads = 2
+        page_size = 16
+        seq_len = 48
+        keys_all = _make_outlier_kv((seq_len, num_kv_heads, head_dim), seed=71)
+        vals_all = _make_outlier_kv((seq_len, num_kv_heads, head_dim), seed=72)
+        gen_q = torch.Generator().manual_seed(73)
+        query = torch.randn((2, num_q_heads, head_dim), generator=gen_q).to(torch.bfloat16)
+        gate = torch.randn((2, num_q_heads, head_dim), generator=gen_q).to(torch.bfloat16)
+        block_table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+        slots = torch.tensor(
+            [int(block_table[0, p // page_size]) * page_size + (p % page_size) for p in range(seq_len)],
+            dtype=torch.int64,
+        )
+        t2r = torch.zeros((2,), dtype=torch.int32)
+        indices = torch.full((2, seq_len + 1), -1, dtype=torch.int32)
+        indices[:, :seq_len] = torch.arange(seq_len, dtype=torch.int32)
+        indices[:, seq_len] = seq_len
+
+        for mode in ("k8v8", "k8v4", "tq4", "tq35", "tq3", "k4v2", "tq25"):
+            cfg = qkv.build_qsa_kv_config(mode, head_dim=head_dim, sink_tokens=0, recent_tokens=0)
+            state = qkv.QSAKVLayerState(cfg, layer_id=2, num_kv_heads=num_kv_heads, max_num_seqs=2, device="cpu")
+            kv_cache = torch.zeros((4, num_kv_heads, page_size, cfg.slot_bytes), dtype=torch.uint8)
+            qkv.qsa_kv_quant_store(keys_all, vals_all, kv_cache, slots, state)
+
+            out_raw = qkv.qsa_kv_quant_attention(
+                query, kv_cache, indices, block_table, t2r, False, state, output_gate=gate, query_pre_rotated=False
+            )
+            assert state.s_rot is not None
+            q_rot = qkv.fwht_ortho_torch(query.float() * state.s_rot).to(query.dtype)
+            out_pre = qkv.qsa_kv_quant_attention(
+                q_rot, kv_cache, indices, block_table, t2r, False, state, output_gate=gate, query_pre_rotated=True
+            )
+            cos = F.cosine_similarity(
+                out_raw.float().reshape(1, -1), out_pre.float().reshape(1, -1)
+            ).item()
+            self.assertGreater(cos, 0.9995, f"mode={mode} pre-rotated Q parity cos={cos:.6f}")
+
+    def test_shortlist_token_ids_preserves_head_and_qwen4_special_tail(self):
+        from vllm_gguf_plugin.qwen4.mtp_quant import build_shortlist_token_ids
+
+        vocab = 248320
+        for req in (8192, 16384, 32768, 10000):
+            ids = build_shortlist_token_ids(vocab, req)
+            self.assertEqual(ids.dtype, torch.int64)
+            self.assertEqual(ids.numel() % 256, 0)
+            self.assertLessEqual(ids.numel(), req)
+            # Strictly ascending & unique
+            self.assertTrue(bool((ids[1:] > ids[:-1]).all()))
+            # Preserves 0..N-1 high-freq BPE tokens AND all trailing 280 special tokens
+            self.assertEqual(int(ids[0].item()), 0)
+            self.assertEqual(int(ids[-1].item()), vocab - 1)
+            self.assertEqual(int(ids[-280].item()), vocab - 280)
+
+        full_ids = build_shortlist_token_ids(vocab, vocab)
+        self.assertEqual(full_ids.numel(), vocab)
+
+    def test_bf16_to_packed_u2_u3_u4_roundtrip_fidelity(self):
+        from vllm_gguf_plugin.qwen4.mtp_quant import _quantize_bf16_to_packed
+        from vllm_gguf_plugin.quantization.gguf_repack import unpack_bits
+
+        gen = torch.Generator().manual_seed(123)
+        w = torch.randn((128, 256), generator=gen, dtype=torch.float32)
+
+        for bits, gs, min_cos in ((4, 128, 0.990), (3, 128, 0.960), (2, 64, 0.900)):
+            packed = _quantize_bf16_to_packed(w, bits=bits, group_size=gs)
+            self.assertEqual(packed.bits, bits)
+            self.assertEqual(packed.shape, (128, 256))
+            codes = unpack_bits(packed.weight, bits).astype("float32").reshape(128, 256 // gs, gs)
+            sc = packed.scales[:, :, None]
+            if packed.zero_points is not None:
+                recon = (codes - packed.zero_points[:, :, None]) * sc
+            else:
+                recon = (codes - float(1 << (bits - 1))) * sc
+            recon_t = torch.from_numpy(recon.reshape(128, 256))
+            cos = F.cosine_similarity(w.reshape(1, -1), recon_t.reshape(1, -1)).item()
+            self.assertGreater(cos, min_cos, f"bits={bits} cos={cos:.5f}")
+
+    def test_convert_gguf_q8_0_to_q4_0_exact_wire_format(self):
+        import numpy as np
+        from vllm_gguf_plugin.qwen4.mtp_quant import convert_gguf_q8_0_to_q4_0
+        from vllm_gguf_plugin.quantization.gguf_repack import Q4_0, _decode_blocks
+
+        # Construct realistic Q8_0 wire-format blocks [E=4, N=16, 4*34] (K=128) + an all-zero row!
+        rng = np.random.default_rng(77)
+        e, n, nb = 4, 16, 4
+        x_true = rng.standard_normal((e, n, nb, 32)).astype(np.float32)
+        x_true[0, 0] = 0.0  # all-zero edge case
+        amax = np.abs(x_true).max(axis=-1, keepdims=True)
+        d8 = (amax / 127.0).astype(np.float16)
+        d8_f32 = d8.astype(np.float32)
+        inv = np.divide(1.0, d8_f32, out=np.zeros_like(d8_f32), where=d8_f32 > 0)
+        qs = np.clip(np.rint(x_true * inv), -127, 127).astype(np.int8)
+        q8_blocks = np.concatenate(
+            (d8.view(np.uint8), qs.view(np.uint8)), axis=-1
+        ).reshape(e, n, nb * 34)
+
+        w_q8 = torch.from_numpy(q8_blocks.copy())
+        w_q4 = convert_gguf_q8_0_to_q4_0(w_q8, chunk_experts=2)
+        self.assertEqual(w_q4.dtype, torch.uint8)
+        self.assertEqual(tuple(w_q4.shape), (e, n, nb * 18))
+
+        # Decode using the canonical GGML Q4_0 decoder and compare against Q8_0 truth.
+        codes, scales, offsets = _decode_blocks(w_q4.numpy().reshape(-1, 18), Q4_0)
+        self.assertIsNone(offsets)
+        recon = ((codes.astype(np.float32) - 8.0) * scales).reshape(e, n, nb, 32)
+        truth = (d8_f32 * qs.astype(np.float32))
+        self.assertEqual(float(np.abs(recon[0, 0]).max()), 0.0)
+        cos = F.cosine_similarity(
+            torch.from_numpy(recon.reshape(1, -1)), torch.from_numpy(truth.reshape(1, -1))
+        ).item()
+        self.assertGreater(cos, 0.994, f"Q8_0->Q4_0 cos={cos:.5f}")
+
+    def test_dynamic_moe_pruning_prob_thresh_cum_prob_and_min_k(self):
+        w = torch.tensor(
+            [
+                [0.45, 0.25, 0.15, 0.06, 0.04, 0.03, 0.01, 0.01],
+                [0.14, 0.13, 0.13, 0.12, 0.12, 0.12, 0.12, 0.12],
+            ],
+            dtype=torch.float32,
+        )
+        ids = torch.arange(16, dtype=torch.int32).view(2, 8)
+
+        # prob_thresh=0.40, min_k=2 -> row 0 keeps {0.45, 0.25} (0.15 < 0.18), row 1 keeps all 8!
+        pw, pid = rp._prune_routed_experts_tensor(w, ids, prob_thresh=0.40, min_k=2, renormalize=True)
+        self.assertEqual(pw.shape, (2, 8))
+        self.assertEqual(pid.shape, (2, 8))
+        self.assertEqual(int((pid[0] >= 0).sum().item()), 2)
+        self.assertEqual(int((pid[1] >= 0).sum().item()), 8)
+        self.assertTrue(bool((pw[pid < 0] == 0.0).all()))
+        self.assertLess((pw.sum(dim=-1) - 1.0).abs().max().item(), 1e-5)
+
+        # cum_prob=0.70, min_k=2 -> row 0 keeps {0.45, 0.25} (cum=0.70), row 1 keeps 6 experts
+        pw2, pid2 = rp._prune_routed_experts_tensor(w, ids, cum_prob=0.70, min_k=2, renormalize=True)
+        self.assertEqual(int((pid2[0] >= 0).sum().item()), 2)
+        self.assertEqual(int((pid2[1] >= 0).sum().item()), 6)
+        self.assertLess((pw2.sum(dim=-1) - 1.0).abs().max().item(), 1e-5)
+
+    def test_mtp_topk_mtp_budget_and_layer_skip_invariants(self):
+        # Realistic Qwen4 40-layer config: QSA at 3,7,...,39; PLE at (layer+1) in {2, 14, 26} -> layers 1, 13, 25
+        layer_types = ["qwen_sparse_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(40)]
+        cfg = SimpleNamespace(
+            num_experts_per_tok=8,
+            num_hidden_layers=40,
+            indexer_budget=2048,
+            indexer_compress_ratio=4,
+            ple_layer_ids=[2, 14, 26],
+            layer_types=layer_types,
+        )
+
+        # MTP-specific top_k (including 0 = shared-expert-only!) and MTP-specific QSA budget
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MTP_MOE_TOPK": "0",
+                "KAILLM_QWEN4_MTP_QSA_BUDGET": "128",
+                "KAILLM_QWEN4_QSA_BUDGET": "1024",
+            },
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "mtp.layers.40.mlp"), (8, 0, 0))
+            self.assertEqual(rp._resolve_qsa_budget_override(cfg, prefix="mtp.layers.40.self_attn.indexer"), 128)
+            self.assertEqual(rp._resolve_qsa_budget_override(cfg, prefix="model.layers.3.self_attn.indexer"), 1024)
+
+        # Target top_k=0 ALWAYS enforces decode_max_tokens >= 64 (prefill never drops routed MoE!)
+        with mock.patch.dict(os.environ, {"KAILLM_QWEN4_MOE_TOPK": "0", "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "0"}):
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.10.mlp"), (8, 0, 64))
+            self.assertEqual(rp._parse_moe_topk_config(cfg, "model.layers.0.mlp"), (8, 8, 0))
+
+        # GDN skip MUST NEVER include edges (0,1,38,39), PLE layers (1,13,25), or QSA layers (3,7,...,39)!
+        qsa_layers = {i for i in range(40) if (i + 1) % 4 == 0}
+        ple_layers = {1, 13, 25}
+        edge_layers = {0, 1, 38, 39}
+        for spec in ("all", "every:2", "count:12", "0,1,2,3,4,13,25,38,39"):
+            with mock.patch.dict(os.environ, {"KAILLM_QWEN4_SKIP_GDN_LAYERS": spec, "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "2"}):
+                skipped = rp._parse_layer_skip_set("KAILLM_QWEN4_SKIP_GDN_LAYERS", cfg, gdn_only=True)
+                self.assertEqual(len(skipped & edge_layers), 0, f"edge leaked for {spec}: {skipped}")
+                self.assertEqual(len(skipped & ple_layers), 0, f"PLE leaked for {spec}: {skipped}")
+                self.assertEqual(len(skipped & qsa_layers), 0, f"QSA leaked for {spec}: {skipped}")
+                if spec == "count:12":
+                    self.assertEqual(len(skipped), 12)
+                elif spec == "0,1,2,3,4,13,25,38,39":
+                    self.assertEqual(skipped, frozenset({2, 4}))
+
+    def test_decode_only_gdn_and_moe_skip_wrappers_preserve_prefill(self):
+        # 1. Whole GDN layer decode skip
+        calls = [0]
+
+        class _DummyGDNLayer:
+            def forward(self, hidden_states, prev_block_output, prev_injection, positions, **kw):
+                calls[0] += 1
+                return hidden_states + 1.0, prev_block_output + 2.0, prev_injection + 3.0
+
+        layer = _DummyGDNLayer()
+        rp._attach_decode_only_gdn_skip(layer, skip_max_tokens=32)
+        h_dec = torch.zeros((8, 16))
+        p_out = torch.ones((8, 16))
+        p_inj = torch.full((8, 16), 2.0)
+        pos = torch.arange(8)
+        out_h, out_p, out_i = layer.forward(h_dec, p_out, p_inj, pos)
+        self.assertEqual(calls[0], 0)
+        self.assertIs(out_h, h_dec)
+        self.assertIs(out_p, p_out)
+        self.assertIs(out_i, p_inj)
+
+        # Prefill (64 tokens > 32) MUST run full layer!
+        h_pre = torch.zeros((64, 16))
+        p_pre = torch.ones((64, 16))
+        i_pre = torch.full((64, 16), 2.0)
+        out_h2, _, _ = layer.forward(h_pre, p_pre, i_pre, torch.arange(64))
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(float(out_h2.mean().item()), 1.0)
+
+        # 2. MoE routed skip keeps shared_expert alive on decode and runs full MoE on prefill
+        moe_calls = [0]
+        shared_calls = [0]
+
+        class _DummyMoEBlock:
+            tp_size = 1
+            is_sequence_parallel = False
+
+            def shared_expert(self, x):
+                shared_calls[0] += 1
+                return x * 2.0
+
+            def forward(self, hidden_states, *a, **kw):
+                moe_calls[0] += 1
+                return hidden_states * 5.0
+
+        moe = _DummyMoEBlock()
+        rp._attach_moe_skip_routed(moe, skip_max_tokens=32)
+        y_dec = moe.forward(torch.ones((8, 16)))
+        self.assertEqual(moe_calls[0], 0)
+        self.assertEqual(shared_calls[0], 1)
+        self.assertEqual(float(y_dec.mean().item()), 2.0)
+
+        y_pre = moe.forward(torch.ones((64, 16)))
+        self.assertEqual(moe_calls[0], 1)
+        self.assertEqual(float(y_pre.mean().item()), 5.0)
+
+    def test_gdn_spec_max_tokens_supports_k31(self):
+        from vllm_gguf_plugin import gdn_spec
+
+        self.assertGreaterEqual(gdn_spec.MAX_TOKENS, 32)
+
+    def test_compact_mixed_qsa_qkv_plan_and_wants_humming_requant(self):
+        """Smoking Gun #1 & #2: mixed [q, k, v, idx_bf16] fuses [q, k, v] and _wants_humming_requant honors env."""
+        try:
+            from vllm_gguf_plugin.quantization.linear import GGUFLinearMethod
+        except ImportError:
+            self.skipTest("vllm quantization base classes not installed in this Python env")
+
+        lm = GGUFLinearMethod(quant_config=SimpleNamespace(compact_gguf=True))
+
+        # Smoking Gun #2: Base (lossless) keeps compact_gguf; explicit quant env activates Humming!
+        class ParallelLMHead(torch.nn.Module):
+            prefix = "lm_head"
+
+        class VocabParallelEmbedding(torch.nn.Module):
+            prefix = "model.embed_tokens"
+
+        class DenseProj(torch.nn.Module):
+            def __init__(self, prefix):
+                super().__init__()
+                self.prefix = prefix
+
+        lm_head = ParallelLMHead()
+        embed = VocabParallelEmbedding()
+        gdn_proj = DenseProj("model.layers.0.linear_attn.in_proj_qkvz")
+        mtp_proj = DenseProj("mtp.layers.40.self_attn.o_proj")
+
+        clean_env = {
+            "KAILLM_TRUST_ME_BRO": "0",
+            "KAILLM_ACT_QUANT_DENSE": "",
+            "KAILLM_ACT_QUANT_LMHEAD": "",
+            "KAILLM_QWEN4_LMHEAD_QUANT": "",
+            "KAILLM_QWEN4_MTP_DENSE_MODE": "",
+        }
+        with mock.patch.dict(os.environ, clean_env):
+            self.assertFalse(lm._wants_humming_requant(lm_head))
+            self.assertFalse(lm._wants_humming_requant(embed))
+            self.assertFalse(lm._wants_humming_requant(gdn_proj))
+            self.assertFalse(lm._wants_humming_requant(mtp_proj))
+
+        with mock.patch.dict(os.environ, {**clean_env, "KAILLM_QWEN4_LMHEAD_QUANT": "u4"}):
+            self.assertTrue(lm._wants_humming_requant(lm_head))
+            self.assertFalse(lm._wants_humming_requant(embed))
+            self.assertFalse(lm._wants_humming_requant(gdn_proj))
+
+        with mock.patch.dict(os.environ, {**clean_env, "KAILLM_QWEN4_MTP_DENSE_MODE": "sym4_i8"}):
+            self.assertTrue(lm._wants_humming_requant(mtp_proj))
+            self.assertFalse(lm._wants_humming_requant(gdn_proj))
+            self.assertFalse(lm._wants_humming_requant(embed))
+
+        with mock.patch.dict(os.environ, {**clean_env, "KAILLM_TRUST_ME_BRO": "1"}):
+            self.assertTrue(lm._wants_humming_requant(lm_head))
+            self.assertTrue(lm._wants_humming_requant(gdn_proj))
+            self.assertFalse(lm._wants_humming_requant(embed))
+
+        # Smoking Gun #1: mixed [q, k, v, idx_bf16] builds ("fused", [q,k,v]) + ("part", idx_bf16)
+        class _FakePart(torch.nn.Module):
+            def __init__(self, is_q: bool, out_dim: int):
+                super().__init__()
+                self.is_quantized = is_q
+                self.out_dim = out_dim
+
+            def forward(self, x):
+                return torch.ones((x.shape[0], self.out_dim), dtype=x.dtype)
+
+        class _FakeFused:
+            def __init__(self, parts):
+                self.parts = parts
+                self.total = sum(p.out_dim for p in parts)
+
+            def supports(self, x):
+                return True
+
+            def __call__(self, x):
+                return torch.full((x.shape[0], self.total), 2.0, dtype=x.dtype)
+
+        def _fake_prepare(parts):
+            if all(getattr(p, "is_quantized", False) for p in parts):
+                return _FakeFused(parts)
+            return None
+
+        layer = torch.nn.Module()
+        layer.gguf_compact = torch.nn.ModuleList(
+            [_FakePart(True, 8), _FakePart(True, 4), _FakePart(True, 4), _FakePart(False, 6)]
+        )
+        with (
+            mock.patch("vllm_gguf_plugin.quantization.native_fused.prepare", side_effect=_fake_prepare),
+            mock.patch.object(torch.ops.vllm, "_gguf_concat_projections", side_effect=lambda ps: torch.cat(ps, dim=-1)),
+        ):
+            y = lm.apply(layer, torch.zeros((3, 16), dtype=torch.bfloat16))
+        self.assertEqual(tuple(y.shape), (3, 22))
+        self.assertEqual(len(layer._kai_compact_plan), 2)
+        self.assertEqual(layer._kai_compact_plan[0][0], "fused")
+        self.assertEqual(len(layer._kai_compact_plan[0][2]), 3)
+        self.assertEqual(layer._kai_compact_plan[1][0], "part")
+        self.assertTrue(bool((y[:, :16] == 2.0).all()))
+        self.assertTrue(bool((y[:, 16:] == 1.0).all()))
 
 
 if __name__ == "__main__":

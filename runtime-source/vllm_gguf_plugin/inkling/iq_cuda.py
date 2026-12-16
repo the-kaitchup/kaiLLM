@@ -711,7 +711,9 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
             and dp4a_cap > 0
             and R <= dp4a_cap
             and os.environ.get("KAILLM_GGUF_DP4A_DECODE", "1") != "0"
-            and float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0")) <= 0.0
+            and float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0") or "0.0") <= 0.0
+            and float(os.environ.get("KAILLM_QWEN4_MOE_PROB_THRESH", "0.0") or "0.0") <= 0.0
+            and float(os.environ.get("KAILLM_QWEN4_MOE_CUM_PROB", "0.0") or "0.0") <= 0.0
         ):
             from .. import ops
             if ops._cuda_kernel_available("ggml_moe_a8_vec", qt):

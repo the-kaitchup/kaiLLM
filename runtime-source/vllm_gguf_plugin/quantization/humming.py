@@ -409,15 +409,26 @@ def repack_gguf_for_humming(
     if aq_lmhead:
         lmhead_mode = aq_lmhead
     else:
-        default_lmhead = "sym4_i8" if tmb_level >= 2 else "sym5_i8"
-        lmhead_mode = (
-            os.environ.get("KAILLM_T2_LMHEAD_MODE", default_lmhead)
-            if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
-            else "off"
-        )
+        q4_lmhead = os.environ.get("KAILLM_QWEN4_LMHEAD_QUANT", "").strip().lower()
+        if q4_lmhead and q4_lmhead not in ("0", "off", "false", "none", "fp8"):
+            lmhead_mode = q4_lmhead.removesuffix("_fp8")
+        else:
+            default_lmhead = "sym4_i8" if tmb_level >= 2 else "sym5_i8"
+            lmhead_mode = (
+                os.environ.get("KAILLM_T2_LMHEAD_MODE", default_lmhead)
+                if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
+                else "off"
+            )
     qt_i = int(quant_type)
     is_lm_head = "lm_head" in prefix
-    mode = lmhead_mode if is_lm_head else dense_mode
+    is_mtp_dense = (not is_lm_head) and (prefix.startswith("mtp.") or ".mtp." in prefix)
+    mtp_dense_mode = os.environ.get("KAILLM_QWEN4_MTP_DENSE_MODE", "").strip().lower()
+    if is_lm_head:
+        mode = lmhead_mode
+    elif is_mtp_dense and mtp_dense_mode and mtp_dense_mode not in ("0", "off", "false", "none"):
+        mode = mtp_dense_mode
+    else:
+        mode = dense_mode
     a_quant: str | None = None
 
     # Weight-precision-preserving symmetric bit widths for GGUF dense activation quantization:
@@ -448,6 +459,16 @@ def repack_gguf_for_humming(
             a_quant = "humming_fp8_grp" if is_grp else "humming_fp8_tok"
         else:
             a_quant = "humming_int8_grp" if is_grp else "humming_int8_tok"
+    elif mode == "u3" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=3, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 11  # 3-bit symmetric W3A16
+    elif mode == "u4" and qt_i in (6, 8, 12, 13, 14, 16, 17, 18, 20, 22, 23):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=4, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 2  # 4-bit symmetric W4A16
+    elif mode == "sym3_i8" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
+        packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=3, chunk_rows=chunk_rows, group_size=32)
+        eff_quant_type = 11  # 3-bit symmetric layout
+        a_quant = "int8"
     elif mode == "sym4_i8" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
         packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=4, chunk_rows=chunk_rows, group_size=32)
         eff_quant_type = 2  # Q4_0 layout (uint4, group_size=32, symmetric)
@@ -529,7 +550,7 @@ def _build_humming_layer_from_packed(
     use_i8 = (
         a_quant == "int8"
         and packed.zero_points is None
-        and packed.bits in (4, 5, 8)
+        and packed.bits in (2, 3, 4, 5, 8)
         and device.type == "cuda"
         and cap >= (8, 0)
     )
@@ -630,11 +651,14 @@ def _build_humming_layer_from_packed(
             fp8_w_scale = w_sc.t().contiguous()
             del w_t, w_sc, w_f32
             if is_lm_head:
-                fp8_min_m = int(os.environ.get("KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M", "32" if force_i8 else "1") or "1")
+                # For low-bit (<=5b) Humming lm_head, W4/W5 HBM reads (254-318 MB) beat FP8 (508 MB)
+                # for small decode/verify batches M < 16; switch to FP8 TC at M >= 16.
+                default_lm_min_m = "32" if force_i8 else ("16" if packed.bits <= 5 else "1")
+                fp8_min_m = int(os.environ.get("KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M", default_lm_min_m) or default_lm_min_m)
                 if force_i8:
                     fp8_min_m = max(17, fp8_min_m)
             else:
-                default_min_m = "256" if cap >= (10, 0) else "2048"
+                default_min_m = "16" if cap >= (10, 0) else "2048"
                 fp8_min_m = int(os.environ.get("KAILLM_ACT_QUANT_DENSE_FP8_MIN_M", default_min_m) or default_min_m)
                 if force_i8:
                     fp8_min_m = max(17, fp8_min_m)

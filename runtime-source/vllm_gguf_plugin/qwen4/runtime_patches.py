@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from functools import wraps
 
 import numpy as np
@@ -330,40 +331,314 @@ def _load_qwen4_residual_perm_tensors(
     )
 
 
+def _is_mtp_prefix(prefix: str) -> bool:
+    return bool(prefix) and (prefix.startswith("mtp.") or ".mtp." in prefix)
+
+
+def _extract_layer_idx(prefix: str) -> int | None:
+    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
+    return int(m.group(1)) if m is not None else None
+
+
+def _get_keep_edges() -> int:
+    raw = os.environ.get("KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES", "2").strip()
+    return max(0, int(raw)) if raw else 2
+
+
+def _resolve_decode_skip_max_tokens() -> int:
+    raw = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "").strip()
+    if raw:
+        val = int(raw)
+        if val > 0:
+            return val
+    return 64
+
+
 def _parse_moe_topk_config(config, prefix: str) -> tuple[int, int, int]:
     """Return `(full_top_k, effective_top_k, decode_max_tokens)` for a Qwen4 MoE layer.
 
     Controlled by:
-      - `KAILLM_QWEN4_MOE_TOPK`: target routed expert count (`1..full_top_k`, e.g. `7, 6, 5, 4`)
+      - `KAILLM_QWEN4_MTP_MOE_TOPK`: routed expert count for MTP draft (`0..full_top_k`;
+        `0` = shared-expert-only MTP with zero routed MoE reads)
+      - `KAILLM_QWEN4_MOE_TOPK`: target routed expert count (`0..full_top_k`; `0` skips routed
+        experts on decode only while keeping `shared_expert` and full prefill!)
       - `KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES`: number of leading & trailing backbone layers kept
-        at full `top_k` (default `2`, i.e. layers `0, 1, N-2, N-1` + MTP always stay full)
-      - `KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS`: when `> 0` (e.g. `32`), apply reduced
+        at full `top_k` (default `2`, i.e. layers `0, 1, N-2, N-1` stay full)
+      - `KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS`: when `> 0` (e.g. `64`), apply reduced
         `top_k` only on decode/verify steps (`num_tokens <= threshold`) while keeping full
-        `top_k` on prefill chunks (`0` = apply to all tokens).
+        `top_k` on prefill chunks (`0` = apply to all tokens when `top_k >= 1`; always >= 64
+        when `top_k == 0` on target layers so prefill never drops routed MoE).
     """
     full_k = int(getattr(config, "num_experts_per_tok", 8))
+    if _is_mtp_prefix(prefix):
+        raw_mtp = os.environ.get("KAILLM_QWEN4_MTP_MOE_TOPK", "").strip()
+        if not raw_mtp:
+            return full_k, full_k, 0
+        req_k = int(raw_mtp)
+        if req_k < 0:
+            raise ValueError(f"KAILLM_QWEN4_MTP_MOE_TOPK must be >= 0, got {req_k}")
+        if req_k >= full_k:
+            return full_k, full_k, 0
+        return full_k, req_k, 0
+
     raw_k = os.environ.get("KAILLM_QWEN4_MOE_TOPK", "").strip()
     if not raw_k:
         return full_k, full_k, 0
     req_k = int(raw_k)
-    if req_k < 1:
-        raise ValueError(f"KAILLM_QWEN4_MOE_TOPK must be >= 1, got {req_k}")
+    if req_k < 0:
+        raise ValueError(f"KAILLM_QWEN4_MOE_TOPK must be >= 0, got {req_k}")
     if req_k >= full_k:
         return full_k, full_k, 0
-    if prefix.startswith("mtp.") or ".mtp." in prefix:
+    layer_idx = _extract_layer_idx(prefix)
+    if layer_idx is None:
         return full_k, full_k, 0
-    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
-    if m is None:
-        return full_k, full_k, 0
-    layer_idx = int(m.group(1))
-    raw_edges = os.environ.get("KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES", "2").strip()
-    keep_edges = max(0, int(raw_edges)) if raw_edges else 2
+    keep_edges = _get_keep_edges()
     num_layers = int(getattr(config, "num_hidden_layers", 40))
     if layer_idx < keep_edges or layer_idx >= num_layers - keep_edges:
         return full_k, full_k, 0
     raw_dec = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "0").strip()
     decode_max_tokens = max(0, int(raw_dec)) if raw_dec else 0
+    if req_k == 0:
+        decode_max_tokens = max(64, decode_max_tokens)
     return full_k, req_k, decode_max_tokens
+
+
+def _parse_moe_prune_config(config, prefix: str) -> tuple[float, float, int, int]:
+    """Return `(prob_thresh, cum_prob, min_k, decode_max_tokens)` for dynamic decode MoE pruning."""
+    full_k = int(getattr(config, "num_experts_per_tok", 8))
+    if _is_mtp_prefix(prefix):
+        return 0.0, 0.0, full_k, 0
+    raw_pt = os.environ.get("KAILLM_QWEN4_MOE_PROB_THRESH", "").strip()
+    raw_cp = os.environ.get("KAILLM_QWEN4_MOE_CUM_PROB", "").strip()
+    prob_thresh = float(raw_pt) if raw_pt else 0.0
+    cum_prob = float(raw_cp) if raw_cp else 0.0
+    if prob_thresh <= 0.0 and cum_prob <= 0.0:
+        return 0.0, 0.0, full_k, 0
+    layer_idx = _extract_layer_idx(prefix)
+    if layer_idx is None:
+        return 0.0, 0.0, full_k, 0
+    keep_edges = _get_keep_edges()
+    num_layers = int(getattr(config, "num_hidden_layers", 40))
+    if layer_idx < keep_edges or layer_idx >= num_layers - keep_edges:
+        return 0.0, 0.0, full_k, 0
+    raw_min_k = os.environ.get("KAILLM_QWEN4_MOE_MIN_K", "2").strip()
+    min_k = max(1, min(full_k, int(raw_min_k) if raw_min_k else 2))
+    return prob_thresh, cum_prob, min_k, _resolve_decode_skip_max_tokens()
+
+
+def _prune_routed_experts_tensor(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    prob_thresh: float = 0.0,
+    cum_prob: float = 0.0,
+    min_k: int = 2,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-graph-safe per-token dynamic expert pruning (`-1` sentinel for pruned experts).
+
+    Drops experts with weight `< prob_thresh * max_w` and/or beyond cumulative weight mass
+    `cum_prob`, always retaining at least `min_k` highest-weight experts per token. Static
+    `[T, K]` shapes and zero host-device syncs; ITQ, GGUF (`iq_cuda`), and Humming MoE
+    kernels all natively skip `topk_ids == -1`.
+    """
+    k = int(topk_weights.shape[-1])
+    if k <= 1 or (prob_thresh <= 0.0 and cum_prob <= 0.0):
+        return topk_weights, topk_ids
+    eff_min_k = max(1, min(int(min_k), k))
+    if eff_min_k >= k:
+        return topk_weights, topk_ids
+
+    sorted_w, order = torch.sort(topk_weights, dim=-1, descending=True)
+    sorted_ids = topk_ids.gather(-1, order)
+    rank = torch.arange(k, device=topk_weights.device).unsqueeze(0)
+    base_keep = rank < eff_min_k
+
+    keep = base_keep
+    if prob_thresh > 0.0:
+        w_max = sorted_w[:, :1]
+        keep_pt = base_keep | (sorted_w >= (w_max * float(prob_thresh)))
+        keep = keep_pt
+    if cum_prob > 0.0:
+        total = sorted_w.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+        cum_excl = torch.cumsum(sorted_w, dim=-1) - sorted_w
+        keep_cp = base_keep | (cum_excl < (total * float(cum_prob)))
+        keep = (keep & keep_cp) | base_keep if prob_thresh > 0.0 else keep_cp
+
+    pruned_ids = torch.where(keep, sorted_ids, torch.full_like(sorted_ids, -1))
+    pruned_w = torch.where(keep, sorted_w, torch.zeros_like(sorted_w))
+    if renormalize:
+        denom = pruned_w.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+        pruned_w = pruned_w / denom
+    return pruned_w.contiguous(), pruned_ids.contiguous()
+
+
+def _parse_layer_skip_set(
+    env_var: str, config, *, gdn_only: bool = False
+) -> frozenset[int]:
+    """Parse decode-only layer skip spec (`all`, `every:N`, `count:M`, or comma list).
+
+    Always protects edge layers (`KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES`, default `2`).
+    When `gdn_only=True`, restricts to `linear_attention` layers and ALWAYS protects PLE
+    layers (`(layer_idx + 1) in config.ple_layer_ids`) and QSA layers.
+    """
+    raw = os.environ.get(env_var, "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "none"):
+        return frozenset()
+    num_layers = int(getattr(config, "num_hidden_layers", 40))
+    keep_edges = _get_keep_edges()
+    ple_ids = set(int(x) for x in (getattr(config, "ple_layer_ids", None) or ()))
+    layer_types = getattr(config, "layer_types", None)
+    full_interval = max(1, int(getattr(config, "full_attention_interval", 4) or 4))
+
+    eligible: list[int] = []
+    for i in range(num_layers):
+        if i < keep_edges or i >= num_layers - keep_edges:
+            continue
+        if gdn_only:
+            if (i + 1) in ple_ids:
+                continue
+            if layer_types is not None and i < len(layer_types):
+                if layer_types[i] != "linear_attention":
+                    continue
+            elif (i + 1) % full_interval == 0:
+                continue
+        eligible.append(i)
+
+    if not eligible:
+        return frozenset()
+    if raw == "all":
+        return frozenset(eligible)
+    if raw.startswith("every:"):
+        step = int(raw.split(":", 1)[1].strip())
+        if step < 1:
+            raise ValueError(f"{env_var}={raw!r}: step must be >= 1")
+        return frozenset(c for pos, c in enumerate(eligible) if pos % step == 0)
+    if raw.startswith("count:"):
+        cnt = int(raw.split(":", 1)[1].strip())
+        if cnt <= 0:
+            return frozenset()
+        m = min(cnt, len(eligible))
+        # Spread evenly across depth instead of clumping at start/end.
+        return frozenset(eligible[int((i + 0.5) * len(eligible) / m)] for i in range(m))
+    chosen: set[int] = set()
+    eligible_set = set(eligible)
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        idx = int(tok)
+        if idx in eligible_set:
+            chosen.add(idx)
+    return frozenset(chosen)
+
+
+def _attach_moe_skip_routed(moe_block, skip_max_tokens: int) -> None:
+    """Skip routed MoE on decode (`T <= skip_max_tokens`) while keeping `shared_expert` intact."""
+    if skip_max_tokens <= 0 or getattr(moe_block, "_kaillm_skip_routed_wrapped", False):
+        return
+    orig_fwd = moe_block.forward
+
+    @wraps(orig_fwd)
+    def _moe_forward_skip_routed(hidden_states: torch.Tensor, *args, **kwargs):
+        if (
+            hidden_states.shape[0] <= skip_max_tokens
+            and getattr(moe_block, "tp_size", 1) == 1
+            and not getattr(moe_block, "is_sequence_parallel", False)
+        ):
+            shexp = getattr(moe_block, "shared_expert", None)
+            if shexp is not None:
+                orig_shape = hidden_states.shape
+                return shexp(hidden_states.view(-1, orig_shape[-1])).view(orig_shape)
+            return torch.zeros_like(hidden_states)
+        return orig_fwd(hidden_states, *args, **kwargs)
+
+    moe_block.forward = _moe_forward_skip_routed
+    moe_block._kaillm_skip_routed_wrapped = True
+
+
+def _attach_moe_dynamic_prune(
+    experts_mod,
+    *,
+    prob_thresh: float,
+    cum_prob: float,
+    min_k: int,
+    decode_max_tokens: int,
+    renormalize: bool,
+) -> None:
+    """Attach decode-only dynamic probability/cumulative-mass pruning to ITQ or stock MoERunner."""
+    if (prob_thresh <= 0.0 and cum_prob <= 0.0) or decode_max_tokens <= 0 or experts_mod is None:
+        return
+
+    def _prune_fn(topk_weights: torch.Tensor, topk_ids: torch.Tensor):
+        return _prune_routed_experts_tensor(
+            topk_weights,
+            topk_ids,
+            prob_thresh=prob_thresh,
+            cum_prob=cum_prob,
+            min_k=min_k,
+            renormalize=renormalize,
+        )
+
+    if type(experts_mod).__name__ == "Qwen4ITQExperts":
+        experts_mod._kaillm_prune_fn = _prune_fn
+        experts_mod._kaillm_prune_max_tokens = int(decode_max_tokens)
+        return
+
+    router = getattr(experts_mod, "router", None)
+    if router is None or getattr(router, "_kaillm_dynamic_prune_wrapped", False):
+        return
+    orig_select = getattr(router, "select_experts", None)
+    if not callable(orig_select):
+        return
+
+    @wraps(orig_select)
+    def _select_experts_dynamic_prune(hidden_states: torch.Tensor, *args, **kwargs):
+        topk_weights, topk_ids = orig_select(hidden_states, *args, **kwargs)
+        if hidden_states.shape[0] <= decode_max_tokens:
+            topk_weights, topk_ids = _prune_fn(topk_weights, topk_ids)
+        return topk_weights, topk_ids
+
+    router.select_experts = _select_experts_dynamic_prune
+    router._kaillm_dynamic_prune_wrapped = True
+
+
+def _attach_decode_only_gdn_skip(layer, skip_max_tokens: int) -> None:
+    """Bypass an entire middle GDN decoder layer on decode (`T <= skip_max_tokens`).
+
+    Preserves HyperConnection residual tuple `(hidden_states, prev_block_output, prev_injection)`
+    untouched with zero kernel launches during decode/verify while keeping full prefill exact.
+    """
+    if skip_max_tokens <= 0 or getattr(layer, "_kaillm_gdn_skip_wrapped", False):
+        return
+    orig_fwd = layer.forward
+
+    @wraps(orig_fwd)
+    def _layer_forward_skip_gdn(
+        hidden_states,
+        prev_block_output,
+        prev_injection,
+        positions,
+        *args,
+        **kwargs,
+    ):
+        if (
+            hidden_states.shape[0] <= skip_max_tokens
+            and prev_block_output is not None
+            and prev_injection is not None
+        ):
+            return hidden_states, prev_block_output, prev_injection
+        return orig_fwd(
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            positions,
+            *args,
+            **kwargs,
+        )
+
+    layer.forward = _layer_forward_skip_gdn
+    layer._kaillm_gdn_skip_wrapped = True
 
 
 def _attach_decode_only_moe_topk(
@@ -432,19 +707,36 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             quant_config = vllm_config.quant_config
             config = vllm_config.model_config.hf_text_config
             full_k, eff_k, decode_max_tokens = _parse_moe_topk_config(config, prefix)
+            prob_thresh, cum_prob, min_k, prune_max_tokens = _parse_moe_prune_config(config, prefix)
+            is_mtp = _is_mtp_prefix(prefix)
+            layer_idx = _extract_layer_idx(prefix)
+            skip_moe_layers = (
+                frozenset()
+                if is_mtp
+                else _parse_layer_skip_set("KAILLM_QWEN4_SKIP_MOE_LAYERS", config, gdn_only=False)
+            )
+            skip_routed_this_layer = (eff_k == 0) or (
+                layer_idx is not None and layer_idx in skip_moe_layers
+            )
+            skip_max_tokens = 0
+            if skip_routed_this_layer:
+                skip_max_tokens = (
+                    sys.maxsize
+                    if (is_mtp and eff_k == 0)
+                    else max(1, decode_max_tokens or _resolve_decode_skip_max_tokens())
+                )
             renormalize = bool(getattr(config, "norm_topk_prob", True))
             use_itq = False
             if (
                 _is_gguf_quant_config(quant_config)
                 and getattr(config, "qwen4_has_itq_moe", False)
-                and not prefix.startswith("mtp.")
+                and not is_mtp
             ):
                 itq_layers = getattr(config, "qwen4_itq_moe_layers", None)
                 if itq_layers is None:
                     use_itq = True
                 else:
-                    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", prefix)
-                    use_itq = m is not None and int(m.group(1)) in itq_layers
+                    use_itq = layer_idx is not None and layer_idx in itq_layers
             if use_itq:
                 torch.nn.Module.__init__(self)
                 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -483,7 +775,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     disable_tp=True,
                     prefix=f"{prefix}.shared_expert",
                 )
-                init_k = full_k if decode_max_tokens > 0 else eff_k
+                init_k = full_k if (eff_k == 0 or decode_max_tokens > 0) else eff_k
                 self.experts = Qwen4ITQExperts(
                     num_experts=config.num_experts,
                     top_k=init_k,
@@ -493,7 +785,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     gate=self.gate,
                     prefix=f"{prefix}.experts",
                 )
-                if eff_k < full_k and decode_max_tokens > 0:
+                if 0 < eff_k < full_k and decode_max_tokens > 0:
                     _attach_decode_only_moe_topk(
                         self.experts,
                         full_k=full_k,
@@ -501,10 +793,21 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                         decode_max_tokens=decode_max_tokens,
                         renormalize=renormalize,
                     )
+                if skip_routed_this_layer:
+                    _attach_moe_skip_routed(self, skip_max_tokens)
+                elif prob_thresh > 0.0 or cum_prob > 0.0:
+                    _attach_moe_dynamic_prune(
+                        self.experts,
+                        prob_thresh=prob_thresh,
+                        cum_prob=cum_prob,
+                        min_k=min_k,
+                        decode_max_tokens=prune_max_tokens,
+                        renormalize=renormalize,
+                    )
                 self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
                 return
 
-            if eff_k < full_k and decode_max_tokens == 0:
+            if 0 < eff_k < full_k and decode_max_tokens == 0:
                 orig_topk_attr = config.num_experts_per_tok
                 config.num_experts_per_tok = eff_k
                 try:
@@ -513,15 +816,27 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     )
                 finally:
                     config.num_experts_per_tok = orig_topk_attr
-                return result
-
-            result = orig_moe_init(self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results)
-            if eff_k < full_k and decode_max_tokens > 0:
-                _attach_decode_only_moe_topk(
+            else:
+                result = orig_moe_init(
+                    self, vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
+                )
+                if 0 < eff_k < full_k and decode_max_tokens > 0:
+                    _attach_decode_only_moe_topk(
+                        getattr(self, "experts", None),
+                        full_k=full_k,
+                        low_k=eff_k,
+                        decode_max_tokens=decode_max_tokens,
+                        renormalize=renormalize,
+                    )
+            if skip_routed_this_layer:
+                _attach_moe_skip_routed(self, skip_max_tokens)
+            elif prob_thresh > 0.0 or cum_prob > 0.0:
+                _attach_moe_dynamic_prune(
                     getattr(self, "experts", None),
-                    full_k=full_k,
-                    low_k=eff_k,
-                    decode_max_tokens=decode_max_tokens,
+                    prob_thresh=prob_thresh,
+                    cum_prob=cum_prob,
+                    min_k=min_k,
+                    decode_max_tokens=prune_max_tokens,
                     renormalize=renormalize,
                 )
             return result
@@ -597,6 +912,9 @@ def _patch_quant_embed_and_hc_dtype() -> None:
 
                 if bias_t is not None:
                     self.lm_head.register_buffer("_kaillm_output_bias", bias_t, persistent=False)
+                from .mtp_quant import maybe_quantize_qwen4_target_lm_head
+
+                maybe_quantize_qwen4_target_lm_head(self)
             if _is_gguf_quant_config(getattr(self, "quant_config", None)) and (
                 getattr(text_cfg, "qwen4_has_itq_moe", False)
                 or getattr(text_cfg, "qwen4_has_comp", False)
@@ -628,10 +946,24 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 prev = model_mod.HyperConnectionConfig
                 model_mod.HyperConnectionConfig = _hc_cfg
                 try:
-                    return orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+                    res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
                 finally:
                     model_mod.HyperConnectionConfig = prev
-            return orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+            else:
+                res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+            if (
+                not _is_mtp_prefix(prefix)
+                and layer_type == "linear_attention"
+                and getattr(self, "ple", None) is None
+            ):
+                config = vllm_config.model_config.hf_text_config
+                skip_gdn = _parse_layer_skip_set("KAILLM_QWEN4_SKIP_GDN_LAYERS", config, gdn_only=True)
+                lidx = getattr(self, "layer_idx", None)
+                if lidx is None:
+                    lidx = _extract_layer_idx(prefix)
+                if lidx is not None and lidx in skip_gdn:
+                    _attach_decode_only_gdn_skip(self, _resolve_decode_skip_max_tokens())
+            return res
 
         @wraps(orig_model_init)
         def model_init(self, *, vllm_config, prefix=""):
@@ -826,6 +1158,22 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             @wraps(orig_mtp_compute_logits)
             def mtp_compute_logits_with_perm_and_bias(self, hidden_states, spec_step_idx=0):
                 perm = getattr(self, "_kaillm_mtp_perm", None)
+                shortlist_ids = getattr(self, "_kaillm_mtp_shortlist_ids", None)
+                if shortlist_ids is not None:
+                    if perm is not None and getattr(self, "_kaillm_mtp_shortlist_needs_perm", False):
+                        if perm.device != hidden_states.device:
+                            perm = perm.to(hidden_states.device)
+                            self._kaillm_mtp_perm = perm
+                        hidden_states = hidden_states.index_select(-1, perm)
+                    sbias = getattr(self.lm_head, "_kaillm_shortlist_bias", None)
+                    logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=sbias)
+                    lp = getattr(self, "logits_processor", None)
+                    if lp is not None:
+                        if getattr(lp, "soft_cap", None) is not None:
+                            logits = torch.tanh(logits / lp.soft_cap) * lp.soft_cap
+                        if getattr(lp, "scale", 1.0) != 1.0:
+                            logits = logits * lp.scale
+                    return logits
                 if perm is not None and not getattr(self, "_kaillm_mtp_own_lm_head", False):
                     if perm.device != hidden_states.device:
                         perm = perm.to(hidden_states.device)
@@ -1541,31 +1889,135 @@ def _apply_draft_graph_policy(speculator, cudagraph_mode) -> str | None:
 
 
 def _patch_mtp_draft_cudagraphs() -> None:
-    """Hook the target-dependent AR speculator so the Qwen4 MTP draft cannot break capture."""
+    """Hook target-dependent AR speculator: draft CUDA-graph policy + L2 shortlist sampling."""
+    from functools import partial
+
+    from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as spec_mod
 
     cls = spec_mod.TargetDependentARSpeculator
-    if getattr(cls, "_kaillm_qwen4_draft_graphs", False):
-        return
-    orig_init_cg = cls.init_cudagraph_manager
+    if not getattr(cls, "_kaillm_qwen4_draft_graphs", False):
+        orig_init_cg = cls.init_cudagraph_manager
 
-    @wraps(orig_init_cg)
-    def init_cudagraph_manager(self, cudagraph_mode):
-        orig_init_cg(self, cudagraph_mode)
-        _apply_draft_graph_policy(self, cudagraph_mode)
+        @wraps(orig_init_cg)
+        def init_cudagraph_manager(self, cudagraph_mode):
+            orig_init_cg(self, cudagraph_mode)
+            _apply_draft_graph_policy(self, cudagraph_mode)
 
-    cls.init_cudagraph_manager = init_cudagraph_manager
-    cls._kaillm_qwen4_draft_graphs = True
+        cls.init_cudagraph_manager = init_cudagraph_manager
+
+        orig_load_model = cls.load_model
+
+        @wraps(orig_load_model)
+        def load_model_with_shortlist(self, target_model):
+            orig_load_model(self, target_model)
+            draft_model = getattr(self, "model", None)
+            if draft_model is not None and _is_qwen4_draft(draft_model):
+                t_lang = (
+                    target_model.get_language_model()
+                    if hasattr(target_model, "get_language_model")
+                    else target_model
+                )
+                t_lm_head = getattr(t_lang, "lm_head", None) or getattr(target_model, "lm_head", None)
+                from .mtp_quant import maybe_build_mtp_shortlist_lm_head
+
+                maybe_build_mtp_shortlist_lm_head(draft_model, target_lm_head=t_lm_head)
+                # Always release any transient shortlist CPU copy stashed on target_lm_head.
+                if t_lm_head is not None:
+                    for attr in ("_kaillm_shortlist_src_bf16", "_kaillm_shortlist_src_ids"):
+                        if hasattr(t_lm_head, attr):
+                            delattr(t_lm_head, attr)
+
+        cls.load_model = load_model_with_shortlist
+        cls._kaillm_qwen4_draft_graphs = True
+
+    base_cls = base_spec_mod.DraftModelSpeculator
+    if not getattr(base_cls, "_kaillm_shortlist_sample_patched", False):
+        orig_sample_draft = base_cls.sample_draft
+
+        @wraps(orig_sample_draft)
+        def sample_draft_with_shortlist(
+            self,
+            hidden_states,
+            sample_src_positions,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_step,
+            draft_logits,
+            spec_step_idx=0,
+            num_steps=1,
+        ):
+            draft_model = getattr(self, "model", None)
+            shortlist_ids = getattr(draft_model, "_kaillm_mtp_shortlist_ids", None)
+            if shortlist_ids is None:
+                return orig_sample_draft(
+                    self,
+                    hidden_states,
+                    sample_src_positions,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    draft_step,
+                    draft_logits,
+                    spec_step_idx=spec_step_idx,
+                    num_steps=num_steps,
+                )
+            logits_short = self.compute_draft_logits(hidden_states, spec_step_idx)
+            if shortlist_ids.device != logits_short.device:
+                shortlist_ids = shortlist_ids.to(logits_short.device)
+                draft_model._kaillm_mtp_shortlist_ids = shortlist_ids
+            if draft_logits is not None:
+                vocab_size = int(getattr(draft_model, "_kaillm_mtp_shortlist_vocab", self.vocab_size))
+                full_logits = torch.full(
+                    (logits_short.shape[0], vocab_size),
+                    float("-inf"),
+                    dtype=logits_short.dtype,
+                    device=logits_short.device,
+                )
+                full_logits.index_copy_(1, shortlist_ids, logits_short)
+                sampler = (
+                    base_spec_mod.gumbel_sample
+                    if self.draft_watermarker is None
+                    else partial(self.draft_watermarker.sample, num_steps=num_steps)
+                )
+                sampled = sampler(
+                    full_logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=draft_logits,
+                    logits_cache_col=draft_step,
+                    use_fp64=self.use_fp64_gumbel,
+                )
+                self._maybe_predict_acceptance(full_logits, idx_mapping, draft_step)
+                return sampled
+            local_idx = logits_short.argmax(dim=-1)
+            sampled = shortlist_ids.index_select(0, local_idx)
+            self._maybe_predict_acceptance(logits_short, idx_mapping, draft_step)
+            return sampled
+
+        base_cls.sample_draft = sample_draft_with_shortlist
+        base_cls._kaillm_shortlist_sample_patched = True
 
 
-def _resolve_qsa_budget_override(config) -> int | None:
-    """Resolve optional `KAILLM_QWEN4_QSA_BUDGET` override (aligned to `compress_ratio`)."""
-    raw = os.environ.get("KAILLM_QWEN4_QSA_BUDGET", "").strip()
+def _resolve_qsa_budget_override(config, prefix: str = "") -> int | None:
+    """Resolve optional `KAILLM_QWEN4_QSA_BUDGET` / `KAILLM_QWEN4_MTP_QSA_BUDGET` override."""
+    if _is_mtp_prefix(prefix):
+        raw_mtp = os.environ.get("KAILLM_QWEN4_MTP_QSA_BUDGET", "").strip()
+        raw = raw_mtp if raw_mtp else os.environ.get("KAILLM_QWEN4_QSA_BUDGET", "").strip()
+        env_name = "KAILLM_QWEN4_MTP_QSA_BUDGET" if raw_mtp else "KAILLM_QWEN4_QSA_BUDGET"
+    else:
+        raw = os.environ.get("KAILLM_QWEN4_QSA_BUDGET", "").strip()
+        env_name = "KAILLM_QWEN4_QSA_BUDGET"
     if not raw:
         return None
     req = int(raw)
     if req <= 0:
-        raise ValueError(f"KAILLM_QWEN4_QSA_BUDGET must be positive, got {req}")
+        raise ValueError(f"{env_name} must be positive, got {req}")
     default_budget = int(getattr(config, "indexer_budget", 2048))
     compress_ratio = max(1, int(getattr(config, "indexer_compress_ratio", 4)))
     clamped = min(req, default_budget)
@@ -1574,6 +2026,7 @@ def _resolve_qsa_budget_override(config) -> int | None:
 
 
 _ACTIVE_QSA_KV_STATES: dict[int, list[object]] = {}
+_QSA_PREPARE_CTX = threading.local()
 
 
 _NATIVE_PERSISTENT_TOPK_VALUES = (512, 1024, 2048)
@@ -1679,6 +2132,7 @@ def _patch_qsa_kv_quant() -> None:
         qsa_kv_config_from_env,
         qsa_kv_quant_attention,
         qsa_kv_quant_store,
+        qsa_prepare_quant,
         warmup_qsa_kv_quant,
     )
 
@@ -1689,9 +2143,9 @@ def _patch_qsa_kv_quant() -> None:
     _SPEC_FIELDS = {f.name for f in dataclasses.fields(FullAttentionSpec)}
     _CUSTOM_QMODE = getattr(KVQuantMode, "CUSTOM", KVQuantMode.NONE)
     _logged_kv = [False]
-    _logged_budget = [False]
+    _logged_budget = {False: False, True: False}
 
-    # 1. QSAIndexer.__init__: apply optional KAILLM_QWEN4_QSA_BUDGET override (down to 128).
+    # 1. QSAIndexer.__init__: apply optional KAILLM_QWEN4_QSA_BUDGET / KAILLM_QWEN4_MTP_QSA_BUDGET.
     orig_idx_init = idx_mod.QSAIndexer.__init__
 
     @wraps(orig_idx_init)
@@ -1705,20 +2159,77 @@ def _patch_qsa_kv_quant() -> None:
             quant_config=quant_config,
             prefix=prefix,
         )
-        budget = _resolve_qsa_budget_override(config)
+        budget = _resolve_qsa_budget_override(config, prefix=prefix)
         if budget is not None and budget != self.token_topk:
             orig_budget = self.token_topk
             self.token_topk = budget
-            if not _logged_budget[0]:
-                _logged_budget[0] = True
+            is_mtp = _is_mtp_prefix(prefix)
+            if not _logged_budget[is_mtp]:
+                _logged_budget[is_mtp] = True
                 logger.info(
-                    "kaiLLM qwen4 QSA budget override: %d -> %d tokens (compress_ratio=%d)",
+                    "kaiLLM qwen4%s QSA budget override: %d -> %d tokens (compress_ratio=%d)",
+                    " MTP" if is_mtp else "",
                     orig_budget,
                     budget,
                     self.compress_ratio,
                 )
 
     idx_mod.QSAIndexer.__init__ = idx_init_with_budget
+
+    # 1a. Fused single-launch QSA prepare + quantized KV store + pre-rotated Q hook.
+    orig_idx_fwd_quant = idx_mod.QSAIndexer.forward
+    orig_idx_qsa_prepare = getattr(idx_mod, "qsa_prepare", None)
+    if callable(orig_idx_qsa_prepare):
+        @wraps(orig_idx_qsa_prepare)
+        def _qsa_prepare_dispatch(*args, **kwargs):
+            ctx = getattr(_QSA_PREPARE_CTX, "active", None)
+            if ctx is None:
+                return orig_idx_qsa_prepare(*args, **kwargs)
+            state, t2r, slens, pre_rotate_q = ctx
+            kwargs.pop("main_k_scale", None)
+            kwargs.pop("main_v_scale", None)
+            return qsa_prepare_quant(
+                *args,
+                **kwargs,
+                state=state,
+                token_to_req=t2r,
+                seq_lens=slens,
+                pre_rotate_q=pre_rotate_q,
+            )
+
+        @wraps(orig_idx_fwd_quant)
+        def _idx_forward_fused_quant(self, *args, **kwargs):
+            attn_obj = kwargs.get("attn")
+            if attn_obj is None and len(args) >= 4:
+                attn_obj = args[3]
+            state = getattr(attn_obj, "_kaillm_qsa_kv_state", None) if attn_obj is not None else None
+            if state is None or not getattr(attn_obj, "use_fused_qsa_prepare", False):
+                return orig_idx_fwd_quant(self, *args, **kwargs)
+            t2r = slens = None
+            if state.config.uses_shadow_cache:
+                try:
+                    meta = get_forward_context().attn_metadata
+                    if isinstance(meta, list):
+                        meta = meta[0]
+                    if isinstance(meta, dict):
+                        raw_cache = getattr(self, "raw_key_cache", None)
+                        raw_prefix = getattr(raw_cache, "prefix", None)
+                        side_meta = meta.get(raw_prefix) if raw_prefix is not None else None
+                        if side_meta is not None:
+                            t2r = getattr(side_meta, "token_to_req", None)
+                            slens = getattr(side_meta, "seq_lens", None)
+                except Exception:
+                    t2r = slens = None
+            pre_rot = bool(getattr(attn_obj, "_kaillm_qsa_query_pre_rotated", True))
+            prev_ctx = getattr(_QSA_PREPARE_CTX, "active", None)
+            _QSA_PREPARE_CTX.active = (state, t2r, slens, pre_rot)
+            try:
+                return orig_idx_fwd_quant(self, *args, **kwargs)
+            finally:
+                _QSA_PREPARE_CTX.active = prev_ctx
+
+        idx_mod.qsa_prepare = _qsa_prepare_dispatch
+        idx_mod.QSAIndexer.forward = _idx_forward_fused_quant
 
     # 1b. qsa_indexer._topk: support arbitrary KAILLM_QWEN4_QSA_BUDGET (< 2048, e.g. 1536..128)
     # on top of C++ persistent_topk (which only supports block_topk in {512, 1024, 2048}).
@@ -1834,8 +2345,23 @@ def _patch_qsa_kv_quant() -> None:
             return
 
         # Custom packed quantized mode (k8v8, k8v4, tq4, tq35, tq3, k4v2, tq25).
+        self.kv_cache_dtype = "auto"
+        self.impl.kv_cache_dtype = "auto"
         self.kv_cache_torch_dtype = torch.uint8
-        self.use_fused_qsa_prepare = False
+        allow_fused_prepare = (
+            os.environ.get("KAILLM_QWEN4_FUSED_KV_PREPARE", "1").strip().lower()
+            not in ("0", "off", "false", "no")
+        )
+        self.use_fused_qsa_prepare = bool(
+            allow_fused_prepare
+            and getattr(self, "use_fused_qk_norm_rope_gate", False)
+            and getattr(getattr(self, "indexer", None), "use_fused_pre_indexer", False)
+            and (
+                not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() >= (8, 0)
+            )
+        )
+        self._kaillm_qsa_query_pre_rotated = bool(self.use_fused_qsa_prepare)
         self._kaillm_qsa_kv_cfg = kv_cfg
         max_num_seqs = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 8) or 8)
         state = QSAKVLayerState(
@@ -1849,13 +2375,15 @@ def _patch_qsa_kv_quant() -> None:
         if not _logged_kv[0]:
             _logged_kv[0] = True
             logger.info(
-                "kaiLLM qwen4 QSA KV mode=%s (%d B/head, %.2fx compression, sink=%d, recent=%d; "
-                "QSA indexer caches remain BF16)",
+                "kaiLLM qwen4 QSA KV mode=%s (%d B/head, %.2fx compression, sink=%d, recent=%d, "
+                "fused_prepare=%s, pre_rotate_q=%s; QSA indexer caches remain BF16)",
                 kv_cfg.mode,
                 kv_cfg.slot_bytes,
                 kv_cfg.compression_ratio,
                 kv_cfg.sink_tokens,
                 kv_cfg.recent_tokens,
+                self.use_fused_qsa_prepare,
+                self._kaillm_qsa_query_pre_rotated,
             )
 
     qsa_mod.Qwen4ExpQSAAttention.__init__ = qsa_init_with_kv_quant
@@ -1978,6 +2506,9 @@ def _patch_qsa_kv_quant() -> None:
             state,
             output=output[:num_tokens],
             output_gate=output_gate[:num_tokens],
+            query_pre_rotated=bool(
+                getattr(layer, "_kaillm_qsa_query_pre_rotated", False) and key is None
+            ),
         )
         return output
 

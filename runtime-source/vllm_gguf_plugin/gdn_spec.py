@@ -22,7 +22,7 @@ import os
 
 import torch
 
-MAX_TOKENS = 16
+MAX_TOKENS = 32
 
 
 def _install_single_slot(layer_cls) -> None:

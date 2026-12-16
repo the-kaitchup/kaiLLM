@@ -504,6 +504,16 @@ class PackedGGUFLinear(torch.nn.Module):
                 canonical_dtype=self.dtype,
             ).reshape(*x.shape[:-1], self.shape[0])
             return output if bias is None else output + bias
+        if self.role != "vocabulary" and output_dtype in (torch.float32, torch.bfloat16):
+            fused = getattr(self, "_kai_fused", None)
+            if fused is None:
+                from .native_fused import prepare as prepare_fused
+
+                fused = prepare_fused([self]) or False
+                self._kai_fused = fused
+            if fused and fused.supports(x):
+                output = fused(x, output_dtype)
+                return output if bias is None else output + bias
         output = torch.empty((rows, self.shape[0]), dtype=output_dtype, device=x.device)
         if rows and self.shape[0]:
             common = (inputs, self.weight, output, self.grid, self.signs, self.values)

@@ -249,6 +249,39 @@ class GGUFLinearMethod(LinearMethodBase):
         set_weight_attrs(qweight_type, extra_weight_attrs)
         layer.register_parameter("qweight_type", qweight_type)
 
+    def _wants_humming_requant(self, layer: torch.nn.Module) -> bool:
+        """Return True when env vars explicitly request Humming re-quantization on a compact GGUF layer."""
+        import os
+
+        prefix = getattr(layer, "prefix", "") or ""
+        cls_name = type(layer).__name__
+        is_lm_head = ("lm_head" in prefix) or (cls_name == "ParallelLMHead")
+        if not is_lm_head and ("embed" in prefix or cls_name == "VocabParallelEmbedding"):
+            return False
+        is_mtp = (not is_lm_head) and (prefix.startswith("mtp.") or ".mtp." in prefix)
+        tmb_level = int(os.environ.get("KAILLM_TRUST_ME_BRO", "0") or "0")
+
+        def _active(val: str) -> bool:
+            v = val.strip().lower()
+            return bool(v) and v not in ("0", "off", "false", "none")
+
+        if is_lm_head:
+            if _active(os.environ.get("KAILLM_ACT_QUANT_LMHEAD", "")):
+                return True
+            q4_lm = os.environ.get("KAILLM_QWEN4_LMHEAD_QUANT", "").strip().lower()
+            if _active(q4_lm) and q4_lm != "fp8":
+                return True
+            if tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0":
+                return True
+            return False
+        if is_mtp and _active(os.environ.get("KAILLM_QWEN4_MTP_DENSE_MODE", "")):
+            return True
+        if _active(os.environ.get("KAILLM_ACT_QUANT_DENSE", "")):
+            return True
+        if tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0":
+            return True
+        return False
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
         if hasattr(layer, "gguf_humming") and not hasattr(layer, "qweight"):
             return
@@ -256,6 +289,10 @@ class GGUFLinearMethod(LinearMethodBase):
         qweight_type = layer.qweight_type.weight_type
         self._create_padded_weight_param(layer)
         if getattr(self.quant_config, "compact_gguf", False):
+            if self._wants_humming_requant(layer):
+                self._prepare_humming_weights(layer)
+                if hasattr(layer, "gguf_humming"):
+                    return
             self._prepare_compact_weights(layer)
             return
         self._prepare_humming_weights(layer)
@@ -360,10 +397,13 @@ class GGUFLinearMethod(LinearMethodBase):
                     parts[-1] = (torch.cat((parts[-1][0], part)), wtype)
                 else:
                     parts.append((part, wtype))
+        layer_prefix = getattr(layer, "prefix", "") or (
+            "lm_head" if type(layer).__name__ == "ParallelLMHead" else ""
+        )
         try:
             humming_parts = [
                 prepare_gguf_humming(
-                    data, wtype, self.params_dtype, prefix=getattr(layer, "prefix", "")
+                    data, wtype, self.params_dtype, prefix=layer_prefix
                 )
                 for data, wtype in parts
             ]
@@ -458,16 +498,53 @@ class GGUFLinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hasattr(layer, "gguf_compact"):
-            fused = getattr(layer, "_kai_fused", None)
-            if fused is None:
+            plan = getattr(layer, "_kai_compact_plan", None)
+            if plan is None:
                 from .native_fused import prepare as prepare_fused
 
-                fused = prepare_fused(list(layer.gguf_compact)) or False
-                layer._kai_fused = fused
-            if fused and fused.supports(x):
-                out = fused(x)
+                parts = list(layer.gguf_compact)
+                fused_all = prepare_fused(parts)
+                if fused_all is not None:
+                    plan = [("fused", fused_all, parts)]
+                else:
+                    # Partition mixed quantized + BF16 projections (e.g. Qwen4 QSA
+                    # `[q_proj, k_proj, v_proj, indexer_bf16]`) so contiguous quantized
+                    # shards still hit native fused MMVQ/MMQ instead of Triton F32 fallback!
+                    plan = []
+                    run: list[torch.nn.Module] = []
+                    for part in parts:
+                        if getattr(part, "is_quantized", False):
+                            run.append(part)
+                        else:
+                            if run:
+                                f_run = prepare_fused(run)
+                                if f_run is not None:
+                                    plan.append(("fused", f_run, list(run)))
+                                else:
+                                    for rp in run:
+                                        plan.append(("part", rp, None))
+                                run.clear()
+                            plan.append(("part", part, None))
+                    if run:
+                        f_run = prepare_fused(run)
+                        if f_run is not None:
+                            plan.append(("fused", f_run, list(run)))
+                        else:
+                            for rp in run:
+                                plan.append(("part", rp, None))
+                layer._kai_compact_plan = plan
+            if len(plan) == 1 and plan[0][0] == "fused" and plan[0][1].supports(x):
+                out = plan[0][1](x)
                 return out if bias is None else out + bias
-            outputs = [part(x) for part in layer.gguf_compact]
+            outputs = []
+            for kind, runner, fallback_parts in plan:
+                if kind == "fused":
+                    if runner.supports(x):
+                        outputs.append(runner(x))
+                    else:
+                        outputs.extend(p(x) for p in fallback_parts)
+                else:
+                    outputs.append(runner(x))
             out = (
                 outputs[0]
                 if len(outputs) == 1

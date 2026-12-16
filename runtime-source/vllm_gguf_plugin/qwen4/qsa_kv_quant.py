@@ -708,6 +708,7 @@ def qsa_kv_quant_attention_ref(
     *,
     output: torch.Tensor | None = None,
     output_gate: torch.Tensor | None = None,
+    query_pre_rotated: bool = False,
 ) -> torch.Tensor:
     """Pure-PyTorch reference sparse paged GQA over quantized `uint8` `kv_cache`."""
     cfg = state.config
@@ -730,7 +731,10 @@ def qsa_kv_quant_attention_ref(
     scale_attn = head_dim ** -0.5
 
     s_rot = state.s_rot
-    q_rot = fwht_ortho_torch(query.to(torch.float32) * s_rot.view(1, 1, head_dim))
+    if query_pre_rotated:
+        q_rot = query.to(torch.float32)
+    else:
+        q_rot = fwht_ortho_torch(query.to(torch.float32) * s_rot.view(1, 1, head_dim))
     q_qjl = (
         fwht_ortho_torch(q_rot * state.s_qjl.view(1, 1, head_dim))
         if (cfg.has_qjl and state.s_qjl is not None)
@@ -1027,13 +1031,15 @@ if HAS_TRITON:
             p1 = _load_bitplane_2d(row_ptrs, valid_mask, offset + NBYTES, BLOCK_N, HEAD_DIM)
             return _dequant_lm2_from_planes(p0, p1).to(tl.float16)
 
-    @triton.jit(do_not_specialize=["num_tokens", "num_blocks", "num_reqs"])
-    def _qsa_kv_quant_store_kernel(
-        key_ptr,
-        val_ptr,
+    @triton.jit
+    def _quant_store_kv_1d(
+        k_in,
+        v_in,
+        tok,
+        kv_h,
+        slot,
         kv_u8_ptr,
         kv_f32_ptr,
-        slot_mapping_ptr,
         s_rot_ptr,
         s_qjl_ptr,
         lpos_ptr,
@@ -1044,10 +1050,6 @@ if HAS_TRITON:
         sh_lock_ptr,
         sh_k_ptr,
         sh_v_ptr,
-        stride_k_tok,
-        stride_k_head,
-        stride_v_tok,
-        stride_v_head,
         stride_c_block,
         stride_c_tok,
         stride_c_head,
@@ -1057,8 +1059,6 @@ if HAS_TRITON:
         stride_sh_tag_h,
         stride_sh_kv_h,
         stride_sh_kv_b,
-        num_tokens,
-        num_blocks,
         num_reqs,
         PAGE_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -1076,23 +1076,11 @@ if HAS_TRITON:
         RECENT_TOKENS: tl.constexpr,
         SINK_CAP: tl.constexpr,
         RECENT_CAP: tl.constexpr,
-    ) -> None:
-        tok = tl.program_id(0).to(tl.int64)
-        kv_h = tl.program_id(1).to(tl.int64)
-        if tok >= num_tokens:
-            return
-        slot = tl.load(slot_mapping_ptr + tok).to(tl.int64)
-        total_slots = num_blocks.to(tl.int64) * PAGE_SIZE
-        if slot < 0 or slot >= total_slots:
-            return
-
+    ):
         block = slot // PAGE_SIZE
         poff = slot % PAGE_SIZE
         dims = tl.arange(0, HEAD_DIM)
         s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
-
-        k_in = tl.load(key_ptr + tok * stride_k_tok + kv_h * stride_k_head + dims).to(tl.float32)
-        v_in = tl.load(val_ptr + tok * stride_v_tok + kv_h * stride_v_head + dims).to(tl.float32)
 
         k_rot = _fwht_1d(k_in * s_rot, HEAD_DIM, LOG2_D, INV_SQRT_D)
         v_rot = _fwht_1d(v_in * s_rot, HEAD_DIM, LOG2_D, INV_SQRT_D)
@@ -1200,8 +1188,6 @@ if HAS_TRITON:
                 bs = (slot & SINK_MASK).to(tl.int64)
                 lock_ptr = sh_lock_ptr + tag_base + bs
                 if (lpos >= 0) & (lpos < SINK_TOKENS):
-                    # Wait-free per-bucket try-lock: eliminates torn writes when two
-                    # concurrent CTAs hash to the same bucket; loser falls back to quantized KV.
                     if tl.atomic_cas(lock_ptr, zero_i32, one_i32, sem="acquire") == 0:
                         tl.store(sh_slot_ptr + tag_base + bs, neg_one)
                         tl.store(sh_fp_ptr + tag_base + bs, cur_fp)
@@ -1243,12 +1229,652 @@ if HAS_TRITON:
                             tl.debug_barrier()
                             tl.atomic_xchg(lock_ptr, zero_i32, sem="release")
 
+    @triton.jit(do_not_specialize=["num_tokens", "num_blocks", "num_reqs"])
+    def _qsa_kv_quant_store_kernel(
+        key_ptr,
+        val_ptr,
+        kv_u8_ptr,
+        kv_f32_ptr,
+        slot_mapping_ptr,
+        s_rot_ptr,
+        s_qjl_ptr,
+        lpos_ptr,
+        t2r_ptr,
+        seq_lens_ptr,
+        sh_slot_ptr,
+        sh_fp_ptr,
+        sh_lock_ptr,
+        sh_k_ptr,
+        sh_v_ptr,
+        stride_k_tok,
+        stride_k_head,
+        stride_v_tok,
+        stride_v_head,
+        stride_c_block,
+        stride_c_tok,
+        stride_c_head,
+        stride_cf_block,
+        stride_cf_tok,
+        stride_cf_head,
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        num_tokens,
+        num_blocks,
+        num_reqs,
+        PAGE_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        QJL_CONST: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        HAS_QJL: tl.constexpr,
+        K_QJL_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        META_WORD_OFF: tl.constexpr,
+        USE_SHADOW: tl.constexpr,
+        SINK_TOKENS: tl.constexpr,
+        RECENT_TOKENS: tl.constexpr,
+        SINK_CAP: tl.constexpr,
+        RECENT_CAP: tl.constexpr,
+    ) -> None:
+        tok = tl.program_id(0).to(tl.int64)
+        kv_h = tl.program_id(1).to(tl.int64)
+        if tok >= num_tokens:
+            return
+        slot = tl.load(slot_mapping_ptr + tok).to(tl.int64)
+        total_slots = num_blocks.to(tl.int64) * PAGE_SIZE
+        if slot < 0 or slot >= total_slots:
+            return
+
+        dims = tl.arange(0, HEAD_DIM)
+        k_in = tl.load(key_ptr + tok * stride_k_tok + kv_h * stride_k_head + dims).to(tl.float32)
+        v_in = tl.load(val_ptr + tok * stride_v_tok + kv_h * stride_v_head + dims).to(tl.float32)
+        _quant_store_kv_1d(
+            k_in,
+            v_in,
+            tok,
+            kv_h,
+            slot,
+            kv_u8_ptr,
+            kv_f32_ptr,
+            s_rot_ptr,
+            s_qjl_ptr,
+            lpos_ptr,
+            t2r_ptr,
+            seq_lens_ptr,
+            sh_slot_ptr,
+            sh_fp_ptr,
+            sh_lock_ptr,
+            sh_k_ptr,
+            sh_v_ptr,
+            stride_c_block,
+            stride_c_tok,
+            stride_c_head,
+            stride_cf_block,
+            stride_cf_tok,
+            stride_cf_head,
+            stride_sh_tag_h,
+            stride_sh_kv_h,
+            stride_sh_kv_b,
+            num_reqs,
+            PAGE_SIZE=PAGE_SIZE,
+            HEAD_DIM=HEAD_DIM,
+            LOG2_D=LOG2_D,
+            INV_SQRT_D=INV_SQRT_D,
+            QJL_CONST=QJL_CONST,
+            K_BITS=K_BITS,
+            V_BITS=V_BITS,
+            HAS_QJL=HAS_QJL,
+            K_QJL_OFF=K_QJL_OFF,
+            V_OFF=V_OFF,
+            META_WORD_OFF=META_WORD_OFF,
+            USE_SHADOW=USE_SHADOW,
+            SINK_TOKENS=SINK_TOKENS,
+            RECENT_TOKENS=RECENT_TOKENS,
+            SINK_CAP=SINK_CAP,
+            RECENT_CAP=RECENT_CAP,
+        )
+
+    @triton.jit
+    def _qsa_idx_norm_rope(
+        x,
+        pos_t,
+        pos_h,
+        pos_w,
+        cos_sin_ptr,
+        cos_sin_stride,
+        norm_weight_ptr,
+        eps,
+        IS_MROPE: tl.constexpr,
+        MROPE_H: tl.constexpr,
+        MROPE_W: tl.constexpr,
+    ):
+        """Exact Gemma RMSNorm + NeoX RoPE for QSA indexer heads (mirrors vLLM qsa_prepare)."""
+        TILE_T: tl.constexpr = x.shape[0]
+        TILE_H: tl.constexpr = x.shape[1]
+        D: tl.constexpr = x.shape[2]
+        ROWS: tl.constexpr = TILE_T * TILE_H
+        HALF: tl.constexpr = D // 2
+        QUARTER: tl.constexpr = D // 4
+        pairs = tl.arange(0, QUARTER)
+        if IS_MROPE:
+            h_mask = ((pairs % 3) == 1) & (pairs <= 3 * MROPE_H)
+            w_mask = ((pairs % 3) == 2) & (pairs <= 3 * MROPE_W)
+            t_mask = ~(h_mask | w_mask)
+            base = cos_sin_ptr + pairs[None, :]
+            pos_rows = (pos_t, pos_h, pos_w)
+            axis_masks = (t_mask, h_mask, w_mask)
+            cos = tl.zeros((TILE_T, QUARTER), dtype=cos_sin_ptr.dtype.element_ty)
+            sin = tl.zeros((TILE_T, QUARTER), dtype=cos_sin_ptr.dtype.element_ty)
+            for axis in tl.static_range(3):
+                cos += tl.load(
+                    base + pos_rows[axis][:, None] * cos_sin_stride,
+                    mask=axis_masks[axis][None, :],
+                    other=0,
+                )
+                sin += tl.load(
+                    base + pos_rows[axis][:, None] * cos_sin_stride + QUARTER,
+                    mask=axis_masks[axis][None, :],
+                    other=0,
+                )
+        else:
+            cos = tl.load(cos_sin_ptr + pos_t[:, None] * cos_sin_stride + pairs[None, :])
+            sin = tl.load(
+                cos_sin_ptr + pos_t[:, None] * cos_sin_stride + QUARTER + pairs[None, :]
+            )
+        cos = tl.reshape(
+            tl.broadcast_to(cos[:, None, :], (TILE_T, TILE_H, QUARTER)),
+            (ROWS, QUARTER),
+        )
+        sin = tl.reshape(
+            tl.broadcast_to(sin[:, None, :], (TILE_T, TILE_H, QUARTER)),
+            (ROWS, QUARTER),
+        )
+        x = tl.reshape(x, (ROWS, D)).to(tl.float32)
+        weight = tl.load(norm_weight_ptr + tl.arange(0, D)).to(tl.float32) + 1.0
+        rrms = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
+        y = (x * rrms[:, None] * weight[None, :]).to(cos.dtype)
+        rotated, passthrough = tl.split(
+            tl.permute(tl.reshape(y, (ROWS, 2, HALF)), (0, 2, 1))
+        )
+        r0, r1 = tl.split(tl.permute(tl.reshape(rotated, (ROWS, 2, QUARTER)), (0, 2, 1)))
+        out0 = r0 * cos - r1 * sin
+        out1 = r1 * cos + r0 * sin
+        rotated = tl.reshape(tl.permute(tl.join(out0, out1), (0, 2, 1)), (ROWS, HALF))
+        result = tl.reshape(tl.permute(tl.join(rotated, passthrough), (0, 2, 1)), (ROWS, D))
+        return tl.reshape(result, (TILE_T, TILE_H, D))
+
+    @triton.jit(
+        do_not_specialize=[
+            "num_tokens",
+            "num_state_blocks",
+            "num_compressed_blocks",
+            "num_k_work",
+            "num_main_blocks",
+            "num_reqs",
+        ]
+    )
+    def _qsa_prepare_quant_kernel(
+        # --- Indexer args (bit-exact with vLLM qsa_prepare) ---
+        q_ptr,
+        q_stride_token,
+        k_ptr,
+        k_stride_token,
+        pos_ptr,
+        pos_stride_axis,
+        pos_stride_token,
+        cos_sin_ptr,
+        q_norm_weight_ptr,
+        k_norm_weight_ptr,
+        eps,
+        q_out_ptr,
+        q_out_stride_token,
+        q_out_stride_head,
+        state_cache_ptr,
+        state_cache_stride_block,
+        state_cache_stride_token,
+        state_slots_ptr,
+        state_table_ptr,
+        state_table_stride_req,
+        query_start_loc_ptr,
+        logical_positions_ptr,
+        compressed_slots_ptr,
+        k_work_metadata_ptr,
+        compressed_cache_ptr,
+        compressed_cache_stride_block,
+        compressed_cache_stride_token,
+        num_tokens,
+        num_state_blocks,
+        num_compressed_blocks,
+        num_k_work,
+        # --- Main attention & quantized KV cache args ---
+        main_qkv_ptr,
+        main_qkv_stride_token,
+        main_q_norm_weight_ptr,
+        main_k_norm_weight_ptr,
+        main_eps,
+        main_q_out_ptr,
+        main_gate_out_ptr,
+        main_kv_u8_ptr,
+        main_kv_f32_ptr,
+        stride_c_block,
+        stride_c_tok,
+        stride_c_head,
+        stride_cf_block,
+        stride_cf_tok,
+        stride_cf_head,
+        main_slots_ptr,
+        num_main_blocks,
+        s_rot_ptr,
+        s_qjl_ptr,
+        t2r_ptr,
+        seq_lens_ptr,
+        sh_slot_ptr,
+        sh_fp_ptr,
+        sh_lock_ptr,
+        sh_k_ptr,
+        sh_v_ptr,
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        num_reqs,
+        # --- Constexpr specialization ---
+        HQ: tl.constexpr,
+        D: tl.constexpr,
+        TILE_T_Q: tl.constexpr,
+        TILE_H_Q: tl.constexpr,
+        COMPRESS_RATIO: tl.constexpr,
+        STATE_SIZE: tl.constexpr,
+        COMP_PAGE_SIZE: tl.constexpr,
+        IS_2D_POSITIONS: tl.constexpr,
+        IS_K_MROPE: tl.constexpr,
+        CACHE_HAS_ROPE_POS: tl.constexpr,
+        MROPE_H: tl.constexpr,
+        MROPE_W: tl.constexpr,
+        MAIN_HQ: tl.constexpr,
+        MAIN_HK: tl.constexpr,
+        MAIN_D: tl.constexpr,
+        MAIN_PAGE_SIZE: tl.constexpr,
+        LOG2_D: tl.constexpr,
+        INV_SQRT_D: tl.constexpr,
+        QJL_CONST: tl.constexpr,
+        K_BITS: tl.constexpr,
+        V_BITS: tl.constexpr,
+        HAS_QJL: tl.constexpr,
+        K_QJL_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        META_WORD_OFF: tl.constexpr,
+        USE_SHADOW: tl.constexpr,
+        SINK_TOKENS: tl.constexpr,
+        RECENT_TOKENS: tl.constexpr,
+        SINK_CAP: tl.constexpr,
+        RECENT_CAP: tl.constexpr,
+        PRE_ROTATE_Q: tl.constexpr,
+    ) -> None:
+        pid = tl.program_id(0)
+        num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
+        if pid >= num_index_work:
+            main_pid = pid - num_index_work
+            token = (main_pid // (MAIN_HQ + MAIN_HK)).to(tl.int64)
+            head = main_pid % (MAIN_HQ + MAIN_HK)
+            HALF: tl.constexpr = D // 4
+            ROT_DIM: tl.constexpr = D // 2
+            dims = tl.arange(0, MAIN_D)
+            row = main_qkv_ptr + token * main_qkv_stride_token
+            is_k = head >= MAIN_HQ
+            kv_head = (head - MAIN_HQ).to(tl.int64)
+            if is_k:
+                src = row + (2 * MAIN_HQ + kv_head) * MAIN_D
+                weight_ptr = main_k_norm_weight_ptr
+            else:
+                src = row + 2 * head * MAIN_D
+                weight_ptr = main_q_norm_weight_ptr
+
+            x = tl.load(src + dims).to(tl.float32)
+            inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / MAIN_D + main_eps)
+            w = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
+            y_bf16 = (x * inv_rms * w).to(tl.bfloat16).to(tl.float32)
+
+            in_rot = dims < ROT_DIM
+            pair_idx = dims % HALF
+            partner_dims = tl.where(dims < HALF, dims + HALF, dims - HALF)
+            safe_partner = tl.where(in_rot, partner_dims, 0)
+            xp = tl.load(src + safe_partner, mask=in_rot, other=0.0).to(tl.float32)
+            wp = tl.load(weight_ptr + safe_partner, mask=in_rot, other=0.0).to(tl.float32) + 1.0
+            yp = (xp * inv_rms * wp).to(tl.bfloat16).to(tl.float32)
+
+            pos = tl.load(pos_ptr + token * pos_stride_token).to(tl.int64)
+            if IS_2D_POSITIONS:
+                pos_h = tl.load(pos_ptr + pos_stride_axis + token * pos_stride_token).to(tl.int64)
+                pos_w = tl.load(pos_ptr + 2 * pos_stride_axis + token * pos_stride_token).to(tl.int64)
+                is_h = (pair_idx % 3 == 1) & (pair_idx < 3 * MROPE_H)
+                is_w = (pair_idx % 3 == 2) & (pair_idx < 3 * MROPE_W)
+                pos_full = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos))
+            else:
+                pos_full = tl.full((MAIN_D,), 0, dtype=tl.int64) + pos
+
+            cos_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + pair_idx, mask=in_rot, other=1.0).to(tl.float32)
+            sin_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + HALF + pair_idx, mask=in_rot, other=0.0).to(tl.float32)
+            signed_sin = tl.where(dims < HALF, -sin_v, sin_v)
+            rot_val = (y_bf16 * cos_v + yp * signed_sin).to(tl.bfloat16).to(tl.float32)
+            vec = tl.where(in_rot, rot_val, y_bf16)
+
+            if is_k:
+                slot = tl.load(main_slots_ptr + token).to(tl.int64)
+                total_main_slots = num_main_blocks.to(tl.int64) * MAIN_PAGE_SIZE
+                if slot >= 0 and slot < total_main_slots:
+                    v_in = tl.load(src + MAIN_HK * MAIN_D + dims).to(tl.bfloat16).to(tl.float32)
+                    _quant_store_kv_1d(
+                        vec,
+                        v_in,
+                        token,
+                        kv_head,
+                        slot,
+                        main_kv_u8_ptr,
+                        main_kv_f32_ptr,
+                        s_rot_ptr,
+                        s_qjl_ptr,
+                        logical_positions_ptr,
+                        t2r_ptr,
+                        seq_lens_ptr,
+                        sh_slot_ptr,
+                        sh_fp_ptr,
+                        sh_lock_ptr,
+                        sh_k_ptr,
+                        sh_v_ptr,
+                        stride_c_block,
+                        stride_c_tok,
+                        stride_c_head,
+                        stride_cf_block,
+                        stride_cf_tok,
+                        stride_cf_head,
+                        stride_sh_tag_h,
+                        stride_sh_kv_h,
+                        stride_sh_kv_b,
+                        num_reqs,
+                        PAGE_SIZE=MAIN_PAGE_SIZE,
+                        HEAD_DIM=MAIN_D,
+                        LOG2_D=LOG2_D,
+                        INV_SQRT_D=INV_SQRT_D,
+                        QJL_CONST=QJL_CONST,
+                        K_BITS=K_BITS,
+                        V_BITS=V_BITS,
+                        HAS_QJL=HAS_QJL,
+                        K_QJL_OFF=K_QJL_OFF,
+                        V_OFF=V_OFF,
+                        META_WORD_OFF=META_WORD_OFF,
+                        USE_SHADOW=USE_SHADOW,
+                        SINK_TOKENS=SINK_TOKENS,
+                        RECENT_TOKENS=RECENT_TOKENS,
+                        SINK_CAP=SINK_CAP,
+                        RECENT_CAP=RECENT_CAP,
+                    )
+            else:
+                out = (token * MAIN_HQ + head) * MAIN_D
+                if PRE_ROTATE_Q:
+                    s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+                    q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
+                    tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
+                else:
+                    tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
+                gate = tl.load(src + MAIN_D + dims)
+                tl.store(main_gate_out_ptr + out + dims, gate)
+            return
+
+        if pid >= num_k_work:
+            q_pid = pid - num_k_work
+            num_head_tiles: tl.constexpr = tl.cdiv(HQ, TILE_H_Q)
+            token_tile = q_pid // num_head_tiles
+            head_tile = q_pid % num_head_tiles
+            tokens = (token_tile * TILE_T_Q + tl.arange(0, TILE_T_Q)).to(tl.int64)
+            heads = head_tile * TILE_H_Q + tl.arange(0, TILE_H_Q)
+            valid_tokens = tokens < num_tokens
+            valid_heads = heads < HQ
+            dims = tl.arange(0, D)
+            mask = valid_tokens[:, None, None] & valid_heads[None, :, None]
+            x = tl.load(
+                q_ptr
+                + tokens[:, None, None] * q_stride_token
+                + heads[None, :, None] * D
+                + dims[None, None, :],
+                mask=mask,
+                other=0.0,
+            )
+            pos_t = tl.load(pos_ptr + tokens * pos_stride_token, mask=valid_tokens, other=0)
+            if IS_2D_POSITIONS:
+                pos_h = tl.load(
+                    pos_ptr + pos_stride_axis + tokens * pos_stride_token,
+                    mask=valid_tokens,
+                    other=0,
+                )
+                pos_w = tl.load(
+                    pos_ptr + 2 * pos_stride_axis + tokens * pos_stride_token,
+                    mask=valid_tokens,
+                    other=0,
+                )
+            else:
+                pos_h = pos_t
+                pos_w = pos_t
+            y = _qsa_idx_norm_rope(
+                x,
+                pos_t,
+                pos_h,
+                pos_w,
+                cos_sin_ptr,
+                D // 2,
+                q_norm_weight_ptr,
+                eps,
+                IS_2D_POSITIONS,
+                MROPE_H,
+                MROPE_W,
+            )
+            tl.store(
+                q_out_ptr
+                + tokens[:, None, None] * q_out_stride_token
+                + heads[None, :, None] * q_out_stride_head
+                + dims[None, None, :],
+                y,
+                mask=mask,
+            )
+            return
+
+        # Indexer K compression + circular raw-K ring update (pid < num_k_work)
+        work_metadata = tl.load(k_work_metadata_ptr + pid * 2 + tl.arange(0, 2))
+        request, work_in_request = tl.split(work_metadata)
+        if request < 0:
+            return
+
+        query_start = tl.load(query_start_loc_ptr + request)
+        query_end = tl.load(query_start_loc_ptr + request + 1)
+        query_len = query_end - query_start
+        chunk_end = tl.load(logical_positions_ptr + query_end - 1)
+        chunk_start = chunk_end - query_len + 1
+        num_groups = (chunk_end + 1) // COMPRESS_RATIO - chunk_start // COMPRESS_RATIO
+        dims = tl.arange(0, D)
+
+        if work_in_request < num_groups:
+            first_boundary = (
+                (chunk_start + COMPRESS_RATIO) // COMPRESS_RATIO
+            ) * COMPRESS_RATIO - 1
+            end_position = first_boundary + work_in_request * COMPRESS_RATIO
+            boundary_token = query_start + end_position - chunk_start
+            valid_token = (
+                (boundary_token >= query_start)
+                & (boundary_token < query_end)
+                & (boundary_token < num_tokens)
+            )
+            compressed_slot = tl.load(
+                compressed_slots_ptr + boundary_token,
+                mask=valid_token,
+                other=-1,
+            )
+            valid = (
+                valid_token
+                & (compressed_slot >= 0)
+                & (compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE)
+            )
+            state_block = tl.load(state_table_ptr + request * state_table_stride_req)
+            state_block_valid = (state_block >= 0) & (state_block < num_state_blocks)
+            safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
+            group_offsets = tl.arange(0, COMPRESS_RATIO)
+            source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets
+            source_in_chunk = source_positions >= chunk_start
+            source_tokens = query_start + source_positions - chunk_start
+            source_tokens_valid = (
+                (source_tokens >= query_start)
+                & (source_tokens < query_end)
+                & (source_tokens < num_tokens)
+            )
+            current_base = (
+                k_ptr
+                + tl.maximum(source_tokens, 0).to(tl.int64)[:, None] * k_stride_token
+            )
+            cached_base = (
+                state_cache_ptr
+                + safe_state_block * state_cache_stride_block
+                + (source_positions % STATE_SIZE)[:, None] * state_cache_stride_token
+            )
+            source_base = tl.where(source_in_chunk[:, None], current_base, cached_base)
+            source_base = tl.multiple_of(source_base, (8, 8))
+            source_valid = tl.where(
+                source_in_chunk, source_tokens_valid, state_block_valid
+            )
+            source = tl.load(
+                source_base + dims[None, :],
+                mask=valid & source_valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            pooled = (
+                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+            )
+
+            first_position = end_position - (COMPRESS_RATIO - 1)
+            if CACHE_HAS_ROPE_POS:
+                first_in_chunk = first_position >= chunk_start
+                first_token = query_start + first_position - chunk_start
+                first_token_valid = (
+                    (first_token >= query_start)
+                    & (first_token < query_end)
+                    & (first_token < num_tokens)
+                )
+                safe_first_token = tl.maximum(first_token, 0)
+                load_current_position = first_in_chunk & first_token_valid
+                first_pos_t = tl.load(
+                    pos_ptr + safe_first_token * pos_stride_token,
+                    mask=load_current_position,
+                    other=0,
+                )
+                if IS_2D_POSITIONS:
+                    first_pos_h = tl.load(
+                        pos_ptr + pos_stride_axis + safe_first_token * pos_stride_token,
+                        mask=load_current_position,
+                        other=0,
+                    )
+                    first_pos_w = tl.load(
+                        pos_ptr + 2 * pos_stride_axis + safe_first_token * pos_stride_token,
+                        mask=load_current_position,
+                        other=0,
+                    )
+                else:
+                    first_pos_h = first_pos_t
+                    first_pos_w = first_pos_t
+                tail = (
+                    state_cache_ptr
+                    + safe_state_block * state_cache_stride_block
+                    + (first_position % STATE_SIZE) * state_cache_stride_token
+                    + D
+                ).to(tl.pointer_type(tl.int64))
+                load_cached_position = ~first_in_chunk & state_block_valid
+                cached_pos_t = tl.load(tail, mask=load_cached_position, other=0)
+                cached_pos_h = tl.load(tail + 1, mask=load_cached_position, other=0)
+                cached_pos_w = tl.load(tail + 2, mask=load_cached_position, other=0)
+                pos_t = tl.where(first_in_chunk, first_pos_t.to(tl.int64), cached_pos_t)
+                pos_h = tl.where(first_in_chunk, first_pos_h.to(tl.int64), cached_pos_h)
+                pos_w = tl.where(first_in_chunk, first_pos_w.to(tl.int64), cached_pos_w)
+            else:
+                pos_t = first_position
+                pos_h = first_position
+                pos_w = first_position
+            y = _qsa_idx_norm_rope(
+                tl.reshape(pooled, (1, 1, D)),
+                pos_t + tl.arange(0, 1),
+                pos_h + tl.arange(0, 1),
+                pos_w + tl.arange(0, 1),
+                cos_sin_ptr,
+                D // 2,
+                k_norm_weight_ptr,
+                eps,
+                IS_K_MROPE,
+                MROPE_H,
+                MROPE_W,
+            )
+            compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
+            compressed_row = compressed_slot % COMP_PAGE_SIZE
+            tl.store(
+                compressed_cache_ptr
+                + compressed_block * compressed_cache_stride_block
+                + compressed_row * compressed_cache_stride_token
+                + dims,
+                tl.reshape(y, (D,)),
+                mask=valid,
+            )
+
+        if work_in_request == 0:
+            tl.debug_barrier()
+            num_state_rows = tl.minimum(query_len, STATE_SIZE)
+            for state_offset in tl.range(0, num_state_rows):
+                token = (query_end - num_state_rows + state_offset).to(tl.int64)
+                valid_token = (
+                    (token >= query_start) & (token < query_end) & (token < num_tokens)
+                )
+                slot = tl.load(state_slots_ptr + token, mask=valid_token, other=-1)
+                valid_slot = (
+                    valid_token & (slot >= 0) & (slot < num_state_blocks * STATE_SIZE)
+                )
+                safe_slot = tl.maximum(slot, 0)
+                state_row = (
+                    state_cache_ptr
+                    + (safe_slot // STATE_SIZE).to(tl.int64) * state_cache_stride_block
+                    + (safe_slot % STATE_SIZE) * state_cache_stride_token
+                )
+                k = tl.load(
+                    k_ptr + tl.maximum(token, 0) * k_stride_token + dims,
+                    mask=valid_slot,
+                    other=0.0,
+                )
+                tl.store(state_row + dims, k, mask=valid_slot)
+                if CACHE_HAS_ROPE_POS:
+                    pos_t = tl.load(
+                        pos_ptr + tl.maximum(token, 0) * pos_stride_token,
+                        mask=valid_slot,
+                        other=0,
+                    )
+                    if IS_2D_POSITIONS:
+                        pos_h = tl.load(
+                            pos_ptr + pos_stride_axis + tl.maximum(token, 0) * pos_stride_token,
+                            mask=valid_slot,
+                            other=0,
+                        )
+                        pos_w = tl.load(
+                            pos_ptr + 2 * pos_stride_axis + tl.maximum(token, 0) * pos_stride_token,
+                            mask=valid_slot,
+                            other=0,
+                        )
+                    else:
+                        pos_h = pos_t
+                        pos_w = pos_t
+                    tail = (state_row + D).to(tl.pointer_type(tl.int64))
+                    tl.store(tail, pos_t.to(tl.int64), mask=valid_slot)
+                    tl.store(tail + 1, pos_h.to(tl.int64), mask=valid_slot)
+                    tl.store(tail + 2, pos_w.to(tl.int64), mask=valid_slot)
+
     @triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])
     def _qsa_kv_quant_gqa_splitk_kernel(
         q_ptr,
         kv_u8_ptr,
         kv_f32_ptr,
-        kv_i32_ptr,
         indices_ptr,
         block_table_ptr,
         token_to_req_ptr,
@@ -1306,23 +1932,34 @@ if HAS_TRITON:
         SINK_CAP: tl.constexpr,
         RECENT_CAP: tl.constexpr,
         HAS_GATE: tl.constexpr,
+        QUERY_PRE_ROTATED: tl.constexpr,
     ) -> None:
         row = tl.program_id(0).to(tl.int64)
         kv_head = tl.program_id(1).to(tl.int64)
         split_id = tl.program_id(2)
 
-        request = tl.load(token_to_req_ptr + row)
-        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
         valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
+        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
 
         head_offsets = tl.arange(0, BLOCK_M)
+        first_head = kv_head * GROUP_SIZE
+        if NUM_SPLITS > 1:
+            if split_id >= tile_end:
+                partial_row = split_id.to(tl.int64) * num_rows.to(tl.int64) + row
+                tl.store(
+                    partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+                    tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32),
+                    mask=head_offsets < GROUP_SIZE,
+                )
+                return
+
+        request = tl.load(token_to_req_ptr + row)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
         dim_offsets = tl.arange(0, HEAD_DIM)
         col_offsets = tl.arange(0, BLOCK_N)
-        first_head = kv_head * GROUP_SIZE
         q_mask = head_offsets[:, None] < GROUP_SIZE
 
-        # Load and rotate query ONCE per (row, kv_head, split)
-        q_raw = tl.load(
+        q_in = tl.load(
             q_ptr
             + row * stride_q_row
             + (first_head + head_offsets[:, None]) * stride_q_head
@@ -1330,8 +1967,11 @@ if HAS_TRITON:
             mask=q_mask,
             other=0.0,
         ).to(tl.float32)
-        s_rot = tl.load(s_rot_ptr + dim_offsets).to(tl.float32)
-        q_rot_f32 = _fwht_2d(q_raw * s_rot[None, :], BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D)
+        if QUERY_PRE_ROTATED:
+            q_rot_f32 = q_in
+        else:
+            s_rot = tl.load(s_rot_ptr + dim_offsets).to(tl.float32)
+            q_rot_f32 = _fwht_2d(q_in * s_rot[None, :], BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D)
         q_absmax = tl.maximum(tl.max(tl.abs(q_rot_f32), axis=1), 1.0e-6)
         q_rot_fp16 = (q_rot_f32 / q_absmax[:, None]).to(tl.float16)
 
@@ -1345,7 +1985,6 @@ if HAS_TRITON:
         normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
         accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
         score_scale = softmax_scale * 1.4426950408889634
-        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
 
         tag_base = kv_head * stride_sh_tag_h
         kv_sh_base = kv_head * stride_sh_kv_h
@@ -1398,23 +2037,14 @@ if HAS_TRITON:
             if HAS_QJL:
                 qjl_scale = tl.load(row_f32_ptrs + META_WORD_OFF + 2, mask=valid, other=0.0)
                 qjl_bits = _load_bitplane_2d(row_u8_ptrs, valid, K_QJL_OFF, BLOCK_N, HEAD_DIM)
-                qjl_sign = (qjl_bits.to(tl.float16) * 2.0 - 1.0)
+                qjl_sign = qjl_bits.to(tl.float16) * 2.0 - 1.0
                 scores += tl.dot(q_qjl_fp16, tl.trans(qjl_sign)) * (q_qjl_absmax[:, None] * qjl_scale[None, :])
 
             v_hat = _unpack_field_2d(row_u8_ptrs, valid, V_OFF, V_BITS, BLOCK_N, HEAD_DIM)
             eff_v_scale = v_scale
 
             if USE_SHADOW:
-                row_i32_ptrs = (
-                    kv_i32_ptr
-                    + safe_page * stride_cf_block
-                    + page_offset.to(tl.int64) * stride_cf_tok
-                    + kv_head * stride_cf_head
-                )
-                k_fp_i32 = tl.load(row_i32_ptrs + META_WORD_OFF + 0, mask=valid, other=0)
-                v_fp_i32 = tl.load(row_i32_ptrs + META_WORD_OFF + 1, mask=valid, other=0)
-                cur_fp = k_fp_i32 ^ v_fp_i32
-
+                cur_fp = k_scale.to(tl.int32, bitcast=True) ^ v_scale.to(tl.int32, bitcast=True)
                 if SINK_CAP > 0 and RECENT_CAP > 0:
                     in_sink = logical_token < SINK_TOKENS
                     can_hit = valid
@@ -1423,30 +2053,34 @@ if HAS_TRITON:
                         slot & (SINK_CAP - 1),
                         SINK_CAP + (slot & (RECENT_CAP - 1)),
                     )
+                    need_check = True
                 elif SINK_CAP > 0:
                     can_hit = valid & (logical_token < SINK_TOKENS)
                     bucket = slot & (SINK_CAP - 1)
+                    need_check = tl.sum(can_hit.to(tl.int32), axis=0) > 0
                 else:
                     can_hit = valid
                     bucket = slot & (RECENT_CAP - 1)
-                t_slot = tl.load(sh_slot_ptr + tag_base + bucket, mask=can_hit, other=-2)
-                t_fp = tl.load(sh_fp_ptr + tag_base + bucket, mask=can_hit, other=0)
-                hit = can_hit & (t_slot == slot) & (t_fp == cur_fp)
-                if tl.sum(hit.to(tl.int32), axis=0) > 0:
-                    k_ex = tl.load(
-                        sh_k_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
-                        mask=hit[:, None],
-                        other=0.0,
-                    ).to(tl.float16)
-                    v_ex = tl.load(
-                        sh_v_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
-                        mask=hit[:, None],
-                        other=0.0,
-                    ).to(tl.float16)
-                    scores_ex = tl.dot(q_rot_fp16, tl.trans(k_ex)) * q_absmax[:, None]
-                    scores = tl.where(hit[None, :], scores_ex, scores)
-                    v_hat = tl.where(hit[:, None], v_ex, v_hat)
-                    eff_v_scale = tl.where(hit, 1.0, eff_v_scale)
+                    need_check = True
+                if need_check:
+                    t_slot = tl.load(sh_slot_ptr + tag_base + bucket, mask=can_hit, other=-2)
+                    t_fp = tl.load(sh_fp_ptr + tag_base + bucket, mask=can_hit, other=0)
+                    hit = can_hit & (t_slot == slot) & (t_fp == cur_fp)
+                    if tl.sum(hit.to(tl.int32), axis=0) > 0:
+                        k_ex = tl.load(
+                            sh_k_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
+                            mask=hit[:, None],
+                            other=0.0,
+                        ).to(tl.float16)
+                        v_ex = tl.load(
+                            sh_v_ptr + kv_sh_base + bucket[:, None] * stride_sh_kv_b + dim_offsets[None, :],
+                            mask=hit[:, None],
+                            other=0.0,
+                        ).to(tl.float16)
+                        scores_ex = tl.dot(q_rot_fp16, tl.trans(k_ex)) * q_absmax[:, None]
+                        scores = tl.where(hit[None, :], scores_ex, scores)
+                        v_hat = tl.where(hit[:, None], v_ex, v_hat)
+                        eff_v_scale = tl.where(hit, 1.0, eff_v_scale)
 
             scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
             next_max = tl.maximum(max_value, tl.max(scores, axis=1))
@@ -1466,7 +2100,8 @@ if HAS_TRITON:
         normalized_rot = tl.where(has_values[:, None], accumulator * inv_norm[:, None], 0.0)
 
         if NUM_SPLITS == 1:
-            out_f32 = _fwht_2d(normalized_rot, BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D) * s_rot[None, :]
+            s_rot_out = tl.load(s_rot_ptr + dim_offsets).to(tl.float32)
+            out_f32 = _fwht_2d(normalized_rot, BLOCK_M, HEAD_DIM, LOG2_D, INV_SQRT_D) * s_rot_out[None, :]
             out_val = out_f32.to(output_ptr.dtype.element_ty)
             if HAS_GATE:
                 gate = tl.load(
@@ -1539,7 +2174,8 @@ if HAS_TRITON:
         )
         lse_max = tl.max(lse, axis=0)
         has_values = lse_max > -float("inf")
-        shifted = tl.where(split_mask & has_values, lse - lse_max, -float("inf"))
+        valid_split = split_mask & (lse > -float("inf"))
+        shifted = tl.where(valid_split & has_values, lse - lse_max, -float("inf"))
         weights = tl.math.exp2(shifted)
         denom = tl.sum(weights, axis=0)
 
@@ -1548,7 +2184,7 @@ if HAS_TRITON:
             partial_output_ptr
             + (split_rows[:, None] * NUM_QUERY_HEADS + head) * HEAD_DIM
             + dim_offsets[None, :],
-            mask=split_mask[:, None],
+            mask=valid_split[:, None],
             other=0.0,
         )
         merged_rot = tl.sum(partial_output * weights[:, None], axis=0)
@@ -1579,21 +2215,21 @@ def _select_quant_launch_config(
     selection_width: int,
     has_qjl: bool,
     device: torch.device,
+    *,
+    use_shadow: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Select `(block_n, num_warps, num_stages, num_tiles, num_splits)` for sm_86 & sm_120."""
     base_programs = num_rows * num_kv_heads
     major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 8
-    block_n = 32
+    # On Blackwell (sm_120), BLOCK_N=64 for non-QJL, non-shadow halves tile iterations and
+    # split-K overhead at <=43 KB SMEM (2-6 CTAs/SM); keep BLOCK_N=32 for QJL/shadow/sm_86.
+    block_n = 64 if (major >= 10 and not has_qjl and not use_shadow) else 32
     num_warps = 4
-    num_stages = 1 if has_qjl else 2
+    num_stages = 1 if (has_qjl or block_n >= 64) else 2
 
     if base_programs > 1024:
         target_splits = 1
-        if not use_prefill_config:
-            num_warps = 4
-    elif base_programs <= 4:
-        target_splits = 64 if major >= 10 else 32
-    elif base_programs <= 16:
+    elif base_programs <= 24:
         target_splits = 32
     elif base_programs <= 64:
         target_splits = 8
@@ -1749,6 +2385,221 @@ def qsa_kv_quant_store(
     )
 
 
+def qsa_prepare_quant(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    eps: float,
+    q_out: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_slots: torch.Tensor,
+    state_block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_cache: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    k_work_metadata: torch.Tensor,
+    *,
+    compress_ratio: int,
+    mrope_section: tuple[int, int, int] | None,
+    rope_pos_offset: int | None,
+    main_qkv: torch.Tensor,
+    main_q_norm_weight: torch.Tensor,
+    main_k_norm_weight: torch.Tensor,
+    main_eps: float,
+    main_kv_cache: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    state: QSAKVLayerState,
+    token_to_req: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+    pre_rotate_q: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch fused QSA indexer prepare + main QK-norm/RoPE/gate + quantized KV store.
+
+    Drop-in replacement for `vllm.models.qwen4_exp.nvidia.ops.qsa_prepare.qsa_prepare`
+    when custom packed QSA KV quantization (`k8v8, k8v4, tq4, tq35, tq3, k4v2, tq25`)
+    is active. Eliminates ~10 separate unfused kernel launches per QSA layer and optionally
+    pre-rotates `main_q_out` with `FWHT(s_rot * q)` once so split-K attention skips all
+    redundant query rotations.
+    """
+    cfg = state.config
+    num_tokens = q.shape[0]
+    main_head_dim = cfg.head_dim
+    num_main_kv_heads = int(main_kv_cache.shape[2])
+    num_main_q_heads = int(main_qkv.shape[1]) // (2 * main_head_dim) - num_main_kv_heads
+    main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+    main_gate_out = torch.empty_like(main_q_out)
+    if num_tokens == 0:
+        return main_q_out, main_gate_out
+
+    state.ensure_device(q.device)
+    assert state.s_rot is not None
+    if int(main_kv_cache.shape[-1]) != cfg.slot_bytes:
+        raise ValueError(
+            f"main_kv_cache slot_bytes={main_kv_cache.shape[-1]} != expected {cfg.slot_bytes}"
+        )
+    num_q_heads, head_dim = int(q_out.shape[1]), int(q_out.shape[2])
+    assert cos_sin_cache.shape[-1] * 2 == head_dim
+    assert q.shape == (num_tokens, num_q_heads * head_dim)
+    assert k.shape == (num_tokens, head_dim)
+    assert q.stride(-1) == 1 and k.stride(-1) == 1 and q_out.stride(-1) == 1
+    assert cos_sin_cache.is_contiguous()
+    assert state_cache.stride(-1) == 1 and compressed_cache.stride(-1) == 1
+    assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
+    assert main_qkv.stride(-1) == 1 and main_slot_mapping.shape == (num_tokens,)
+
+    is_2d_positions = positions.ndim == 2
+    is_k_mrope = bool(mrope_section)
+    cache_has_rope_pos = rope_pos_offset is not None
+    if is_2d_positions:
+        pos_stride_axis, pos_stride_token = positions.stride()
+    else:
+        pos_stride_axis, pos_stride_token = 0, positions.stride(0)
+    section = mrope_section if mrope_section is not None else (0, 0, 0)
+
+    cache_u8 = main_kv_cache
+    cache_f32 = cache_u8.view(torch.float32)
+
+    use_shadow = bool(
+        state.shadow is not None
+        and token_to_req is not None
+        and seq_lens is not None
+        and seq_lens.numel() > 0
+    )
+    if use_shadow:
+        sh = state.shadow
+        assert sh is not None
+        sh_slot, sh_fp, sh_lock, sh_k, sh_v = (
+            sh.slot_tags,
+            sh.fp_tags,
+            sh.bucket_locks,
+            sh.k_rot,
+            sh.v_rot,
+        )
+        stride_sh_tag_h = sh_slot.stride(0)
+        stride_sh_kv_h = sh_k.stride(0)
+        stride_sh_kv_b = sh_k.stride(1)
+        sink_cap, recent_cap = sh.sink_cap, sh.recent_cap
+        t2r_arg, slen_arg = token_to_req, seq_lens
+        num_reqs = int(seq_lens.shape[0])
+    else:
+        sh_slot, sh_fp, sh_k, sh_v = _dummy_shadow_args(q.device)
+        sh_lock = sh_fp
+        stride_sh_tag_h = stride_sh_kv_h = stride_sh_kv_b = 1
+        sink_cap = recent_cap = 0
+        t2r_arg, slen_arg = sh_fp, sh_fp
+        num_reqs = 1
+
+    s_qjl_arg = state.s_qjl if state.s_qjl is not None else state.s_rot
+    if num_tokens <= 4096:
+        TILE_T_Q, TILE_H_Q = 2, 2
+    else:
+        TILE_T_Q, TILE_H_Q = 2, 4
+    num_k_work = int(k_work_metadata.shape[0])
+    num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
+    num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
+
+    _qsa_prepare_quant_kernel[(num_k_work + num_q_work + num_main_work,)](
+        q,
+        q.stride(0),
+        k,
+        k.stride(0),
+        positions,
+        pos_stride_axis,
+        pos_stride_token,
+        cos_sin_cache,
+        q_norm_weight,
+        k_norm_weight,
+        eps,
+        q_out,
+        q_out.stride(0),
+        q_out.stride(1),
+        state_cache,
+        state_cache.stride(0),
+        state_cache.stride(1),
+        state_slots,
+        state_block_table,
+        state_block_table.stride(0),
+        query_start_loc,
+        logical_positions,
+        compressed_slots,
+        k_work_metadata,
+        compressed_cache,
+        compressed_cache.stride(0),
+        compressed_cache.stride(1),
+        num_tokens,
+        state_cache.shape[0],
+        compressed_cache.shape[0],
+        num_k_work,
+        main_qkv,
+        main_qkv.stride(0),
+        main_q_norm_weight,
+        main_k_norm_weight,
+        main_eps,
+        main_q_out,
+        main_gate_out,
+        cache_u8,
+        cache_f32,
+        cache_u8.stride(0),
+        cache_u8.stride(1),
+        cache_u8.stride(2),
+        cache_f32.stride(0),
+        cache_f32.stride(1),
+        cache_f32.stride(2),
+        main_slot_mapping,
+        cache_u8.shape[0],
+        state.s_rot,
+        s_qjl_arg,
+        t2r_arg,
+        slen_arg,
+        sh_slot,
+        sh_fp,
+        sh_lock,
+        sh_k,
+        sh_v,
+        stride_sh_tag_h,
+        stride_sh_kv_h,
+        stride_sh_kv_b,
+        num_reqs,
+        HQ=num_q_heads,
+        D=head_dim,
+        TILE_T_Q=TILE_T_Q,
+        TILE_H_Q=TILE_H_Q,
+        COMPRESS_RATIO=compress_ratio,
+        STATE_SIZE=state_cache.shape[1],
+        COMP_PAGE_SIZE=compressed_cache.shape[1],
+        IS_2D_POSITIONS=is_2d_positions,
+        IS_K_MROPE=is_k_mrope,
+        CACHE_HAS_ROPE_POS=cache_has_rope_pos,
+        MROPE_H=section[1],
+        MROPE_W=section[2],
+        MAIN_HQ=num_main_q_heads,
+        MAIN_HK=num_main_kv_heads,
+        MAIN_D=main_head_dim,
+        MAIN_PAGE_SIZE=cache_u8.shape[1],
+        LOG2_D=main_head_dim.bit_length() - 1,
+        INV_SQRT_D=main_head_dim ** -0.5,
+        QJL_CONST=math.sqrt(math.pi / (2.0 * main_head_dim)),
+        K_BITS=cfg.k_bits,
+        V_BITS=cfg.v_bits,
+        HAS_QJL=cfg.has_qjl,
+        K_QJL_OFF=cfg.k_qjl_offset,
+        V_OFF=cfg.v_offset,
+        META_WORD_OFF=cfg.meta_word_offset,
+        USE_SHADOW=use_shadow,
+        SINK_TOKENS=cfg.sink_tokens,
+        RECENT_TOKENS=cfg.recent_tokens,
+        SINK_CAP=sink_cap,
+        RECENT_CAP=recent_cap,
+        PRE_ROTATE_Q=pre_rotate_q,
+        num_warps=4,
+    )
+    return main_q_out, main_gate_out
+
+
 def qsa_kv_quant_attention(
     query: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -1760,6 +2611,7 @@ def qsa_kv_quant_attention(
     *,
     output: torch.Tensor | None = None,
     output_gate: torch.Tensor | None = None,
+    query_pre_rotated: bool = False,
 ) -> torch.Tensor:
     """Run sparse paged GQA directly over quantized `uint8` `kv_cache`."""
     if not (HAS_TRITON and query.is_cuda and kv_cache.is_cuda):
@@ -1772,6 +2624,7 @@ def qsa_kv_quant_attention(
             state,
             output=output,
             output_gate=output_gate,
+            query_pre_rotated=query_pre_rotated,
         )
 
     cfg = state.config
@@ -1790,13 +2643,19 @@ def qsa_kv_quant_attention(
             f"Shape mismatch: head_dim={head_dim} (cfg {cfg.head_dim}), slot_bytes={slot_bytes} (cfg {cfg.slot_bytes})"
         )
     cache_f32 = cache_u8.view(torch.float32)
-    cache_i32 = cache_u8.view(torch.int32)
 
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
     selection_width = int(logical_indices.shape[1]) - 1
+    use_shadow = state.shadow is not None
     block_n, partial_warps, partial_stages, num_tiles, num_splits = _select_quant_launch_config(
-        num_rows, num_kv_heads, use_prefill_config, selection_width, cfg.has_qjl, query.device
+        num_rows,
+        num_kv_heads,
+        use_prefill_config,
+        selection_width,
+        cfg.has_qjl,
+        query.device,
+        use_shadow=use_shadow,
     )
 
     if num_splits == 1:
@@ -1810,7 +2669,6 @@ def qsa_kv_quant_attention(
             (num_splits, num_rows, num_q_heads), dtype=torch.float32, device=query.device
         )
 
-    use_shadow = state.shadow is not None
     if use_shadow:
         sh = state.shadow
         assert sh is not None
@@ -1834,7 +2692,6 @@ def qsa_kv_quant_attention(
         query,
         cache_u8,
         cache_f32,
-        cache_i32,
         logical_indices,
         block_table,
         token_to_req,
@@ -1892,6 +2749,7 @@ def qsa_kv_quant_attention(
         SINK_CAP=sink_cap,
         RECENT_CAP=recent_cap,
         HAS_GATE=has_gate,
+        QUERY_PRE_ROTATED=query_pre_rotated,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
@@ -1929,8 +2787,13 @@ def warmup_qsa_kv_quant(
     *,
     num_query_heads: int,
     selection_width: int,
+    index_n_heads: int = 8,
+    index_head_dim: int = 128,
+    compress_ratio: int = 4,
+    state_ring_size: int = 8,
+    comp_page_size: int = 16,
 ) -> tuple[tuple[str, int, int], ...]:
-    """Ensure all layer states are GPU-resident and JIT-compile all reachable store/split-K/merge kernels."""
+    """Ensure all layer states are GPU-resident and JIT-compile all reachable store/prepare/split-K/merge kernels."""
     state_list = [states] if isinstance(states, QSAKVLayerState) else list(states)
     if not state_list:
         return ()
@@ -1956,19 +2819,56 @@ def warmup_qsa_kv_quant(
     if state.shadow is not None:
         qsa_kv_quant_store(k, v, kv_cache, slots, state, logical_positions=lpos, token_to_req=t2r_1, seq_lens=slens)
 
-    # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits) specialization
+    # Warm fused single-launch qsa_prepare_quant (decode TILE_H_Q=2 + prefill-ready specialization).
+    try:
+        idx_q = torch.zeros((1, index_n_heads * index_head_dim), dtype=torch.bfloat16, device=dev)
+        idx_k = torch.zeros((1, index_head_dim), dtype=torch.bfloat16, device=dev)
+        idx_pos = torch.zeros((1,), dtype=torch.int64, device=dev)
+        cos_sin = torch.zeros((16, index_head_dim // 2), dtype=torch.bfloat16, device=dev)
+        idx_qn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
+        idx_kn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
+        idx_q_out = torch.empty((1, index_n_heads, index_head_dim), dtype=torch.bfloat16, device=dev)
+        st_cache = torch.zeros((1, state_ring_size, index_head_dim), dtype=torch.bfloat16, device=dev)
+        st_slots = torch.full((1,), -1, dtype=torch.int64, device=dev)
+        st_bt = torch.zeros((1, 1), dtype=torch.int32, device=dev)
+        qsl = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+        lpos_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
+        comp_cache = torch.zeros((1, comp_page_size, index_head_dim), dtype=torch.bfloat16, device=dev)
+        comp_slots = torch.full((1,), -1, dtype=torch.int64, device=dev)
+        k_work = torch.full((1, 2), -1, dtype=torch.int32, device=dev)
+        main_qkv = torch.zeros((1, 2 * (num_query_heads + num_kv_heads) * cfg.head_dim), dtype=torch.bfloat16, device=dev)
+        main_qn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
+        main_kn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
+        main_kv = kv_cache.transpose(1, 2)
+        for use_sh in (False, True) if state.shadow is not None else (False,):
+            qsa_prepare_quant(
+                idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
+                idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
+                comp_cache, comp_slots, k_work,
+                compress_ratio=compress_ratio, mrope_section=None, rope_pos_offset=None,
+                main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
+                main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
+                state=state,
+                token_to_req=t2r_1 if use_sh else None,
+                seq_lens=slens if use_sh else None,
+                pre_rotate_q=True,
+            )
+    except Exception:
+        pass
+
+    # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits, query_pre_rotated) specialization
     # of split-K & merge across decode and prefill batch regimes (matching stock QSA warmup).
     hkv = max(1, num_kv_heads)
     probe_cases = [
         (1, False),
-        (max(1, (8 + hkv - 1) // hkv), False),
-        (max(1, (32 + hkv - 1) // hkv), False),
+        (max(1, (16 + hkv - 1) // hkv), False),
+        (max(1, (48 + hkv - 1) // hkv), False),
         (max(1, (128 + hkv - 1) // hkv), False),
         (max(1, (512 + hkv - 1) // hkv), False),
         ((1024 // hkv) + 1, False),
         ((1024 // hkv) + 1, True),
     ]
-    seen_specs: set[tuple[int, int, int, int]] = set()
+    seen_specs: set[tuple[int, int, int, int, bool]] = set()
     warmed: list[tuple[str, int, int]] = []
     max_probe_rows = max(r for r, _ in probe_cases)
     q_buf = torch.zeros((max_probe_rows, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
@@ -1978,24 +2878,33 @@ def warmup_qsa_kv_quant(
     indices_buf = torch.full((max_probe_rows, selection_width + 1), -1, dtype=torch.int32, device=dev)
     indices_buf[:, selection_width] = 0
 
-    for n_rows, use_prefill in probe_cases:
-        block_n, warps, stages, _tiles, num_splits = _select_quant_launch_config(
-            n_rows, num_kv_heads, use_prefill, selection_width, cfg.has_qjl, dev
-        )
-        key = (block_n, warps, stages, num_splits)
-        if key in seen_specs:
-            continue
-        seen_specs.add(key)
-        qsa_kv_quant_attention(
-            q_buf[:n_rows],
-            kv_cache,
-            indices_buf[:n_rows],
-            block_table,
-            t2r_buf[:n_rows],
-            use_prefill,
-            state,
-            output=out_buf[:n_rows],
-            output_gate=gate_buf[:n_rows],
-        )
-        warmed.append((cfg.mode, cfg.slot_bytes, num_splits))
+    for pre_rot in (True, False):
+        for n_rows, use_prefill in probe_cases:
+            block_n, warps, stages, _tiles, num_splits = _select_quant_launch_config(
+                n_rows,
+                num_kv_heads,
+                use_prefill,
+                selection_width,
+                cfg.has_qjl,
+                dev,
+                use_shadow=state.shadow is not None,
+            )
+            key = (block_n, warps, stages, num_splits, pre_rot)
+            if key in seen_specs:
+                continue
+            seen_specs.add(key)
+            qsa_kv_quant_attention(
+                q_buf[:n_rows],
+                kv_cache,
+                indices_buf[:n_rows],
+                block_table,
+                t2r_buf[:n_rows],
+                use_prefill,
+                state,
+                output=out_buf[:n_rows],
+                output_gate=gate_buf[:n_rows],
+                query_pre_rotated=pre_rot,
+            )
+            if pre_rot:
+                warmed.append((cfg.mode, cfg.slot_bytes, num_splits))
     return tuple(warmed)

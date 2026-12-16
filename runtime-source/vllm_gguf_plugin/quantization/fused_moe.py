@@ -91,10 +91,20 @@ def _fused_moe_gguf(
             out = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
             out = act(out)
             out = _iq_cuda.run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
-            out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
-                topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
+            has_dynamic_prune = (
+                float(os.environ.get("KAILLM_QWEN4_MOE_PROB_THRESH", "0.0") or "0.0") > 0.0
+                or float(os.environ.get("KAILLM_QWEN4_MOE_CUM_PROB", "0.0") or "0.0") > 0.0
+                or float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0") or "0.0") > 0.0
             )
-            ops.moe_sum(out, out_hidden_states)
+            out_3d = out.reshape(num_tokens, top_k, w2.shape[1])
+            w_3d = topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
+            if has_dynamic_prune:
+                # Skipped experts (id < 0) leave uninitialized rows in `out`; mask before mul
+                # so IEEE NaN * 0.0 can never poison `moe_sum`.
+                out_3d = torch.where(topk_ids.view(num_tokens, top_k, 1) >= 0, out_3d * w_3d, 0)
+            else:
+                out_3d = out_3d.mul_(w_3d)
+            ops.moe_sum(out_3d, out_hidden_states)
             return out_hidden_states
     if (
         qweight_type2 in MMQ_QUANT_TYPES
