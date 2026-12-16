@@ -3655,6 +3655,194 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         finally:
             gdn_deferred._EPOCH = prev_epoch2
 
+    def test_critical_token_confgate_true_ple_bypass_and_qsa_shadow_prefill_warmup(self):
+        """#357 + #360: Critical-token ConfGate mask + repeat guard, true PLE bypass, QSA shadow prefill warmup."""
+        import importlib.util
+        import inspect
+        import json
+        import tempfile
+
+        # 1. Critical-token mask builder (from tokenizer object, tokenizer.json, and vocab.json)
+        rsu_path = RUNTIME / "vllm-overrides/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"
+        try:
+            spec = importlib.util.spec_from_file_location("_test_rsu_crit", str(rsu_path))
+            rsu = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(rsu)
+        except ImportError:
+            rsu = None
+
+        if rsu is not None:
+            vocab = {
+                "ĠTherefore": 0,
+                "Ġbakery": 1,
+                "Ġworld": 2,
+                "0": 3,
+                "Ġ42": 4,
+                "+": 5,
+                "=": 6,
+                "#": 7,
+                "{": 8,
+                "}": 9,
+                "\"": 10,
+                ":": 11,
+                "Ġtrue": 12,
+                "Ġnot": 13,
+                "<tool_call>": 14,
+                "</think>": 15,
+                "<|im_end|>": 16,
+                "Ġtotal": 17,
+            }
+            fake_tok = SimpleNamespace(get_vocab=lambda: vocab, all_special_ids=[16])
+            mask = rsu.build_critical_token_mask(20, fake_tok)
+            self.assertEqual(mask.dtype, torch.uint8)
+            self.assertEqual(tuple(mask.shape), (20,))
+            # Non-critical prose
+            for tid in (0, 1, 2, 17):
+                self.assertEqual(int(mask[tid].item()), 0, f"prose tid={tid} should be non-critical")
+            # Critical digits, ops, '#', JSON delims, booleans/negations, special/stop tags
+            for tid in range(3, 17):
+                self.assertEqual(int(mask[tid].item()), 1, f"critical tid={tid} must be protected")
+
+            with tempfile.TemporaryDirectory() as td:
+                tj = Path(td) / "tokenizer.json"
+                tj.write_text(
+                    json.dumps(
+                        {
+                            "model": {"vocab": {k: v for k, v in vocab.items() if v != 16}},
+                            "added_tokens": [{"id": 16, "content": "<|im_end|>"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mask_tj = rsu.build_critical_token_mask(20, td)
+                self.assertTrue(torch.equal(mask_tj, mask))
+
+            with tempfile.TemporaryDirectory() as td2:
+                (Path(td2) / "vocab.json").write_text(
+                    json.dumps({k: v for k, v in vocab.items() if v != 16}), encoding="utf-8"
+                )
+                (Path(td2) / "tokenizer_config.json").write_text(
+                    json.dumps({"added_tokens_decoder": {"16": {"content": "<|im_end|>"}}}),
+                    encoding="utf-8",
+                )
+                mask_vj = rsu.build_critical_token_mask(20, td2)
+                self.assertTrue(torch.equal(mask_vj, mask))
+
+            # Pre-registration cache round-trip + kernel source wiring checks
+            rsu.register_spec_critical_token_mask(mask)
+            got = rsu._get_critical_token_mask(torch.device("cpu"), 20)
+            self.assertTrue(torch.equal(got, mask))
+            rsu.register_spec_critical_token_mask(None)
+
+            src = getattr(rsu._rejection_kernel, "src", None) or inspect.getsource(
+                getattr(rsu._rejection_kernel, "fn", rsu._rejection_kernel)
+            )
+            self.assertIn("_is_critical_pair(", src)
+            self.assertIn("draft_sampled == prev_token", src)
+            self.assertIn("PROTECT_CRITICAL", src)
+            self.assertIn("ACCEPT_NONCRIT", src)
+            self.assertIn("lossy_noncrit_gap", src)
+
+        # 2. True self.ple module bypass (decode-only vs prefill+decode)
+        class _FakePLE:
+            def __init__(self):
+                self.prefetch_calls = 0
+                self.fwd_calls = 0
+
+            def start_prefetch(self, input_ids, query_start_loc, ngram_context):
+                self.prefetch_calls += 1
+
+            def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
+                self.fwd_calls += 1
+                return hidden_states + 1.0
+
+            def get_kv_cache_spec(self, vllm_config):
+                return "ple_spec"
+
+        # 2a. Decode-only PLE bypass: skips on decode (T=5), runs on prefill (T=2048), keeps KV spec
+        ple_dec = _FakePLE()
+        rp._attach_ple_bypass(ple_dec, skip_max_tokens=512, skip_kv_spec=False)
+        fake_fc = SimpleNamespace(
+            cudagraph_runtime_mode=SimpleNamespace(name="FULL"),
+            batch_descriptor=None,
+            attn_metadata={"gdn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0)},
+        )
+        fake_fc_mod = types.ModuleType("vllm.forward_context")
+        fake_fc_mod.is_forward_context_available = lambda: True
+        fake_fc_mod.get_forward_context = lambda: fake_fc
+        with mock.patch.dict(sys.modules, {"vllm.forward_context": fake_fc_mod}):
+            x_dec = torch.zeros((5, 8))
+            ids_dec = torch.zeros((5,), dtype=torch.int32)
+            ple_dec.start_prefetch(ids_dec, None, None)
+            y_dec = ple_dec.forward(x_dec, ids_dec, None, None)
+            self.assertIs(y_dec, x_dec)
+            self.assertEqual(ple_dec.prefetch_calls, 0)
+            self.assertEqual(ple_dec.fwd_calls, 0)
+            # Prefill pass runs PLE normally
+            fake_fc.cudagraph_runtime_mode = SimpleNamespace(name="NONE")
+            fake_fc.attn_metadata = {"gdn": SimpleNamespace(num_prefills=1, num_prefill_tokens=2048)}
+            x_pre = torch.zeros((2048, 8))
+            ids_pre = torch.zeros((2048,), dtype=torch.int32)
+            ple_dec.start_prefetch(ids_pre, None, None)
+            y_pre = ple_dec.forward(x_pre, ids_pre, None, None)
+            self.assertEqual(float(y_pre.mean().item()), 1.0)
+            self.assertEqual(ple_dec.prefetch_calls, 1)
+            self.assertEqual(ple_dec.fwd_calls, 1)
+            self.assertEqual(ple_dec.get_kv_cache_spec(None), "ple_spec")
+
+        # 2b. Prefill+decode PLE bypass: skips BOTH and returns None from get_kv_cache_spec
+        ple_all = _FakePLE()
+        rp._attach_ple_bypass(ple_all, skip_max_tokens=sys.maxsize, skip_kv_spec=True)
+        with mock.patch.dict(sys.modules, {"vllm.forward_context": fake_fc_mod}):
+            x_pre = torch.zeros((2048, 8))
+            ids_pre = torch.zeros((2048,), dtype=torch.int32)
+            ple_all.start_prefetch(ids_pre, None, None)
+            y_pre = ple_all.forward(x_pre, ids_pre, None, None)
+            self.assertIs(y_pre, x_pre)
+            self.assertEqual(ple_all.prefetch_calls, 0)
+            self.assertEqual(ple_all.fwd_calls, 0)
+            self.assertIsNone(ple_all.get_kv_cache_spec(None))
+
+        # 3. QSA warmup_qsa_kv_quant warms BOTH use_prefill=False (eff_shadow=True) AND
+        #    use_prefill=True (eff_shadow=False, sm_120 block_n=64) when shadow cache is active!
+        cfg_sh = qkv.build_qsa_kv_config("k8v4", head_dim=256, sink_tokens=16, recent_tokens=32)
+        st_sh = qkv.QSAKVLayerState(cfg_sh, layer_id=0, num_kv_heads=2, max_num_seqs=2, device="cpu")
+        st_sh.ensure_device(torch.device("cpu"))
+        self.assertIsNotNone(st_sh.shadow)
+        seen_attn = []
+
+        def _fake_attn(q, kv, idx, bt, t2r, use_prefill, state, **kw):
+            eff_sh = (state.shadow is not None) and (not use_prefill)
+            seen_attn.append((int(q.shape[0]), bool(use_prefill), eff_sh, bool(kw.get("query_pre_rotated"))))
+            return kw["output"]
+
+        kv_dummy = SimpleNamespace(
+            device=torch.device("cpu"),
+            is_cuda=True,
+            shape=(4, 2, 16, cfg_sh.slot_bytes),
+            transpose=lambda a, b: None,
+        )
+        bt_dummy = torch.zeros((1, 4), dtype=torch.int32)
+        with (
+            mock.patch.object(qkv, "HAS_TRITON", True),
+            mock.patch.object(qkv, "qsa_kv_quant_store", lambda *a, **kw: None),
+            mock.patch.object(qkv, "qsa_prepare_quant", lambda *a, **kw: None),
+            mock.patch.object(qkv, "qsa_kv_quant_attention", _fake_attn),
+        ):
+            qkv.warmup_qsa_kv_quant(
+                kv_dummy,
+                bt_dummy,
+                st_sh,
+                num_query_heads=16,
+                selection_width=1024,
+                pre_rotate_modes=(True, False),
+            )
+        self.assertTrue(any(up and (not sh) for _, up, sh, _ in seen_attn))
+        self.assertTrue(any((not up) and sh for _, up, sh, _ in seen_attn))
+        # Both pre_rot=True and pre_rot=False warmed for both shadow=True and shadow=False
+        combos = {(sh, pr) for _, _, sh, pr in seen_attn}
+        self.assertEqual(combos, {(True, True), (True, False), (False, True), (False, False)})
+
 
 if __name__ == "__main__":
     unittest.main()

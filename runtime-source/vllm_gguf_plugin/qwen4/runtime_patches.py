@@ -839,6 +839,84 @@ def _disable_skipped_gdn_kv_cache_spec(layer) -> None:
     lin_attn._kaillm_skip_kv_spec_wrapped = True
 
 
+def _attach_ple_bypass(
+    ple_mod,
+    skip_max_tokens: int,
+    *,
+    skip_kv_spec: bool = False,
+) -> None:
+    """Bypass `Qwen4ExpPLELayer` (`start_prefetch` + `forward`, and optionally KV spec).
+
+    - Under `KAILLM_QWEN4_SKIP_PLE_ON_DECODE=1`: skips CPU-pinned Engram lookup, PCIe prefetch,
+      `kv_proj`, and `ple_conv` on true decode passes (`T <= skip_max_tokens`) while keeping
+      full PLE enrichment on prefill.
+    - Under `KAILLM_QWEN4_SKIP_PLE_PREFILL=1` (`skip_max_tokens=sys.maxsize, skip_kv_spec=True`):
+      bypasses PLE on BOTH prefill and decode and omits the PLE short_conv KV cache group.
+    """
+    if ple_mod is None or skip_max_tokens <= 0 or getattr(ple_mod, "_kaillm_ple_bypass_wrapped", False):
+        return
+    orig_fwd = ple_mod.forward
+    orig_prefetch = getattr(ple_mod, "start_prefetch", None)
+
+    @wraps(orig_fwd)
+    def _ple_forward_bypass(hidden_states, *args, **kwargs):
+        if _is_true_decode_pass(int(hidden_states.shape[0]), skip_max_tokens):
+            return hidden_states
+        return orig_fwd(hidden_states, *args, **kwargs)
+
+    ple_mod.forward = _ple_forward_bypass
+
+    if callable(orig_prefetch):
+        @wraps(orig_prefetch)
+        def _ple_prefetch_bypass(input_ids, *args, **kwargs):
+            if _is_true_decode_pass(int(input_ids.shape[0]), skip_max_tokens):
+                return None
+            return orig_prefetch(input_ids, *args, **kwargs)
+
+        ple_mod.start_prefetch = _ple_prefetch_bypass
+
+    if skip_kv_spec:
+        orig_get_spec = getattr(ple_mod, "get_kv_cache_spec", None)
+        if callable(orig_get_spec):
+            @wraps(orig_get_spec)
+            def _ple_get_kv_cache_spec_skipped(vllm_config):
+                return None
+
+            ple_mod.get_kv_cache_spec = _ple_get_kv_cache_spec_skipped
+
+    ple_mod._kaillm_ple_bypass_wrapped = True
+
+
+def _maybe_register_critical_token_mask(vllm_config) -> None:
+    """Pre-build & register the critical-token ConfGate mask before CUDA graph capture."""
+    accept_nc = os.environ.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    pc_raw = os.environ.get("KAILLM_T2_SPEC_PROTECT_CRITICAL", "").strip().lower()
+    want_crit = pc_raw in ("1", "true", "yes", "on") or (
+        accept_nc and pc_raw not in ("0", "false", "no", "off")
+    )
+    if not want_crit:
+        return
+    try:
+        from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu
+
+        mc = getattr(vllm_config, "model_config", None)
+        tcfg = getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
+        vocab_size = int(getattr(tcfg, "vocab_size", 0) or 0)
+        if vocab_size <= 0 and mc is not None and hasattr(mc, "get_vocab_size"):
+            vocab_size = int(mc.get_vocab_size())
+        tok_src = getattr(mc, "tokenizer", None) or getattr(mc, "model", None)
+        if vocab_size > 0 and hasattr(rsu, "build_critical_token_mask"):
+            mask = rsu.build_critical_token_mask(vocab_size, tok_src)
+            rsu.register_spec_critical_token_mask(mask)
+    except Exception as exc:
+        logger.warning("Failed to pre-register critical-token ConfGate mask: %s", exc)
+
+
 def _attach_decode_only_gdn_skip(layer, skip_max_tokens: int) -> None:
     """Bypass an entire middle GDN decoder layer on decode (`T <= skip_max_tokens`).
 
@@ -1261,12 +1339,26 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             else:
                 res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
             if not _is_mtp_prefix(prefix):
-                skip_ple = os.environ.get("KAILLM_QWEN4_SKIP_PLE_ON_DECODE", "0").strip().lower() in (
+                skip_ple_prefill = os.environ.get("KAILLM_QWEN4_SKIP_PLE_PREFILL", "0").strip().lower() in (
                     "1",
                     "true",
                     "yes",
                     "on",
                 )
+                skip_ple = skip_ple_prefill or os.environ.get(
+                    "KAILLM_QWEN4_SKIP_PLE_ON_DECODE", "0"
+                ).strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+                if getattr(self, "ple", None) is not None and skip_ple:
+                    _attach_ple_bypass(
+                        self.ple,
+                        sys.maxsize if skip_ple_prefill else _resolve_decode_skip_max_tokens(),
+                        skip_kv_spec=skip_ple_prefill,
+                    )
                 if getattr(self, "ple", None) is None or skip_ple:
                     config = vllm_config.model_config.hf_text_config
                     skip_decode = _parse_layer_skip_set(
@@ -1328,6 +1420,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 model_mod.VocabParallelEmbedding = orig_vpe
                 model_mod.HyperConnectionConfig = prev_hc
             self._kaillm_vllm_config = vllm_config
+            _maybe_register_critical_token_mask(vllm_config)
             tcfg = vllm_config.model_config.hf_text_config
             _, _, inv_p4 = _load_qwen4_residual_perm_tensors(
                 vllm_config,
@@ -2582,12 +2675,26 @@ def _patch_trust_draft_fast_verify() -> None:
             "no",
         )
         exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
+        protect_crit = os.environ.get("KAILLM_T2_SPEC_PROTECT_CRITICAL", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        accept_noncrit = os.environ.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
         rej = getattr(self, "rejection_sampler", None)
         samp = getattr(self, "sampler", None)
         if (
             trust_all
             and fast_en
             and exact_per <= 0
+            and not protect_crit
+            and not accept_noncrit
             and getattr(self, "batch_sharder", None) is None
             and getattr(self, "benchmark_graphs", None) is None
             and not getattr(self, "ngram_gpu_match_only", False)
@@ -2737,11 +2844,11 @@ def _patch_conf_gate_deferred_topp() -> None:
         seq_lens_upper_bound_np,
         verify_draft_sampled,
     ):
-        conf_gate = os.environ.get("KAILLM_T2_SPEC_CONF_GATE", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
+        conf_gate = (
+            os.environ.get("KAILLM_T2_SPEC_CONF_GATE", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            or os.environ.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT", "0").strip().lower()
+            in ("1", "true", "yes", "on")
         )
         trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
             "1",

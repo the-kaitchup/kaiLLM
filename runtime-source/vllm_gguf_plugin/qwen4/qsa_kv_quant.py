@@ -2939,19 +2939,25 @@ def warmup_qsa_kv_quant(
     except Exception as exc:
         logger.warning("qsa_prepare_quant warmup skipped: %s", exc)
 
-    # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits, query_pre_rotated) specialization
-    # of split-K & merge across decode and prefill batch regimes (matching stock QSA warmup).
+    # Warm EVERY reachable (block_n, num_warps, num_stages, num_splits, query_pre_rotated, use_shadow)
+    # specialization of split-K & merge across decode and prefill batch regimes (matching stock QSA warmup).
     hkv = max(1, num_kv_heads)
-    probe_cases = [
-        (1, False),
-        (max(1, (16 + hkv - 1) // hkv), False),
-        (max(1, (48 + hkv - 1) // hkv), False),
-        (max(1, (128 + hkv - 1) // hkv), False),
-        (max(1, (512 + hkv - 1) // hkv), False),
-        ((1024 // hkv) + 1, False),
-        ((1024 // hkv) + 1, True),
+    base_rows = [
+        1,
+        max(1, (16 + hkv - 1) // hkv),
+        max(1, (48 + hkv - 1) // hkv),
+        max(1, (128 + hkv - 1) // hkv),
+        max(1, (512 + hkv - 1) // hkv),
+        (1024 // hkv) + 1,
     ]
-    seen_specs: set[tuple[int, int, int, int, bool]] = set()
+    probe_cases: list[tuple[int, bool]] = [(r, False) for r in base_rows]
+    if state.shadow is not None:
+        # Prefill passes flip `use_shadow=False` (changing USE_SHADOW and sm_120 BLOCK_N 32->64);
+        # warm all split regimes with `use_prefill=True` too so chunked/mixed B=8 never JIT-stalls!
+        probe_cases.extend((r, True) for r in base_rows)
+    else:
+        probe_cases.append(((1024 // hkv) + 1, True))
+    seen_specs: set[tuple[int, int, int, int, bool, bool]] = set()
     warmed: list[tuple[str, int, int]] = []
     max_probe_rows = max(r for r, _ in probe_cases)
     q_buf = torch.zeros((max_probe_rows, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
@@ -2963,6 +2969,7 @@ def warmup_qsa_kv_quant(
 
     for pre_rot in pre_rotate_modes:
         for n_rows, use_prefill in probe_cases:
+            eff_shadow = (state.shadow is not None) and (not use_prefill)
             block_n, warps, stages, _tiles, num_splits = _select_quant_launch_config(
                 n_rows,
                 num_kv_heads,
@@ -2970,9 +2977,9 @@ def warmup_qsa_kv_quant(
                 selection_width,
                 cfg.has_qjl,
                 dev,
-                use_shadow=state.shadow is not None,
+                use_shadow=eff_shadow,
             )
-            key = (block_n, warps, stages, num_splits, pre_rot)
+            key = (block_n, warps, stages, num_splits, pre_rot, eff_shadow)
             if key in seen_specs:
                 continue
             seen_specs.add(key)
@@ -2988,7 +2995,7 @@ def warmup_qsa_kv_quant(
                 output_gate=gate_buf[:n_rows],
                 query_pre_rotated=pre_rot,
             )
-            if pre_rot:
+            if pre_rot and not use_prefill:
                 warmed.append((cfg.mode, cfg.slot_bytes, num_splits))
     return tuple(warmed)
 
