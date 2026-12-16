@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import serving_defaults, serving_policy as policy
+from . import act_quant as _act_quant, serving_defaults, serving_policy as policy
 from .native.platform_compat import IS_WINDOWS, exec_or_run
 
 logger = logging.getLogger(__name__)
@@ -184,10 +184,11 @@ def parser():
     result.add_argument(
         "--activation-quant", "--act",
         dest="activation_quant",
-        choices=("none", "off", "auto", "i8", "int8", "i8_row", "i8_hybrid", "fp8", "fp8_row", "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
+        choices=_act_quant.ACTIVATION_QUANT_MODES,
         default=None,
-        help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
-             "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none; fp8_* safely falls back to INT8 on Ampere)",
+        help="Enable dynamic 4-bit or 8-bit activation quantization across Dondon/GSQ-RCO, Chimachima, and Dokidoki "
+             "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act i4_moe, --act mxfp4_row, --act none; "
+             "unsupported hardware modes cleanly fall back)",
     )
     result.add_argument(
         "--loop-breaker",

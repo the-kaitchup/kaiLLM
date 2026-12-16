@@ -4,18 +4,27 @@
 Covers all three Qwen4 quantization families across Ampere (sm_80/sm_86),
 Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_120/sm_121):
 
-  * Dondon / GGUF MoE (`itq=False`, `format="gguf"`):
-      - `auto` / `i8_row`   -> `KAILLM_ACT_QUANT_MOE=i8_row`     (universal sm_80+)
-      - `i8_hybrid`         -> `KAILLM_ACT_QUANT_MOE=i8_hybrid`  (universal sm_80+)
-      - `fp8_row`           -> `KAILLM_ACT_QUANT_MOE=fp8_row`    (sm_89+; auto-degrades to `i8_row` on Ampere)
+  * Dondon / GSQ-RCO / GGUF MoE (`itq=False`, `format="gguf"`):
+      - `auto` / `i8_row`     -> `KAILLM_ACT_QUANT_MOE=i8_row`     (universal sm_80+)
+      - `i8_hybrid`           -> `KAILLM_ACT_QUANT_MOE=i8_hybrid`  (universal sm_80+)
+      - `fp8_row`             -> `KAILLM_ACT_QUANT_MOE=fp8_row`    (sm_89+; auto-degrades to `i8_row` on Ampere)
+      - `i4_row` / `i4`       -> `KAILLM_ACT_QUANT_MOE=int4_row`   (sm_75..sm_89; falls back to `mxfp4_row` on sm_100+ / `fp8_row` on sm_90)
+      - `mxfp4_row` / `fp4`   -> `KAILLM_ACT_QUANT_MOE=mxfp4_row`  (sm_100+; falls back to `int4_row` on sm_75..sm_89 / `fp8_row` on sm_90)
   * Chimachima / kaiPTQ ITQ (`itq=True`, `format="gguf"`):
-      - `auto` / `i8_row`   -> `KAILLM_ITQ_PREFILL_MODE=int8_row` (universal sm_80+, fused CUDA FWHT+SwiGLU+i8)
-      - `fp8_row`           -> `KAILLM_ITQ_PREFILL_MODE=fp8_row`  (sm_89+; auto-degrades to `int8_row` on Ampere)
+      - `auto` / `i8_row`     -> `KAILLM_ITQ_PREFILL_MODE=int8_row`  (universal sm_80+, fused CUDA FWHT+SwiGLU+i8)
+      - `fp8_row`             -> `KAILLM_ITQ_PREFILL_MODE=fp8_row`   (sm_89+; auto-degrades to `int8_row` on Ampere)
+      - `i4_row` / `i4`       -> `KAILLM_ITQ_PREFILL_MODE=int4_row`  (sm_75..sm_89; falls back to `mxfp4_row` on sm_100+ / `fp8_row` on sm_90)
+      - `mxfp4_row` / `fp4`   -> `KAILLM_ITQ_PREFILL_MODE=mxfp4_row` (sm_100+; falls back to `int4_row` on sm_75..sm_89 / `fp8_row` on sm_90)
   * Dokidoki / Humming safetensors (`format="humming"`):
-      - `auto` / `i8_moe`   -> Humming MoE-only `int8` `dynamic_token` (`allow_fallback=False`)
-      - `fp8_moe`           -> Humming MoE-only `float8e4m3` `dynamic_token` (sm_89+; degrades to `i8_moe` on Ampere)
-      - `i8_all`            -> Humming all-layers `int8` `dynamic_token` (`allow_fallback=False`)
-      - `fp8_all`           -> Humming all-layers `float8e4m3` `dynamic_token` (sm_89+; degrades to `i8_all` on Ampere)
+      - `auto` / `i8_moe`     -> Humming MoE-only `int8` `dynamic_token` (`allow_fallback=False`)
+      - `fp8_moe`             -> Humming MoE-only `float8e4m3` `dynamic_token` (sm_89+; degrades to `i8_moe` on Ampere)
+      - `i8_all`              -> Humming all-layers `int8` `dynamic_token` (`allow_fallback=False`)
+      - `fp8_all`             -> Humming all-layers `float8e4m3` `dynamic_token` (sm_89+; degrades to `i8_all` on Ampere)
+      - `i4_moe` / `i4_row`   -> Humming MoE-only `int4` `dynamic_token` (sm_75..sm_89, 40/40 Dokidoki MoE layers; degrades `>4b` layers to `int8`)
+      - `i4_moe_group`        -> Humming MoE-only `int4` `dynamic_group` (`gs=64/128` matching weights; sm_75..sm_89)
+      - `i4_all`              -> Humming all-layers `int4` MoE + `int8` `dynamic_group` dense (sm_75..sm_89)
+      - `mxfp4_moe` / `fp4`   -> Humming MoE-only `float4e2m1` on `<=3b` layers, cleanly degrading `4-5b` to `float8e4m3` and `6-8b` to `int8` (sm_100+)
+      - `fp4_all`             -> Humming all-layers `float4e2m1` (`<=3b`) / `float8e4m3` (`4-5b`) / `int8` (`6-8b` dense `dynamic_group`) (sm_100+)
 """
 from __future__ import annotations
 
@@ -41,6 +50,19 @@ ACTIVATION_QUANT_MODES = (
     "fp8_moe",
     "i8_all",
     "fp8_all",
+    "i4",
+    "int4",
+    "i4_row",
+    "i4_moe",
+    "i4_moe_group",
+    "i4_all",
+    "fp4",
+    "mxfp4",
+    "fp4_row",
+    "mxfp4_row",
+    "fp4_moe",
+    "mxfp4_moe",
+    "fp4_all",
 )
 
 SERVING_PLANS = (
@@ -57,6 +79,12 @@ _ACT_ALIASES = {
     "i8": "i8_row",
     "int8": "i8_row",
     "fp8": "fp8_row",
+    "i4": "i4_row",
+    "int4": "i4_row",
+    "fp4": "mxfp4_row",
+    "mxfp4": "mxfp4_row",
+    "fp4_row": "mxfp4_row",
+    "fp4_moe": "mxfp4_moe",
 }
 
 _PLAN_ALIASES = {
@@ -81,6 +109,41 @@ _FP8_TO_I8_FALLBACK = {
     "fp8_moe": "i8_moe",
     "fp8_all": "i8_all",
 }
+_I4_MODES = frozenset({"i4_row", "i4_moe", "i4_moe_group", "i4_all"})
+_FP4_MODES = frozenset({"mxfp4_row", "mxfp4_moe", "fp4_all"})
+_I4_TO_FP4_FALLBACK = {
+    "i4_row": "mxfp4_row",
+    "i4_moe": "mxfp4_moe",
+    "i4_moe_group": "mxfp4_moe",
+    "i4_all": "fp4_all",
+}
+_I4_TO_FP8_FALLBACK = {
+    "i4_row": "fp8_row",
+    "i4_moe": "fp8_moe",
+    "i4_moe_group": "fp8_moe",
+    "i4_all": "fp8_all",
+}
+_I4_TO_I8_FALLBACK = {
+    "i4_row": "i8_row",
+    "i4_moe": "i8_moe",
+    "i4_moe_group": "i8_moe",
+    "i4_all": "i8_all",
+}
+_FP4_TO_I4_FALLBACK = {
+    "mxfp4_row": "i4_row",
+    "mxfp4_moe": "i4_moe",
+    "fp4_all": "i4_all",
+}
+_FP4_TO_FP8_FALLBACK = {
+    "mxfp4_row": "fp8_row",
+    "mxfp4_moe": "fp8_moe",
+    "fp4_all": "fp8_all",
+}
+_FP4_TO_I8_FALLBACK = {
+    "mxfp4_row": "i8_row",
+    "mxfp4_moe": "i8_moe",
+    "fp4_all": "i8_all",
+}
 _BITS_RE = re.compile(r"(\d+)$")
 
 
@@ -102,6 +165,17 @@ def supports_fp8(capability: str | None) -> bool:
 def supports_int8_tensorcore(capability: str | None) -> bool:
     """Return True if the target GPU supports INT8 Tensor Core MMA (Turing sm_75+)."""
     return parse_capability(capability) >= (7, 5)
+
+
+def supports_int4_tensorcore(capability: str | None) -> bool:
+    """Return True if the target GPU has native INT4 (s4.s4) Tensor Core MMA (sm_75..sm_89)."""
+    cap = parse_capability(capability)
+    return (7, 5) <= cap < (9, 0)
+
+
+def supports_fp4_tensorcore(capability: str | None) -> bool:
+    """Return True if the target GPU has native FP4 (e2m1/MXFP4) Tensor Core MMA (Blackwell sm_100+)."""
+    return parse_capability(capability) >= (10, 0)
 
 
 def inspect_humming_dir(path: Path) -> dict[str, Any] | None:
@@ -169,26 +243,84 @@ def _weight_bits(weight_dtype: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _resolve_humming_layer_a_dtype(
+    req_a_dtype: str,
+    weight_dtype: str,
+    *,
+    has_zero_point: bool,
+    group_size: int,
+    config_groups_schema: bool,
+) -> str:
+    """Choose the tightest Humming-compatible activation dtype for a single layer.
+
+    Never alters stored weights — only degrades `a_dtype` when a layer's stored
+    weight bit-width/schema cannot legally pair with the requested 4-bit/8-bit
+    activation dtype (matching `humming.schema.humming.is_humming_schema_compatible`).
+    """
+    w_dt = str(weight_dtype or "").strip().lower()
+    w_bits = _weight_bits(w_dt)
+    is_fp_weight = w_dt.startswith("float")
+    eff = req_a_dtype
+
+    if eff == "int4":
+        compat_i4 = (
+            (not is_fp_weight)
+            and (w_bits is not None and w_bits <= 4)
+            and (w_bits < 4 or not has_zero_point)
+            and (group_size == 0 or group_size >= 64)
+        )
+        return "int4" if compat_i4 else "int8"
+
+    if eff == "float4e2m1":
+        compat_fp4 = (
+            w_dt in ("float4e2m1", "float4e0m3")
+            or (
+                (not is_fp_weight)
+                and (w_bits is not None and w_bits <= 3)
+                and (w_bits <= 2 or not has_zero_point)
+            )
+        )
+        if compat_fp4:
+            return "float4e2m1"
+        eff = "float8e4m3"
+
+    if eff == "float8e4m3":
+        if config_groups_schema:
+            if w_bits is not None and (w_bits >= 6 or (w_bits <= 5 and w_dt.startswith("uint"))):
+                return "int8"
+        else:
+            if w_dt in ("uint6", "uint7", "uint8", "int6", "int7", "int8") or (w_bits is not None and w_bits >= 6):
+                return "int8"
+            if has_zero_point and w_bits is not None and w_bits >= 5:
+                return "int8"
+    return eff
+
+
 def patch_humming_config(
     cfg: dict[str, Any],
     *,
     a_dtype: str,
     scope: str = "moe_only",
     hybrid_dense_group: bool = True,
+    moe_group_quant: bool = False,
 ) -> dict[str, Any]:
-    """Patch a Humming `config.json` dict for explicit 8-bit activation quantization.
+    """Patch a Humming `config.json` dict for explicit 4-bit or 8-bit activation quantization.
 
     Supports both `config_groups` and native Humming top-level + `dynamic` schemas
     (used by Dokidoki 20 GB / 24 GB). Critically sets `allow_fallback=False` and
     `input_scale_dtype='float32'` so vLLM's `check_and_fallback_input_schema` does not
     silently revert group-quantized weights back to WNA16.
 
+    Stored target weights are NEVER modified; incompatible layers cleanly degrade
+    `a_dtype` per-layer (`int4` -> `int8` for >4-bit/dense layers; `float4e2m1` ->
+    `float8e4m3` for 4-5-bit layers -> `int8` for 6-8-bit layers).
+
     When `scope='all'` and `hybrid_dense_group=True` (default), dense `uint8 (gs=128)`
-    layers use `dynamic_group (gs=128, float32)` while MoE `uint4/uint5` layers use
-    `dynamic_token (float32)` — eliminating 90-94% of dense KL degradation while
-    delivering peak end-to-end speedup (+9.05% PP8k on Dokidoki 24 GB) across sm_80+.
+    layers use `dynamic_group (gs=128, float32)` while MoE layers default to
+    `dynamic_token (float32)` (or `dynamic_group` matching `weight_scale_group_size`
+    when `moe_group_quant=True` on `int4` layers with `gs >= 64`).
     """
-    if a_dtype not in ("int8", "float8e4m3"):
+    if a_dtype not in ("int8", "float8e4m3", "int4", "float4e2m1"):
         raise ValueError(f"Unsupported Humming activation dtype: {a_dtype!r}")
     if scope not in ("moe_only", "all", "dense_only"):
         raise ValueError(f"Unsupported Humming activation quant scope: {scope!r}")
@@ -215,16 +347,26 @@ def patch_humming_config(
                 continue
 
             w_dtype = str(grp.get("weight_dtype") or "")
-            w_bits = _weight_bits(w_dtype)
-            eff_a = a_dtype
-            if eff_a == "float8e4m3" and w_bits is not None and w_bits <= 5 and w_dtype.startswith("uint"):
-                eff_a = "int8"
+            gs = int(grp.get("group_size", 0) or 0)
+            has_zp = bool(grp.get("has_zero_point", False)) or (grp.get("symmetric") is False)
+            eff_a = _resolve_humming_layer_a_dtype(
+                a_dtype,
+                w_dtype,
+                has_zero_point=has_zp,
+                group_size=gs,
+                config_groups_schema=True,
+            )
 
-            use_grp = hybrid_dense_group and (not is_moe) and int(grp.get("group_size", 0) or 0) > 0
+            use_grp = (
+                (hybrid_dense_group and (not is_moe) and gs > 0)
+                or (moe_group_quant and is_moe and eff_a == "int4" and gs >= 64)
+            )
             grp["input_dtype"] = eff_a
             grp["input_quant_mode"] = "dynamic_group" if use_grp else "dynamic_token"
             if use_grp:
-                grp["input_scale_group_size"] = int(grp["group_size"])
+                grp["input_scale_group_size"] = gs
+            else:
+                grp.pop("input_scale_group_size", None)
             grp["input_scale_dtype"] = "float32"
             grp["allow_fallback"] = False
         return out
@@ -232,14 +374,23 @@ def patch_humming_config(
     # Native Humming top-level + `dynamic` schema (Dokidoki 20 GB / 24 GB)
     base_gs = int(qcfg.get("weight_scale_group_size", 128) or 128)
     base_b = str(qcfg.get("b_dtype", "uint8"))
+    base_zp = bool(qcfg.get("has_zero_point", False))
 
     def _apply_native(d: dict[str, Any], *, is_moe: bool) -> None:
         b_dt = str(d.get("b_dtype", base_b))
-        eff_a = a_dtype
-        if eff_a == "float8e4m3" and b_dt in ("uint6", "uint7", "uint8", "int8"):
-            eff_a = "int8"
         gs = int(d.get("weight_scale_group_size", base_gs) or base_gs)
-        use_grp = hybrid_dense_group and (not is_moe) and gs > 0
+        has_zp = bool(d.get("has_zero_point", base_zp))
+        eff_a = _resolve_humming_layer_a_dtype(
+            a_dtype,
+            b_dt,
+            has_zero_point=has_zp,
+            group_size=gs,
+            config_groups_schema=False,
+        )
+        use_grp = (
+            (hybrid_dense_group and (not is_moe) and gs > 0)
+            or (moe_group_quant and is_moe and eff_a == "int4" and gs >= 64)
+        )
         d["a_dtype"] = eff_a
         d["input_quant_mode"] = "dynamic_group" if use_grp else "dynamic_token"
         d["input_scale_group_size"] = gs if use_grp else 0
@@ -283,6 +434,7 @@ def stage_humming_actquant_overlay(
     *,
     a_dtype: str,
     scope: str,
+    moe_group_quant: bool = False,
     cache_root: Path | None = None,
     dry_run: bool = False,
 ) -> Path:
@@ -290,13 +442,19 @@ def stage_humming_actquant_overlay(
     base_dir = Path(base_dir).resolve()
     cfg_path = base_dir / "config.json"
     raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    patched = patch_humming_config(raw_cfg, a_dtype=a_dtype, scope=scope)
+    patched = patch_humming_config(
+        raw_cfg,
+        a_dtype=a_dtype,
+        scope=scope,
+        moe_group_quant=moe_group_quant,
+    )
     patched_text = json.dumps(patched, indent=2, sort_keys=True) + "\n"
 
-    key_src = f"{base_dir}|{a_dtype}|{scope}|{patched_text}".encode("utf-8")
+    grp_tag = "-moegrp" if moe_group_quant else ""
+    key_src = f"{base_dir}|{a_dtype}|{scope}|{moe_group_quant}|{patched_text}".encode("utf-8")
     digest = hashlib.sha256(key_src).hexdigest()[:12]
     root = cache_root or (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm/humming-actquant")
-    stage_dir = root / f"{base_dir.name}-{a_dtype}-{scope}-{digest}"
+    stage_dir = root / f"{base_dir.name}-{a_dtype}-{scope}{grp_tag}-{digest}"
     if dry_run:
         return stage_dir
 
@@ -437,6 +595,28 @@ def resolve_activation_quant(
             f"Compute capability {capability} lacks native FP8 E4M3 Tensor Cores; "
             f"falling back from {req_raw!r} to {eff!r}"
         )
+    elif eff in _FP4_MODES and capability and not supports_fp4_tensorcore(capability):
+        if supports_int4_tensorcore(capability):
+            eff = _FP4_TO_I4_FALLBACK[eff]
+        elif supports_fp8(capability):
+            eff = _FP4_TO_FP8_FALLBACK[eff]
+        else:
+            eff = _FP4_TO_I8_FALLBACK[eff]
+        result["fallback_reason"] = (
+            f"Compute capability {capability} lacks native FP4 (MXFP4) Tensor Cores; "
+            f"falling back from {req_raw!r} to {eff!r}"
+        )
+    elif eff in _I4_MODES and capability and not supports_int4_tensorcore(capability):
+        if supports_fp4_tensorcore(capability):
+            eff = _I4_TO_FP4_FALLBACK[eff]
+        elif supports_fp8(capability):
+            eff = _I4_TO_FP8_FALLBACK[eff]
+        else:
+            eff = _I4_TO_I8_FALLBACK[eff]
+        result["fallback_reason"] = (
+            f"Compute capability {capability} lacks native INT4 (s4.s4) Tensor Cores; "
+            f"falling back from {req_raw!r} to {eff!r}"
+        )
 
     is_humming = family.get("format") == "humming" or bool(family.get("humming"))
     is_itq = bool(family.get("itq"))
@@ -445,23 +625,34 @@ def resolve_activation_quant(
     if is_humming:
         # MoE-only dynamic_token INT8 (`i8_moe`) avoids the ~3% B1/B8 dense-group overhead
         # while beating dense+MoE hybrid on both PP8k and B32 under exact BF16 KV.
+        # 4-bit modes (`i4_moe`, `i4_moe_group` on sm_75..sm_89; `mxfp4_moe` on sm_100+)
+        # quantize activations only with zero target weight modification, cleanly degrading
+        # incompatible layers (>4b for int4; >=4b for float4e2m1) inside `patch_humming_config`.
         humming_map = {
-            "auto": ("int8", "moe_only", "i8_moe"),
-            "i8_row": ("int8", "moe_only", "i8_moe"),
-            "i8_hybrid": ("int8", "all", "i8_all"),
-            "i8_moe": ("int8", "moe_only", "i8_moe"),
-            "i8_all": ("int8", "all", "i8_all"),
-            "fp8_row": ("float8e4m3", "moe_only", "fp8_moe"),
-            "fp8_moe": ("float8e4m3", "moe_only", "fp8_moe"),
-            "fp8_all": ("float8e4m3", "all", "fp8_all"),
+            "auto": ("int8", "moe_only", False, "i8_moe"),
+            "i8_row": ("int8", "moe_only", False, "i8_moe"),
+            "i8_hybrid": ("int8", "all", False, "i8_all"),
+            "i8_moe": ("int8", "moe_only", False, "i8_moe"),
+            "i8_all": ("int8", "all", False, "i8_all"),
+            "fp8_row": ("float8e4m3", "moe_only", False, "fp8_moe"),
+            "fp8_moe": ("float8e4m3", "moe_only", False, "fp8_moe"),
+            "fp8_all": ("float8e4m3", "all", False, "fp8_all"),
+            "i4_row": ("int4", "moe_only", False, "i4_moe"),
+            "i4_moe": ("int4", "moe_only", False, "i4_moe"),
+            "i4_moe_group": ("int4", "moe_only", True, "i4_moe_group"),
+            "i4_all": ("int4", "all", False, "i4_all"),
+            "mxfp4_row": ("float4e2m1", "moe_only", False, "mxfp4_moe"),
+            "mxfp4_moe": ("float4e2m1", "moe_only", False, "mxfp4_moe"),
+            "fp4_all": ("float4e2m1", "all", False, "fp4_all"),
         }
-        a_dtype, scope, resolved_name = humming_map[eff]
+        a_dtype, scope, moe_group_quant, resolved_name = humming_map[eff]
         result["resolved"] = resolved_name
         if model_path is not None and Path(model_path).is_dir():
             overlay = stage_humming_actquant_overlay(
                 Path(model_path),
                 a_dtype=a_dtype,
                 scope=scope,
+                moe_group_quant=moe_group_quant,
                 cache_root=cache_root,
                 dry_run=dry_run,
             )
@@ -481,8 +672,16 @@ def resolve_activation_quant(
     if is_itq:
         # Chimachima / kaiPTQ ITQ trellis checkpoints (built-in FWHT256):
         # `int8_row` fuses FWHT256 + SwiGLU + FWHT256 + per-row INT8 quantization in CUDA.
+        # `mxfp4_row` (sm_100+) and `int4_row` (sm_75..sm_89) execute pure 4-bit activation
+        # GEMMs with ephemeral on-the-fly chunk decode (0% stored target weight modification).
         # Raising DECODE_ROWS to 1536 keeps B=32 MTP K=3 (R=1024) on fused ITQ GEMV (+53.8% B32 MTP!).
-        if eff in ("fp8_row", "fp8_moe", "fp8_all"):
+        if eff in _FP4_MODES:
+            result["resolved"] = "mxfp4_row"
+            result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "mxfp4_row"
+        elif eff in _I4_MODES:
+            result["resolved"] = "int4_row"
+            result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "int4_row"
+        elif eff in ("fp8_row", "fp8_moe", "fp8_all"):
             result["resolved"] = "fp8_row"
             result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "fp8_row"
         else:
@@ -493,8 +692,14 @@ def resolve_activation_quant(
             result["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"] = "128"
         return result
 
-    # Standard GGUF MoE (Dondon, Unsloth, suisui, etc.) — Wave 2b zero-staging fused MoE pair!
-    if eff in ("fp8_row", "fp8_moe", "fp8_all"):
+    # Standard GGUF MoE (Dondon, GSQ-RCO, Unsloth, suisui, etc.) — Wave 2b zero-staging fused MoE pair!
+    if eff in _FP4_MODES:
+        result["resolved"] = "mxfp4_row"
+        result["environment"]["KAILLM_ACT_QUANT_MOE"] = "mxfp4_row"
+    elif eff in _I4_MODES:
+        result["resolved"] = "int4_row"
+        result["environment"]["KAILLM_ACT_QUANT_MOE"] = "int4_row"
+    elif eff in ("fp8_row", "fp8_moe", "fp8_all"):
         result["resolved"] = "fp8_row"
         result["environment"]["KAILLM_ACT_QUANT_MOE"] = "fp8_row"
     elif eff == "i8_hybrid":

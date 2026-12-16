@@ -427,6 +427,132 @@ class ActQuantTests(unittest.TestCase):
         self.assertEqual(info1["applied_local_tokens"], 0)
         self.assertEqual(int((b1 != 0).sum().item()), 0)
 
+    def test_4bit_activation_capabilities_and_dispatch(self):
+        # Capability matrix: sm_75..sm_89 -> INT4, sm_90 -> neither, sm_100+ -> FP4 (MXFP4)
+        for cap in ("7.5", "8.0", "8.6", "8.9"):
+            self.assertTrue(act_quant.supports_int4_tensorcore(cap))
+            self.assertFalse(act_quant.supports_fp4_tensorcore(cap))
+        self.assertFalse(act_quant.supports_int4_tensorcore("9.0"))
+        self.assertFalse(act_quant.supports_fp4_tensorcore("9.0"))
+        for cap in ("10.0", "12.0", "12.1"):
+            self.assertFalse(act_quant.supports_int4_tensorcore(cap))
+            self.assertTrue(act_quant.supports_fp4_tensorcore(cap))
+
+        itq = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
+        gguf = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
+        doki = {"architecture": "qwen4exp", "format": "humming", "humming": True, "itq": False}
+
+        # Blackwell sm_120: mxfp4_row / fp4_row / fp4 on ITQ & GGUF
+        for req in ("mxfp4_row", "fp4_row", "fp4", "mxfp4"):
+            r_itq = act_quant.resolve_activation_quant(req, family=itq, capability="12.0")
+            self.assertEqual(r_itq["resolved"], "mxfp4_row")
+            self.assertEqual(r_itq["environment"]["KAILLM_ITQ_PREFILL_MODE"], "mxfp4_row")
+            self.assertNotIn("KAILLM_ACT_QUANT_DENSE_FP8", r_itq["environment"])
+            self.assertIsNone(r_itq["fallback_reason"])
+
+            r_gguf = act_quant.resolve_activation_quant(req, family=gguf, capability="12.0")
+            self.assertEqual(r_gguf["resolved"], "mxfp4_row")
+            self.assertEqual(r_gguf["environment"]["KAILLM_ACT_QUANT_MOE"], "mxfp4_row")
+            self.assertIsNone(r_gguf["fallback_reason"])
+
+        # Ampere sm_86: i4_row / i4 on ITQ & GGUF
+        for req in ("i4_row", "i4", "int4"):
+            r_itq = act_quant.resolve_activation_quant(req, family=itq, capability="8.6")
+            self.assertEqual(r_itq["resolved"], "int4_row")
+            self.assertEqual(r_itq["environment"]["KAILLM_ITQ_PREFILL_MODE"], "int4_row")
+            self.assertIsNone(r_itq["fallback_reason"])
+
+            r_gguf = act_quant.resolve_activation_quant(req, family=gguf, capability="8.6")
+            self.assertEqual(r_gguf["resolved"], "int4_row")
+            self.assertEqual(r_gguf["environment"]["KAILLM_ACT_QUANT_MOE"], "int4_row")
+            self.assertIsNone(r_gguf["fallback_reason"])
+
+        # Cross-arch fallbacks:
+        #   mxfp4_row on sm_86 -> int4_row; on sm_90 -> fp8_row
+        fb_86 = act_quant.resolve_activation_quant("mxfp4_row", family=itq, capability="8.6")
+        self.assertEqual(fb_86["resolved"], "int4_row")
+        self.assertEqual(fb_86["environment"]["KAILLM_ITQ_PREFILL_MODE"], "int4_row")
+        self.assertIn("8.6", fb_86["fallback_reason"])
+
+        fb_90 = act_quant.resolve_activation_quant("mxfp4_row", family=itq, capability="9.0")
+        self.assertEqual(fb_90["resolved"], "fp8_row")
+        self.assertIn("9.0", fb_90["fallback_reason"])
+
+        #   i4_moe on sm_120 -> mxfp4_moe; on sm_90 -> fp8_moe
+        fb_120 = act_quant.resolve_activation_quant("i4_moe", family=doki, capability="12.0")
+        self.assertEqual(fb_120["resolved"], "mxfp4_moe")
+        self.assertIn("12.0", fb_120["fallback_reason"])
+
+        fb_90_i4 = act_quant.resolve_activation_quant("i4_moe", family=doki, capability="9.0")
+        self.assertEqual(fb_90_i4["resolved"], "fp8_moe")
+        self.assertIn("9.0", fb_90_i4["fallback_reason"])
+
+    def test_dokidoki_native_4bit_humming_patching_sm86_and_sm120(self):
+        # Exact Dokidoki 20GB native schema: dense uint8 gs=128, layer 0 s3_g64, layers 1..39 s4_g64/s4_g128
+        cfg = {
+            "quantization_config": {
+                "quant_method": "humming",
+                "b_dtype": "uint8",
+                "bs_dtype": "bfloat16",
+                "weight_scale_group_size": 128,
+                "has_zero_point": False,
+                "dynamic": {
+                    "+:.*layers\\.0\\.mlp\\.experts\\..*": {"b_dtype": "uint3", "weight_scale_group_size": 64},
+                    "+:.*layers\\.1\\.mlp\\.experts\\..*": {"b_dtype": "uint4", "weight_scale_group_size": 128},
+                    "+:.*layers\\.10\\.mlp\\.experts\\..*": {"b_dtype": "uint4", "weight_scale_group_size": 64},
+                    "+:.*layers\\.11\\.mlp\\.experts\\..*": {"b_dtype": "uint4", "weight_scale_group_size": 64, "has_zero_point": True},
+                },
+            }
+        }
+
+        # sm_86 i4_moe (dynamic_token): s3_g64, s4_g128, s4_g64 (no ZP) -> int4; ZP-4b -> int8; dense untouched
+        p_i4 = act_quant.patch_humming_config(cfg, a_dtype="int4", scope="moe_only", moe_group_quant=False)
+        q_i4 = p_i4["quantization_config"]
+        self.assertNotIn("a_dtype", q_i4)
+        self.assertEqual(q_i4["b_dtype"], "uint8")  # stored weights untouched
+        dyn = q_i4["dynamic"]
+        for k in ("+:.*layers\\.0\\.mlp\\.experts\\..*", "+:.*layers\\.1\\.mlp\\.experts\\..*", "+:.*layers\\.10\\.mlp\\.experts\\..*"):
+            self.assertEqual(dyn[k]["a_dtype"], "int4")
+            self.assertEqual(dyn[k]["input_quant_mode"], "dynamic_token")
+            self.assertEqual(dyn[k]["input_scale_group_size"], 0)
+            self.assertEqual(dyn[k]["input_scale_dtype"], "float32")
+            self.assertFalse(dyn[k]["allow_fallback"])
+        # Asymmetric 4-bit (has_zero_point=True) cleanly degrades to int8
+        self.assertEqual(dyn["+:.*layers\\.11\\.mlp\\.experts\\..*"]["a_dtype"], "int8")
+
+        # sm_86 i4_moe_group (dynamic_group matching weight_scale_group_size=64/128)
+        p_i4g = act_quant.patch_humming_config(cfg, a_dtype="int4", scope="moe_only", moe_group_quant=True)
+        dyng = p_i4g["quantization_config"]["dynamic"]
+        self.assertEqual(dyng["+:.*layers\\.0\\.mlp\\.experts\\..*"]["input_quant_mode"], "dynamic_group")
+        self.assertEqual(dyng["+:.*layers\\.0\\.mlp\\.experts\\..*"]["input_scale_group_size"], 64)
+        self.assertEqual(dyng["+:.*layers\\.1\\.mlp\\.experts\\..*"]["input_quant_mode"], "dynamic_group")
+        self.assertEqual(dyng["+:.*layers\\.1\\.mlp\\.experts\\..*"]["input_scale_group_size"], 128)
+        self.assertEqual(dyng["+:.*layers\\.11\\.mlp\\.experts\\..*"]["a_dtype"], "int8")
+        self.assertEqual(dyng["+:.*layers\\.11\\.mlp\\.experts\\..*"]["input_quant_mode"], "dynamic_token")
+
+        # sm_86 i4_all: dense uint8 degrades to int8 dynamic_group(128), MoE stays int4
+        p_i4all = act_quant.patch_humming_config(cfg, a_dtype="int4", scope="all", moe_group_quant=False)
+        self.assertEqual(p_i4all["quantization_config"]["a_dtype"], "int8")
+        self.assertEqual(p_i4all["quantization_config"]["input_quant_mode"], "dynamic_group")
+        self.assertEqual(p_i4all["quantization_config"]["input_scale_group_size"], 128)
+
+        # sm_120 mxfp4_moe (float4e2m1): <=3b layer 0 gets float4e2m1, 4b layers degrade cleanly to float8e4m3
+        p_fp4 = act_quant.patch_humming_config(cfg, a_dtype="float4e2m1", scope="moe_only")
+        dyn4 = p_fp4["quantization_config"]["dynamic"]
+        self.assertEqual(dyn4["+:.*layers\\.0\\.mlp\\.experts\\..*"]["a_dtype"], "float4e2m1")
+        self.assertEqual(dyn4["+:.*layers\\.0\\.mlp\\.experts\\..*"]["input_quant_mode"], "dynamic_token")
+        self.assertFalse(dyn4["+:.*layers\\.0\\.mlp\\.experts\\..*"]["allow_fallback"])
+        self.assertEqual(dyn4["+:.*layers\\.1\\.mlp\\.experts\\..*"]["a_dtype"], "float8e4m3")
+        self.assertEqual(dyn4["+:.*layers\\.10\\.mlp\\.experts\\..*"]["a_dtype"], "float8e4m3")
+
+        # CLI choices in serve.py and kaillm/cli.py stay in sync with ACTIVATION_QUANT_MODES
+        from kaillm import cli as kaillm_cli
+        serve_act_action = next(a for a in serve.parser()._actions if a.dest == "activation_quant")
+        self.assertEqual(tuple(serve_act_action.choices), act_quant.ACTIVATION_QUANT_MODES)
+        cli_sub = next(a for a in kaillm_cli.parser()._actions if isinstance(a, type(kaillm_cli.parser()._subparsers._group_actions[0])))
+        cli_serve_act = next(a for a in cli_sub.choices["serve"]._actions if a.dest == "activation_quant")
+        self.assertEqual(tuple(cli_serve_act.choices), act_quant.ACTIVATION_QUANT_MODES)
+
 
 if __name__ == "__main__":
     unittest.main()

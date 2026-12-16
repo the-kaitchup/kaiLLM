@@ -725,10 +725,12 @@ def parser():
                             "max-speed/ultra (fast + --trust-me-bro 1)")
     serve.add_argument("--activation-quant", "--act", dest="activation_quant",
                        choices=("none", "off", "auto", "i8", "int8", "i8_row", "i8_hybrid", "fp8", "fp8_row",
-                                "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
+                                "i8_moe", "fp8_moe", "i8_all", "fp8_all",
+                                "i4", "int4", "i4_row", "i4_moe", "i4_moe_group", "i4_all",
+                                "fp4", "mxfp4", "fp4_row", "mxfp4_row", "fp4_moe", "mxfp4_moe", "fp4_all"),
                        default=None,
-                       help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
-                            "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none)")
+                       help="Enable dynamic 4-bit or 8-bit activation quantization across Dondon/GSQ-RCO, Chimachima, and Dokidoki "
+                            "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act i4_moe, --act mxfp4_row, --act none)")
     serve.add_argument("--loop-breaker", dest="loop_breaker", default=None,
                        help="Zero-overhead reasoning hesitation loop-breaker via lm_head output bias "
                             "(off, hmm3, mild, strong, hmm3:<lam>, or ids:<id1,id2,...>:<lam>)")
