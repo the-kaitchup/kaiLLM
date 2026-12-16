@@ -1881,6 +1881,134 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         finally:
             rs_mod.rejection_sample = orig_rsu_fn
 
+    def test_moe_batch_top_e_consolidation_padding_prefill_guard_and_tile_bound(self):
+        """#204: KAILLM_QWEN4_MOE_BATCH_TOP_E consolidates decode routing across ITQ & stock MoE safely."""
+        import sys
+        import types
+
+        # 1. Config parsing: MTP excluded, default KEEP_EDGES=0 hits all 40 layers, KEEP_EDGES=2 protects edges.
+        cfg = SimpleNamespace(num_experts=256, num_hidden_layers=40)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_MOE_BATCH_TOP_E": "16",
+                "KAILLM_QWEN4_MOE_BATCH_TOP_E_KEEP_EDGES": "0",
+                "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "mtp.layers.40.mlp"), (0, 0))
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "model.layers.0.mlp"), (16, 512))
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "model.layers.39.mlp"), (16, 512))
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_MOE_BATCH_TOP_E": "16", "KAILLM_QWEN4_MOE_BATCH_TOP_E_KEEP_EDGES": "2"},
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "model.layers.0.mlp"), (0, 0))
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "model.layers.2.mlp")[0], 16)
+            self.assertEqual(rp._parse_moe_batch_top_e_config(cfg, "model.layers.39.mlp"), (0, 0))
+
+        # 2. Padding exclusion & all-padded FULL CUDA graph capture safety.
+        fake_fc_mod = types.ModuleType("vllm.forward_context")
+        state = {"avail": True, "fc": None}
+        fake_fc_mod.is_forward_context_available = lambda: state["avail"]
+        fake_fc_mod.get_forward_context = lambda: state["fc"]
+
+        torch.manual_seed(7)
+        logits = torch.full((64, 256), -5.0, dtype=torch.float32)
+        # First 32 active rows prefer experts 0..15; last 32 padded rows have HUGE logits on experts 200..231!
+        logits[:32, :16] = torch.randn((32, 16)) + 6.0
+        logits[32:, 200:232] = 20.0
+        is_pad = torch.cat([torch.zeros(32, dtype=torch.bool), torch.ones(32, dtype=torch.bool)])
+
+        with mock.patch.dict(sys.modules, {"vllm.forward_context": fake_fc_mod}):
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="FULL"),
+                batch_descriptor=None,
+                attn_metadata={"gdn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0)},
+                is_padding=is_pad,
+            )
+            masked = rp._consolidate_router_logits_batch_top_e(logits, top_e=16, min_experts=4)
+            finite_experts = torch.nonzero(torch.isfinite(masked[0]), as_tuple=False).squeeze(-1).tolist()
+            self.assertEqual(sorted(finite_experts), list(range(16)))
+            # Padded rows MUST also be masked to the EXACT same 16 experts (zero extra experts loaded!).
+            finite_padded = torch.nonzero(torch.isfinite(masked[40]), as_tuple=False).squeeze(-1).tolist()
+            self.assertEqual(sorted(finite_padded), list(range(16)))
+
+            # All-padded CUDA graph capture batch: deterministic valid experts, zero NaNs.
+            state["fc"].is_padding = torch.ones(64, dtype=torch.bool)
+            masked_cap = rp._consolidate_router_logits_batch_top_e(logits, top_e=16, min_experts=8)
+            probs_cap = torch.softmax(masked_cap, dim=-1)
+            self.assertFalse(bool(torch.isnan(probs_cap).any()))
+            self.assertEqual(int(torch.isfinite(masked_cap[0]).sum().item()), 16)
+
+            # 3. End-to-end hook on stock MoERunner.router (GSQ-RCO GGUF / Dokidoki Humming)
+            #    AND prefill/PIECEWISE guard!
+            class _FakeRouter:
+                top_k = 8
+
+                def select_experts(self, hidden_states, router_logits):
+                    probs = torch.softmax(router_logits.float(), dim=-1)
+                    w, ids = torch.topk(probs, self.top_k, dim=-1)
+                    w = w / w.sum(dim=-1, keepdim=True)
+                    return w, ids.to(torch.int32)
+
+            experts_mod = SimpleNamespace(router=_FakeRouter())
+            # Request batch_top_e=6 < router.top_k=8 -> must safely clamp to 8 so topk never sees -inf!
+            rp._attach_decode_only_moe_batch_top_e(
+                experts_mod, batch_top_e=6, min_experts=4, decode_max_tokens=256
+            )
+            wide_logits = torch.randn((64, 256))
+            # Pure decode -> consolidates to exactly 8 unique experts, finite weights summing to 1.0!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="FULL"),
+                batch_descriptor=None,
+                attn_metadata={"gdn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0)},
+                is_padding=None,
+            )
+            w_dec, ids_dec = experts_mod.router.select_experts(torch.zeros((64, 16)), wide_logits)
+            self.assertLessEqual(int(torch.unique(ids_dec).numel()), 8)
+            self.assertFalse(bool(torch.isnan(w_dec).any()))
+            self.assertTrue(torch.allclose(w_dec.sum(dim=-1), torch.ones(64), atol=1e-5))
+
+            # Short tail prefill (T=64 <= 256, num_prefills=1) -> MUST NOT consolidate (> 8 unique experts)!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="NONE"),
+                batch_descriptor=None,
+                attn_metadata={"gdn": SimpleNamespace(num_prefills=1, num_prefill_tokens=64)},
+                is_padding=None,
+            )
+            _, ids_pre = experts_mod.router.select_experts(torch.zeros((64, 16)), wide_logits)
+            self.assertGreater(int(torch.unique(ids_pre).numel()), 32)
+
+            # PIECEWISE CUDA graph -> MUST NOT consolidate!
+            state["fc"] = SimpleNamespace(
+                cudagraph_runtime_mode=SimpleNamespace(name="PIECEWISE"),
+                batch_descriptor=None,
+                attn_metadata={"gdn": SimpleNamespace(num_prefills=0, num_prefill_tokens=0)},
+                is_padding=None,
+            )
+            _, ids_pw = experts_mod.router.select_experts(torch.zeros((64, 16)), wide_logits)
+            self.assertGreater(int(torch.unique(ids_pw).numel()), 32)
+
+        # 4. Mathematical proof check of tight tile bound: min(R, R // bm + eff_e) >= sum ceil(c_e / bm).
+        rng = torch.Generator().manual_seed(123)
+        for R in (1, 16, 17, 18, 25, 64, 256, 512, 768, 2048):
+            for eff_e in (1, 2, 8, 12, 16, 32, 48):
+                for bm in (4, 8):
+                    bound = min(R, R // bm + eff_e)
+                    ids_rand = torch.randint(0, eff_e, (R,), generator=rng)
+                    counts = torch.bincount(ids_rand, minlength=eff_e)
+                    total = int(((counts + bm - 1) // bm).sum().item())
+                    self.assertLessEqual(total, bound, f"R={R}, eff_e={eff_e}, bm={bm}")
+                    # Adversarial: maximize remainder-1 experts
+                    rem_e = min(eff_e, R)
+                    adv = [1] * rem_e
+                    adv[0] += R - rem_e
+                    total_adv = sum((c + bm - 1) // bm for c in adv)
+                    self.assertLessEqual(total_adv, bound)
+
 
 if __name__ == "__main__":
     unittest.main()

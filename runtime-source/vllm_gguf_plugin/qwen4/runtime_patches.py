@@ -499,6 +499,91 @@ def _parse_moe_prune_config(config, prefix: str) -> tuple[float, float, int, int
     return prob_thresh, cum_prob, min_k, _resolve_decode_skip_max_tokens()
 
 
+def _parse_moe_batch_top_e_config(config, prefix: str) -> tuple[int, int]:
+    """Return `(batch_top_e, decode_max_tokens)` for decode-only batch expert consolidation.
+
+    Controlled by:
+      - `KAILLM_QWEN4_MOE_BATCH_TOP_E`: max unique experts across a decode/verify batch (`0` = off;
+        e.g. `48, 32, 24, 16, 12, 8`). Cuts unique experts loaded per layer from up to `222` down
+        to `E` across `B=1..8` & high-`K` verify passes while keeping all 40 layers + `top_k` intact!
+      - `KAILLM_QWEN4_MOE_BATCH_TOP_E_KEEP_EDGES`: leading/trailing edge layers excluded (default `0`,
+        so 4 edge layers do not dominate total HBM traffic).
+      - Strictly gated by `_is_true_decode_pass(T, decode_max_tokens)` (prefill & PIECEWISE untouched).
+    """
+    if _is_mtp_prefix(prefix):
+        return 0, 0
+    raw_e = os.environ.get("KAILLM_QWEN4_MOE_BATCH_TOP_E", "").strip()
+    if not raw_e:
+        return 0, 0
+    req_e = int(raw_e)
+    if req_e <= 0:
+        return 0, 0
+    num_experts = int(getattr(config, "num_experts", 256))
+    if req_e >= num_experts:
+        return 0, 0
+    layer_idx = _extract_layer_idx(prefix)
+    if layer_idx is None:
+        return 0, 0
+    raw_ke = os.environ.get("KAILLM_QWEN4_MOE_BATCH_TOP_E_KEEP_EDGES", "0").strip()
+    keep_edges = max(0, int(raw_ke)) if raw_ke else 0
+    num_layers = int(getattr(config, "num_hidden_layers", 40))
+    if layer_idx < keep_edges or layer_idx >= num_layers - keep_edges:
+        return 0, 0
+    raw_dec = os.environ.get("KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS", "").strip()
+    decode_max_tokens = int(raw_dec) if (raw_dec and int(raw_dec) > 0) else 512
+    return req_e, decode_max_tokens
+
+
+def _get_active_padding_mask(num_tokens: int, device: torch.device) -> torch.Tensor | None:
+    """Return ForwardContext's static GPU `is_padding` bool mask `[num_tokens]` if active."""
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+
+        if not is_forward_context_available():
+            return None
+        is_pad = getattr(get_forward_context(), "is_padding", None)
+        if (
+            torch.is_tensor(is_pad)
+            and is_pad.ndim == 1
+            and is_pad.shape[0] == num_tokens
+            and is_pad.device == device
+        ):
+            return is_pad
+    except Exception:
+        pass
+    return None
+
+
+def _consolidate_router_logits_batch_top_e(
+    router_logits: torch.Tensor,
+    top_e: int,
+    min_experts: int,
+) -> torch.Tensor:
+    """Restrict a decode/verify batch's MoE routing to the top-`eff_e` batch experts (CUDA-graph-safe).
+
+    Computes per-expert summed softmax mass across non-padding tokens (excluding padded FULL
+    CUDA-graph rows via `ForwardContext.is_padding`, zero host syncs), keeps `eff_e = max(min_experts,
+    top_e)` experts, and masks all other experts to `-inf` BEFORE standard `top_k` selection &
+    renormalization. Padded rows are masked to the exact same `eff_e` experts so zero extra
+    experts are ever loaded from HBM.
+    """
+    num_tokens, num_experts = int(router_logits.shape[0]), int(router_logits.shape[-1])
+    eff_e = max(int(min_experts), int(top_e))
+    if num_tokens <= 1 or eff_e >= num_experts:
+        return router_logits
+    probs = torch.softmax(router_logits.float(), dim=-1)
+    is_pad = _get_active_padding_mask(num_tokens, router_logits.device)
+    if is_pad is not None:
+        active = (~is_pad).unsqueeze(-1).to(probs.dtype)
+        imp = (probs * active).sum(dim=0)
+    else:
+        imp = probs.sum(dim=0)
+    _, top_e_idx = torch.topk(imp, eff_e, dim=0)
+    mask = torch.zeros(num_experts, dtype=torch.bool, device=router_logits.device)
+    mask.scatter_(0, top_e_idx, True)
+    return router_logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+
+
 def _prune_routed_experts_tensor(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -807,6 +892,48 @@ def _attach_decode_only_moe_topk(
     router._kaillm_decode_topk_wrapped = True
 
 
+def _attach_decode_only_moe_batch_top_e(
+    experts_mod,
+    *,
+    batch_top_e: int,
+    min_experts: int,
+    decode_max_tokens: int,
+) -> None:
+    """Wrap `Qwen4ITQExperts` or stock `MoERunner.router` for decode-only batch top-E consolidation."""
+    if batch_top_e <= 0 or decode_max_tokens <= 0 or experts_mod is None:
+        return
+    if type(experts_mod).__name__ == "Qwen4ITQExperts":
+        experts_mod._kaillm_batch_top_e = int(batch_top_e)
+        experts_mod._kaillm_batch_top_e_max_tokens = int(decode_max_tokens)
+        return
+
+    router = getattr(experts_mod, "router", None)
+    if router is None or getattr(router, "_kaillm_batch_top_e_wrapped", False):
+        return
+    orig_select = getattr(router, "select_experts", None)
+    if not callable(orig_select):
+        return
+    # Stock `orig_select` selects `router.top_k` experts before any outer top_k truncation;
+    # keep at least `max(min_experts, router.top_k)` finite experts so `topk_softmax` never sees -inf.
+    eff_min = max(int(min_experts), int(getattr(router, "top_k", min_experts) or min_experts))
+
+    @wraps(orig_select)
+    def _select_experts_batch_top_e(
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *args,
+        **kwargs,
+    ):
+        if _is_true_decode_pass(hidden_states.shape[0], decode_max_tokens):
+            router_logits = _consolidate_router_logits_batch_top_e(
+                router_logits, batch_top_e, eff_min
+            )
+        return orig_select(hidden_states, router_logits, *args, **kwargs)
+
+    router.select_experts = _select_experts_batch_top_e
+    router._kaillm_batch_top_e_wrapped = True
+
+
 def _patch_quant_embed_and_hc_dtype() -> None:
     from vllm.models.qwen4_exp.nvidia import model as model_mod
     from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
@@ -825,6 +952,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             config = vllm_config.model_config.hf_text_config
             full_k, eff_k, decode_max_tokens = _parse_moe_topk_config(config, prefix)
             prob_thresh, cum_prob, min_k, prune_max_tokens = _parse_moe_prune_config(config, prefix)
+            batch_top_e, bte_max_tokens = _parse_moe_batch_top_e_config(config, prefix)
             is_mtp = _is_mtp_prefix(prefix)
             layer_idx = _extract_layer_idx(prefix)
             skip_moe_layers = (
@@ -921,6 +1049,13 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                         decode_max_tokens=prune_max_tokens,
                         renormalize=renormalize,
                     )
+                if not skip_routed_this_layer and batch_top_e > 0:
+                    _attach_decode_only_moe_batch_top_e(
+                        self.experts,
+                        batch_top_e=batch_top_e,
+                        min_experts=eff_k if eff_k > 0 else full_k,
+                        decode_max_tokens=bte_max_tokens,
+                    )
                 self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
                 return
 
@@ -955,6 +1090,13 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     min_k=min_k,
                     decode_max_tokens=prune_max_tokens,
                     renormalize=renormalize,
+                )
+            if not skip_routed_this_layer and batch_top_e > 0:
+                _attach_decode_only_moe_batch_top_e(
+                    getattr(self, "experts", None),
+                    batch_top_e=batch_top_e,
+                    min_experts=full_k if decode_max_tokens > 0 else (eff_k if eff_k > 0 else full_k),
+                    decode_max_tokens=bte_max_tokens,
                 )
             return result
 

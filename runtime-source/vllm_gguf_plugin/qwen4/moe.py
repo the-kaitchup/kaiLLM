@@ -22,7 +22,7 @@ from torch import nn
 from ..inkling import blackwell
 from ..inkling.iq_cuda import build_grouped_tiles_small
 from ..inkling.itq_moe import DECODE_ROWS, ITQExpertStage, _check, _default_prefill_mode, _lib
-from .runtime_patches import _is_true_decode_pass
+from .runtime_patches import _consolidate_router_logits_batch_top_e, _is_true_decode_pass
 
 
 def _qwen4_itq_gemv(
@@ -35,6 +35,7 @@ def _qwen4_itq_gemv(
     act_div: int,
     dev: torch.device,
     stream: int,
+    grouped_tiles: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Tuned ITQ GEMV dispatcher for Qwen4-Exp shapes."""
     from ..inkling import itq_moe_fast
@@ -44,6 +45,19 @@ def _qwen4_itq_gemv(
     t4, t2 = st.tables.get(4), st.tables.get(2)
     t4p = None if t4 is None else t4.data_ptr()
     t2p = None if t2 is None else t2.data_ptr()
+
+    if grouped_tiles is not None:
+        bm_g, perm32, t0, t1, te = grouped_tiles
+        fn_g = flib.itq_moe_gemv_grouped_bm8 if bm_g == 8 else flib.itq_moe_gemv_grouped
+        _check(
+            fn_g(
+                st.words.data_ptr(), st.woff.data_ptr(), st.fmt.data_ptr(), st.wscale.data_ptr(),
+                perm32.data_ptr(), t0.data_ptr(), t1.data_ptr(), te.data_ptr(), int(te.shape[0]), act_div,
+                t4p, t2p, xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), st.m, st.n, stream,
+            ),
+            "gemv_grouped_bm8" if bm_g == 8 else "gemv_grouped",
+        )
+        return y
 
     if R <= 8 and st.n >= 1024:
         _check(
@@ -235,6 +249,8 @@ def run_fused_qwen4_itq_pair(
     x: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
+    *,
+    batch_top_e: int = 0,
 ) -> torch.Tensor:
     """Fused Qwen4 ITQ: gate_up -> (FWHT256+sv+pos+SwiGLU+su+FWHT256+quant) -> down -> (FWHT256+sv+pos+combine)."""
     from ..inkling import itq_moe_fast
@@ -250,7 +266,19 @@ def run_fused_qwen4_itq_pair(
     pos_gu_ptr = None if gu.pos is None else gu.pos.data_ptr()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
 
-    if R <= DECODE_ROWS:
+    # Under decode-only batch expert consolidation (`batch_top_e > 0`), stay on the grouped
+    # empty-expert-skipping GEMV path up to R=2048 (covers B=8 K=31 top_k=8!) instead of
+    # falling into `_qwen4_itq_prefill` (which dequantizes all 256 experts!), and share one
+    # `build_grouped_tiles_small` across both `gate_up` and `down`.
+    decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
+    if R <= decode_cap:
+        grouped_tiles = None
+        if batch_top_e > 0 and gu.E <= 256 and R >= 16:
+            bm_g = 8 if (R >= batch_top_e * 3 or R >= 64) else 4
+            perm32, t0, t1, te = build_grouped_tiles_small(
+                ids32, R, gu.E, bm_g, max_active_experts=batch_top_e
+            )
+            grouped_tiles = (bm_g, perm32, t0, t1, te)
         xin = x.contiguous()
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
@@ -264,7 +292,7 @@ def run_fused_qwen4_itq_pair(
             ),
             "prep_rows_fast",
         )
-        y_gu = _qwen4_itq_gemv(gu, xq_gu, xs_gu, T, ids32, R, k, dev, stream)
+        y_gu = _qwen4_itq_gemv(gu, xq_gu, xs_gu, T, ids32, R, k, dev, stream, grouped_tiles=grouped_tiles)
         del xq_gu, xs_gu
 
         xq_dn = torch.empty(R * dn.n // 4, dtype=torch.int32, device=dev)
@@ -277,7 +305,7 @@ def run_fused_qwen4_itq_pair(
             "qwen4_post_swiglu_prep_dec",
         )
         del y_gu
-        y_dn = _qwen4_itq_gemv(dn, xq_dn, xs_dn, R, ids32, R, 1, dev, stream)
+        y_dn = _qwen4_itq_gemv(dn, xq_dn, xs_dn, R, ids32, R, 1, dev, stream, grouped_tiles=grouped_tiles)
         del xq_dn, xs_dn
     else:
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -459,12 +487,20 @@ class Qwen4ITQExperts(nn.Module):
         self.itq_gate_up: ITQExpertStage | None = None
         self.itq_down: ITQExpertStage | None = None
         self.comp = None
-        # Optional decode-only dynamic expert pruning hook: (weights, ids) -> (weights, ids)
+        # Optional decode-only dynamic expert pruning & batch top-E consolidation hooks
         self._kaillm_prune_fn = None
         self._kaillm_prune_max_tokens: int = 0
         self._kaillm_skip_decode_max_tokens: int = 0
+        self._kaillm_batch_top_e: int = 0
+        self._kaillm_batch_top_e_max_tokens: int = 0
 
-    def _route_logits(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _route_logits(
+        self, logits: torch.Tensor, active_batch_top_e: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if active_batch_top_e > 0:
+            logits = _consolidate_router_logits_batch_top_e(
+                logits, active_batch_top_e, self.top_k
+            )
         if (
             logits.is_cuda
             and logits.ndim == 2
@@ -490,10 +526,12 @@ class Qwen4ITQExperts(nn.Module):
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         return topk_weights.contiguous(), topk_ids.to(torch.int32).contiguous()
 
-    def _route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _route(
+        self, hidden_states: torch.Tensor, active_batch_top_e: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         out = self.gate(hidden_states)
         logits = out[0] if isinstance(out, tuple) else out
-        return self._route_logits(logits)
+        return self._route_logits(logits, active_batch_top_e=active_batch_top_e)
 
     def forward(
         self,
@@ -508,12 +546,19 @@ class Qwen4ITQExperts(nn.Module):
             if self.comp is not None:
                 out = self.comp(out.float(), hidden_states.float(), 0).to(hidden_states.dtype)
             return out
+        bte_req = int(getattr(self, "_kaillm_batch_top_e", 0) or 0)
+        bte_max = int(getattr(self, "_kaillm_batch_top_e_max_tokens", 0) or 0)
+        active_bte = (
+            max(int(self.top_k), bte_req)
+            if (bte_req > 0 and _is_true_decode_pass(hidden_states.shape[0], bte_max))
+            else 0
+        )
         if router_logits is None:
-            topk_weights, topk_ids = self._route(hidden_states)
+            topk_weights, topk_ids = self._route(hidden_states, active_batch_top_e=active_bte)
         elif router_logits.shape[-1] == self.E and self.E != self.D:
-            topk_weights, topk_ids = self._route_logits(router_logits)
+            topk_weights, topk_ids = self._route_logits(router_logits, active_batch_top_e=active_bte)
         else:
-            topk_weights, topk_ids = self._route(router_logits)
+            topk_weights, topk_ids = self._route(router_logits, active_batch_top_e=active_bte)
         prune_fn = getattr(self, "_kaillm_prune_fn", None)
         prune_max = int(getattr(self, "_kaillm_prune_max_tokens", 0) or 0)
         if (
@@ -533,7 +578,9 @@ class Qwen4ITQExperts(nn.Module):
             and blackwell.enabled(hidden_states)
             and can_fuse_qwen4_itq_pair(gu, dn, int(topk_ids.shape[1]), hidden_states.dtype)
         ):
-            out = run_fused_qwen4_itq_pair(gu, dn, hidden_states, topk_ids, topk_weights)
+            out = run_fused_qwen4_itq_pair(
+                gu, dn, hidden_states, topk_ids, topk_weights, batch_top_e=active_bte
+            )
         else:
             T = hidden_states.shape[0]
             k_act = int(topk_ids.shape[1])
