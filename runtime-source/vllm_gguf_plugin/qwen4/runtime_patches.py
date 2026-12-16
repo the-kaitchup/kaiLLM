@@ -2303,6 +2303,31 @@ def _patch_mtp_draft_cudagraphs() -> None:
             trust_topk = int(raw_ttopk) if raw_ttopk else 0
             raw_ttemp = os.environ.get("KAILLM_QWEN4_MTP_TRUST_TEMP", "0.4").strip()
             trust_temp = max(0.0, float(raw_ttemp)) if raw_ttemp else 0.4
+            raw_cg_topk = os.environ.get("KAILLM_QWEN4_MTP_CONFGATE_TOPK", "8").strip()
+            confgate_topk = int(raw_cg_topk) if raw_cg_topk else 0
+            raw_cg_temp = os.environ.get("KAILLM_QWEN4_MTP_CONFGATE_TEMP", "0.5").strip()
+            confgate_temp = max(0.0, float(raw_cg_temp)) if raw_cg_temp else 0.5
+
+            def _sample_topk_clamped(
+                cur_logits: torch.Tensor, top_k: int, temp_cap: float
+            ) -> torch.Tensor:
+                topk_vals, topk_ids = torch.topk(cur_logits, top_k, dim=-1)
+                if temp_cap <= 0.0:
+                    return topk_ids[:, 0]
+                eff_temp = torch.clamp(temperature, max=temp_cap)
+                pick = base_spec_mod.gumbel_sample(
+                    topk_vals,
+                    idx_mapping,
+                    eff_temp,
+                    seeds,
+                    sample_src_positions,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=None,
+                    logits_cache_col=None,
+                    use_fp64=self.use_fp64_gumbel,
+                )
+                return topk_ids.gather(-1, pick.unsqueeze(-1)).squeeze(-1)
 
             def _sample_trust_draft(cur_logits: torch.Tensor) -> torch.Tensor:
                 # Under TRUST_DRAFT_ALL, target verification (top_k/top_p) is bypassed on draft
@@ -2313,21 +2338,7 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     and draft_logits is not None
                     and trust_temp > 0.0
                 ):
-                    topk_vals, topk_ids = torch.topk(cur_logits, trust_topk, dim=-1)
-                    eff_temp = torch.clamp(temperature, max=trust_temp)
-                    pick = base_spec_mod.gumbel_sample(
-                        topk_vals,
-                        idx_mapping,
-                        eff_temp,
-                        seeds,
-                        sample_src_positions,
-                        apply_temperature=True,
-                        is_drafting=True,
-                        logits_cache=None,
-                        logits_cache_col=None,
-                        use_fp64=self.use_fp64_gumbel,
-                    )
-                    return topk_ids.gather(-1, pick.unsqueeze(-1)).squeeze(-1)
+                    return _sample_topk_clamped(cur_logits, trust_topk, trust_temp)
                 if trust_greedy or draft_logits is None:
                     return cur_logits.argmax(dim=-1)
                 return base_spec_mod.gumbel_sample(
@@ -2342,6 +2353,15 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     logits_cache_col=None,
                     use_fp64=self.use_fp64_gumbel,
                 )
+
+            use_confgate_topk = (
+                conf_gate
+                and direct_shortlist
+                and not trust_draft_all
+                and self.draft_watermarker is None
+                and draft_logits is not None
+                and confgate_topk > 0
+            )
 
             if shortlist_ids is None:
                 if repeat_pen <= 0.0 and not (direct_shortlist and self.draft_watermarker is None):
@@ -2364,6 +2384,8 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     apply_draft_repeat_penalty(logits, idx_mapping, draft_step, recent_buf, repeat_pen)
                 if trust_draft_all and self.draft_watermarker is None:
                     sampled = _sample_trust_draft(logits)
+                elif use_confgate_topk and confgate_topk < logits.shape[-1]:
+                    sampled = _sample_topk_clamped(logits, confgate_topk, confgate_temp)
                 elif draft_logits is not None:
                     use_fast_td = direct_shortlist and self.draft_watermarker is None
                     sampler = (
@@ -2407,6 +2429,8 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     )
                 if trust_draft_all and self.draft_watermarker is None:
                     local_idx = _sample_trust_draft(logits_short)
+                elif use_confgate_topk and confgate_topk < logits_short.shape[-1]:
+                    local_idx = _sample_topk_clamped(logits_short, confgate_topk, confgate_temp)
                 elif draft_logits is not None:
                     local_idx = base_spec_mod.gumbel_sample(
                         logits_short,
@@ -3671,7 +3695,74 @@ def _patch_qwen4_dflash2() -> None:
 
         model_mod._kaillm_dflash2_patched = True
 
-    # 3. DFlashSpeculator.load_draft_model: quant isolation, residual_perm bridge, optional draft shortlist.
+    # 3. DFlash2 CandidateSampler.sample: pure greedy bigram walk (and skip unused
+    # `_cache_draft_logits`) under `KAILLM_T2_LOSSY_ACCEPT_ALL=1` (`TRUST_GREEDY=1` default).
+    try:
+        from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as df2_spec_mod
+    except ImportError:
+        df2_spec_mod = None
+    cs_cls = getattr(df2_spec_mod, "CandidateSampler", None) if df2_spec_mod is not None else None
+    if cs_cls is not None and not getattr(cs_cls, "_kaillm_trust_greedy_patched", False):
+        orig_cs_sample = cs_cls.sample
+
+        @wraps(orig_cs_sample)
+        def _cs_sample_with_trust_greedy(
+            self,
+            candidate_ids,
+            scores,
+            num_reqs,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_tokens,
+            draft_logits,
+            use_fp64,
+        ):
+            trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
+            if trust_all and exact_per <= 0:
+                raw_dg = os.environ.get("KAILLM_QWEN4_DFLASH_TRUST_GREEDY", "1").strip().lower()
+                if raw_dg not in ("0", "false", "no", "off"):
+                    return orig_cs_sample(
+                        self,
+                        candidate_ids,
+                        scores,
+                        num_reqs,
+                        sample_pos,
+                        idx_mapping,
+                        temperature,
+                        seeds,
+                        draft_tokens,
+                        None,
+                        use_fp64,
+                    )
+                raw_dt = os.environ.get("KAILLM_QWEN4_DFLASH_TRUST_TEMP", "").strip()
+                if raw_dt:
+                    temperature = torch.clamp(temperature, max=max(0.0, float(raw_dt)))
+            return orig_cs_sample(
+                self,
+                candidate_ids,
+                scores,
+                num_reqs,
+                sample_pos,
+                idx_mapping,
+                temperature,
+                seeds,
+                draft_tokens,
+                draft_logits,
+                use_fp64,
+            )
+
+        cs_cls.sample = _cs_sample_with_trust_greedy
+        cs_cls._kaillm_trust_greedy_patched = True
+
+    # 4. DFlashSpeculator.load_draft_model: quant isolation, residual_perm bridge, optional draft shortlist.
     try:
         from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec_mod
     except ImportError:

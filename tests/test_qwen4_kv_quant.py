@@ -2928,6 +2928,172 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
             )
         self.assertEqual(opt_calls, [(1, 4), (1, 16)])
 
+    def test_confgate_mtp_topk_clamp_and_dflash2_trust_greedy(self):
+        """#305: ConfGate MTP top-k/temp clamp (both paths) & DFlash2 CandidateSampler greedy bigram walk."""
+        try:
+            from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_mod
+            from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as df2_spec_mod
+        except ImportError:
+            self.skipTest("vllm dflash2 speculator not installed in this Python env")
+
+        rp._patch_mtp_draft_cudagraphs()
+        rp._patch_qwen4_dflash2()
+
+        # 1. ConfGate MTP top-k=8 / temp=0.5 clamp on BOTH shortlist (size 12 > 8) & full (size 16 > 8).
+        class _CGSpec:
+            vocab_size = 16
+            max_num_reqs = 4
+            draft_watermarker = None
+            use_fp64_gumbel = False
+
+            def __init__(self, shortlist_ids=None):
+                self.model = SimpleNamespace(
+                    _kaillm_mtp_shortlist_ids=shortlist_ids,
+                    _kaillm_mtp_shortlist_vocab=16,
+                )
+                n = shortlist_ids.numel() if shortlist_ids is not None else 16
+                self._logits = torch.arange(n, dtype=torch.float32).unsqueeze(0)
+
+            def compute_draft_logits(self, hidden_states, spec_step_idx):
+                return self._logits.clone()
+
+            def _maybe_predict_acceptance(self, *a, **kw):
+                pass
+
+        idx_map = torch.tensor([0], dtype=torch.int32)
+        pos = torch.zeros((1,), dtype=torch.int64)
+        temp = torch.tensor([1.0, 0.0, 0.7, 1.2], dtype=torch.float32)
+        seeds = torch.zeros((4,), dtype=torch.int64)
+        step0 = torch.tensor(0, dtype=torch.int64)
+        dummy_cache = torch.zeros((1, 4, 16), dtype=torch.float32)
+        sl_12 = torch.arange(2, 14, dtype=torch.int64)
+
+        seen_cg = []
+
+        def _spy_cg(logits, idx_m, t_vec, *a, **kw):
+            seen_cg.append((tuple(logits.shape), float(t_vec.max().item()), float(t_vec[1].item())))
+            return torch.tensor([0], dtype=torch.int64)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+                    "KAILLM_T2_SPEC_CONF_GATE": "1",
+                    "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+                    "KAILLM_QWEN4_MTP_REPEAT_PENALTY": "0",
+                },
+                clear=False,
+            ),
+            mock.patch.object(base_spec_mod, "gumbel_sample", side_effect=_spy_cg),
+        ):
+            os.environ.pop("KAILLM_QWEN4_MTP_CONFGATE_TOPK", None)
+            os.environ.pop("KAILLM_QWEN4_MTP_CONFGATE_TEMP", None)
+            t1 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _CGSpec(sl_12), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+            t2 = base_spec_mod.DraftModelSpeculator.sample_draft(
+                _CGSpec(None), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+        self.assertEqual(int(t1[0].item()), 13)  # highest in sl_12 is index 11 -> global 13
+        self.assertEqual(int(t2[0].item()), 15)  # highest in full 16 is 15
+        self.assertEqual(seen_cg, [((1, 8), 0.5, 0.0), ((1, 8), 0.5, 0.0)])
+
+        # Opt-out KAILLM_QWEN4_MTP_CONFGATE_TOPK=0 restores full shortlist width & T=1.2.
+        seen_off = []
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
+                    "KAILLM_T2_SPEC_CONF_GATE": "1",
+                    "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
+                    "KAILLM_QWEN4_MTP_CONFGATE_TOPK": "0",
+                },
+                clear=False,
+            ),
+            mock.patch.object(
+                base_spec_mod,
+                "gumbel_sample",
+                side_effect=lambda l, im, tv, *a, **kw: (seen_off.append((tuple(l.shape), float(tv.max().item()))) or l.argmax(dim=-1)),
+            ),
+        ):
+            base_spec_mod.DraftModelSpeculator.sample_draft(
+                _CGSpec(sl_12), torch.zeros((1, 4)), pos, idx_map, temp, seeds, step0, dummy_cache
+            )
+        self.assertEqual(len(seen_off), 1)
+        self.assertEqual(seen_off[0][0], (1, 12))
+        self.assertAlmostEqual(seen_off[0][1], 1.2, places=5)
+
+        # 2. DFlash2 CandidateSampler.sample under TRUST_DRAFT_ALL=1 passes draft_logits=None (greedy walk & skips cache!).
+        cs_stub = SimpleNamespace(num_steps=7, top_k=16, scores=torch.zeros((1, 7, 16)), cached_candidate_ids=torch.zeros((1, 7, 16), dtype=torch.int64))
+        cs_calls = []
+
+        class _FakeWalkKernel:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    # args: scores, cand_ids, pos, idx_map, temperature, ...
+                    cs_calls.append((float(args[4].max().item()), bool(kwargs["SAMPLE_PROBABILISTIC"])))
+                return _launch
+
+        cache_calls = []
+        cs_stub._cache_draft_logits = lambda *a, **kw: cache_calls.append(True)
+        cands = torch.zeros((1, 7, 16), dtype=torch.int64)
+        sc = torch.zeros((1, 7, 16, 16), dtype=torch.float32)
+        spos = torch.zeros((7,), dtype=torch.int64)
+        imap = torch.zeros((7,), dtype=torch.int32)
+        dtoks = torch.zeros((1, 7), dtype=torch.int64)
+        dlog = torch.zeros((1, 7, 32), dtype=torch.float32)
+
+        with mock.patch.object(df2_spec_mod, "_selector_walk_kernel", _FakeWalkKernel()):
+            # Default DFLASH_TRUST_GREEDY=1 under LOSSY_ACCEPT_ALL=1 -> SAMPLE_PROBABILISTIC=False & 0 cache writes!
+            with mock.patch.dict(os.environ, {"KAILLM_T2_LOSSY_ACCEPT_ALL": "1"}, clear=False):
+                os.environ.pop("KAILLM_QWEN4_DFLASH_TRUST_GREEDY", None)
+                df2_spec_mod.CandidateSampler.sample(
+                    cs_stub, cands, sc, 1, spos, imap, temp, seeds, dtoks, dlog, False
+                )
+            self.assertEqual(cs_calls[-1][1], False)
+            self.assertEqual(len(cache_calls), 0)
+
+            # DFLASH_TRUST_GREEDY=0 + DFLASH_TRUST_TEMP=0.4 -> probabilistic with clamped temp <= 0.4!
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
+                    "KAILLM_QWEN4_DFLASH_TRUST_GREEDY": "0",
+                    "KAILLM_QWEN4_DFLASH_TRUST_TEMP": "0.4",
+                },
+                clear=False,
+            ):
+                df2_spec_mod.CandidateSampler.sample(
+                    cs_stub, cands, sc, 1, spos, imap, temp, seeds, dtoks, dlog, False
+                )
+            self.assertAlmostEqual(cs_calls[-1][0], 0.4, places=5)
+            self.assertEqual(cs_calls[-1][1], True)
+            self.assertEqual(len(cache_calls), 1)
+
+            # LOSSY_ACCEPT_ALL=0 (lossless / ConfGate) -> untouched full temp & draft_logits!
+            with mock.patch.dict(os.environ, {"KAILLM_T2_LOSSY_ACCEPT_ALL": "0"}, clear=False):
+                df2_spec_mod.CandidateSampler.sample(
+                    cs_stub, cands, sc, 1, spos, imap, temp, seeds, dtoks, dlog, False
+                )
+            self.assertAlmostEqual(cs_calls[-1][0], 1.2, places=5)
+            self.assertEqual(cs_calls[-1][1], True)
+            self.assertEqual(len(cache_calls), 2)
+
+            # LOSSY_ACCEPT_ALL=1 + EXACT_PERIOD>0 -> keep draft_logits cached for exact step!
+            with mock.patch.dict(
+                os.environ,
+                {"KAILLM_T2_LOSSY_ACCEPT_ALL": "1", "KAILLM_T2_SPEC_EXACT_PERIOD": "3"},
+                clear=False,
+            ):
+                df2_spec_mod.CandidateSampler.sample(
+                    cs_stub, cands, sc, 1, spos, imap, temp, seeds, dtoks, dlog, False
+                )
+            self.assertAlmostEqual(cs_calls[-1][0], 1.2, places=5)
+            self.assertEqual(cs_calls[-1][1], True)
+            self.assertEqual(len(cache_calls), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
