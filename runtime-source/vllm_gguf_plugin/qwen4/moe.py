@@ -325,15 +325,19 @@ def run_fused_qwen4_itq_pair(
     pos_gu_ptr = None if gu.pos is None else gu.pos.data_ptr()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
 
-    # Under decode-only batch expert consolidation (`batch_top_e > 0`), stay on the grouped
-    # empty-expert-skipping GEMV path up to R=2048 (covers B=8 K=31 top_k=8!) instead of
-    # falling into `_qwen4_itq_prefill` (which dequantizes all 256 experts!), and share one
-    # `build_grouped_tiles_small` across both `gate_up` and `down`.
-    # Optional `KAILLM_ITQ_PREFILL_MIN_R` lowers the Tensor-Core prefill/verify cutoff (e.g.
-    # `128` or `256`) so batched `B=4/8` spec-verify can also use `mxfp4_row`/`fp8_row`/`int8_row`.
+    # Stay on fused packed-weight grouped-BM8 GEMV up to R=2048 (covers B=8 K=31 top_k=8!)
+    # instead of falling off the DECODE_ROWS=512 cliff into `_qwen4_itq_prefill` (which decodes
+    # all 256 experts into workspace — 45-73 GB HBM traffic vs 8-13 GB for grouped-BM8!), and
+    # share ONE `build_grouped_tiles_small` across both `gate_up` and `down`.
+    # Explicit `KAILLM_ITQ_PREFILL_MIN_R` or `KAILLM_ITQ_MOE_DECODE_ROWS` still overrides.
     raw_min_r = os.environ.get("KAILLM_ITQ_PREFILL_MIN_R", "").strip()
+    raw_dec_r = os.environ.get("KAILLM_ITQ_MOE_DECODE_ROWS", "").strip()
     if raw_min_r and batch_top_e <= 0:
         decode_cap = max(0, int(raw_min_r) - 1)
+    elif raw_dec_r and batch_top_e <= 0:
+        decode_cap = max(0, int(raw_dec_r))
+    elif gu.E <= 256:
+        decode_cap = max(DECODE_ROWS, 2048)
     else:
         decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
     if R <= decode_cap:
@@ -344,6 +348,11 @@ def run_fused_qwen4_itq_pair(
                 ids32, R, gu.E, bm_g, max_active_experts=batch_top_e
             )
             grouped_tiles = (bm_g, perm32, t0, t1, te)
+        else:
+            grouped_min_r = int(os.environ.get("KAILLM_ITQ_GROUPED_MIN_R", "384") or "384")
+            if grouped_min_r > 0 and R >= grouped_min_r and gu.E <= 256:
+                perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, gu.E, 8)
+                grouped_tiles = (8, perm32, t0, t1, te)
         xin = x.contiguous()
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):

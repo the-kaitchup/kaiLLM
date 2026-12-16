@@ -4219,6 +4219,9 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("moe_dense_i4_gs64_fwht256_combine", moe_src)
         self.assertIn("qwen4_post_swiglu_prep_int4", moe_src)
         self.assertIn("qwen4_post_swiglu_prep_mxfp4", moe_src)
+        # Verify #422/#424 B=4/8 verify decode_cap=2048 + shared grouped_bm8 fix (no DECODE_ROWS=512 cliff!)
+        self.assertIn('elif gu.E <= 256:\n        decode_cap = max(DECODE_ROWS, 2048)', moe_src)
+        self.assertIn('KAILLM_ITQ_GROUPED_MIN_R', moe_src)
 
 
 if __name__ == "__main__":
