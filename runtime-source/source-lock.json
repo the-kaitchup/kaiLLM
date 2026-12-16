@@ -4,7 +4,7 @@
   "compatible_base": "The exact compatible full base source is included in the release runtime wheel.",
   "source_files": {
     "deployment/serve.py": "089ba376a81b7ed89c15c5ca340cc92107baf6869f76e379c12f5b7fa53aeb03",
-    "deployment/serving-catalog.json": "1116d6241761857b28a3c864eeb91e41902524a855e99867a3dba4697d679cd7",
+    "deployment/serving-catalog.json": "0f9ce10afabf3e8f08c65ce15219ff894cbb69b85bdf7eb489b9021262183000",
     "deployment/sitecustomize.py": "7bf5ab5b8b6cfb6473c1c233d6b7d34ff5f7a5a77ebdc2c043c686fc8507a06f",
     "gguf-reader/LICENSE": "ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38",
     "gguf-reader/gguf/__init__.py": "3ccfc0104cd7ea88c6028743b7bf3f2c89b5f474425de03a217a6072320d7c2f",
@@ -397,7 +397,7 @@
     "vllm_gguf_plugin/native/policy.py": "14eb718aacc0e7fb93fb6f4ed3f08881f55631563e7bc0144b58bc489c6db9ce",
     "vllm_gguf_plugin/native/runtime.py": "21f204aa3ea7513f38f9c25b7c8f3aacacb8c3095f844fcdad06b4d59c4add1c",
     "vllm_gguf_plugin/native/scheduling.py": "3d5cc6518a6efa95d0e2572b50a3906502f4062cb6358e58e533d666df7aa779",
-    "vllm_gguf_plugin/native/serving-catalog.json": "1116d6241761857b28a3c864eeb91e41902524a855e99867a3dba4697d679cd7",
+    "vllm_gguf_plugin/native/serving-catalog.json": "0f9ce10afabf3e8f08c65ce15219ff894cbb69b85bdf7eb489b9021262183000",
     "vllm_gguf_plugin/native/spark.py": "e4480c757368653ebf1971f263affb0a158081d6cdd05d89227379ec1a165115",
     "vllm_gguf_plugin/ops.py": "85f3060f6bcc500cc97780840c43c9221d5ef2969948c78abced5c309979ef47",
     "vllm_gguf_plugin/plugin.py": "e7a683e83ba66d97200c9a60137c8940dc17e806af297ca4c282336a6aa65f8e",
