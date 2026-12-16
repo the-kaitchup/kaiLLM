@@ -432,7 +432,25 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         )
     if getattr(args, "speculative_config", None):
         spec = json.loads(args.speculative_config)
-        tokens = int(spec.get("num_speculative_tokens", tokens))
+        if args.spec_tokens is not None:
+            if args.spec_tokens == 0:
+                spec = None
+                tokens = 0
+            else:
+                if isinstance(spec, dict):
+                    spec["num_speculative_tokens"] = int(args.spec_tokens)
+                tokens = int(args.spec_tokens)
+        elif (
+            is_qwen4_tmb
+            and isinstance(spec, dict)
+            and spec.get("method") == "mtp"
+            and "num_speculative_tokens" not in spec
+            and tmb_spec.spec_tokens > 0
+        ):
+            spec["num_speculative_tokens"] = int(tmb_spec.spec_tokens)
+            tokens = int(tmb_spec.spec_tokens)
+        else:
+            tokens = int(spec.get("num_speculative_tokens", tokens))
     captures = policy.capture_family(
         max_num_seqs, tokens, args.max_num_batched_tokens
     )
@@ -637,8 +655,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment.update(tmb_spec.environment)
         if is_qwen4_tmb and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
             environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
+            environment.pop("KAILLM_QWEN4_KV_EDGE_MODE", None)
     elif arch == "qwen4exp" and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
         environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
+        environment.pop("KAILLM_QWEN4_KV_EDGE_MODE", None)
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:

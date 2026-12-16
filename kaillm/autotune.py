@@ -415,14 +415,21 @@ def estimate_level_feasibility(
         }
 
     total_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
-    weights_bytes = int(model.vram_weight_bytes * 1.08)
+    raw_wt = model.vram_weight_bytes
+    if model.architecture == "qwen4exp" and model.checkpoint_format == "humming" and spec.level >= 1:
+        # KAILLM_QWEN4_LMHEAD_QUANT=u4|u3 repacks BF16 lm_head (~1,017 MiB -> ~254 MiB) in place.
+        raw_wt = max(0, raw_wt - 640 * _MIB)
+    weights_bytes = int(raw_wt * 1.08)
     # Runtime scratch + CUDA graphs + PyTorch allocator overhead
     overhead_bytes = int(1.8 * _GIB) if total_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(total_bytes * 0.075))
 
-    # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes)
+    # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes).
+    # vLLM allocates 1 committed slot (+1 speculative staging slot when MTP is active),
+    # independent of speculative draft length K (verified at K=31, B=8 in 20.3 GiB on RTX 3090).
     gdn_elem_bytes = 2 if spec.mamba_cache_dtype == "bfloat16" else 4
     eff_spec_k = spec.spec_tokens if model.has_mtp else 0
-    gdn_per_seq = 30 * 32 * 128 * 128 * gdn_elem_bytes * (1 + eff_spec_k) if model.architecture == "qwen4exp" else 0
+    gdn_slots_per_seq = 2 if eff_spec_k > 0 else 1
+    gdn_per_seq = 30 * 32 * 128 * 128 * gdn_elem_bytes * gdn_slots_per_seq if model.architecture == "qwen4exp" else 0
 
     # QSA KV bytes per token across all full-attention layers (10 backbone + optional 1 MTP)
     n_qsa = 10 + (1 if (model.has_mtp and eff_spec_k > 0) else 0)

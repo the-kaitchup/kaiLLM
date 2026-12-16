@@ -56,19 +56,19 @@ Record:
 
 ---
 
-### Phase 1 — Amdahl Profiling on L0 (Exact Baseline)
-Start L0 exact baseline (`--trust-me-bro 0`):
-- `activation_quant=none`, `kv_mode=bf16`, full sparse-attention budget (`2048`), full MoE `top_k`, speculation `off`.
+### Phase 1 — Amdahl Profiling on `Base` (Lossless MTP Baseline)
+Start `Base` (`--trust-me-bro 0`, lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref` via `--trust-me-bro 0 --spec-tokens 0`):
+- `activation_quant=none`, `kv_mode=bf16`, full sparse-attention budget (`2048`), full MoE `top_k=8`, FP32 FlashInfer GDN state (`auto`).
 - Measure:
-  - Prompt processing throughput (`PP8k`, tok/s)
+  - Prompt processing throughput (`PP8k` at `B=1, 2, 4, 8`, tok/s)
   - Decode throughput at `B=1, 2, 4, 8` (at both short context and 8k→64k long context)
   - Component time split (via CUDA events / PyTorch profiler on 10 steady-state steps):
     1. MoE expert projections (gate/up/down)
     2. Attention + KV cache reads/writes (scales strongly with context & batch!)
-    3. Recurrent/GDN/Mamba layers
-    4. Dense projections & `lm_head`
-    5. Host-offloaded Engram/PLE lookup + CPU scheduling overhead
-- **Decision rule**: Order optimizations by Amdahl share × safety. Always harvest **zero-KL** wins first (L1 lossless MTP + quantized draft), then **near-lossless MoE activation quant** (L2), then **KV bandwidth/capacity compression** (L3–L6, critical for `B=4/8` at 64k and tight 24 GB VRAM!), then **aggressive dense/lm_head quant + sparse budget** (L7), then **anti-looping relaxed speculation + MoE top-k pruning + BF16 recurrent state** (L8–L10).
+    3. Recurrent/GDN/Mamba layers (keep FP32 `mamba_ssm_cache_dtype=auto` — never FP16/BF16!)
+    4. Dense projections & `lm_head` (target + MTP draft)
+    5. Host-offloaded Engram/PLE lookup + CPU scheduling + rejection sampler overhead
+- **Decision rule**: Order optimizations by Amdahl share × quality preservation. Start with **Full-40L Confidence-Gated Direct-Shortlist (`L1..L3`)** combining PM-KVQ layer-adaptive KV (`k4v2`/`tq25` + protected edge QSA layers), `u4` `lm_head`, sharp `Q4_0` MTP (`K=6..11`), and `MOE_TOPK=5..4` (+ `MOE_BATCH_TOP_E=48`), then escalate through **progressive depth-skipped Trust-Draft (`L4..L10`, `keep:30 → keep:4`, `K=10 → 31`)** up to **`>=10x–11.8x` Decode B=1 (`15x–31.7x` B=8)** — while keeping FP32 GDN states and prefill chunks (`DECODE_MAX_TOKENS=512`) 100% protected!
 
 ---
 
@@ -76,14 +76,30 @@ Start L0 exact baseline (`--trust-me-bro 0`):
 **Never hardcode 10 guessed levels without empirical spacing** (guessed ladders often produce flat clusters with `<5%` step gains). Instead:
 1. Define **`Base` (`--trust-me-bro 0`)** as **Lossless MTP (`K=3` where supported) + exact BF16 KV + exact activations** (optionally recording an exact `No-MTP Ref` for absolute speedup context).
 2. Run fast candidate screening (`probe_candidates.py`, ~60–90s/candidate: non-cached 8k Prefill, B=1/4/8 short Decode, 8-window Stage 1A ΔKL, and 16k 20-point `LongCtx`) over 12–25 orthogonal + stacked approximate configurations spanning:
-   - **Ultra-fast MTP drafting**: quantized `blk.40` (`Q4_0` + `sym4_i8` dense + `MTP_MOE_TOPK=4→0` + `MTP_QSA_BUDGET=256→64` + `MTP_LMHEAD_QUANT=u4→u2` + `MTP_LMHEAD_SHORTLIST=32768→16384`), unlocking `K=4..32`!
-   - **Single-launch fused KV compression**: `fp8`/`k8v8` → `k8v4` → `tq4` → `k4v2` → `tq25` (strictly faster than BF16, zero preemption at B=4/8!).
-   - **Target weight & activation bandwidth**: runtime `u4`/`u3` `lm_head` (critical on BF16 `lm_head` checkpoints like Dokidoki 20GB, with `LMHEAD_FP8_MIN_M >= 16`!), `prenorm` dense FP8 (`MIN_M=16`), `sym4_i8` GDN dense (keeping **GDN recurrent state FP32/FP16 — NEVER BF16!**).
-   - **Decode-only MoE & Layer Pruning** (prefill stays 100% `top_k=8`!): `MOE_TOPK` `7→1`, dynamic `MOE_PROB_THRESH` / `MOE_CUM_PROB`, `SKIP_MOE_LAYERS`, and whole-layer `SKIP_GDN_LAYERS` (`6..26` of 30 GDN layers while keeping QSA attention + edge layers intact!).
-   - **Progressive Anti-Looping Lossy Verification**: `K=6..32` with `NO_BI_GUARD=1`, relaxed `BETA`/`MAX_GAP`/`GREEDY_GAP`, confidence-gated trust-draft acceptance, and `--loop-breaker hmm3|strong`.
+   - **Ultra-fast MTP drafting**: quantized `blk.40` (`Q4_0` + `sym4_i8` dense + `MTP_MOE_TOPK=8→1` + `MTP_QSA_BUDGET=1024→64` + `MTP_LMHEAD_QUANT=u4→u3` + `MTP_LMHEAD_SHORTLIST=32768→16384`), unlocking `K=6..31`!
+   - **Layer-adaptive PM-KVQ single-launch fused KV compression**: `k4v2` (`edge=k8v4`) → `tq25` (`edge=k4v2`, `5.61x` main KV compression with protected edge QSA layers `3` & `39`) → uniform `tq25` (`5.82x`), zero extra KV cache groups and zero preemption!
+   - **Target weight & activation bandwidth**: runtime `u4`/`u3` `lm_head` (critical on BF16 `lm_head` checkpoints like Dokidoki 20GB, with `LMHEAD_FP8_MIN_M=16`), `prenorm` dense FP8 (`MIN_M=16` on `sm_89+`), `sym4_i8` GDN dense on `L5..L10` (keeping **FP32 FlashInfer GDN recurrent states everywhere — NEVER BF16 or FP16!**).
+   - **Decode-only MoE & Depth Pruning** (prefill chunks stay 100% full 40L `top_k=8` via true decode-only gating!): `MOE_TOPK` `5→1`, `MOE_BATCH_TOP_E=48`, and contiguous depth pruning `SKIP_DECODE_LAYERS=keep:30→keep:4` (+ `SKIP_PLE_ON_DECODE=1` at `L10`). Never bypass isolated GDN layers inside HyperConnection stacks (`SKIP_GDN_LAYERS` collapses residual streams).
+   - **Confidence-Gated Direct-Shortlist (`L1..L3`) → Trust-Draft 1-Row Verify (`L4..L10`)**: `K=6..31` with `NO_BI_GUARD=1` (preserving exact `rep3_same | pingpong4 | cyc3_rep | cyc4_rep` cycle guards), `EXACT_PERIOD=0`, and `--loop-breaker hmm3|strong`.
 3. Run **`autotune.select_spaced_10_levels()`** (exact Uniform Log-Speedup Dynamic Programming over the strict 2D Pareto frontier):
    - Automatically filters out OOM, preempted, dominated, and CoT-inflated (`token_efficiency < 0.70`) configs.
    - Anchors at `Base` and the fastest valid Pareto point (**target: `L10 >= 10x`**), drops flat/redundant clusters, and chooses **10 strictly monotonic levels `L1..L10`** with uniform geometric step ratios (flagging any remaining speed gaps to fill with intermediate probes!).
+
+#### Reference Locked Qwen4-35B-A3B Ladder (`kaillm/trust_me_bro.py`, Unified RTX 5090 + RTX 3090)
+
+| Level | Profile | KV Cache | KV Edge | QSA Budget | MoE Top-K | Decode Layers | Spec Mode | Spec K | Loop Breaker |
+|---|---|---|---|---:|---:|---|---|---:|---|
+| Base | `base_lossless_mtp` | `bf16` | - | 2048 | 8 | `all:40` | `mtp_lossless` | 3 | `off` |
+| L1 | `confgate_k6_k4v2` | `k4v2` | `k8v4` | 512 | 5 | `all:40` | `mtp_confgate_gentle` | 6 | `hmm3` |
+| L2 | `confgate_k8_pmkvq` | `tq25` | `k4v2` | 256 | 4 | `all:40` | `mtp_confgate_balanced` | 8 | `hmm3` |
+| L3 | `confgate_k11_bte48` | `tq25` | `k4v2` | 256 | 4 | `all:40` | `mtp_confgate_fast` | 11 | `hmm3` |
+| L4 | `turbo_keep30_k10` | `tq25` | `k4v2` | 256 | 3 | `keep:30` | `mtp_trust_draft` | 10 | `strong` |
+| L5 | `turbo_keep24_k12` | `tq25` | - | 256 | 3 | `keep:24` | `mtp_trust_draft` | 12 | `strong` |
+| L6 | `turbo_keep18_k15` | `tq25` | - | 192 | 2 | `keep:18` | `mtp_trust_draft` | 15 | `strong` |
+| L7 | `hyper_keep12_k17` | `tq25` | - | 192 | 2 | `keep:12` | `mtp_trust_draft` | 17 | `strong` |
+| L8 | `hyper_keep9_k20` | `tq25` | - | 128 | 2 | `keep:9` | `mtp_trust_draft` | 20 | `strong` |
+| L9 | `ultra_keep6_k23` | `tq25` | - | 128 | 2 | `keep:6` | `mtp_trust_draft` | 23 | `strong` |
+| L10 | `max_tmb_keep4_k31` | `tq25` | - | 64 | 1 | `keep:4` | `mtp_trust_draft` | 31 | `strong` |
 
 **Architecture Adaptation Rules for Future Models**:
 - **No MTP head**: `Base` is exact lossless serving; L1+ explores suffix/ngram prompt-lookup fallback alongside KV compression, `lm_head` runtime quant, sparse budget pruning, and decode-only MoE/layer skipping.

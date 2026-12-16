@@ -132,8 +132,20 @@ class AutotuneTests(unittest.TestCase):
         f5 = autotune.estimate_level_feasibility(
             tmb.resolve_trust_me_bro(5, family=fam, capability="8.6"), gpu_3090, doki, max_model_len=73728, max_num_seqs=8
         )
-        # TQ4 at L5 drops 1-seq 73k KV bytes by >2.5x vs BF16 L0!
-        self.assertLess(f5["est_kv_1seq_gib"], f0["est_kv_1seq_gib"] * 0.45)
+        # TQ2.5 at L5 drops 1-seq 73k KV bytes by >3x vs BF16 Base!
+        self.assertLess(f5["est_kv_1seq_gib"], f0["est_kv_1seq_gib"] * 0.40)
+        # Also verify Chimachima 12GB L10 (K=31, FP32 GDN) is feasible on 24 GB RTX 3090!
+        chima = autotune.ModelProfile(
+            path="/tmp/chima.gguf", name="Chimachima", slug="chima", architecture="qwen4exp",
+            checkpoint_format="itq", vram_weight_bytes=int(13.4 * 2**30), has_mtp=True,
+            mtp_layers=1, has_engram=True, ple_path=None, language_model_only=True,
+        )
+        f10_3090 = autotune.estimate_level_feasibility(
+            tmb.resolve_trust_me_bro(10, family=chima.as_family(), capability="8.6"),
+            gpu_3090, chima, max_model_len=73728, max_num_seqs=8,
+        )
+        self.assertTrue(f10_3090["feasible"])
+        self.assertGreaterEqual(f10_3090["max_feasible_batch"], 8)
 
     def test_pareto_frontier_token_efficiency_and_budget_selection(self):
         prof = _synthetic_profile()
@@ -182,7 +194,7 @@ class AutotuneTests(unittest.TestCase):
             self.assertIn("token_efficiency", csv_txt)
             self.assertIn("prefill_b1_tok_s", csv_txt)
             self.assertIn("long_ctx_acc", csv_txt)
-            self.assertIn("tq4_full_act", csv_txt)
+            self.assertIn("turbo_keep24_k12", csv_txt)
 
     def test_cli_autotune_dry_run_and_render_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,12 +336,16 @@ class AutotuneTests(unittest.TestCase):
         entries = []
         for lvl, b_map, b_st, b_pre, ks, kl, ear, acc, raw_te, sig in rows:
             sp = tmb.resolve_trust_me_bro(lvl, family=fam, capability="12.0")
+            sp_d = sp.to_dict()
+            if lvl in (2, 4):
+                # Explicitly test upward-noise clamp when loop_breaker is off
+                sp_d["loop_breaker"] = "off"
             entries.append({
                 "level": lvl,
                 "name": sp.name,
                 "label": sp.label,
                 "risk_tier": sp.risk_tier,
-                "spec": sp.to_dict(),
+                "spec": sp_d,
                 "status": "ok",
                 "peak_vram_mib": 30000.0,
                 "preemptions": sum(b_pre.values()),

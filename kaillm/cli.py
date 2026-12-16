@@ -499,18 +499,22 @@ def _auto_kv_cache_bytes(
             tmb_level = 1
 
     if arch == "qwen4exp":
+        edge_mode = None
         if compressed:
             kv_mode = normalize_kv_mode(kv_dtype, capability=eff_cap)
         elif tmb_level is not None:
-            kv_mode = resolve_qwen4_level(tmb_level, capability=eff_cap).kv_mode
+            tmb_spec_kv = resolve_qwen4_level(tmb_level, capability=eff_cap)
+            kv_mode = tmb_spec_kv.kv_mode
+            edge_mode = tmb_spec_kv.environment.get("KAILLM_QWEN4_KV_EDGE_MODE")
         elif os.environ.get("KAILLM_QWEN4_KV_MODE"):
             kv_mode = normalize_kv_mode(os.environ.get("KAILLM_QWEN4_KV_MODE"), capability=eff_cap)
+            edge_mode = os.environ.get("KAILLM_QWEN4_KV_EDGE_MODE") or None
         else:
             kv_mode = "bf16"
         if kv_mode != "bf16":
             compressed = True
             if estimate is not None:
-                kv_factor = estimate_qwen4_kv_factor(kv_mode, capability=eff_cap)
+                kv_factor = estimate_qwen4_kv_factor(kv_mode, capability=eff_cap, edge_mode=edge_mode)
                 min_kv, target_kv = estimate
                 fixed_kv = 384 * _MIB
                 scaled_min = _align_up(int(max(0, min_kv - fixed_kv) * kv_factor) + fixed_kv, 64 * _MIB)
@@ -542,13 +546,31 @@ def _auto_kv_cache_bytes(
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
+        # Humming/Dokidoki checkpoints store lm_head in BF16 (~1,017 MiB); at L1..L10,
+        # KAILLM_QWEN4_LMHEAD_QUANT=u4|u3 repacks lm_head in place (~254/191 MiB),
+        # conservatively freeing >=640 MiB VRAM for KV cache.
+        if arch == "qwen4exp" and model_path.is_dir() and tmb_level is not None and tmb_level >= 1:
+            raw_weights = max(0, raw_weights - 640 * _MIB)
+
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
+        has_ext_mtp = False
+        spec_cfg_raw = _flag_value(forwarded, "--speculative-config")
+        if spec_cfg_raw:
+            try:
+                spec_cfg_obj = json.loads(spec_cfg_raw)
+                has_ext_mtp = bool(
+                    isinstance(spec_cfg_obj, dict)
+                    and spec_cfg_obj.get("method") == "mtp"
+                    and int(spec_cfg_obj.get("num_speculative_tokens", 1) or 0) > 0
+                )
+            except (ValueError, TypeError):
+                has_ext_mtp = False
         if spec_tokens_raw is not None:
-            mtp_active = has_mtp and spec_tokens_raw.isdigit() and int(spec_tokens_raw) > 0
-        elif tmb_level == 0:
-            mtp_active = False
+            mtp_active = (has_mtp or has_ext_mtp) and spec_tokens_raw.isdigit() and int(spec_tokens_raw) > 0
         else:
-            mtp_active = has_mtp
+            # Base (level=0) runs Lossless MTP K=3 by default on Qwen4; MTP is disabled only
+            # when `--spec-tokens 0` is explicitly requested.
+            mtp_active = has_mtp or has_ext_mtp
 
         # Reserve extra scratch for MTP's multi-shape CUDA graphs + 8k prefill `_mmq_run` workspace
         # (prevents ~400 MiB OOM during 8k-chunk prefill on 24 GiB RTX 3090 under L1/L2 MTP).
