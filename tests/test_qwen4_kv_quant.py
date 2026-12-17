@@ -4105,40 +4105,78 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                     "}": 16,
                     "<": 17,
                     ">": 18,
+                    ".": 19,
+                    "_": 20,
+                    "\u0120Wait": 21,
+                    "\u0120Hmm": 22,
+                    "Actually": 23,
+                    "Alternatively": 24,
+                    "\u0120wait": 25,
                 }
 
         tok = _FakeTok()
-        m_all = rsu.build_critical_token_mask(20, tok, crit_mode="all")
-        m_math = rsu.build_critical_token_mask(20, tok, crit_mode="math_stop")
-        m_stop = rsu.build_critical_token_mask(20, tok, crit_mode="stop")
+        m_all = rsu.build_critical_token_mask(26, tok, crit_mode="all")
+        m_mkey = rsu.build_critical_token_mask(26, tok, crit_mode="math_key_stop")
+        m_math = rsu.build_critical_token_mask(26, tok, crit_mode="math_stop")
+        m_stop = rsu.build_critical_token_mask(26, tok, crit_mode="stop")
 
-        # Specials & stop tags protected in ALL 3 modes
+        # Specials & stop tags protected in ALL 4 modes
         for tid in (0, 1, 14):
             self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_mkey[tid]), 1)
             self.assertEqual(int(m_math[tid]), 1)
             self.assertEqual(int(m_stop[tid]), 1)
-        # Digits, arithmetic ops, and JSON/XML delimiters ({, }, <, >, ", :) protected in all & math_stop, NOT stop
-        for tid in (2, 3, 4, 5, 6, 8, 15, 16, 17, 18):
+        # Digits, arithmetic ops, JSON/XML delimiters ({, }, <, >, ", :) AND hesitation starters
+        # (Wait/Hmm/Actually/Alternatively) protected in all, math_key_stop, & math_stop, NOT stop
+        for tid in (2, 3, 4, 5, 6, 8, 15, 16, 17, 18, 21, 22, 23, 24):
             self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_mkey[tid]), 1)
             self.assertEqual(int(m_math[tid]), 1)
             self.assertEqual(int(m_stop[tid]), 0)
-        # Code delimiters (#, [, ]) & booleans (None, not) protected ONLY in all (NOT math_stop or stop!)
-        for tid in (7, 9, 10, 11, 12):
-            self.assertEqual(int(m_all[tid]), 1)
+        # Schema key delimiters (. and _) protected ONLY in math_key_stop (not math_stop or stop!)
+        for tid in (19, 20):
+            self.assertEqual(int(m_mkey[tid]), 1)
             self.assertEqual(int(m_math[tid]), 0)
             self.assertEqual(int(m_stop[tid]), 0)
-        # Plain prose unprotected in all 3 modes
-        self.assertEqual(int(m_all[13]), 0)
-        self.assertEqual(int(m_math[13]), 0)
-        self.assertEqual(int(m_stop[13]), 0)
+        # Code delimiters (#, [, ]) & booleans (None, not) protected ONLY in all
+        for tid in (7, 9, 10, 11, 12):
+            self.assertEqual(int(m_all[tid]), 1)
+            self.assertEqual(int(m_mkey[tid]), 0)
+            self.assertEqual(int(m_math[tid]), 0)
+            self.assertEqual(int(m_stop[tid]), 0)
+        # Plain prose & lowercase "wait" unprotected in all 4 modes
+        for tid in (13, 25):
+            self.assertEqual(int(m_all[tid]), 0)
+            self.assertEqual(int(m_mkey[tid]), 0)
+            self.assertEqual(int(m_math[tid]), 0)
+            self.assertEqual(int(m_stop[tid]), 0)
+
+        # Verify #493 direct-shortlist argmax safety (no ~in_loop / is_high_conf blocking argmax!)
+        self.assertIn("conf_argmax_hit = target_logprob >= target_max_logprob - 1.0e-5", src)
+
+        # Verify KAILLM_DFLASH_WAIT_PENALTY override works cleanly without mutating target
+        from vllm_gguf_plugin.qwen4 import mtp_quant as mq
+
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_MTP_WAIT_PENALTY": "1.5", "KAILLM_DFLASH_WAIT_PENALTY": "3.0"},
+            clear=False,
+        ):
+            pen_m, ids_m = mq.resolve_draft_wait_penalty_ids(248320, is_dflash=False)
+            pen_d, ids_d = mq.resolve_draft_wait_penalty_ids(248320, is_dflash=True)
+            self.assertAlmostEqual(pen_m, 1.5, places=5)
+            self.assertAlmostEqual(pen_d, 3.0, places=5)
+            self.assertEqual(ids_m, ids_d)
 
         # Mode-keyed registration & cache isolation
         rsu.register_spec_critical_token_mask(m_all, crit_mode="all")
+        rsu.register_spec_critical_token_mask(m_mkey, crit_mode="math_key_stop")
         rsu.register_spec_critical_token_mask(m_math, crit_mode="math_stop")
         rsu.register_spec_critical_token_mask(m_stop, crit_mode="stop")
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "all"), m_all))
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "math_stop"), m_math))
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "stop"), m_stop))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 26, "all"), m_all))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 26, "math_key_stop"), m_mkey))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 26, "math_stop"), m_math))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 26, "stop"), m_stop))
 
     def test_pure_humming_dense_modes_and_qsa_warmup_fixes(self):
         """#404/#405: pure activation-only Humming modes (0 weight mod) + QSA stride do_not_specialize + kai_moe_i4 mask."""

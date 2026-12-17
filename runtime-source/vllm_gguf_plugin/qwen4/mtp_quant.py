@@ -48,12 +48,20 @@ def resolve_draft_wait_penalty_ids(
     *,
     penalty_override: float | None = None,
     tokenizer=None,
+    is_dflash: bool = False,
 ) -> tuple[float, tuple[int, ...]]:
     """Resolve speculator-only hesitation damping `(penalty, token_ids)` from env or tokenizer."""
     if penalty_override is not None:
         pen = float(penalty_override)
     else:
-        raw = os.environ.get("KAILLM_QWEN4_MTP_WAIT_PENALTY", "0").strip()
+        raw = ""
+        if is_dflash:
+            raw = (
+                os.environ.get("KAILLM_DFLASH_WAIT_PENALTY", "").strip()
+                or os.environ.get("KAILLM_QWEN4_DFLASH_WAIT_PENALTY", "").strip()
+            )
+        if not raw:
+            raw = os.environ.get("KAILLM_QWEN4_MTP_WAIT_PENALTY", "0").strip()
         try:
             pen = float(raw) if raw else 0.0
         except ValueError:
@@ -140,6 +148,7 @@ def maybe_attach_draft_wait_bias(
     target_lm_head: torch.nn.Module | None = None,
     attr_name: str = "_kaillm_draft_bias",
     tokenizer=None,
+    is_dflash: bool = False,
 ) -> bool:
     """Attach a speculator-only hesitation bias buffer onto `draft_module` (NEVER mutates `target_lm_head`)."""
     lm_head = getattr(draft_module, "lm_head", None) or target_lm_head
@@ -156,7 +165,9 @@ def maybe_attach_draft_wait_bias(
         w = getattr(lm_head, "weight", None)
         if torch.is_tensor(w) and w.ndim == 2:
             vocab_size = int(w.shape[0])
-    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(vocab_size, tokenizer=tokenizer)
+    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(
+        vocab_size, tokenizer=tokenizer, is_dflash=is_dflash
+    )
     if wait_pen <= 0.0 or not wait_ids:
         return False
     # Resolve device/dtype cleanly without touching target parameters.
@@ -865,6 +876,7 @@ def maybe_build_mtp_shortlist_lm_head(
     target_lm_head: torch.nn.Module | None = None,
     shortlist_size: int | None = None,
     quant_mode: str | None = None,
+    is_dflash: bool = False,
 ) -> dict | None:
     """Build an L2-resident shortlisted and/or quantized draft `lm_head` on a Qwen4 drafter.
 
@@ -1106,7 +1118,7 @@ def maybe_build_mtp_shortlist_lm_head(
             base_dst_bias = b.index_select(0, shortlist_ids).contiguous()
         elif shortlist_ids is None:
             base_dst_bias = b.contiguous()
-    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(vocab_size)
+    wait_pen, wait_ids = resolve_draft_wait_penalty_ids(vocab_size, is_dflash=is_dflash)
     if wait_pen > 0.0 and wait_ids:
         base_dst_bias = apply_draft_wait_penalty_to_bias(
             base_dst_bias,

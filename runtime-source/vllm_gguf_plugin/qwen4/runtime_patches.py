@@ -4230,9 +4230,15 @@ def _patch_qwen4_dflash2() -> None:
         )
 
         # Optional speculator-only draft lm_head shortlist/quantization (NEVER mutates target_lm_head).
-        df_sl_raw = os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", "0").strip()
+        df_sl_raw = (
+            os.environ.get("KAILLM_DFLASH_LMHEAD_SHORTLIST", "").strip()
+            or os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", "0").strip()
+        )
         df_sl_size = int(df_sl_raw) if df_sl_raw else 0
-        df_qm_raw = os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "").strip().lower()
+        df_qm_raw = (
+            os.environ.get("KAILLM_DFLASH_LMHEAD_QUANT", "").strip()
+            or os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "").strip()
+        ).lower()
         if df_qm_raw in ("0", "off", "false", "none"):
             df_qm_raw = ""
         df_sl_res = None
@@ -4244,6 +4250,7 @@ def _patch_qwen4_dflash2() -> None:
                 target_lm_head=target_lm_head,
                 shortlist_size=df_sl_size,
                 quant_mode=df_qm_raw,
+                is_dflash=True,
             )
         if df_sl_res is None:
             from .mtp_quant import maybe_attach_draft_wait_bias
@@ -4252,6 +4259,7 @@ def _patch_qwen4_dflash2() -> None:
                 dflash_model,
                 target_lm_head=target_lm_head,
                 attr_name="_kaillm_dflash_draft_bias",
+                is_dflash=True,
             )
 
         # Wrap `compute_candidates` and `compute_logits` when permutation, shortlist, or bias is active.

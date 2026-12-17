@@ -27,13 +27,18 @@ _REGISTERED_STOP_IDS: tuple[int, ...] | None = None
 
 # Critical-token protection bitmask (uint8[vocab_size], ~248 KB on GPU) for
 # KAILLM_T2_SPEC_PROTECT_CRITICAL=1 / KAILLM_T2_SPEC_ACCEPT_NONCRIT=1:
-#   KAILLM_T2_SPEC_CRIT_MODE=all (default): digits + ops + JSON/code/XML delimiters + '#' + booleans + specials/stop
-#   KAILLM_T2_SPEC_CRIT_MODE=math_stop:     digits '0-9' + arithmetic ops '+-*/=%' + JSON/XML '{}<>":' + specials/stop
-#   KAILLM_T2_SPEC_CRIT_MODE=stop:          ONLY specials/stop/</think>/<|im_end|> (paired with 3-token repeat guard)
+#   KAILLM_T2_SPEC_CRIT_MODE=all (default):     digits + ops + JSON/code/XML delimiters + '#' + booleans + hesitation + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=math_key_stop:     digits '0-9' + ops '+-*/=%' + JSON/XML/key '{}<>":._' + hesitation + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=math_stop:         digits '0-9' + ops '+-*/=%' + JSON/XML '{}<>":' + hesitation + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=stop:              ONLY specials/stop/</think>/<|im_end|> (paired with 3-token repeat guard)
 _CRITICAL_TOKEN_CHARS: frozenset[str] = frozenset('0123456789+-*/=%<>{}[]":\\^#')
 _CRITICAL_MATH_CHARS: frozenset[str] = frozenset('0123456789+-*/=%{}<>":')
+_CRITICAL_MATH_KEY_CHARS: frozenset[str] = frozenset('0123456789+-*/=%{}<>":._')
 _CRITICAL_TOKEN_WORDS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "not", "no", "yes"}
+)
+_CRITICAL_HESITATION_WORDS: frozenset[str] = frozenset(
+    {"Wait", "Hmm", "Hmmm", "hmm", "hmmm", "Actually", "Alternatively"}
 )
 _CRITICAL_STOP_TAGS: frozenset[str] = frozenset(
     {"</think>", "<think>", "<tool_call>", "</tool_call>"}
@@ -51,6 +56,8 @@ def _resolve_crit_mode(crit_mode: str | None = None) -> str:
     mode = str(raw).strip().lower()
     if mode in ("", "all", "full", "default"):
         return "all"
+    if mode in ("math_key_stop", "math_key", "schema_stop"):
+        return "math_key_stop"
     if mode in ("math_stop", "math", "digits"):
         return "math_stop"
     if mode in ("stop", "stop_only", "special"):
@@ -72,20 +79,32 @@ def _is_critical_token_piece(
         .replace("\u0109", "\t")
     )
     mode = _resolve_crit_mode(crit_mode)
-    norm_s = norm.strip().lower()
+    norm_raw = norm.strip()
+    norm_s = norm_raw.lower()
     if mode == "stop":
         if (norm.startswith("<|") and norm.endswith("|>") and len(norm) >= 4) or (
             norm_s in _CRITICAL_STOP_TAGS
         ):
             return True
         return False
-    if mode == "math_stop":
+    # Protect hesitation/loop-breaker starters in all / math_key_stop / math_stop so
+    # NONCRIT_GAP never overrides --loop-breaker (opt-out via KAILLM_T2_SPEC_PROTECT_HESITATION=0).
+    if os.environ.get("KAILLM_T2_SPEC_PROTECT_HESITATION", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        if norm_raw.rstrip(",.!?…") in _CRITICAL_HESITATION_WORDS:
+            return True
+    if mode in ("math_stop", "math_key_stop"):
         if (norm.startswith("<|") and norm.endswith("|>") and len(norm) >= 4) or (
             norm_s in _CRITICAL_STOP_TAGS
         ):
             return True
+        chars = _CRITICAL_MATH_KEY_CHARS if mode == "math_key_stop" else _CRITICAL_MATH_CHARS
         for ch in norm:
-            if ch in _CRITICAL_MATH_CHARS:
+            if ch in chars:
                 return True
         return False
     if norm.startswith("<") and norm.endswith(">") and len(norm) >= 3:
@@ -1994,13 +2013,12 @@ def _rejection_kernel(
                             )
                             relaxed_accept = relaxed_accept | noncrit_ok_ng
                         if CONF_GATE and not HAS_DRAFT_LOGITS:
-                            # Direct-shortlist (one-hot q=1) safety: never randomly reject a
-                            # non-looping confident target argmax (else one-hot resample masks it).
-                            conf_argmax_hit = (
-                                (~in_loop)
-                                & is_high_conf
-                                & (target_logprob >= target_max_logprob - 1.0e-5)
-                            )
+                            # Direct-shortlist (one-hot q=1) safety: NEVER randomly reject the
+                            # exact target argmax just because draft_logprob=0.0 (q=1.0),
+                            # regardless of `is_high_conf` or `in_loop` (on `in_loop`, rejecting
+                            # target_argmax only forces target to emit the exact same token!).
+                            # Still guard with `~stop_hit_ng` so protected stop tokens stay safe.
+                            conf_argmax_hit = target_logprob >= target_max_logprob - 1.0e-5
                             if PROTECT_STOP:
                                 conf_argmax_hit = conf_argmax_hit & (~stop_hit_ng)
                             exact_accept = exact_accept | conf_argmax_hit
