@@ -352,12 +352,12 @@ def run_fused_qwen4_itq_pair(
     pos_gu_ptr = None if gu.pos is None else gu.pos.data_ptr()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
 
-    # Stay on fused packed-weight grouped-BM8 GEMV up to the empirical crossover with prefill TC:
-    # - Fused 4-bit TC (`mxfp4_row` on sm_120, `int4_row` on sm_86) beats `grouped_bm8` at R >= 832
-    #   on both GPUs (#435/#441), so cap grouped-BM8 at `decode_cap = 768` for 4-bit TC.
-    # - 8-bit/BF16 prefill (`int8_row`/`fp8_row`) stays slower than `grouped_bm8` through B=8 verify,
-    #   so keep `decode_cap = 2048` there.
-    # Explicit `KAILLM_ITQ_PREFILL_MIN_R` or `KAILLM_ITQ_MOE_DECODE_ROWS` still overrides.
+    # Stay on fused packed-weight grouped-BM8 GEMV up to R=2048 (covers B=8 K=31 top_k=8!)
+    # on BOTH sm_86 and sm_120 across all prefill modes (mxfp4_row/int4_row/int8_row/fp8_row):
+    # live sm_120 H7 (#451) proved all-256-expert mxfp4_row TC jumps B=8 from ~56ms to 86.6ms
+    # at R=1,216 vs grouped-BM8 (51.0ms at R=960), while 4-bit TC stays dedicated to true
+    # Prefill (R > 2048 -> +10..24% PP8k). Explicit `KAILLM_ITQ_PREFILL_MIN_R` or
+    # `KAILLM_ITQ_MOE_DECODE_ROWS` still overrides.
     raw_min_r = os.environ.get("KAILLM_ITQ_PREFILL_MIN_R", "").strip()
     raw_dec_r = os.environ.get("KAILLM_ITQ_MOE_DECODE_ROWS", "").strip()
     prefill_mode: str | None = None
@@ -366,8 +366,7 @@ def run_fused_qwen4_itq_pair(
     elif raw_dec_r and batch_top_e <= 0:
         decode_cap = max(0, int(raw_dec_r))
     elif gu.E <= 256:
-        prefill_mode = _resolve_itq_prefill_mode(dev)
-        decode_cap = 768 if prefill_mode in ("mxfp4_row", "int4_row") else max(DECODE_ROWS, 2048)
+        decode_cap = max(DECODE_ROWS, 2048)
     else:
         decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
     if R <= decode_cap:
