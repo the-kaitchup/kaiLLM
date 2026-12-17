@@ -1,6 +1,6 @@
 # kaiLLM `--autotune` & 10-Level `--trust-me-bro` Repeatable Agent Method
 
-This document defines the **self-contained, repeatable protocol and agent prompt** for discovering, validating, and producing the 10-level `--trust-me-bro` (`L0..L10`) Pareto speed tables for **any future `(model, GPU)` pair** in kaiLLM.
+This document defines the **self-contained, repeatable protocol and agent prompt** for discovering, validating, and producing the 10-level `--trust-me-bro` (`Base` + `L1..L10`) Pareto speed tables for **any future `(model, GPU)` pair** in kaiLLM.
 
 Use this either automatically via `kaillm autotune <model>` or by handing the prompt in Section 1 to a coding/benchmarking agent with GPU access.
 
@@ -15,25 +15,27 @@ You are running the kaiLLM `--autotune` & 10-level `--trust-me-bro` discovery ca
 - Target GPU: {GPU_NAME} ({COMPUTE_CAPABILITY}, {VRAM_GB} GB VRAM)
 - Target Workload: Batch = 1, 2, 4, 8 at {PROMPT_TOKENS} in / {DECODE_TOKENS} out (default 8k in / 64k out, max-model-len 73728)
 
-Follow the 5-Phase kaiLLM Autotune Protocol in `docs/AUTOTUNE_AGENT_METHOD.md`:
-1. Phase 0 (Recon): Run `kaillm doctor` and `kaillm autotune {MODEL} --dry-run`. Verify checkpoint format (ITQ/GGUF/Humming), active VRAM weight bytes, `lm_head` & dense weight dtypes, MTP/Engram presence, native CUDA extensions (`_C_gguf` on sm_86, FP8 TC on sm_89+), and theoretical bandwidth ceiling (`BW_GBps / active_weight_GB`).
-2. Phase 1 (Amdahl Profile on `Base` = Lossless MTP): Serve `Base` (`--trust-me-bro 0`, lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref`), capture real CUDA-graphed `PP8k` Prefill and `B=1/2/4/8` Decode microsecond breakdown (MTP draft `blk.40` + `lm_head` vs target verify: MoE routed, GDN dense/state, QSA attn/KV, target `lm_head`, shared expert, HC, Engram, rejection sampler). Identify the top bottlenecks before tuning.
-3. Phase 2 (Fast Candidate Screening & Geometric 10-Level Spacing): Run `probe_candidates.py` (~60–90s/candidate across 12–25 single-axis + stacked approximate levers: ultra-fast MTP drafter + shortlist `lm_head`, fused quantized KV, QSA budget pruning, decode-only MoE `top_k` / dynamic `prob_thresh` / `SKIP_MOE_LAYERS`, whole-layer `SKIP_GDN_LAYERS`, target `lm_head` & dense quant, and confidence-gated aggressive lossy speculation `K=4..32`). Run `autotune.select_spaced_10_levels()` (exact Uniform Log-Speedup DP) to drop flat/dominated configs and space **`L1..L10` geometrically** above `Base` all the way to **`L10 >= 10x`**!
+Follow the 5-Phase kaiLLM Pure 3-Axis Autotune Protocol in `docs/AUTOTUNE_AGENT_METHOD.md`:
+1. Phase 0 (Recon): Run `kaillm doctor` and `kaillm autotune {MODEL} --dry-run`. Verify checkpoint format (ITQ/GGUF/Humming), active VRAM weight bytes, `lm_head` & dense weight dtypes, MTP/DFlash2/Engram presence, native CUDA extensions (`_C_gguf` / `kai_moe_i4` on `sm_86`, MXFP4/FP8 TC on `sm_120`, `humming` schema compatibility), and theoretical bandwidth ceiling (`BW_GBps / active_weight_GB`).
+2. Phase 1 (Amdahl Profile on `Base` = Lossless MTP): Serve `Base` (`--trust-me-bro 0`, stock lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref` via `--spec-tokens 0`), capture real CUDA-graphed `PP8k` Prefill and `B=1/2/4/8` Decode microsecond breakdown (speculator draft + `lm_head` vs target verify: routed MoE, GDN dense/state, QSA attn/KV, target `lm_head`, shared expert, HC, Engram, rejection sampler). Identify the top bottlenecks before tuning.
+3. Phase 2 (Pure 3-Axis Candidate Screening & Sanity-Gated 10-Level Spacing): Run fast candidate screening across ONLY the 3 pure axes (ZERO target weight modification, ZERO target pruning!):
+   - Axis A (Pure Activation-Only Quant): MoE `i8_row -> mxfp4_row` (`sm_100+`) / `i4_row` (`sm_75..sm_89`) + `KAILLM_ITQ_FUSED_COMBINE=1` + `KAILLM_ACT_QUANT_DENSE=pure_i8_tok_prenorm` on `Q8_0` GGUF/ITQ dense (ephemeral on-the-fly INT8 activations via bit-exact `repack_gguf`, zero weight shadows); Humming `fp8_moe/i8_moe -> fp8_all/i8_all -> mxfp4_moe/i4_moe`. Keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8`.
+   - Axis B (Pure KV Cache, Recurrent State & QSA Attention): FP32 FlashInfer GDN (`mamba_ssm_cache_dtype=auto`, NEVER `bfloat16`!) with bit-exact `KAILLM_GDN_SINGLE_SLOT=1`, QSA KV `bf16 -> k8v4 -> k4v2/k8v4 -> tq25/k4v2 -> tq25` (`KV_SINK=16`, `KV_RECENT >= 64`), decode `QSA_BUDGET 2048 -> 128` (strictly floored `>= 128`), and `KAILLM_QWEN4_QSA_PREFILL_MODE=window` (`1024 -> 64`, `SINK=64`).
+   - Axis C (Speculator-Only Optimization & Bounded Tiered Verification): Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4` `32k -> 16k` shortlist) or `DFlash2-W4A16 K=7` (`u4/32k..16k`, `DIRECT_SHORTLIST=0`) or `NgramGPU` (`0 MB`), paired with bounded tiered `CRIT_MODE=all -> math_stop` (`CRIT_GAP=0.0..2.5`, `NONCRIT_GAP=5.5..10.0`), `PROTECT_STOP=1`, zero-distortion 3-token repeat guard (NO `MTP_REPEAT_PENALTY`!), and `--loop-breaker strong`.
+   Every level `L1..L10` MUST pass the 6-item `T=0.0` Sanity Gate (`>= 4/6` on GSM8K + JSON + Tool + Instruction) before entering the locked ladder.
 4. Phase 3 (3-Stage Quality & Token-Efficiency Gate):
    - Stage 1A: Paired FP64 ΔKL@10 (vs Base) and EAR@10 (vs BF16) with 95% bootstrap CI on fast teacher-forced suites (`hc2`, `hc2-L`, `voxel-dev`).
    - Stage 1B: Long-context (16k / 32k / 57k) paired KLD/EAR vs Base + **60-point discriminative `LongCtx` suite** (`var_chain`, `ledger_agg`, `state_override`, `freq_audit` — replaces saturated single-needle!).
-   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, strict penalty-only **Token Efficiency** (`min(1.0, Base_tokens / level_tokens)` — NEVER grants a `>1.0x` speedup bonus for shorter/truncated outputs, ALWAYS penalizes token inflation!), and **Effective Decode tok/s** (`raw_tok_s * token_efficiency`).
+   - Stage 2: 34-item agentic/schema/tool/loop proxy measuring pass rate, truncation/loop rate, `hmm`/`wait` hesitation counts, strict penalty-only **Token Efficiency** (`min(1.0, Base_tokens / level_tokens)` — NEVER grants a `>1.0x` speedup bonus for shorter/truncated outputs, ALWAYS penalizes token inflation!), and **Effective Decode tok/s** (`raw_tok_s * min(1.0, token_efficiency)`).
    - Stage 3: Spot-check top 2–3 Pareto winners on a real downstream benchmark slice to rule out silent accuracy collapse.
-5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, explicitly separating **Prefill (`PP8k` B=1..8)** and **Decode (`TG` B=1..8 + `Speedup vs Base` + `Speedup vs No-MTP`)**, extract the 2D Pareto frontier on `(effective_decode_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output **strictly one-value-per-cell**, plain-English Markdown + CSV + HTML Pareto tables.
+5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Run a multi-batch warmup (B=1 + B=4) to eliminate cold Triton JIT spikes, measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, explicitly separating **Prefill (`PP8k` B=1..8)** and **Decode (`TG` B=1..8 + `Speedup vs Base` + `Speedup vs No-MTP`)**, extract the 2D Pareto frontier on `(effective_decode_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output **strictly one-value-per-cell**, plain-English Markdown + CSV + HTML Pareto tables.
 
-Hard Rules:
-- **Target model weight modification is strictly forbidden**; weight quantization/shortlisting is allowed **ONLY** on speculators/drafters (MTP, standalone draft models, etc.). Never re-quantize target `lm_head`, target dense, or target MoE weights (`KAILLM_QWEN4_LMHEAD_QUANT`, `KAILLM_T2_Q5_LM_HEAD`, `KAILLM_ACT_QUANT_DENSE`, `KAILLM_T2_Q4_*` must stay off/unset!).
-- NEVER report a speed number from a run with `num_preemptions_total > 0` without flagging it invalid.
-- NEVER pack two values into one table cell (no slashes or parenthetical speedups inside numeric cells); separate Decode+Quality and Prefill tables cleanly.
-- NEVER count lossless MTP as a Trust-Me-Bro level: `Base` = Lossless MTP, `L1..L10` = 10 distinct geometrically spaced lossy levels with zero flat/redundant steps.
-- NEVER use BF16 for GDN/Mamba recurrent states (causes severe long-context CoT collapse; keep FP32 or FP16!).
-- NEVER report raw tok/s without strict penalty-only Token Efficiency (`<= 1.0`) and Effective Decode tok/s (`Raw × min(1.0, Token Efficiency)`).
-- NEVER quantize sensitive control paths (routers, Hyper-Connections, sparse attention BF16 indexers, attention sinks) without explicit ablation proof.
+Hard Rules (Automatic Block on Any Violation):
+- **STRICT ZERO TARGET WEIGHT MODIFICATION & ZERO PERSISTENT WEIGHT SHADOWS**: Every target checkpoint keeps 100% of its original stored weights untouched. Weight quantization/shortlisting is allowed **ONLY** on speculators/drafters (`MTP`, `DFlash2`). Never set `KAILLM_QWEN4_LMHEAD_QUANT`, `KAILLM_T2_Q5_LM_HEAD`, `KAILLM_T2_Q4_DENSE`, `KAILLM_T2_Q4_LMHEAD`, `KAILLM_ACT_QUANT_DENSE_FP8 != off`, `KAILLM_ACT_QUANT_DENSE_HADAMARD != 0`, or `pres_i8_*`/`pres_fp8_*` dense shadows (only pure activation-only `pure_i8_{tok,grp}[_prenorm]` on `Q8_0` GGUF/ITQ dense is cleared).
+- **STRICT ZERO TARGET PRUNING**: All 40 target layers, all MoE `top_k=8` experts, all GDN/QSA layers, and all PLE/Engram paths execute unconditionally in both prefill and decode. Never set `KAILLM_QWEN4_MOE_TOPK < 8`, `SKIP_DECODE_LAYERS`, `SKIP_MOE_*`, `MOE_BATCH_TOP_E`, `MOE_PROB_THRESH`, `MOE_CUM_PROB`, `MOE_PRUNE_PREFILL`, `SKIP_GDN_LAYERS`, `SKIP_QSA_LAYERS`, `SKIP_PLE_*`, or `SKIP_LAYERS_PREFILL`.
+- **NO USELESS LEVELS**: Every level `L1..L10` must pass `Sanity >= 4/6` with coherent text. Never ship unbounded `NONCRIT_GAP=-1`, `CRIT_MODE=stop`, `TRUST_DRAFT_ALL=1`, `QSA_BUDGET < 128`, `KV_RECENT < 64`, `KV_SINK < 16`, or `MTP_REPEAT_PENALTY > 0`.
+- **FP32 GDN EVERYWHERE**: NEVER use `--mamba-ssm-cache-dtype bfloat16` (causes severe acceptance-length stall and reasoning collapse); always keep FP32 FlashInfer GDN (`auto`) with bit-exact `KAILLM_GDN_SINGLE_SLOT=1`.
+- **PREEMPTION & FORMATTING HYGIENE**: NEVER report speed from `num_preemptions_total > 0` without flagging it invalid. NEVER pack two values into one table cell. NEVER grant `>1.0x` Token Efficiency bonuses (`TE <= 1.000` always).
 ```
 
 ---
@@ -47,65 +49,76 @@ kaillm doctor
 kaillm autotune <MODEL> --max-model-len 73728 --dry-run
 ```
 Record:
-1. **GPU identity**: compute capability (`sm_120`, `sm_86`, etc.), total/free VRAM, FP8 E4M3 Tensor Core support (`cap >= 8.9`), INT8 Tensor Core support (`cap >= 7.5`), and peak DRAM bandwidth `BW` (e.g., 1792 GB/s on RTX 5090, 936 GB/s on RTX 3090).
+1. **GPU identity**: compute capability (`sm_120`, `sm_86`, etc.), total/free VRAM, FP4/MXFP4 TC support (`sm_100+`), INT4 TC support (`sm_75..sm_89`), FP8 E4M3 TC support (`sm_89+`), INT8 TC support (`sm_75+`), and peak DRAM bandwidth `BW` (e.g., 1792 GB/s on RTX 5090, 936 GB/s on RTX 3090).
 2. **Checkpoint properties**:
    - Format: `itq` (kaiPTQ trellis GGUF), `gguf` (standard/GSQ-RCO/Unsloth GGUF), or `humming` (safetensors).
    - On-GPU weight bytes (excluding CPU-offloaded PLE/Engram tables) vs available VRAM.
-   - Speculation capability: embedded MTP head (`mtp_layers > 0`) vs standalone draft vs non-MTP (`ngram`/`suffix` fallback).
-3. **Host RAM & Engram Pinning**: Auto-detect available host RAM respecting container cgroup v2/v1 limits (`min(cgroup_avail, MemAvailable)`). For Qwen4 with a 41 GiB BF16 PLE/Engram table, set `KAILLM_QWEN4_ENGRAM_PIN=1` (`FULL_DECODE_ONLY` CUDA graphs, peak decode speed) whenever available host RAM `>= 110 GiB`, and fall back to `KAILLM_QWEN4_ENGRAM_PIN=0` (demand-paged host mmap) on tighter containers (`< 110 GiB`). Keep `ENGRAM_PIN` uniform across L0..L10 for apples-to-apples comparisons.
-4. **Roofline ceiling**: `max_B1_tok_s_roofline ≈ BW / active_bytes_per_token`. Compare L0 B=1 decode against this ceiling to see whether the bottleneck is weight bandwidth, KV-cache bandwidth, compute (prefill / high batch), or CPU/kernel-launch overhead.
+   - Speculation capability: embedded MTP head (`mtp_layers > 0`) vs standalone `DFlash2-W4A16` (`0.38 GiB`, drops MTP's 11th QSA layer — ideal for 20 GB Dokidoki on 24 GB RTX 3090!) vs standalone MTP draft vs zero-VRAM `ngram_gpu`.
+3. **Host RAM & Engram Pinning**: Auto-detect available host RAM respecting container cgroup v2/v1 limits (`min(cgroup_avail, MemAvailable)`). For Qwen4 with a 41 GiB BF16 PLE/Engram table, set `KAILLM_QWEN4_ENGRAM_PIN=1` (`FULL_DECODE_ONLY` CUDA graphs, peak decode speed) whenever available host RAM `>= 110 GiB`, and fall back to `KAILLM_QWEN4_ENGRAM_PIN=0` (demand-paged host mmap) on tighter containers (`< 110 GiB`). Keep `ENGRAM_PIN` uniform across `Base` and `L1..L10` for apples-to-apples comparisons.
+4. **Roofline ceiling**: `max_B1_tok_s_roofline ≈ BW / active_bytes_per_token`. Compare `Base` B=1 decode against this ceiling to determine whether the workload is weight-BW bound, KV-BW bound, prefill-compute bound, or verification-step bound.
 
 ---
 
 ### Phase 1 — Amdahl Profiling on `Base` (Lossless MTP Baseline)
-Start `Base` (`--trust-me-bro 0`, lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref` via `--trust-me-bro 0 --spec-tokens 0`):
-- `activation_quant=none`, `kv_mode=bf16`, full sparse-attention budget (`2048`), full MoE `top_k=8`, FP32 FlashInfer GDN state (`auto`).
+Start `Base` (`--trust-me-bro 0`, stock lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref` via `--trust-me-bro 0 --spec-tokens 0`):
+- `activation_quant=none`, `kv_mode=bf16`, full sparse-attention budget (`2048`), full MoE `top_k=8`, FP32 FlashInfer GDN state (`auto`), standard 2-slot GDN.
 - Measure:
   - Prompt processing throughput (`PP8k` at `B=1, 2, 4, 8`, tok/s)
   - Decode throughput at `B=1, 2, 4, 8` (at both short context and 8k→64k long context)
   - Component time split (via CUDA events / PyTorch profiler on 10 steady-state steps):
-    1. MoE expert projections (gate/up/down)
-    2. Attention + KV cache reads/writes (scales strongly with context & batch!)
-    3. Recurrent/GDN/Mamba layers (keep FP32 `mamba_ssm_cache_dtype=auto` — never FP16/BF16!)
-    4. Dense projections & `lm_head` (target + MTP draft)
-    5. Host-offloaded Engram/PLE lookup + CPU scheduling + rejection sampler overhead
-- **Decision rule**: Order optimizations by Amdahl share × quality preservation while keeping **target checkpoint weights 100% untouched** (weight quantization/shortlisting is permitted ONLY on speculators/drafters like MTP or standalone draft models!). Start with **exact lossless acceleration (`L1`, `k8v4` KV + `i8_row` act quant + lossless MTP `K=5`)**, then **Full-40L Confidence-Gated Direct-Shortlist (`L2..L3`)** combining PM-KVQ layer-adaptive KV (`k4v2`/`tq25` + protected edge QSA layers), `MOE_TOPK=6..5`, and periodic exact verification (`EXACT_PERIOD=16/12`), then escalate through **progressive depth-skipped Trust-Draft (`L4..L10`, `keep:30 → keep:4`, `K=10 → 31`)** up to **`>=10x–11.5x` Decode B=1** — while keeping FP32 GDN states and prefill chunks (`DECODE_MAX_TOKENS=512`) 100% protected!
+    1. Routed MoE projections (direct packed-weight `grouped_bm8` for decode/verify `R <= 2048` vs 4-bit MXFP4/INT4 TC prefill `R > 2048`)
+    2. QSA attention + KV cache reads/writes (decode sparse budget + windowed prefill + packed KV quantization)
+    3. Recurrent GDN/Mamba layers (keep FP32 `mamba_ssm_cache_dtype=auto` + `KAILLM_GDN_SINGLE_SLOT=1` + phased CUDA `kai_gdn_deferred` up to `T=32`)
+    4. Dense projections (`pure_i8_tok_prenorm` ephemeral INT8 on `Q8_0` GGUF/ITQ; native Humming overlay on Dokidoki) & target `lm_head` (untouched!)
+    5. Speculator draft (`MTP blk.40` or `DFlash2-W4A16`) + rejection sampler verification
+- **Decision rule**: Climb ONLY along the 3 pure axes (Activation-Only Quant + KV/Recurrent/QSA + Speculator/Bounded Verification), keeping **100% of target weights untouched and 100% of target layers/experts (`top_k=8`) active**.
 
 ---
 
-### Phase 2 — Empirical Candidate Screening & Geometric 10-Level Ladder Discovery
-**Never hardcode 10 guessed levels without empirical spacing** (guessed ladders often produce flat clusters with `<5%` step gains). Instead:
+### Phase 2 — Empirical Pure 3-Axis Screening & Sanity-Gated 10-Level Ladder Discovery
+**Never hardcode unverified levels or sacrifice coherence for fake raw tok/s.** Instead:
 1. Define **`Base` (`--trust-me-bro 0`)** as **Lossless MTP (`K=3` where supported) + exact BF16 KV + exact activations** (optionally recording an exact `No-MTP Ref` for absolute speedup context).
-2. Run fast candidate screening (`probe_candidates.py`, ~60–90s/candidate: non-cached 8k Prefill, B=1/4/8 short Decode, 8-window Stage 1A ΔKL, and 16k 20-point `LongCtx`) over 12–25 orthogonal + stacked approximate configurations spanning:
-   - **Ultra-fast speculator/drafter acceleration (draft-only!)**: weight quantization & vocabulary shortlisting are strictly confined to speculators/drafters (MTP `blk.40`: `Q4_0` + `sym4_i8` draft dense + `MTP_MOE_TOPK=8→1` + `MTP_QSA_BUDGET=1024→64` + `MTP_LMHEAD_QUANT=u4→u3` + `MTP_LMHEAD_SHORTLIST=32768→16384`, or standalone draft models), unlocking `K=5..31` with ZERO target weight modification!
-   - **Layer-adaptive PM-KVQ single-launch fused KV compression**: `k8v4` (`2.56x`) → `k4v2` (`edge=k8v4`) → `tq25` (`edge=k4v2`, `5.61x` main KV compression with protected edge QSA layers `3` & `39`) → uniform `tq25` (`5.82x`), zero extra KV cache groups and zero preemption!
-   - **Dynamic activation precision (zero target weight modification!)**: fused `i8_row` / `fp8_moe` MoE activation quant and `prenorm` dense FP8 prefill activations (`MIN_M=16` on `sm_89+`), keeping **target checkpoint weights 100% untouched** and **FP32 FlashInfer GDN recurrent states everywhere — NEVER BF16 or FP16!**
-   - **Decode-only MoE & Depth Pruning** (prefill chunks stay 100% full 40L `top_k=8` via true decode-only gating!): `MOE_TOPK` `8→1` and contiguous depth pruning `SKIP_DECODE_LAYERS=keep:30→keep:4` (+ `SKIP_PLE_ON_DECODE=1` at `L10`). Never bypass isolated GDN layers inside HyperConnection stacks (`SKIP_GDN_LAYERS` collapses residual streams).
-   - **Lossless (`L1`) → Confidence-Gated (`L2..L3`) → Trust-Draft 1-Row Verify (`L4..L10`)**: `K=5..31` with `NO_BI_GUARD=1` (preserving exact `rep3_same | pingpong4 | cyc3_rep | cyc4_rep` cycle guards), `EXACT_PERIOD=16/12` on `L2..L3`, and `--loop-breaker strong`.
-3. Run **`autotune.select_spaced_10_levels()`** (exact Uniform Log-Speedup Dynamic Programming over the strict 2D Pareto frontier):
-   - Automatically filters out OOM, preempted, dominated, and CoT-inflated (`token_efficiency < 0.70`) configs.
-   - Anchors at `Base` and the fastest valid Pareto point (**target: `L10 >= 10x`**), drops flat/redundant clusters, and chooses **10 strictly monotonic levels `L1..L10`** with uniform geometric step ratios (flagging any remaining speed gaps to fill with intermediate probes!).
+2. Screen candidates across the 3 pure axes (~3–4 min/candidate: non-cached 8k Prefill `B=1/4/8`, Decode `B=1/2/4/8`, plus 6-item `T=0.0` Sanity Gate):
+   - **Axis A — Pure Activation-Only Quantization (0% target weight mod, 0 shadows)**:
+     - ITQ (Chimachima) & GGUF (GSQ-RCO): `i8_row` (`L1..L3`) → `mxfp4_row` (`sm_100+` `L4..L10`) / `i4_row` (`sm_75..sm_89` `L5..L10`) with fused direct chunk decoders (`KAILLM_ITQ_FUSED_COMBINE=1` on ITQ) + `KAILLM_ACT_QUANT_DENSE=pure_i8_tok_prenorm` (`L3..L10`, bit-exact `repack_gguf` on `Q8_0` only, skips `Q4_K`/`Q6_K` automatically). Always keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8` instead of all-256-expert TC!
+     - Humming (Dokidoki 20 GB): `fp8_moe`/`i8_moe` (`L1..L2`) → `fp8_all`/`i8_all` (`L3`) → `mxfp4_moe` (`sm_100+`, `fp4+fp8`) / `i4_moe_group` (`L4` `sm_86`) → `i4_moe` (`L5..L10` `sm_86`, native INT4 MMA on all 40/40 Dokidoki MoE layers!).
+   - **Axis B — Pure KV Cache, Recurrent State & QSA Attention**:
+     - `KAILLM_GDN_SINGLE_SLOT=1` (bit-exact, halves GDN VRAM, auto-disabled by `serve.py` if `--enable-prefix-caching`/`--consensus`) + **FP32 FlashInfer GDN (`auto`) everywhere** (NEVER `bfloat16`!).
+     - Layer-adaptive PM-KVQ single-launch fused KV compression: `k8v4` (`L1`) → `k4v2` w/ `k8v4` edges (`L2..L3`) → `tq25` w/ `k4v2` edges (`L4..L5`) → uniform `tq25` (`L6..L10`), strictly keeping **`KV_SINK=16`** and **`KV_RECENT >= 64`** (`128 → 96 → 64`).
+     - Decode `QSA_BUDGET`: `1024 → 768 → 512 → 384 → 256 → 256 → 192 → 160 → 128 → 128` (**strictly floored `>= 128`**: `QSA <= 64` + `KV_RECENT <= 48` starves reasoning/JSON/tool prompts on both GPUs!).
+     - Windowed QSA Prefill (`KAILLM_QWEN4_QSA_PREFILL_MODE=window`, `SINK=64`): `full (L1)` → `1024 → 768 → 512 → 384 → 256 → 192 → 128 → 96 → 64` (`L2..L10`, +10–22% PP8k with zero decode impact).
+   - **Axis C — Speculator-Only Optimization & Bounded Tiered Verification**:
+     - Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4` `32k → 16k` shortlist, `MTP_QSA_BUDGET == qsa_budget >= 128`, `WAIT_PENALTY=1.5..1.6`) — NEVER prune draft to `MTP_MOE_TOPK=0` or `u3/8k`, and NEVER enable `MTP_REPEAT_PENALTY` (rely on the zero-distortion 3-token repeat guard `prev1|prev2|prev3` in `_rejection_kernel`!).
+     - On models without embedded MTP (e.g., Dokidoki 20 GB on 24 GB RTX 3090), pair seamlessly with **`--dflash quant-mind/Qwen4-35B-A3B-DFlash2-W4A16`** (`K=7`, `u4/32k..16k`, `DIRECT_SHORTLIST=0`, `0.38 GiB` VRAM, drops MTP's 11th QSA layer!).
+     - Strictly bounded tiered verification (`KAILLM_T2_LOSSY_ACCEPT_ALL=0`, `PROTECT_STOP=1`, `PROTECT_CRITICAL=1`, `--loop-breaker strong`):
+       - `L1..L2`: `CRIT_MODE=all`, `CRIT_GAP=0.0`, `EXACT_PERIOD=16`, `ConfGate(1.5 → 2.5)`
+       - `L3`: `CRIT_MODE=math_stop`, `CRIT_GAP=0.0`, `EXACT_PERIOD=16`, `ConfGate(3.5)`
+       - `L4..L10`: `CRIT_MODE=math_stop`, `CRIT_GAP=0.8 → 2.5`, `ACCEPT_NONCRIT=1`, bounded `NONCRIT_GAP=5.5 → 10.0` (NEVER unbounded `-1`!).
+     - GPU-aware high-`K` cap: `K = 4..20` on Blackwell (`sm_120`) and `K = 4..16` on Ampere (`sm_86`, matching `sm_86`'s `AL ~ 15–16` ceiling).
+3. Run **`autotune.select_spaced_10_levels()`** (exact Uniform Log-Speedup DP over the strict 2D Pareto frontier) to confirm zero dominated or redundant levels and verify every level passes `Sanity >= 4/6`.
 
-#### Reference Locked Qwen4-35B-A3B Ladder (`kaillm/trust_me_bro.py`, Unified RTX 5090 + RTX 3090, Zero Target Weight Modification)
+#### Reference Locked Qwen4-35B-A3B Pure 3-Axis Ladder (`kaillm/trust_me_bro.py`, Zero Target Weight Mod, Zero Target Pruning)
 
-| Level | Profile | KV Cache | KV Edge | QSA Budget | MoE Top-K | Decode Layers | Spec Mode | Spec K | Loop Breaker |
-|---|---|---|---|---:|---:|---|---|---:|---|
-| Base | `base_lossless_mtp` | `bf16` | - | 2048 | 8 | `all:40` | `mtp_lossless` | 3 | `off` |
-| L1 | `lossless_k5_k8v4` | `k8v4` | - | 1024 | 8 | `all:40` | `mtp_lossless` | 5 | `off` |
-| L2 | `confgate_k6_k4v2` | `k4v2` | `k8v4` | 512 | 6 | `all:40` | `mtp_confgate_gentle` | 6 | `strong` |
-| L3 | `confgate_k8_pmkvq` | `tq25` | `k4v2` | 256 | 5 | `all:40` | `mtp_confgate_balanced` | 8 | `strong` |
-| L4 | `turbo_keep30_k10` | `tq25` | `k4v2` | 256 | 3 | `keep:30` | `mtp_trust_draft` | 10 | `strong` |
-| L5 | `turbo_keep24_k12` | `tq25` | - | 256 | 3 | `keep:24` | `mtp_trust_draft` | 12 | `strong` |
-| L6 | `turbo_keep18_k15` | `tq25` | - | 192 | 2 | `keep:18` | `mtp_trust_draft` | 15 | `strong` |
-| L7 | `hyper_keep12_k17` | `tq25` | - | 192 | 2 | `keep:12` | `mtp_trust_draft` | 17 | `strong` |
-| L8 | `hyper_keep9_k20` | `tq25` | - | 128 | 2 | `keep:9` | `mtp_trust_draft` | 20 | `strong` |
-| L9 | `ultra_keep6_k23` | `tq25` | - | 128 | 2 | `keep:6` | `mtp_trust_draft` | 23 | `strong` |
-| L10 | `max_tmb_keep4_k31` | `tq25` | - | 64 | 1 | `keep:4` | `mtp_trust_draft` | 31 | `strong` |
+| Level | Profile (`sm_120`) | Act Quant (`sm_120` \| `sm_86` ITQ/GGUF) | Dense Act (ITQ/GGUF) | KV Cache | KV Edge | KV Recent | QSA Budget | QSA Prefill | MoE Top-K | Spec K (`sm_120` \| `sm_86`) | Crit Mode / Gap | Verify Gate |
+|---|---|---|---|---|---|---:|---:|---|---:|---|---|---|
+| Base | `base_lossless_mtp` | `none` \| `none` | `none` | `bf16` | - | 0 | 2048 | `full` | 8 | 3 \| 3 | off | Lossless |
+| L1 | `pure_cg15_k4_k8v4` | `i8_row` \| `i8_row` | `none` | `k8v4` | - | 128 | 1024 | `full` | 8 | 4 \| 4 | `all` / `0.0` | `CG(1.5)` |
+| L2 | `pure_cg25_k6_win1024` | `i8_row` \| `i8_row` | `none` | `k4v2` | `k8v4` | 128 | 768 | `win:1024` | 8 | 6 \| 6 | `all` / `0.0` | `CG(2.5)` |
+| L3 | `pure_cg35_k8_mathstop0` | `i8_row` \| `i8_row` | `pure_i8_tok_prenorm` | `k4v2` | `k8v4` | 128 | 512 | `win:768` | 8 | 8 \| 8 | `math_stop` / `0.0` | `CG(3.5)` |
+| L4 | `pure_nc55_k10_tq25` | `mxfp4_row` \| `i8_row` | `pure_i8_tok_prenorm` | `tq25` | `k4v2` | 96 | 384 | `win:512` | 8 | 10 \| 10 | `math_stop` / `0.8` | `NC(5.5)` |
+| L5 | `pure_nc70_k12_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | `k4v2` | 96 | 256 | `win:384` | 8 | 12 \| 12 | `math_stop` / `1.4` | `NC(7.0)` |
+| L6 | `pure_nc75_k13_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 256 | `win:256` | 8 | 13 \| 13 | `math_stop` / `1.6` | `NC(7.5)` |
+| L7 | `pure_nc80_k14_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 192 | `win:192` | 8 | 14 \| 14 | `math_stop` / `1.8` | `NC(8.0)` |
+| L8 | `pure_nc85_k16_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 160 | `win:128` | 8 | 16 \| 15 | `math_stop` / `2.0` | `NC(8.5)` |
+| L9 | `pure_nc90_k18_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 128 | `win:96` | 8 | 18 \| 16 | `math_stop` / `2.2` | `NC(9.0)` |
+| L10 | `pure_nc100_k20_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 128 | `win:64` | 8 | 20 \| 16 | `math_stop` / `2.5` | `NC(10.0)` |
+
+*All `L1..L10`: FP32 GDN (`auto`) + `KAILLM_GDN_SINGLE_SLOT=1` + `KV_SINK=16` + `MTP_MOE_TOPK=8` (`q4_0`, `u4/32k..16k`, no `rpen`) + `loop_breaker=strong` + all 40 target layers untouched. For Humming (`Dokidoki 20 GB`), Activation Quant adapts automatically to `fp8_moe -> fp8_all -> mxfp4_moe` (`sm_120`) / `i8_moe -> i8_all -> i4_moe_group -> i4_moe` (`sm_86`, 40/40 MoE native INT4 MMA), omits `KAILLM_ACT_QUANT_DENSE`, and pairs with `--dflash` (`K=7`, `DIRECT_SHORTLIST=0`) or standalone MTP.*
 
 **Architecture Adaptation Rules for Future Models**:
-- **No MTP head**: `Base` is exact lossless serving; L1+ explores suffix/ngram prompt-lookup fallback alongside KV compression, `lm_head` runtime quant, sparse budget pruning, and decode-only MoE/layer skipping.
-- **Dense (non-MoE) models**: Replace MoE pruning knobs with post-RMSNorm FFN/QKV FP8/INT8, wider KV quantization steps, sparse attention budgets, and progressive depth/layer skipping.
-- **Ampere (`sm_80`/`sm_86`) vs Ada/Hopper/Blackwell (`sm_89+`)**: Automatically substitute `i8_row`/`i8_moe`/`i8_all` for `fp8_*`, `k8v8` for `fp8` KV, and `u4` for `u4_fp8` MTP draft.
+- **No embedded MTP head**: Use `--dflash <drafter>` (parallel dense drafter, minimal VRAM) or standalone MTP; if neither exists, fall back cleanly to zero-VRAM `--spec-method ngram_gpu` alongside pure activation quant, KV quantization, and sparse/windowed attention.
+- **Dense (non-MoE) models**: Apply Axis A via pure dynamic activation quantization (`pure_i8_tok_prenorm` / Humming `dynamic_token`/`dynamic_group`) with zero persistent weight shadows, paired with Axis B (KV quant + sparse/windowed attention) and Axis C (speculator + bounded critical-token verification).
+- **Ampere (`sm_80`/`sm_86`) vs Ada/Hopper (`sm_89`/`sm_90`) vs Blackwell (`sm_100+`)**: Automatically select `i4_row`/`i4_moe` (`sm_75..sm_89`), `fp8_row`/`fp8_moe` (`sm_89..sm_90`), or `mxfp4_row`/`mxfp4_moe` (`sm_100+`); `k8v8` vs `fp8` for 8-bit KV; `u4` vs `u4_fp8` for MTP draft; and GPU-tuned top-end `K`.
 
 ---
 
@@ -138,10 +151,11 @@ Every feasible level is validated through three escalating stages (via `run_fast
 ### Phase 4 — Preemption-Free Speed Matrix (`B = 1, 2, 4, 8` at `8k in / 64k out`)
 
 Run `run_speed_matrix.py` against each feasible level:
+- **Multi-batch JIT warmup**: Warm up BOTH single-stream (`B=1`, 4608-tok prompt -> 64 out) AND concurrent multi-batch (`B=4`, 2048-tok prompts -> 32 out) before timing so `PP B=2/4/8` and batched MXFP4/INT4/QSA Triton kernels have zero cold JIT spikes.
 - **Realistic non-repeating prompts**: Deterministic 8,192-token prompts built from distinct CPython stdlib source + prose chunks per concurrent stream (prevents synthetic prefix-cache cheating and artificial n-gram spikes!).
 - **Strict streaming metrics**:
   - `TTFT_all` (time until all `B` concurrent requests emit their first token) → `PP8k = (B * 8192) / TTFT_all`
-  - Sustained decode throughput across the trajectory (checkpointed at 8k, 16k, 32k, 48k, 64k generated tokens; supports `--decode-tokens 65536` for official full 8k→64k runs and `--decode-tokens 2048` / `--mode quick` for rapid autotune screening).
+  - Sustained decode throughput across the trajectory (checkpointed at 4k, 8k, 16k, 32k, 48k, 64k generated tokens; supports `--decode-tokens 65536` for official full 8k→64k runs and `--decode-tokens 2048` / `--mode quick` for rapid autotune screening).
   - Scrape `/metrics` before & after EVERY batch size:
     - Assert `Δ vllm:num_preemptions_total == 0`. If `> 0`, mark that `(level, batch)` cell as `PREEMPT` (never mix preempted thrashing into valid speed curves!).
     - Extract `mtp_accept_rate` and `mtp_mean_accept_len`.
@@ -165,4 +179,4 @@ Run `run_speed_matrix.py` against each feasible level:
    kaillm serve <MODEL> --ple <ENGRAM> --max-model-len 73728 \
        --autotune --autotune-apply --autotune-budget 0.02 --autotune-min-ear 0.95
    ```
-4. **Promoting Findings to `kaillm/trust_me_bro.py`**: If a level is strictly dominated across all tested checkpoints on a GPU class (e.g., slower AND higher ΔKL than its neighbor), refine its knob combination in `kaillm/trust_me_bro.py`, re-verify with Stages 1–2 and `tests/test_trust_me_bro_10.py`, and regenerate `runtime-source/source-lock.json` if any file under `runtime-source/` changed.
+4. **Promoting Findings to `kaillm/trust_me_bro.py`**: If a level is strictly dominated or fails the Sanity Gate across tested checkpoints on a GPU class, refine its pure 3-axis knob combination in `kaillm/trust_me_bro.py`, re-verify with Stages 1–2 and `tests/test_trust_me_bro_10.py`, and regenerate `runtime-source/source-lock.json` whenever any file under `runtime-source/` changes.

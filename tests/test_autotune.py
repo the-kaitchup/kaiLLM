@@ -156,11 +156,13 @@ class AutotuneTests(unittest.TestCase):
         fn = autotune.estimate_level_feasibility(sp_ng, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
         self.assertLess(fd["est_kv_1seq_gib"], fm["est_kv_1seq_gib"])
         self.assertGreater(fn["est_available_kv_gib"], fd["est_available_kv_gib"])
-        # Verify KAILLM_GDN_SINGLE_SLOT=1 halves GDN recurrent state VRAM!
-        sp_gdn1 = replace(sp_mtp, environment={**sp_mtp.environment, "KAILLM_GDN_SINGLE_SLOT": "1"})
+        # Verify KAILLM_GDN_SINGLE_SLOT=1 halves GDN recurrent state VRAM vs Base (slot=2)!
+        sp_base = tmb.resolve_trust_me_bro(0, family=chima.as_family(), capability="8.6")
+        fb = autotune.estimate_level_feasibility(sp_base, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
+        sp_gdn1 = replace(sp_base, environment={**sp_base.environment, "KAILLM_GDN_SINGLE_SLOT": "1"})
         fg1 = autotune.estimate_level_feasibility(sp_gdn1, gpu_3090, chima, max_model_len=73728, max_num_seqs=8)
-        self.assertLess(fg1["est_gdn_gib"], fm["est_gdn_gib"] * 0.55)
-        self.assertGreater(fg1["est_available_kv_gib"], fm["est_available_kv_gib"])
+        self.assertLess(fg1["est_gdn_gib"], fb["est_gdn_gib"] * 0.55)
+        self.assertGreater(fg1["est_available_kv_gib"], fb["est_available_kv_gib"])
 
     def test_pareto_frontier_token_efficiency_and_budget_selection(self):
         prof = _synthetic_profile()
@@ -214,7 +216,7 @@ class AutotuneTests(unittest.TestCase):
             self.assertIn("token_efficiency", csv_txt)
             self.assertIn("prefill_b1_tok_s", csv_txt)
             self.assertIn("long_ctx_acc", csv_txt)
-            self.assertIn("turbo_keep24_k12", csv_txt)
+            self.assertIn("pure_nc70_k12_tq25", csv_txt)
 
     def test_cli_autotune_dry_run_and_render_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -532,7 +534,6 @@ class AutotuneTests(unittest.TestCase):
             "KAILLM_QWEN4_QSA_KV_DTYPE",
             "KAILLM_QWEN4_LMHEAD_QUANT",
             "KAILLM_T2_Q5_LM_HEAD",
-            "KAILLM_ACT_QUANT_DENSE",
             "KAILLM_ACT_QUANT_LMHEAD",
             "KAILLM_QWEN4_SKIP_MOE_LAYERS",
             "KAILLM_QWEN4_SKIP_MOE_PREFILL",
@@ -546,7 +547,10 @@ class AutotuneTests(unittest.TestCase):
             "KAILLM_QWEN4_SKIP_QSA_LAYERS",
             "KAILLM_QWEN4_SKIP_PLE_ON_DECODE",
             "KAILLM_QWEN4_SKIP_PLE_PREFILL",
+            "KAILLM_QWEN4_MTP_REPEAT_PENALTY",
+            "KAILLM_ITQ_PREFILL_MIN_R",
         )
+        allowed_dense_modes = {"pure_i8_tok", "pure_i8_grp", "pure_i8_tok_prenorm", "pure_i8_grp_prenorm"}
         for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0"), ("humming", "8.6")):
             fam = {"architecture": "qwen4exp", "format": "humming" if fmt == "humming" else "gguf",
                    "humming": fmt == "humming", "itq": fmt == "itq", "mtp_layers": 0 if fmt == "humming" else 1}
@@ -554,7 +558,8 @@ class AutotuneTests(unittest.TestCase):
             self.assertGreaterEqual(len(pool), 12)
             self.assertEqual(pool[0]["id"], "base")
             self.assertNotIn("KAILLM_ACT_QUANT_MTP", pool[0]["environment"])
-            # Confirm 100% #375/#376 compliance: ZERO target weight mod, ZERO target pruning, full top_k=8!
+            # Confirm 100% #375/#376/#405/#467 compliance: ZERO target weight mod, ZERO target pruning,
+            # full top_k=8, FP32 GDN, QSA >= 128, bounded noncrit_gap > 0!
             for c in pool:
                 env = c["environment"]
                 self.assertGreaterEqual(int(env["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
@@ -564,6 +569,13 @@ class AutotuneTests(unittest.TestCase):
                 self.assertEqual(env.get("KAILLM_QWEN4_MOE_TOPK"), "8")
                 self.assertEqual(env.get("KAILLM_T2_Q4_DENSE"), "0")
                 self.assertEqual(env.get("KAILLM_T2_Q4_LMHEAD"), "0")
+                self.assertEqual(c.get("mamba_ssm_cache_dtype"), "auto")
+                self.assertGreaterEqual(int(c["qsa_budget"]), 128)
+                if "KAILLM_T2_SPEC_NONCRIT_GAP" in env:
+                    self.assertGreater(float(env["KAILLM_T2_SPEC_NONCRIT_GAP"]), 0.0)
+                if "KAILLM_ACT_QUANT_DENSE" in env:
+                    self.assertNotEqual(fmt, "humming")
+                    self.assertIn(env["KAILLM_ACT_QUANT_DENSE"], allowed_dense_modes)
                 for fk in forbidden_target_keys:
                     self.assertNotIn(fk, env, f"Forbidden target flag {fk} in {c['id']}")
                 self.assertLessEqual(int(c["spec_tokens"]), 31)

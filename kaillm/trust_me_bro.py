@@ -1,27 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
-"""10-level `--trust-me-bro` speed optimization ladder for kaiLLM.
+"""10-level `--trust-me-bro` pure 3-axis speed optimization ladder for kaiLLM.
 
 Defines `Base` (`level=0`, stock lossless MTP K=3 baseline — NOT a speed level)
-plus 10 distinct, empirically DP-spaced speed levels (`L1..L10`) spanning from
-near-lossless KV + activation acceleration (`L1`, ~1.25-1.35x, ΔKL ~0.001) up to
-maximum trust-draft depth-skipped speed (`L10`, >=10x Decode B=1) across both
-Blackwell (`sm_120`, RTX 5090) and Ampere (`sm_86`, RTX 3090) and all three
-Qwen4-35B-A3B checkpoint formats (`itq` Chimachima, `gguf` GSQ-RCO, and
-`humming` Dokidoki).
+plus 10 distinct, empirically verified speed levels (`L1..L10`) spanning from
+near-lossless KV + 8-bit activation + tight ConfGate (`L1`) up to full 4-bit
+MXFP4/INT4 activation + TurboQuant 2.5-bit KV + windowed QSA prefill + tiered
+high-K speculation (`L10`) across Blackwell (`sm_120`, RTX 5090) and Ampere
+(`sm_86`, RTX 3090) and all three Qwen4-35B-A3B checkpoint formats (`itq`
+Chimachima, `gguf` GSQ-RCO, and `humming` Dokidoki).
 
-Core invariants:
-  - **Target model weight modification is strictly forbidden**; weight
-    quantization/shortlisting is allowed **ONLY** on speculators/drafters
-    (MTP, standalone draft models, etc.). Every target checkpoint keeps 100%
-    of its exact original weights untouched (Chimachima ITQ + Q6_K, GSQ-RCO
-    IQ3_XXS + Q6_K, Dokidoki Humming + BF16). All target speedups come purely
-    from dynamic activation quant, KV-cache compression, sparse QSA budgets,
-    decode-only MoE/layer pruning, speculation, and zero-overhead loop-breaking.
-  - All Qwen4 levels keep FP32 FlashInfer GDN recurrent states
-    (`mamba_cache_dtype="auto"`, `mamba_ssm_cache_dtype="auto"`) and protect
-    prefill chunks cleanly (`DECODE_MAX_TOKENS=512`, true decode-only gating).
-  - `_ALLOW_DRAFT_QUANT` controls whether the MTP draft head ONLY may use
-    runtime draft compression (`q4_0` draft MoE + shortlisted draft `lm_head`).
+Core invariants (strictly enforced across ALL 66 `(cap × format × level)` specs):
+  - **ZERO target weight modification & ZERO persistent weight shadows**:
+    Every target checkpoint keeps 100% of its exact original weights untouched
+    (Chimachima ITQ + Q6_K, GSQ-RCO IQ3_XXS + Q6_K, Dokidoki Humming + BF16).
+    Weight quantization/shortlisting is allowed **ONLY** on speculators/drafters
+    (MTP, DFlash2).
+  - **ZERO target model pruning**: All 40 target layers, all MoE `top_k=8`
+    experts, all GDN/QSA layers, and all PLE/Engram paths execute unconditionally
+    in both prefill and decode (`KAILLM_QWEN4_MOE_TOPK=8`, zero `SKIP_*` flags).
+  - **Pure 3-Axis Optimization Only**:
+      1. Axis A (Pure Activation-Only Quant): MoE `i8_row -> mxfp4_row` (`sm_100+`)
+         / `i4_row` (`sm_75..sm_89`) + `pure_i8_tok_prenorm` on `Q8_0` GGUF/ITQ
+         dense (ephemeral on-the-fly INT8 activations via bit-exact `repack_gguf`,
+         zero weight mod); Humming `fp8_moe/i8_moe -> fp8_all/i8_all -> mxfp4_moe/i4_moe`.
+      2. Axis B (Pure KV Cache, Recurrent State & QSA Attention): FP32 FlashInfer
+         GDN (`mamba_cache_dtype="auto"`, `mamba_ssm_cache_dtype="auto"`) with
+         bit-exact `KAILLM_GDN_SINGLE_SLOT=1`, QSA KV `bf16 -> k8v4 -> k4v2/k8v4
+         -> tq25/k4v2 -> tq25` (`KV_SINK=16`, `KV_RECENT >= 64`), decode
+         `QSA_BUDGET 2048 -> 128` (floored `>=128` to preserve reasoning & tool
+         coherence), and `KAILLM_QWEN4_QSA_PREFILL_MODE=window` (`1024 -> 64`,
+         `SINK=64`).
+      3. Axis C (Speculator-Only Optimization & Bounded Tiered Verification):
+         Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4`
+         32k->16k shortlist) or `DFlash2-W4A16 K=7`, paired with bounded
+         `CRIT_MODE=all -> math_stop` (`CRIT_GAP=0.0..2.5`, `NONCRIT_GAP=5.5..10.0`),
+         `PROTECT_STOP=1`, zero-distortion 3-token repeat guard (no `MTP_REPEAT_PENALTY`),
+         and `loop_breaker=strong`.
 
 Backward compatibility:
   - `--trust-me-bro` (bare flag) defaults to Level 1.
@@ -346,23 +360,29 @@ def estimate_qwen4_kv_factor(
 
 def _confgate_env(
     *,
-    conf_thr: str,
-    tight_gap: str,
-    max_gap: str,
-    greedy_gap: str,
-    beta: str,
+    crit_mode: str = "all",
+    crit_gap: str = "0.0",
+    conf_thr: str | None = None,
+    tight_gap: str | None = None,
+    max_gap: str | None = None,
+    greedy_gap: str | None = None,
+    beta: str | None = None,
+    accept_noncrit: bool = False,
+    noncrit_gap: str | None = None,
     exact_period: str = "16",
 ) -> dict[str, str]:
-    """Return Confidence-Gated Direct-Shortlist relaxed verification env vars (L2..L3).
+    """Return Bounded Tiered Critical-Token ConfGate verification env vars (L1..L10).
 
-    Runs directly on Qwen4 MTP via `RejectionSampler` -> `rejection_sampler_utils.py`:
-    - Protects confident target predictions (`p_max >= conf_thr`) with tight gap tolerance.
-    - Periodically forces exact verification (`exact_period`) to prevent subtle CoT drift.
-    - Skips full-vocab draft softmax scans via `DIRECT_SHORTLIST=1`.
-    - Keeps exact `rep3_same | pingpong4 | cyc3_rep | cyc4_rep` anti-loop guards active
-      while dropping aggressive bigram blocking (`NO_BI_GUARD=1`).
+    Runs directly on Qwen4 MTP / DFlash2 via `RejectionSampler` -> `rejection_sampler_utils.py`:
+    - Protects stop tokens (`PROTECT_STOP=1`) and critical tokens (`PROTECT_CRITICAL=1`,
+      `CRIT_MODE=all` on L1..L2 -> `math_stop` with bounded `CRIT_GAP` on L3..L10).
+    - Relies on the zero-distortion 3-token repeat guard (`prev1|prev2|prev3`) instead of
+      distorting logit repeat penalties (`MTP_REPEAT_PENALTY` is never enabled).
+    - Keeps `KAILLM_T2_LOSSY_ACCEPT_ALL="0"` strictly across all levels (no blind trust-draft).
+    - Skips full-vocab draft softmax scans on MTP via `DIRECT_SHORTLIST=1` (automatically
+      overridden to `"0"` by `serve.py` when running DFlash2 or NgramGPU).
     """
-    return {
+    env: dict[str, str] = {
         "KAILLM_T2_LOSSY_SPEC": "1",
         "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         "KAILLM_T2_SPEC_CONF_GATE": "1",
@@ -370,23 +390,26 @@ def _confgate_env(
         "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
         "KAILLM_T2_SPEC_EXACT_PERIOD": exact_period,
         "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-        "KAILLM_T2_SPEC_CONF_THR": conf_thr,
-        "KAILLM_T2_SPEC_TIGHT_GAP": tight_gap,
-        "KAILLM_T2_SPEC_MAX_GAP": max_gap,
-        "KAILLM_T2_SPEC_GREEDY_GAP": greedy_gap,
-        "KAILLM_T2_SPEC_BETA": beta,
+        "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+        "KAILLM_T2_SPEC_CRIT_MODE": crit_mode,
+        "KAILLM_T2_SPEC_CRIT_GAP": crit_gap,
     }
-
-
-def _trust_draft_env() -> dict[str, str]:
-    """Return Trust-Draft 1-row fast-verify env vars (L4..L10)."""
-    return {
-        "KAILLM_T2_LOSSY_SPEC": "1",
-        "KAILLM_T2_LOSSY_ACCEPT_ALL": "1",
-        "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-        "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-        "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-    }
+    if accept_noncrit:
+        env["KAILLM_T2_SPEC_ACCEPT_NONCRIT"] = "1"
+        if noncrit_gap is not None:
+            env["KAILLM_T2_SPEC_NONCRIT_GAP"] = noncrit_gap
+    else:
+        if conf_thr is not None:
+            env["KAILLM_T2_SPEC_CONF_THR"] = conf_thr
+        if tight_gap is not None:
+            env["KAILLM_T2_SPEC_TIGHT_GAP"] = tight_gap
+        if max_gap is not None:
+            env["KAILLM_T2_SPEC_MAX_GAP"] = max_gap
+        if greedy_gap is not None:
+            env["KAILLM_T2_SPEC_GREEDY_GAP"] = greedy_gap
+        if beta is not None:
+            env["KAILLM_T2_SPEC_BETA"] = beta
+    return env
 
 
 def resolve_qwen4_level(
@@ -397,39 +420,74 @@ def resolve_qwen4_level(
 ) -> TrustMeBroLevelSpec:
     """Resolve Qwen4-35B-A3B (`qwen4exp`) `Base` (`0`) and `--trust-me-bro 1..10`.
 
-    Target checkpoint weights are strictly untouched across ALL levels (zero
-    target `lm_head` or dense weight re-quantization). Adapts cleanly across
-    RTX 5090 (`sm_120`) and RTX 3090 (`sm_86`) and all three checkpoint formats:
+    Pure 3-axis ladder — target checkpoint weights and target model architecture
+    (40 layers, MoE top_k=8, GDN/QSA, PLE/Engram) are 100% untouched across ALL
+    levels. Adapts cleanly across RTX 5090 (`sm_120`), RTX 3090 (`sm_86`), and
+    all three checkpoint formats:
       - `itq`: Chimachima 12GB (ITQ trellis GGUF, embedded Q8_0 MTP)
       - `gguf`: GSQ-RCO IQ3_XXS / standard GGUF (embedded Q4_K MTP)
-      - `humming`: Dokidoki 20GB (pure Humming safetensors + standalone MTP draft)
+      - `humming`: Dokidoki 20GB (pure Humming safetensors + DFlash2 / standalone MTP)
     """
     lvl = parse_trust_me_bro_level(level)
     cap_str = str(capability or "12.0")
     has_fp8 = supports_fp8_capability(cap_str)
     cap_t = parse_capability(cap_str)
+    is_blackwell = cap_t >= (10, 0) if cap_t != (0, 0) else True
+    has_int4_tc = (7, 5) <= cap_t < (9, 0)
     fmt = checkpoint_format if checkpoint_format in ("itq", "gguf", "humming") else "gguf"
 
-    def _act_fast() -> str:
+    def _act_for_level(lv: int) -> str:
+        if lv == 0:
+            return "none"
         if fmt == "humming":
+            if lv <= 2:
+                return "fp8_moe" if has_fp8 else "i8_moe"
+            if lv == 3:
+                return "fp8_all" if has_fp8 else "i8_all"
+            if lv == 4:
+                if is_blackwell:
+                    return "mxfp4_moe"
+                if has_int4_tc:
+                    return "i4_moe_group"
+                return "fp8_all" if has_fp8 else "i8_all"
+            # L5..L10: native 4-bit MoE activations (`mxfp4_moe` -> fp4+fp8 on sm_120;
+            # `i4_moe` -> 40/40 MoE native INT4 MMA on sm_86; `fp8_moe` on Hopper sm_90).
+            if is_blackwell:
+                return "mxfp4_moe"
+            if has_int4_tc:
+                return "i4_moe"
             return "fp8_moe" if has_fp8 else "i8_moe"
-        # On Blackwell (sm_100+/sm_120) and Ampere (sm_86), fused INT8 (`i8_row`)
-        # strictly beats `fp8_row` on routed MoE (verified on RTX 5090 Chimachima).
-        # Ada/Hopper GGUF keeps `fp8_row`.
-        if fmt == "gguf" and (8, 9) <= cap_t < (10, 0):
-            return "fp8_row"
-        return "i8_row"
+
+        # GGUF (GSQ-RCO) & ITQ (Chimachima):
+        #   - L1..L3: universal fused INT8 MoE (`i8_row`; `fp8_row` on Ada/Hopper GGUF)
+        #   - L4: `mxfp4_row` on Blackwell (sm_100+), `i8_row` on Ampere (sm_86)
+        #   - L5..L10: 4-bit activation quant (`mxfp4_row` on sm_100+, `i4_row` on sm_75..sm_89)
+        if lv <= 3:
+            if fmt == "gguf" and (8, 9) <= cap_t < (10, 0):
+                return "fp8_row"
+            return "i8_row"
+        if lv == 4:
+            if is_blackwell:
+                return "mxfp4_row"
+            if fmt == "gguf" and (8, 9) <= cap_t < (10, 0):
+                return "fp8_row"
+            return "i8_row"
+        if is_blackwell:
+            return "mxfp4_row"
+        if has_int4_tc:
+            return "i4_row"
+        return "fp8_row" if has_fp8 else "i8_row"
 
     mtp_quant = "u4_fp8" if has_fp8 else "u4"
 
-    # Explicit guard rails across ALL levels: NEVER re-quantize target checkpoint
-    # weights (`lm_head`, dense, or MoE); disable legacy Inkling T2 hooks so
-    # Qwen4 Phase 2B env vars remain the sole source of truth.
+    # Explicit guard rails across ALL levels: ZERO target weight re-quantization,
+    # ZERO persistent dense/lm_head weight shadows, ZERO target MoE/layer pruning!
     base_guards: dict[str, str] = {
         "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
         "KAILLM_ACT_QUANT_DENSE_FP8": "off",
         "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
         "KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M": "16",
+        "KAILLM_QWEN4_MOE_TOPK": "8",
         "KAILLM_T2_Q4_DENSE": "0",
         "KAILLM_T2_Q4_LMHEAD": "0",
         "KAILLM_T2_I8_MOE": "0",
@@ -443,7 +501,6 @@ def resolve_qwen4_level(
             **base_guards,
             "KAILLM_QWEN4_KV_MODE": "bf16",
             "KAILLM_QWEN4_QSA_BUDGET": "2048",
-            "KAILLM_QWEN4_MOE_TOPK": "8",
             "KAILLM_T2_LOSSY_SPEC": "0",
             "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
         }
@@ -476,42 +533,30 @@ def resolve_qwen4_level(
             spec_model=None,
         )
 
-    act_mode = _act_fast()
-
-    # Target dense weights stay 100% untouched (zero FP8/INT8 dense weight shadows).
-    dense_fast: dict[str, str] = {
-        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
-        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
-    }
+    act_mode = _act_for_level(lvl)
 
     def _mtp_env(
         *,
-        moe_topk: int,
         qsa_budget: int,
-        lmhead_quant: str | None,
-        shortlist: int | None,
-        repeat_penalty: str,
-        wait_penalty: str | None = None,
+        shortlist: int,
+        wait_penalty: str,
     ) -> dict[str, str]:
+        # Sharp MTP_MOE_TOPK=8 (q4_0 draft MoE, sym4_i8 draft dense, u4 shortlisted draft lm_head).
+        # No MTP_REPEAT_PENALTY: relies on zero-distortion 3-token repeat guard in rejection sampler.
         cfg: dict[str, str] = {
-            "KAILLM_QWEN4_MTP_MOE_TOPK": str(moe_topk),
+            "KAILLM_QWEN4_MTP_MOE_TOPK": "8",
             "KAILLM_QWEN4_MTP_QSA_BUDGET": str(qsa_budget),
-            "KAILLM_QWEN4_MTP_REPEAT_PENALTY": repeat_penalty,
+            "KAILLM_QWEN4_MTP_WAIT_PENALTY": str(wait_penalty),
         }
-        if wait_penalty and float(wait_penalty) > 0.0:
-            # Speculator-only draft hesitation bias (ZERO target weight or logit modification!).
-            cfg["KAILLM_QWEN4_MTP_WAIT_PENALTY"] = str(wait_penalty)
         if _ALLOW_DRAFT_QUANT:
             cfg.update({
                 "KAILLM_ACT_QUANT_MTP": mtp_quant,
                 "KAILLM_ACT_QUANT_MTP_MOE": "1",
                 "KAILLM_QWEN4_MTP_MOE_QUANT": "q4_0",
                 "KAILLM_QWEN4_MTP_DENSE_MODE": "sym4_i8",
+                "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
+                "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": str(shortlist),
             })
-            if lmhead_quant:
-                cfg["KAILLM_QWEN4_MTP_LMHEAD_QUANT"] = lmhead_quant
-            if shortlist and shortlist > 0:
-                cfg["KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST"] = str(shortlist)
         else:
             # Strictly disable even MTP draft weight re-quantization (overrides act_quant.py default).
             cfg["KAILLM_ACT_QUANT_MTP"] = "off"
@@ -526,35 +571,40 @@ def resolve_qwen4_level(
         description: str,
         kv_mode: str,
         kv_edge_mode: str | None,
-        sink: int,
         recent: int,
         qsa_budget: int,
-        moe_topk: int,
+        qsa_prefill_window: int | None,
+        use_pure_i8_dense: bool,
         spec_mode: str,
         spec_tokens: int,
-        loop_breaker: str,
-        mtp_cfg: dict[str, str],
+        mtp_shortlist: int,
+        wait_penalty: str,
         verify_env: dict[str, str],
-        extra_env: dict[str, str] | None = None,
         spec_method: str = "mtp",
         spec_model: str | None = None,
     ) -> TrustMeBroLevelSpec:
-        env = {
+        env: dict[str, str] = {
             **base_guards,
-            **dense_fast,
-            **mtp_cfg,
+            **_mtp_env(qsa_budget=qsa_budget, shortlist=mtp_shortlist, wait_penalty=wait_penalty),
             **verify_env,
+            "KAILLM_GDN_SINGLE_SLOT": "1",
             "KAILLM_QWEN4_KV_MODE": kv_mode,
-            "KAILLM_QWEN4_KV_SINK_TOKENS": str(sink),
+            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": str(recent),
             "KAILLM_QWEN4_QSA_BUDGET": str(qsa_budget),
-            "KAILLM_QWEN4_MOE_TOPK": str(moe_topk),
-            "KAILLM_QWEN4_MOE_TOPK_DECODE_MAX_TOKENS": "512",
         }
+        if fmt == "itq":
+            env["KAILLM_ITQ_FUSED_COMBINE"] = "1"
+        if use_pure_i8_dense and fmt in ("itq", "gguf"):
+            # Pure activation-only INT8 on Q8_0 dense layers via bit-exact repack_gguf
+            # (zero persistent shadows; skips Q4_K/Q6_K automatically on GSQ-RCO).
+            env["KAILLM_ACT_QUANT_DENSE"] = "pure_i8_tok_prenorm"
         if kv_edge_mode:
             env["KAILLM_QWEN4_KV_EDGE_MODE"] = kv_edge_mode
-        if extra_env:
-            env.update(extra_env)
+        if qsa_prefill_window is not None:
+            env["KAILLM_QWEN4_QSA_PREFILL_MODE"] = "window"
+            env["KAILLM_QWEN4_QSA_PREFILL_WINDOW"] = str(qsa_prefill_window)
+            env["KAILLM_QWEN4_QSA_PREFILL_SINK"] = "64"
         return TrustMeBroLevelSpec(
             level=lvl,
             name=name,
@@ -570,16 +620,16 @@ def resolve_qwen4_level(
             kv_bytes_factor=estimate_qwen4_kv_factor(
                 kv_mode, capability=cap_str, edge_mode=kv_edge_mode
             ),
-            kv_sink_tokens=sink,
+            kv_sink_tokens=16,
             kv_recent_tokens=recent,
             mamba_cache_dtype="auto",
             mamba_ssm_cache_dtype="auto",
             qsa_budget=qsa_budget,
-            moe_topk=moe_topk,
+            moe_topk=8,
             spec_mode=spec_mode,
             spec_tokens=spec_tokens,
             spec_fallback="ngram",
-            loop_breaker=loop_breaker,
+            loop_breaker="strong",
             legacy_tmb_level=0,
             environment=env,
             spec_method=spec_method,
@@ -587,254 +637,266 @@ def resolve_qwen4_level(
         )
 
     # ------------------------------------------------------------------
-    # L1..L3: Near-Lossless -> Balanced Full-40L Quality Tiers (Zero Target Weight Quant!)
+    # L1..L3: Near-Lossless -> Balanced Pure 3-Axis Tiers (Full 40L, top_k=8)
     # ------------------------------------------------------------------
     if lvl == 1:
-        # L1 (ΔKL ~0.001, TE = 1.00, LongCtx ~90-95%): Exact lossless MTP K=5 (draft-only q4_0 + u4-32k)
-        # + k8v4 KV (2.56x cap, unlocks B=4/8 64k!) + QSA=1024 + full MoE top_k=8 + pure activation quant.
         return _build(
-            name="lossless_k5_k8v4",
-            label="L1 Lossless K5",
+            name="pure_cg15_k4_k8v4",
+            label="L1 Pure CG1.5 K4",
             risk_tier="near_lossless",
             description=(
-                f"Full-40L {act_mode} + k8v4 KV (2.56x cap) + QSA 1024 + full MoE top_k=8 "
-                "+ exact lossless MTP K=5 (draft-only q4_0/u4-32k; target weights untouched)."
+                f"Full-40L top_k=8 {act_mode} + GDN1 (FP32) + k8v4 KV + QSA 1024 (full prefill) "
+                "+ MTP(k8,u4-32k) K=4 Crit(all) ConfGate(1.5) + strong loop-breaker."
             ),
             kv_mode="k8v4",
             kv_edge_mode=None,
-            sink=16,
             recent=128,
             qsa_budget=1024,
-            moe_topk=8,
-            spec_mode="mtp_lossless",
-            spec_tokens=5,
-            loop_breaker="off",
-            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0"),
-            verify_env={"KAILLM_T2_LOSSY_SPEC": "0", "KAILLM_T2_LOSSY_ACCEPT_ALL": "0"},
+            qsa_prefill_window=None,
+            use_pure_i8_dense=False,
+            spec_mode="mtp_confgate_crit_all_15",
+            spec_tokens=4,
+            mtp_shortlist=32768,
+            wait_penalty="1.5",
+            verify_env=_confgate_env(
+                crit_mode="all", crit_gap="0.0",
+                conf_thr="0.82", tight_gap="0.20", max_gap="1.5", greedy_gap="0.45", beta="2.0",
+                exact_period="16",
+            ),
         )
 
     if lvl == 2:
-        # L2 (ΔKL ~0.008, TE ~0.95-1.00, LongCtx ~85-90%): PM-KVQ k4v2 (edge k8v4, 4.5x cap) + QSA=512
-        # + Full-40L MoE top_k=6 + gentle ConfGate K=6 (EXACT_PERIOD=16, tight=0.15, gap=1.25/0.35) + strong LB.
         return _build(
-            name="confgate_k6_k4v2",
-            label="L2 ConfGate K6",
+            name="pure_cg25_k6_win1024",
+            label="L2 Pure CG2.5 K6",
             risk_tier="near_lossless",
             description=(
-                f"Full-40L {act_mode} + PM-KVQ k4v2 (edge k8v4) + QSA 512 + MoE top_k=6 "
-                "+ gentle ConfGate MTP K=6 (exact_period=16) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + QSA-Win1024 + GDN1 (FP32) + PM-KVQ k4v2/k8v4 + QSA 768 "
+                "+ MTP(k8,u4-32k) K=6 Crit(all) ConfGate(2.5) + strong loop-breaker."
             ),
             kv_mode="k4v2",
             kv_edge_mode="k8v4",
-            sink=16,
             recent=128,
-            qsa_budget=512,
-            moe_topk=6,
-            spec_mode="mtp_confgate_gentle",
+            qsa_budget=768,
+            qsa_prefill_window=1024,
+            use_pure_i8_dense=False,
+            spec_mode="mtp_confgate_crit_all_25",
             spec_tokens=6,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0", wait_penalty="1.5"),
+            mtp_shortlist=32768,
+            wait_penalty="1.5",
             verify_env=_confgate_env(
-                conf_thr="0.80", tight_gap="0.15", max_gap="1.25", greedy_gap="0.35", beta="1.8", exact_period="16"
+                crit_mode="all", crit_gap="0.0",
+                conf_thr="0.75", tight_gap="0.35", max_gap="2.5", greedy_gap="0.85", beta="2.8",
+                exact_period="16",
             ),
         )
 
     if lvl == 3:
-        # L3 (ΔKL ~0.016, TE ~0.90-1.00, LongCtx ~80-85%): PM-KVQ tq25 (edge k4v2, 5.61x main KV) + QSA=256
-        # + Full-40L MoE top_k=5 + balanced ConfGate K=8 (EXACT_PERIOD=12, tight=0.25, gap=1.8/0.65) + strong LB.
         return _build(
-            name="confgate_k8_pmkvq",
-            label="L3 ConfGate K8",
+            name="pure_cg35_k8_mathstop0",
+            label="L3 Pure CG3.5 K8",
             risk_tier="balanced",
             description=(
-                f"Full-40L {act_mode} + PM-KVQ tq25 (edge k4v2, 5.61x KV) + QSA 256 + MoE top_k=5 "
-                "+ balanced ConfGate MTP K=8 (exact_period=12) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win768 + GDN1 (FP32) + PM-KVQ k4v2/k8v4 "
+                "+ QSA 512 + MTP(k8,u4-32k) K=8 Crit(math_stop,0.0) ConfGate(3.5) + strong loop-breaker."
             ),
-            kv_mode="tq25",
-            kv_edge_mode="k4v2",
-            sink=16,
+            kv_mode="k4v2",
+            kv_edge_mode="k8v4",
             recent=128,
-            qsa_budget=256,
-            moe_topk=5,
-            spec_mode="mtp_confgate_balanced",
+            qsa_budget=512,
+            qsa_prefill_window=768,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_confgate_mathstop_35",
             spec_tokens=8,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=8, qsa_budget=1024, lmhead_quant="u4", shortlist=32768, repeat_penalty="0", wait_penalty="1.5"),
+            mtp_shortlist=32768,
+            wait_penalty="1.5",
             verify_env=_confgate_env(
-                conf_thr="0.85", tight_gap="0.25", max_gap="1.8", greedy_gap="0.65", beta="2.5", exact_period="12"
+                crit_mode="math_stop", crit_gap="0.0",
+                conf_thr="0.70", tight_gap="0.50", max_gap="3.5", greedy_gap="1.20", beta="3.5",
+                exact_period="16",
             ),
         )
 
     # ------------------------------------------------------------------
-    # L4..L10: Progressive Depth-Skipped Trust-Draft Turbo -> Max TMB (>=10x)
-    # Zero target weight re-quantization (1-row target lm_head runs in native dtype!).
+    # L4..L10: Progressive 4-bit Activation + TQ2.5 KV + Windowed QSA + Bounded Tiered Spec
+    # Strictly floored at QSA >= 128, KV_RECENT >= 64, KV_SINK=16, FP32 GDN, top_k=8!
     # ------------------------------------------------------------------
     if lvl == 4:
         return _build(
-            name="turbo_keep30_k10",
-            label="L4 Turbo K10",
+            name="pure_nc55_k10_tq25",
+            label="L4 Pure NC5.5 K10",
             risk_tier="fast",
             description=(
-                f"Turbo depth keep:30 + {act_mode} + PM-KVQ tq25 (edge k4v2) + QSA 256 + MoE top_k=3 "
-                "+ MTP(k2) K=10 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win512 + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
+                "+ QSA 384 + MTP(k8,u4-16k) K=10 Crit(math_stop,0.8) NonCrit(5.5) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode="k4v2",
-            sink=16,
             recent=96,
-            qsa_budget=256,
-            moe_topk=3,
-            spec_mode="mtp_trust_draft",
+            qsa_budget=384,
+            qsa_prefill_window=512,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_55_ms08",
             spec_tokens=10,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:30"},
+            mtp_shortlist=16384,
+            wait_penalty="1.5",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="0.8",
+                accept_noncrit=True, noncrit_gap="5.5", exact_period="0",
+            ),
         )
 
     if lvl == 5:
         return _build(
-            name="turbo_keep24_k12",
-            label="L5 Turbo K12",
+            name="pure_nc70_k12_tq25",
+            label="L5 Pure NC7.0 K12",
             risk_tier="fast",
             description=(
-                f"Turbo depth keep:24 + {act_mode} + tq25 KV + QSA 256 + MoE top_k=3 "
-                "+ MTP(k2) K=12 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win384 + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
+                "+ QSA 256 + MTP(k8,u4-16k) K=12 Crit(math_stop,1.4) NonCrit(7.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
-            kv_edge_mode=None,
-            sink=16,
+            kv_edge_mode="k4v2",
             recent=96,
             qsa_budget=256,
-            moe_topk=3,
-            spec_mode="mtp_trust_draft",
+            qsa_prefill_window=384,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_70_ms14",
             spec_tokens=12,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:24"},
+            mtp_shortlist=16384,
+            wait_penalty="1.5",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="1.4",
+                accept_noncrit=True, noncrit_gap="7.0", exact_period="0",
+            ),
         )
 
     if lvl == 6:
         return _build(
-            name="turbo_keep18_k15",
-            label="L6 Turbo K15",
+            name="pure_nc75_k13_tq25",
+            label="L6 Pure NC7.5 K13",
             risk_tier="aggressive",
             description=(
-                f"Turbo depth keep:18 + {act_mode} + tq25 KV + QSA 192 + MoE top_k=2 "
-                "+ MTP(k2) K=15 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win256 + GDN1 (FP32) + tq25 KV "
+                "+ QSA 256 + MTP(k8,u4-16k) K=13 Crit(math_stop,1.6) NonCrit(7.5) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
-            sink=16,
             recent=64,
-            qsa_budget=192,
-            moe_topk=2,
-            spec_mode="mtp_trust_draft",
-            spec_tokens=15,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=2, qsa_budget=512, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:18"},
+            qsa_budget=256,
+            qsa_prefill_window=256,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_75_ms16",
+            spec_tokens=13,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="1.6",
+                accept_noncrit=True, noncrit_gap="7.5", exact_period="0",
+            ),
         )
 
     if lvl == 7:
         return _build(
-            name="hyper_keep12_k17",
-            label="L7 Hyper K17",
+            name="pure_nc80_k14_tq25",
+            label="L7 Pure NC8.0 K14",
             risk_tier="aggressive",
             description=(
-                f"Hyper depth keep:12 + {act_mode} + tq25 KV + QSA 192 + MoE top_k=2 "
-                "+ MTP(k1) K=17 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win192 + GDN1 (FP32) + tq25 KV "
+                "+ QSA 192 + MTP(k8,u4-16k) K=14 Crit(math_stop,1.8) NonCrit(8.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
-            sink=16,
             recent=64,
             qsa_budget=192,
-            moe_topk=2,
-            spec_mode="mtp_trust_draft",
-            spec_tokens=17,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:12"},
+            qsa_prefill_window=192,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_80_ms18",
+            spec_tokens=14,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="1.8",
+                accept_noncrit=True, noncrit_gap="8.0", exact_period="0",
+            ),
         )
 
     if lvl == 8:
+        k8 = 16 if is_blackwell else 15
         return _build(
-            name="hyper_keep9_k20",
-            label="L8 Hyper K20",
+            name=f"pure_nc85_k{k8}_tq25",
+            label=f"L8 Pure NC8.5 K{k8}",
             risk_tier="extreme",
             description=(
-                f"Hyper depth keep:9 + {act_mode} + tq25 KV + QSA 128 + MoE top_k=2 "
-                "+ MTP(k1) K=20 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win128 + GDN1 (FP32) + tq25 KV "
+                f"+ QSA 160 + MTP(k8,u4-16k) K={k8} Crit(math_stop,2.0) NonCrit(8.5) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
-            sink=16,
             recent=64,
-            qsa_budget=128,
-            moe_topk=2,
-            spec_mode="mtp_trust_draft",
-            spec_tokens=20,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={"KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:9"},
+            qsa_budget=160,
+            qsa_prefill_window=128,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_85_ms20",
+            spec_tokens=k8,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="2.0",
+                accept_noncrit=True, noncrit_gap="8.5", exact_period="0",
+            ),
         )
 
     if lvl == 9:
+        k9 = 18 if is_blackwell else 16
         return _build(
-            name="ultra_keep6_k23",
-            label="L9 Ultra K23",
+            name=f"pure_nc90_k{k9}_tq25",
+            label=f"L9 Pure NC9.0 K{k9}",
             risk_tier="extreme",
             description=(
-                f"Ultra depth keep:6 + {act_mode} + tq25 KV + QSA 128 + MoE top_k=2 (edges=1) "
-                "+ MTP(k1) K=23 + trust-draft + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win96 + GDN1 (FP32) + tq25 KV "
+                f"+ QSA 128 + MTP(k8,u4-16k) K={k9} Crit(math_stop,2.2) NonCrit(9.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
-            sink=8,
             recent=64,
             qsa_budget=128,
-            moe_topk=2,
-            spec_mode="mtp_trust_draft",
-            spec_tokens=23,
-            loop_breaker="strong",
-            mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=128, lmhead_quant="u4", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-            verify_env=_trust_draft_env(),
-            extra_env={
-                "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:6",
-                "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1",
-            },
+            qsa_prefill_window=96,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_90_ms22",
+            spec_tokens=k9,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="2.2",
+                accept_noncrit=True, noncrit_gap="9.0", exact_period="0",
+            ),
         )
 
-    # L10: keep:4 + K=31 + top_k=1 (edges=1) + SKIP_PLE_ON_DECODE + tq25 + QSA=64 + FP32 GDN!
+    # L10: Max coherent pure 3-axis TMB (QSA >= 128, KV_RECENT >= 64, Win64, FP32 GDN, top_k=8!)
+    k10 = 20 if is_blackwell else 16
     return _build(
-        name="max_tmb_keep4_k31",
-        label="L10 Max TMB K31",
+        name=f"pure_nc100_k{k10}_tq25",
+        label=f"L10 Pure Max K{k10}",
         risk_tier="extreme",
         description=(
-            f"Max Trust Me Bro: depth keep:4 + skip PLE + {act_mode} + tq25 KV + QSA 64 + MoE top_k=1 (edges=1) "
-            "+ MTP(k1) K=31 + FP32 GDN + trust-draft + strong loop-breaker."
+            f"Max Pure 3-Axis TMB: Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win64 + GDN1 (FP32) "
+            f"+ tq25 KV + QSA 128 + MTP(k8,u4-16k) K={k10} Crit(math_stop,2.5) NonCrit(10.0) + strong loop-breaker."
         ),
         kv_mode="tq25",
         kv_edge_mode=None,
-        sink=8,
         recent=64,
-        qsa_budget=64,
-        moe_topk=1,
-        spec_mode="mtp_trust_draft",
-        spec_tokens=31,
-        loop_breaker="strong",
-        mtp_cfg=_mtp_env(moe_topk=1, qsa_budget=64, lmhead_quant="u3", shortlist=16384, repeat_penalty="2.5", wait_penalty="1.8"),
-        verify_env=_trust_draft_env(),
-        extra_env={
-            "KAILLM_QWEN4_SKIP_DECODE_LAYERS": "keep:4",
-            "KAILLM_QWEN4_MOE_TOPK_KEEP_EDGES": "1",
-            "KAILLM_QWEN4_SKIP_PLE_ON_DECODE": "1",
-        },
+        qsa_budget=128,
+        qsa_prefill_window=64,
+        use_pure_i8_dense=True,
+        spec_mode="mtp_noncrit_100_ms25",
+        spec_tokens=k10,
+        mtp_shortlist=16384,
+        wait_penalty="1.6",
+        verify_env=_confgate_env(
+            crit_mode="math_stop", crit_gap="2.5",
+            accept_noncrit=True, noncrit_gap="10.0", exact_period="0",
+        ),
     )
 
 
@@ -942,17 +1004,19 @@ def format_ladder_markdown(
     """Render a plain-English Markdown summary table of Base + L1..L10 with strictly one value per cell."""
     specs = all_levels(family=family, capability=capability)
     lines = [
-        "| Level | Profile | Risk Tier | Activation Quant | KV Cache | KV Edge | KV Factor | QSA Budget | MoE Top-K | Decode Layers | Speculator | Speculation Mode | Spec Tokens | Loop Breaker |",
-        "|---|---|---|---|---|---|---:|---:|---:|---|---|---|---|---|",
+        "| Level | Profile | Risk Tier | Activation Quant | Dense Act | KV Cache | KV Edge | KV Factor | QSA Budget | QSA Prefill | MoE Top-K | Speculator | Speculation Mode | Spec Tokens | Loop Breaker |",
+        "|---|---|---|---|---|---|---|---:|---:|---|---:|---|---|---:|---|",
     ]
     for s in specs:
         lvl_tag = "Base" if s.level == 0 else f"L{s.level}"
         kv_edge = s.environment.get("KAILLM_QWEN4_KV_EDGE_MODE") or "-"
-        dec_layers = s.environment.get("KAILLM_QWEN4_SKIP_DECODE_LAYERS") or "all:40"
+        dense_act = s.environment.get("KAILLM_ACT_QUANT_DENSE") or "none"
+        qsa_pf_win = s.environment.get("KAILLM_QWEN4_QSA_PREFILL_WINDOW")
+        qsa_pf = f"win:{qsa_pf_win}" if qsa_pf_win else "full"
         spec_lbl = speculator_display_name(s.spec_method, s.spec_tokens)
         lines.append(
-            f"| {lvl_tag} | `{s.name}` | {s.risk_tier} | `{s.activation_quant}` | "
-            f"`{s.kv_mode}` | `{kv_edge}` | {s.kv_bytes_factor:.2f}x | {s.qsa_budget} | "
-            f"{s.moe_topk} | `{dec_layers}` | {spec_lbl} | `{s.spec_mode}` | {s.spec_tokens} | `{s.loop_breaker}` |"
+            f"| {lvl_tag} | `{s.name}` | {s.risk_tier} | `{s.activation_quant}` | `{dense_act}` | "
+            f"`{s.kv_mode}` | `{kv_edge}` | {s.kv_bytes_factor:.2f}x | {s.qsa_budget} | `{qsa_pf}` | "
+            f"{s.moe_topk} | {spec_lbl} | `{s.spec_mode}` | {s.spec_tokens} | `{s.loop_breaker}` |"
         )
     return "\n".join(lines)

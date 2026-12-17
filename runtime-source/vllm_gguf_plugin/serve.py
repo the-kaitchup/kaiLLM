@@ -702,6 +702,20 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         if is_qwen4_tmb and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
             environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
             environment.pop("KAILLM_QWEN4_KV_EDGE_MODE", None)
+        if is_qwen4_tmb and spec is not None:
+            spec_m = str(spec.get("method") or "").lower()
+            if spec_m == "dflash":
+                environment["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = "0"
+                if tmb_spec.level >= 1:
+                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_QUANT"] = os.environ.get(
+                        "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "u4"
+                    )
+                    default_df_sl = "32768" if tmb_spec.level <= 3 else "16384"
+                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"] = os.environ.get(
+                        "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", default_df_sl
+                    )
+            elif spec_m in ("ngram_gpu", "ngram"):
+                environment["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = "0"
     elif arch == "qwen4exp" and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:
         environment["KAILLM_QWEN4_KV_MODE"] = qwen4_kv_mode
         environment.pop("KAILLM_QWEN4_KV_EDGE_MODE", None)
