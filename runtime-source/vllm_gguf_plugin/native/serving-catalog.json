@@ -169,7 +169,7 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "25adc77c55c8711d0e27cf14c1e7ab260be769ca58f30500db4e0af0d81caa11"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "a6c168ee0fd50fa927d78c91b421e63659ece0603aa7fb47c1b3f70a731ca9af"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -321,7 +321,7 @@
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
           "entrypoints/openai/chat_completion/protocol.py": "f82ad6194b8f3dd9f490667a82fdee337a3df2664b27cb2a98b848374b18dd84",
           "entrypoints/generate/base/protocol.py": "07eb8f33c12d44406f66e2050381b1f7fde7df94632d89026391f190d1656653",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "25adc77c55c8711d0e27cf14c1e7ab260be769ca58f30500db4e0af0d81caa11"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "a6c168ee0fd50fa927d78c91b421e63659ece0603aa7fb47c1b3f70a731ca9af"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -428,7 +428,7 @@
           "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
           "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "25adc77c55c8711d0e27cf14c1e7ab260be769ca58f30500db4e0af0d81caa11"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "a6c168ee0fd50fa927d78c91b421e63659ece0603aa7fb47c1b3f70a731ca9af"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."
@@ -485,7 +485,7 @@
           "v1/worker/gpu/spec_decode/ngram/single_active.py": "a5d90b20aa5246e32d3271edd23b61c456d598f143d99496df990a00ac6f8987",
           "v1/worker/gpu/spec_decode/ngram/speculator.py": "65d44f7a062d80c0d1a7fb0537b1b72ee82a4418d9aee06c068e3f6db26ac6a7",
           "v1/worker/gpu/warmup.py": "f567db5befe462f4ef5f5be0aeb4aad461c1e729f8066dc3987a1db3e79d055c",
-          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "25adc77c55c8711d0e27cf14c1e7ab260be769ca58f30500db4e0af0d81caa11"
+          "v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "a6c168ee0fd50fa927d78c91b421e63659ece0603aa7fb47c1b3f70a731ca9af"
         },
         "package": "vllm",
         "scope": "Required selected source pins within the separately authenticated patched vLLM base. These files are not a complete compatible-base distribution or identity."

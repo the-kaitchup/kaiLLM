@@ -216,7 +216,7 @@ class AutotuneTests(unittest.TestCase):
             self.assertIn("token_efficiency", csv_txt)
             self.assertIn("prefill_b1_tok_s", csv_txt)
             self.assertIn("long_ctx_acc", csv_txt)
-            self.assertIn("pure_nc70_k12_tq25", csv_txt)
+            self.assertIn("pure_nc50_k12_tq25", csv_txt)
 
     def test_cli_autotune_dry_run_and_render_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,6 +549,8 @@ class AutotuneTests(unittest.TestCase):
             "KAILLM_QWEN4_SKIP_PLE_PREFILL",
             "KAILLM_QWEN4_MTP_REPEAT_PENALTY",
             "KAILLM_ITQ_PREFILL_MIN_R",
+            "KAILLM_QWEN4_QSA_PREFILL_MODE",
+            "KAILLM_QWEN4_QSA_PREFILL_WINDOW",
         )
         allowed_dense_modes = {"pure_i8_tok", "pure_i8_grp", "pure_i8_tok_prenorm", "pure_i8_grp_prenorm"}
         for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0"), ("humming", "8.6")):

@@ -28,12 +28,13 @@ Core invariants (strictly enforced across ALL 66 `(cap × format × level)` spec
          bit-exact `KAILLM_GDN_SINGLE_SLOT=1`, QSA KV `bf16 -> k8v4 -> k4v2/k8v4
          -> tq25/k4v2 -> tq25` (`KV_SINK=16`, `KV_RECENT >= 64`), decode
          `QSA_BUDGET 2048 -> 128` (floored `>=128` to preserve reasoning & tool
-         coherence), and `KAILLM_QWEN4_QSA_PREFILL_MODE=window` (`1024 -> 64`,
-         `SINK=64`).
+         coherence), and full exact QSA prefill (preserving 16k–57k long-context
+         recall across all levels).
       3. Axis C (Speculator-Only Optimization & Bounded Tiered Verification):
          Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4`
          32k->16k shortlist) or `DFlash2-W4A16 K=7`, paired with bounded
-         `CRIT_MODE=all -> math_stop` (`CRIT_GAP=0.0..2.5`, `NONCRIT_GAP=5.5..10.0`),
+         `CRIT_MODE=all -> math_stop` (protecting digits, ops, JSON/XML structure
+         `{}<>":`, and stop tokens; `CRIT_GAP=0.0..2.0`, `NONCRIT_GAP=4.0..8.5`),
          `PROTECT_STOP=1`, zero-distortion 3-token repeat guard (no `MTP_REPEAT_PENALTY`),
          and `loop_breaker=strong`.
 
@@ -573,7 +574,6 @@ def resolve_qwen4_level(
         kv_edge_mode: str | None,
         recent: int,
         qsa_budget: int,
-        qsa_prefill_window: int | None,
         use_pure_i8_dense: bool,
         spec_mode: str,
         spec_tokens: int,
@@ -601,10 +601,6 @@ def resolve_qwen4_level(
             env["KAILLM_ACT_QUANT_DENSE"] = "pure_i8_tok_prenorm"
         if kv_edge_mode:
             env["KAILLM_QWEN4_KV_EDGE_MODE"] = kv_edge_mode
-        if qsa_prefill_window is not None:
-            env["KAILLM_QWEN4_QSA_PREFILL_MODE"] = "window"
-            env["KAILLM_QWEN4_QSA_PREFILL_WINDOW"] = str(qsa_prefill_window)
-            env["KAILLM_QWEN4_QSA_PREFILL_SINK"] = "64"
         return TrustMeBroLevelSpec(
             level=lvl,
             name=name,
@@ -652,7 +648,6 @@ def resolve_qwen4_level(
             kv_edge_mode=None,
             recent=128,
             qsa_budget=1024,
-            qsa_prefill_window=None,
             use_pure_i8_dense=False,
             spec_mode="mtp_confgate_crit_all_15",
             spec_tokens=4,
@@ -667,18 +662,17 @@ def resolve_qwen4_level(
 
     if lvl == 2:
         return _build(
-            name="pure_cg25_k6_win1024",
+            name="pure_cg25_k6_k4v2",
             label="L2 Pure CG2.5 K6",
             risk_tier="near_lossless",
             description=(
-                f"Full-40L top_k=8 {act_mode} + QSA-Win1024 + GDN1 (FP32) + PM-KVQ k4v2/k8v4 + QSA 768 "
+                f"Full-40L top_k=8 {act_mode} + GDN1 (FP32) + PM-KVQ k4v2/k8v4 + QSA 768 (full prefill) "
                 "+ MTP(k8,u4-32k) K=6 Crit(all) ConfGate(2.5) + strong loop-breaker."
             ),
             kv_mode="k4v2",
             kv_edge_mode="k8v4",
             recent=128,
             qsa_budget=768,
-            qsa_prefill_window=1024,
             use_pure_i8_dense=False,
             spec_mode="mtp_confgate_crit_all_25",
             spec_tokens=6,
@@ -697,14 +691,13 @@ def resolve_qwen4_level(
             label="L3 Pure CG3.5 K8",
             risk_tier="balanced",
             description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win768 + GDN1 (FP32) + PM-KVQ k4v2/k8v4 "
-                "+ QSA 512 + MTP(k8,u4-32k) K=8 Crit(math_stop,0.0) ConfGate(3.5) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + PM-KVQ k4v2/k8v4 "
+                "+ QSA 512 (full prefill) + MTP(k8,u4-32k) K=8 Crit(math_stop,0.0) ConfGate(3.5) + strong loop-breaker."
             ),
             kv_mode="k4v2",
             kv_edge_mode="k8v4",
             recent=128,
             qsa_budget=512,
-            qsa_prefill_window=768,
             use_pure_i8_dense=True,
             spec_mode="mtp_confgate_mathstop_35",
             spec_tokens=8,
@@ -718,101 +711,148 @@ def resolve_qwen4_level(
         )
 
     # ------------------------------------------------------------------
-    # L4..L10: Progressive 4-bit Activation + TQ2.5 KV + Windowed QSA + Bounded Tiered Spec
+    # L4..L10: Progressive 4-bit Activation + TQ2.5 KV + Exact QSA Prefill + Bounded Tiered Spec
     # Strictly floored at QSA >= 128, KV_RECENT >= 64, KV_SINK=16, FP32 GDN, top_k=8!
+    # Tightened CRIT_GAP (0.0 -> 2.0) & NONCRIT_GAP (4.0 -> 8.5) protect JSON/XML/tool/TE!
     # ------------------------------------------------------------------
     if lvl == 4:
         return _build(
-            name="pure_nc55_k10_tq25",
-            label="L4 Pure NC5.5 K10",
+            name="pure_nc40_k10_tq25",
+            label="L4 Pure NC4.0 K10",
             risk_tier="fast",
             description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win512 + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
-                "+ QSA 384 + MTP(k8,u4-16k) K=10 Crit(math_stop,0.8) NonCrit(5.5) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
+                "+ QSA 384 (full prefill) + MTP(k8,u4-16k) K=10 Crit(math_stop,0.0) NonCrit(4.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode="k4v2",
             recent=96,
             qsa_budget=384,
-            qsa_prefill_window=512,
             use_pure_i8_dense=True,
-            spec_mode="mtp_noncrit_55_ms08",
+            spec_mode="mtp_noncrit_40_ms00",
             spec_tokens=10,
             mtp_shortlist=16384,
             wait_penalty="1.5",
             verify_env=_confgate_env(
-                crit_mode="math_stop", crit_gap="0.8",
-                accept_noncrit=True, noncrit_gap="5.5", exact_period="0",
+                crit_mode="math_stop", crit_gap="0.0",
+                accept_noncrit=True, noncrit_gap="4.0", exact_period="0",
             ),
         )
 
     if lvl == 5:
         return _build(
-            name="pure_nc70_k12_tq25",
-            label="L5 Pure NC7.0 K12",
+            name="pure_nc50_k12_tq25",
+            label="L5 Pure NC5.0 K12",
             risk_tier="fast",
             description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win384 + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
-                "+ QSA 256 + MTP(k8,u4-16k) K=12 Crit(math_stop,1.4) NonCrit(7.0) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + PM-KVQ tq25/k4v2 "
+                "+ QSA 256 (full prefill) + MTP(k8,u4-16k) K=12 Crit(math_stop,0.4) NonCrit(5.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode="k4v2",
             recent=96,
             qsa_budget=256,
-            qsa_prefill_window=384,
             use_pure_i8_dense=True,
-            spec_mode="mtp_noncrit_70_ms14",
+            spec_mode="mtp_noncrit_50_ms04",
             spec_tokens=12,
             mtp_shortlist=16384,
             wait_penalty="1.5",
             verify_env=_confgate_env(
-                crit_mode="math_stop", crit_gap="1.4",
-                accept_noncrit=True, noncrit_gap="7.0", exact_period="0",
+                crit_mode="math_stop", crit_gap="0.4",
+                accept_noncrit=True, noncrit_gap="5.0", exact_period="0",
             ),
         )
 
     if lvl == 6:
         return _build(
-            name="pure_nc75_k13_tq25",
-            label="L6 Pure NC7.5 K13",
+            name="pure_nc60_k13_tq25",
+            label="L6 Pure NC6.0 K13",
             risk_tier="aggressive",
             description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win256 + GDN1 (FP32) + tq25 KV "
-                "+ QSA 256 + MTP(k8,u4-16k) K=13 Crit(math_stop,1.6) NonCrit(7.5) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + tq25 KV "
+                "+ QSA 256 (full prefill) + MTP(k8,u4-16k) K=13 Crit(math_stop,0.8) NonCrit(6.0) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
             recent=64,
             qsa_budget=256,
-            qsa_prefill_window=256,
             use_pure_i8_dense=True,
-            spec_mode="mtp_noncrit_75_ms16",
+            spec_mode="mtp_noncrit_60_ms08",
             spec_tokens=13,
             mtp_shortlist=16384,
             wait_penalty="1.6",
             verify_env=_confgate_env(
-                crit_mode="math_stop", crit_gap="1.6",
-                accept_noncrit=True, noncrit_gap="7.5", exact_period="0",
+                crit_mode="math_stop", crit_gap="0.8",
+                accept_noncrit=True, noncrit_gap="6.0", exact_period="0",
             ),
         )
 
     if lvl == 7:
         return _build(
-            name="pure_nc80_k14_tq25",
-            label="L7 Pure NC8.0 K14",
+            name="pure_nc65_k14_tq25",
+            label="L7 Pure NC6.5 K14",
             risk_tier="aggressive",
             description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win192 + GDN1 (FP32) + tq25 KV "
-                "+ QSA 192 + MTP(k8,u4-16k) K=14 Crit(math_stop,1.8) NonCrit(8.0) + strong loop-breaker."
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + tq25 KV "
+                "+ QSA 192 (full prefill) + MTP(k8,u4-16k) K=14 Crit(math_stop,1.2) NonCrit(6.5) + strong loop-breaker."
             ),
             kv_mode="tq25",
             kv_edge_mode=None,
             recent=64,
             qsa_budget=192,
-            qsa_prefill_window=192,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_65_ms12",
+            spec_tokens=14,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="1.2",
+                accept_noncrit=True, noncrit_gap="6.5", exact_period="0",
+            ),
+        )
+
+    if lvl == 8:
+        k8 = 16 if is_blackwell else 15
+        return _build(
+            name=f"pure_nc72_k{k8}_tq25",
+            label=f"L8 Pure NC7.2 K{k8}",
+            risk_tier="extreme",
+            description=(
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + tq25 KV "
+                f"+ QSA 160 (full prefill) + MTP(k8,u4-16k) K={k8} Crit(math_stop,1.5) NonCrit(7.2) + strong loop-breaker."
+            ),
+            kv_mode="tq25",
+            kv_edge_mode=None,
+            recent=64,
+            qsa_budget=160,
+            use_pure_i8_dense=True,
+            spec_mode="mtp_noncrit_72_ms15",
+            spec_tokens=k8,
+            mtp_shortlist=16384,
+            wait_penalty="1.6",
+            verify_env=_confgate_env(
+                crit_mode="math_stop", crit_gap="1.5",
+                accept_noncrit=True, noncrit_gap="7.2", exact_period="0",
+            ),
+        )
+
+    if lvl == 9:
+        k9 = 18 if is_blackwell else 16
+        return _build(
+            name=f"pure_nc80_k{k9}_tq25",
+            label=f"L9 Pure NC8.0 K{k9}",
+            risk_tier="extreme",
+            description=(
+                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) + tq25 KV "
+                f"+ QSA 128 (full prefill) + MTP(k8,u4-16k) K={k9} Crit(math_stop,1.8) NonCrit(8.0) + strong loop-breaker."
+            ),
+            kv_mode="tq25",
+            kv_edge_mode=None,
+            recent=64,
+            qsa_budget=128,
             use_pure_i8_dense=True,
             spec_mode="mtp_noncrit_80_ms18",
-            spec_tokens=14,
+            spec_tokens=k9,
             mtp_shortlist=16384,
             wait_penalty="1.6",
             verify_env=_confgate_env(
@@ -821,81 +861,28 @@ def resolve_qwen4_level(
             ),
         )
 
-    if lvl == 8:
-        k8 = 16 if is_blackwell else 15
-        return _build(
-            name=f"pure_nc85_k{k8}_tq25",
-            label=f"L8 Pure NC8.5 K{k8}",
-            risk_tier="extreme",
-            description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win128 + GDN1 (FP32) + tq25 KV "
-                f"+ QSA 160 + MTP(k8,u4-16k) K={k8} Crit(math_stop,2.0) NonCrit(8.5) + strong loop-breaker."
-            ),
-            kv_mode="tq25",
-            kv_edge_mode=None,
-            recent=64,
-            qsa_budget=160,
-            qsa_prefill_window=128,
-            use_pure_i8_dense=True,
-            spec_mode="mtp_noncrit_85_ms20",
-            spec_tokens=k8,
-            mtp_shortlist=16384,
-            wait_penalty="1.6",
-            verify_env=_confgate_env(
-                crit_mode="math_stop", crit_gap="2.0",
-                accept_noncrit=True, noncrit_gap="8.5", exact_period="0",
-            ),
-        )
-
-    if lvl == 9:
-        k9 = 18 if is_blackwell else 16
-        return _build(
-            name=f"pure_nc90_k{k9}_tq25",
-            label=f"L9 Pure NC9.0 K{k9}",
-            risk_tier="extreme",
-            description=(
-                f"Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win96 + GDN1 (FP32) + tq25 KV "
-                f"+ QSA 128 + MTP(k8,u4-16k) K={k9} Crit(math_stop,2.2) NonCrit(9.0) + strong loop-breaker."
-            ),
-            kv_mode="tq25",
-            kv_edge_mode=None,
-            recent=64,
-            qsa_budget=128,
-            qsa_prefill_window=96,
-            use_pure_i8_dense=True,
-            spec_mode="mtp_noncrit_90_ms22",
-            spec_tokens=k9,
-            mtp_shortlist=16384,
-            wait_penalty="1.6",
-            verify_env=_confgate_env(
-                crit_mode="math_stop", crit_gap="2.2",
-                accept_noncrit=True, noncrit_gap="9.0", exact_period="0",
-            ),
-        )
-
-    # L10: Max coherent pure 3-axis TMB (QSA >= 128, KV_RECENT >= 64, Win64, FP32 GDN, top_k=8!)
+    # L10: Max coherent pure 3-axis TMB (QSA >= 128, KV_RECENT >= 64, full QSA prefill, FP32 GDN, top_k=8!)
     k10 = 20 if is_blackwell else 16
     return _build(
-        name=f"pure_nc100_k{k10}_tq25",
+        name=f"pure_nc85_k{k10}_tq25",
         label=f"L10 Pure Max K{k10}",
         risk_tier="extreme",
         description=(
-            f"Max Pure 3-Axis TMB: Full-40L top_k=8 {act_mode} + pure_i8 dense + QSA-Win64 + GDN1 (FP32) "
-            f"+ tq25 KV + QSA 128 + MTP(k8,u4-16k) K={k10} Crit(math_stop,2.5) NonCrit(10.0) + strong loop-breaker."
+            f"Max Pure 3-Axis TMB: Full-40L top_k=8 {act_mode} + pure_i8 dense + GDN1 (FP32) "
+            f"+ tq25 KV + QSA 128 (full prefill) + MTP(k8,u4-16k) K={k10} Crit(math_stop,2.0) NonCrit(8.5) + strong loop-breaker."
         ),
         kv_mode="tq25",
         kv_edge_mode=None,
         recent=64,
         qsa_budget=128,
-        qsa_prefill_window=64,
         use_pure_i8_dense=True,
-        spec_mode="mtp_noncrit_100_ms25",
+        spec_mode="mtp_noncrit_85_ms20",
         spec_tokens=k10,
         mtp_shortlist=16384,
         wait_penalty="1.6",
         verify_env=_confgate_env(
-            crit_mode="math_stop", crit_gap="2.5",
-            accept_noncrit=True, noncrit_gap="10.0", exact_period="0",
+            crit_mode="math_stop", crit_gap="2.0",
+            accept_noncrit=True, noncrit_gap="8.5", exact_period="0",
         ),
     )
 

@@ -53,7 +53,6 @@ class TrustMeBro10Tests(unittest.TestCase):
         expected_kv = ["bf16", "k8v4", "k4v2", "k4v2", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25", "tq25"]
         expected_edge = [None, None, "k8v4", "k8v4", "k4v2", "k4v2", None, None, None, None, None]
         expected_qsa = [2048, 1024, 768, 512, 384, 256, 256, 192, 160, 128, 128]
-        expected_win = [None, None, "1024", "768", "512", "384", "256", "192", "128", "96", "64"]
         expected_recent = [0, 128, 128, 128, 96, 96, 64, 64, 64, 64, 64]
         expected_topk = [8] * 11
         expected_lb = ["off"] + ["strong"] * 10
@@ -88,6 +87,8 @@ class TrustMeBro10Tests(unittest.TestCase):
             "KAILLM_QWEN4_SKIP_PLE_PREFILL",
             "KAILLM_QWEN4_MTP_REPEAT_PENALTY",
             "KAILLM_ITQ_PREFILL_MIN_R",
+            "KAILLM_QWEN4_QSA_PREFILL_MODE",
+            "KAILLM_QWEN4_QSA_PREFILL_WINDOW",
         )
         allowed_dense_modes = {"pure_i8_tok", "pure_i8_grp", "pure_i8_tok_prenorm", "pure_i8_grp_prenorm"}
 
@@ -105,7 +106,6 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual([s.kv_mode for s in specs], expected_kv)
                 self.assertEqual([s.environment.get("KAILLM_QWEN4_KV_EDGE_MODE") for s in specs], expected_edge)
                 self.assertEqual([s.qsa_budget for s in specs], expected_qsa)
-                self.assertEqual([s.environment.get("KAILLM_QWEN4_QSA_PREFILL_WINDOW") for s in specs], expected_win)
                 self.assertEqual([s.kv_recent_tokens for s in specs], expected_recent)
                 self.assertEqual([s.moe_topk for s in specs], expected_topk)
                 self.assertEqual([s.spec_tokens for s in specs], expected_k_by_cap[cap])
@@ -134,9 +134,9 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(env.get("KAILLM_T2_SPEC_EXACT_PERIOD"), "16")
                     self.assertNotIn("KAILLM_T2_SPEC_ACCEPT_NONCRIT", env)
 
-                # L4..L10: Bounded math_stop + NonCrit(5.5..10.0), NEVER unbounded -1 or ACCEPT_ALL=1!
-                expected_cg = {4: "0.8", 5: "1.4", 6: "1.6", 7: "1.8", 8: "2.0", 9: "2.2", 10: "2.5"}
-                expected_nc = {4: "5.5", 5: "7.0", 6: "7.5", 7: "8.0", 8: "8.5", 9: "9.0", 10: "10.0"}
+                # L4..L10: Bounded math_stop + NonCrit(4.0..8.5), NEVER unbounded -1 or ACCEPT_ALL=1!
+                expected_cg = {4: "0.0", 5: "0.4", 6: "0.8", 7: "1.2", 8: "1.5", 9: "1.8", 10: "2.0"}
+                expected_nc = {4: "4.0", 5: "5.0", 6: "6.0", 7: "6.5", 8: "7.2", 9: "8.0", 10: "8.5"}
                 for lvl in range(4, 11):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
@@ -187,11 +187,7 @@ class TrustMeBro10Tests(unittest.TestCase):
                         self.assertEqual(env.get("KAILLM_ITQ_FUSED_COMBINE"), "1")
                     else:
                         self.assertNotIn("KAILLM_ITQ_FUSED_COMBINE", env)
-                    if lvl >= 2:
-                        self.assertEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_MODE"), "window")
-                        self.assertEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_SINK"), "64")
-                    else:
-                        self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", env)
+                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", env)
 
     def test_draft_quant_toggle_disables_all_draft_weight_quant_cleanly(self):
         fam = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
@@ -266,7 +262,7 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(prep["qwen4_kv_mode"], "k4v2")
                     self.assertEqual(prep["environment"]["KAILLM_QWEN4_KV_EDGE_MODE"], "k8v4")
                     self.assertEqual(prep["environment"]["KAILLM_ACT_QUANT_DENSE"], "pure_i8_tok_prenorm")
-                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_WINDOW"], "768")
+                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", prep["environment"])
                     self.assertEqual(prep["loop_breaker"], "hmm3:2.5")
                 elif lvl == 10:
                     self.assertEqual(prep["num_speculative_tokens"], 20 if cap == "12.0" else 16)
@@ -274,7 +270,7 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(prep["moe_topk"], 8)
                     self.assertEqual(prep["qsa_budget"], 128)
                     self.assertEqual(prep["activation_quant"], "mxfp4_row" if cap == "12.0" else "int4_row")
-                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_WINDOW"], "64")
+                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", prep["environment"])
                     self.assertNotIn("KAILLM_QWEN4_SKIP_DECODE_LAYERS", prep["environment"])
                     self.assertNotIn("KAILLM_QWEN4_SKIP_PLE_ON_DECODE", prep["environment"])
 
