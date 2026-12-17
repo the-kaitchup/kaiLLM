@@ -412,7 +412,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
                 or (tmb_spec.spec_model if is_qwen4_tmb and tmb_spec.spec_model else None)
                 or tmb_mod.DFLASH2_DEFAULT_MODEL
             )
-            default_k = min(int(tmb_spec.spec_tokens), 7) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 7
+            default_k = min(int(tmb_spec.spec_tokens), 31) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 7
             tokens = default_k if args.spec_tokens is None else int(args.spec_tokens)
             spec = tmb_mod.build_speculative_config("dflash", tokens, spec_model=dflash_ref)
         else:
@@ -492,7 +492,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             and "num_speculative_tokens" not in spec
             and tmb_spec.spec_tokens > 0
         ):
-            eff_k = min(int(tmb_spec.spec_tokens), 7) if spec.get("method") == "dflash" else int(tmb_spec.spec_tokens)
+            eff_k = min(int(tmb_spec.spec_tokens), 31) if spec.get("method") == "dflash" else int(tmb_spec.spec_tokens)
             spec["num_speculative_tokens"] = eff_k
             tokens = eff_k
         else:
@@ -707,13 +707,23 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             if spec_m == "dflash":
                 environment["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = "0"
                 if tmb_spec.level >= 1:
-                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_QUANT"] = os.environ.get(
-                        "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "u4"
+                    df_quant = os.environ.get(
+                        "KAILLM_DFLASH_LMHEAD_QUANT",
+                        os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_QUANT", "u4"),
                     )
                     default_df_sl = "32768" if tmb_spec.level <= 3 else "16384"
-                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"] = os.environ.get(
-                        "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", default_df_sl
+                    df_sl = os.environ.get(
+                        "KAILLM_DFLASH_LMHEAD_SHORTLIST",
+                        os.environ.get("KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST", default_df_sl),
                     )
+                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_QUANT"] = df_quant
+                    environment["KAILLM_DFLASH_LMHEAD_QUANT"] = df_quant
+                    environment["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"] = df_sl
+                    environment["KAILLM_DFLASH_LMHEAD_SHORTLIST"] = df_sl
+                    default_wp = environment.get("KAILLM_QWEN4_MTP_WAIT_PENALTY", "0")
+                    df_wp = os.environ.get("KAILLM_DFLASH_WAIT_PENALTY", default_wp)
+                    if df_wp and df_wp != "0":
+                        environment["KAILLM_DFLASH_WAIT_PENALTY"] = df_wp
             elif spec_m in ("ngram_gpu", "ngram"):
                 environment["KAILLM_T2_SPEC_DIRECT_SHORTLIST"] = "0"
     elif arch == "qwen4exp" and raw_kv_dtype != "auto" and qwen4_kv_mode is not None:

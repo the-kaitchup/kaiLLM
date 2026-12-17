@@ -456,7 +456,7 @@ class TrustMeBro10Tests(unittest.TestCase):
         p = serve.parser()
         selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
 
-        # 1. --dflash builds multi-batch DFlash2 speculative config, inherits K<=7 from --trust-me-bro,
+        # 1. --dflash builds multi-batch DFlash2 speculative config, inherits K<=31 from --trust-me-bro,
         #    forces DIRECT_SHORTLIST=0, and applies DFlash2 u4 lm_head shortlist (32k L1..L3, 16k L4..L10)
         args_df = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "3", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
@@ -465,10 +465,12 @@ class TrustMeBro10Tests(unittest.TestCase):
         prep_df = serve.prepare_command(args_df, selected, family=doki)
         self.assertEqual(prep_df["speculative_method"], "dflash")
         self.assertEqual(prep_df["speculative_model"], tmb.DFLASH2_DEFAULT_MODEL)
-        self.assertEqual(prep_df["num_speculative_tokens"], 7)
+        self.assertEqual(prep_df["num_speculative_tokens"], 8)
         self.assertEqual(prep_df["environment"]["KAILLM_T2_SPEC_DIRECT_SHORTLIST"], "0")
         self.assertEqual(prep_df["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_QUANT"], "u4")
+        self.assertEqual(prep_df["environment"]["KAILLM_DFLASH_LMHEAD_QUANT"], "u4")
         self.assertEqual(prep_df["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"], "32768")
+        self.assertEqual(prep_df["environment"]["KAILLM_DFLASH_LMHEAD_SHORTLIST"], "32768")
 
         args_df6 = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "6", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
@@ -476,8 +478,10 @@ class TrustMeBro10Tests(unittest.TestCase):
         ]))
         prep_df6 = serve.prepare_command(args_df6, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm86"}, "conditional_adapter": None}, family=doki)
         self.assertEqual(prep_df6["activation_quant"], "i4_moe")
+        self.assertEqual(prep_df6["num_speculative_tokens"], 13)
         self.assertEqual(prep_df6["environment"]["KAILLM_T2_SPEC_DIRECT_SHORTLIST"], "0")
         self.assertEqual(prep_df6["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"], "16384")
+        self.assertEqual(prep_df6["environment"]["KAILLM_DFLASH_LMHEAD_SHORTLIST"], "16384")
 
         # 2. --spec-method ngram_gpu builds 0-VRAM GPU prompt-lookup spec config
         args_ng = p.parse_args(serve._normalize_argv([
