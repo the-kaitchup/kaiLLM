@@ -25,6 +25,33 @@ from ..inkling.itq_moe import DECODE_ROWS, ITQExpertStage, _check, _default_pref
 from .runtime_patches import _consolidate_router_logits_batch_top_e, _is_true_decode_pass
 
 
+_DEV_CAP_CACHE: dict[int, tuple[int, int]] = {}
+
+
+def _resolve_itq_prefill_mode(dev: torch.device) -> str:
+    """Resolve and normalize the effective ITQ MoE prefill kernel mode for `dev`."""
+    mode = _default_prefill_mode(dev).strip().lower()
+    if mode in ("mxfp4", "fp4", "fp4_row", "nvfp4", "nvfp4_row"):
+        mode = "mxfp4_row"
+    elif mode in ("int4", "i4", "i4_row"):
+        mode = "int4_row"
+    idx = dev.index if dev.index is not None else -1
+    cap = _DEV_CAP_CACHE.get(idx)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(dev)
+        _DEV_CAP_CACHE[idx] = cap
+    if mode == "mxfp4_row" and cap < (10, 0):
+        mode = "fp8_row" if cap >= (8, 9) else ("int4_row" if cap >= (8, 0) else "int8_row")
+    elif mode == "int4_row":
+        if cap >= (10, 0):
+            mode = "mxfp4_row"
+        elif cap < (8, 0) or cap >= (9, 0):
+            mode = "int8_row"
+    if mode in ("fp8_128", "fp8_row") and cap < (8, 9):
+        mode = "int8_row" if mode == "fp8_row" else "int8_128"
+    return mode
+
+
 def _qwen4_itq_gemv(
     st: ITQExpertStage,
     xq: torch.Tensor,
@@ -325,19 +352,22 @@ def run_fused_qwen4_itq_pair(
     pos_gu_ptr = None if gu.pos is None else gu.pos.data_ptr()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
 
-    # Stay on fused packed-weight grouped-BM8 GEMV up to R=2048 (covers B=8 K=31 top_k=8!)
-    # instead of falling off the DECODE_ROWS=512 cliff into `_qwen4_itq_prefill` (which decodes
-    # all 256 experts into workspace — 45-73 GB HBM traffic vs 8-13 GB for grouped-BM8!), and
-    # share ONE `build_grouped_tiles_small` across both `gate_up` and `down`.
+    # Stay on fused packed-weight grouped-BM8 GEMV up to the empirical crossover with prefill TC:
+    # - Fused 4-bit TC (`mxfp4_row` on sm_120, `int4_row` on sm_86) beats `grouped_bm8` at R >= 832
+    #   on both GPUs (#435/#441), so cap grouped-BM8 at `decode_cap = 768` for 4-bit TC.
+    # - 8-bit/BF16 prefill (`int8_row`/`fp8_row`) stays slower than `grouped_bm8` through B=8 verify,
+    #   so keep `decode_cap = 2048` there.
     # Explicit `KAILLM_ITQ_PREFILL_MIN_R` or `KAILLM_ITQ_MOE_DECODE_ROWS` still overrides.
     raw_min_r = os.environ.get("KAILLM_ITQ_PREFILL_MIN_R", "").strip()
     raw_dec_r = os.environ.get("KAILLM_ITQ_MOE_DECODE_ROWS", "").strip()
+    prefill_mode: str | None = None
     if raw_min_r and batch_top_e <= 0:
         decode_cap = max(0, int(raw_min_r) - 1)
     elif raw_dec_r and batch_top_e <= 0:
         decode_cap = max(0, int(raw_dec_r))
     elif gu.E <= 256:
-        decode_cap = max(DECODE_ROWS, 2048)
+        prefill_mode = _resolve_itq_prefill_mode(dev)
+        decode_cap = 768 if prefill_mode in ("mxfp4_row", "int4_row") else max(DECODE_ROWS, 2048)
     else:
         decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
     if R <= decode_cap:
@@ -384,11 +414,7 @@ def run_fused_qwen4_itq_pair(
     else:
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
-        mode = _default_prefill_mode(dev).strip().lower()
-        if mode in ("mxfp4", "fp4", "fp4_row", "nvfp4", "nvfp4_row"):
-            mode = "mxfp4_row"
-        elif mode in ("int4", "i4", "i4_row"):
-            mode = "int4_row"
+        mode = prefill_mode if prefill_mode is not None else _resolve_itq_prefill_mode(dev)
         block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
         sorted_ids, expert_ids, _ = moe_align_block_size(ids.to(torch.int32), block_m, gu.E)
         aligned = (sorted_ids, expert_ids, block_m)
@@ -396,16 +422,6 @@ def run_fused_qwen4_itq_pair(
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
             xin, bf16 = xin.float(), 0
-        cap = torch.cuda.get_device_capability(dev)
-        if mode == "mxfp4_row" and cap < (10, 0):
-            mode = "fp8_row" if cap >= (8, 9) else ("int4_row" if cap >= (8, 0) else "int8_row")
-        elif mode == "int4_row":
-            if cap >= (10, 0):
-                mode = "mxfp4_row"
-            elif cap < (8, 0) or cap >= (9, 0):
-                mode = "int8_row"
-        if mode in ("fp8_128", "fp8_row") and cap < (8, 9):
-            mode = "int8_row" if mode == "fp8_row" else "int8_128"
         if mode == "mxfp4_row":
             from ..inkling.itq_moe_prefill import quantize_mxfp4_gs32
 
