@@ -232,5 +232,184 @@ class TestQwen4MixedQSALoading(unittest.TestCase):
         )
 
 
+class TestQwen4MixedQuantIndexerFusionGuard(unittest.TestCase):
+    """Verify QSA keeps indexer.index_qk_proj unfused when quant_method types differ (Dokidoki 20GB Humming)."""
+
+    def _build_patched_qsa_mod(self):
+        from vllm_gguf_plugin.qwen4 import runtime_patches as rp
+
+        class _HummingMethod:
+            pass
+
+        class _UnquantMethod:
+            pass
+
+        class _GGUFMethod:
+            pass
+
+        class _FakeLinear(nn.Module):
+            def __init__(self, quant_method, output_size: int = 640):
+                super().__init__()
+                self.quant_method = quant_method
+                self.output_size = output_size
+
+        class _FakeFusedQKVIndexer(_FakeLinear):
+            def __init__(self, qkv_proj, index_size, quant_config):
+                super().__init__(qkv_proj.quant_method, qkv_proj.output_size + index_size)
+                self.is_fused_wrapper = True
+                self.base_qkv = qkv_proj
+                self.index_size = index_size
+                self.quant_config = quant_config
+
+        class _FakeIndexer(nn.Module):
+            def __init__(self, *, vllm_config, config, layer_id, rotary_emb, quant_config=None, prefix=""):
+                super().__init__()
+                self.use_fused_pre_indexer = True
+                self.indexer_dtype = vllm_config.model_config.dtype
+                idx_qm = getattr(quant_config, "indexer_method", _UnquantMethod()) if quant_config is not None else _UnquantMethod()
+                self.index_qk_proj = _FakeLinear(idx_qm, output_size=640)
+
+            def forward(self, *args, **kwargs):
+                return None
+
+        class _FakeQSA(nn.Module):
+            def __init__(self, *, vllm_config, config, layer_id, quant_config=None, reduce_results=True, prefix=""):
+                super().__init__()
+                qkv_qm = getattr(quant_config, "qkv_method", _UnquantMethod()) if quant_config is not None else _UnquantMethod()
+                self.qkv_proj = qsa_mod.QKVParallelLinear(qkv_qm, output_size=9216)
+                self.indexer = qsa_mod.QSAIndexer(
+                    vllm_config=vllm_config,
+                    config=config,
+                    layer_id=layer_id,
+                    rotary_emb=None,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.indexer",
+                )
+                self.fuse_indexer_projection = vllm_config.lora_config is None
+                if self.fuse_indexer_projection:
+                    self.index_qk_size = self.indexer.index_qk_proj.output_size
+                    fused_qc = getattr(quant_config, "fused_qc", quant_config)
+                    self.qkv_proj = qsa_mod.Qwen4ExpQSAQKVIndexerLinear(
+                        self.qkv_proj,
+                        self.index_qk_size,
+                        fused_qc,
+                    )
+                    del self.indexer.index_qk_proj
+
+        class _FakeImpl:
+            def __init__(self, *a, **kw):
+                pass
+
+            def do_kv_cache_update(self, *a, **kw):
+                pass
+
+            def forward_qsa(self, *a, **kw):
+                pass
+
+        class _FakeBuilder:
+            def __init__(self, *a, **kw):
+                pass
+
+            def build(self, *a, **kw):
+                pass
+
+        class _FakeBackend:
+            supported_dtypes = [torch.bfloat16]
+            supported_kv_cache_dtypes = ["auto"]
+
+        class _FakeStateBackend:
+            supported_dtypes = [torch.bfloat16]
+            supported_kv_cache_dtypes = ["auto"]
+
+        cache_mod = types.ModuleType("vllm.models.qwen4_exp.common.qsa_cache")
+        cache_mod.QSAStateBackend = _FakeStateBackend
+
+        idx_mod = types.ModuleType("vllm.models.qwen4_exp.nvidia.indexer_qsa")
+        idx_mod.QSAIndexer = _FakeIndexer
+
+        qsa_mod = types.ModuleType("vllm.models.qwen4_exp.nvidia.qsa")
+        qsa_mod.Qwen4ExpQSAFlashAttentionBackend = _FakeBackend
+        qsa_mod.Qwen4ExpQSAFlashAttentionImpl = _FakeImpl
+        qsa_mod.Qwen4ExpQSAMetadataBuilder = _FakeBuilder
+        qsa_mod.Qwen4ExpQSAAttention = _FakeQSA
+        qsa_mod.QKVParallelLinear = _FakeLinear
+        qsa_mod.QSAIndexer = _FakeIndexer
+        qsa_mod.Qwen4ExpQSAQKVIndexerLinear = _FakeFusedQKVIndexer
+
+        qsa_ops = types.ModuleType("vllm.models.qwen4_exp.nvidia.ops.qsa")
+        qsa_ops.warmup_qsa_sparse_paged_attention = lambda *a, **kw: None
+        qsa_ops.qsa_sparse_paged_attention = lambda *a, **kw: None
+
+        idx_ops = types.ModuleType("vllm.models.qwen4_exp.nvidia.ops.qsa_indexer")
+        idx_ops.qsa_select_paged_decode = lambda *a, **kw: None
+        idx_ops.qsa_select_paged_prefill = lambda *a, **kw: None
+        idx_ops.warmup_qsa_mqa_paged_decode = lambda *a, **kw: None
+        idx_ops.envs = SimpleNamespace(VLLM_QSA_PREFILL_LOGITS_BUDGET_MIB=512)
+
+        pkg_models = types.ModuleType("vllm.models")
+        pkg_q4 = types.ModuleType("vllm.models.qwen4_exp")
+        pkg_common = types.ModuleType("vllm.models.qwen4_exp.common")
+        pkg_nv = types.ModuleType("vllm.models.qwen4_exp.nvidia")
+        pkg_ops = types.ModuleType("vllm.models.qwen4_exp.nvidia.ops")
+        pkg_common.qsa_cache = cache_mod
+        pkg_nv.indexer_qsa = idx_mod
+        pkg_nv.qsa = qsa_mod
+        pkg_nv.ops = pkg_ops
+        pkg_ops.qsa = qsa_ops
+        pkg_ops.qsa_indexer = idx_ops
+        pkg_q4.common = pkg_common
+        pkg_q4.nvidia = pkg_nv
+        pkg_models.qwen4_exp = pkg_q4
+
+        stubs = {
+            "vllm.models": pkg_models,
+            "vllm.models.qwen4_exp": pkg_q4,
+            "vllm.models.qwen4_exp.common": pkg_common,
+            "vllm.models.qwen4_exp.common.qsa_cache": cache_mod,
+            "vllm.models.qwen4_exp.nvidia": pkg_nv,
+            "vllm.models.qwen4_exp.nvidia.indexer_qsa": idx_mod,
+            "vllm.models.qwen4_exp.nvidia.qsa": qsa_mod,
+            "vllm.models.qwen4_exp.nvidia.ops": pkg_ops,
+            "vllm.models.qwen4_exp.nvidia.ops.qsa": qsa_ops,
+            "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer": idx_ops,
+        }
+        with mock.patch.dict(sys.modules, stubs):
+            rp._patch_qsa_sm75()
+        return qsa_mod, _HummingMethod, _UnquantMethod, _GGUFMethod, _FakeFusedQKVIndexer
+
+    def test_mixed_humming_qkv_and_unquant_indexer_stays_unfused(self):
+        qsa_mod, _HummingMethod, _UnquantMethod, _, _FakeFusedQKVIndexer = self._build_patched_qsa_mod()
+        for dtype in (torch.bfloat16, torch.float16):
+            vcfg = SimpleNamespace(lora_config=None, model_config=SimpleNamespace(dtype=dtype))
+            qc = SimpleNamespace(qkv_method=_HummingMethod(), indexer_method=_UnquantMethod())
+            attn = qsa_mod.Qwen4ExpQSAAttention(
+                vllm_config=vcfg, config=SimpleNamespace(), layer_id=3, quant_config=qc, prefix="layers.3.self_attn"
+            )
+            self.assertFalse(attn.fuse_indexer_projection)
+            self.assertFalse(isinstance(attn.qkv_proj, _FakeFusedQKVIndexer))
+            self.assertTrue(hasattr(attn.indexer, "index_qk_proj"))
+            self.assertIn("index_qk_proj", attn.indexer._modules)
+            self.assertIsInstance(attn.indexer.index_qk_proj.quant_method, _UnquantMethod)
+            self.assertFalse(hasattr(attn, "index_qk_size"))
+            self.assertIs(qsa_mod.Qwen4ExpQSAQKVIndexerLinear, _FakeFusedQKVIndexer)
+
+    def test_matching_quant_and_bf16_remain_fused(self):
+        qsa_mod, _HummingMethod, _UnquantMethod, _GGUFMethod, _FakeFusedQKVIndexer = self._build_patched_qsa_mod()
+        vcfg = SimpleNamespace(lora_config=None, model_config=SimpleNamespace(dtype=torch.bfloat16))
+        # Matching Humming/GGUF quant_method -> keep fused.
+        for qc in (
+            None,
+            SimpleNamespace(qkv_method=_HummingMethod(), indexer_method=_HummingMethod()),
+            SimpleNamespace(qkv_method=_GGUFMethod(), indexer_method=_GGUFMethod()),
+            SimpleNamespace(qkv_method=_HummingMethod(), indexer_method=_UnquantMethod(), fused_qc=None),
+        ):
+            attn = qsa_mod.Qwen4ExpQSAAttention(
+                vllm_config=vcfg, config=SimpleNamespace(), layer_id=3, quant_config=qc, prefix="layers.3.self_attn"
+            )
+            self.assertTrue(attn.fuse_indexer_projection)
+            self.assertIsInstance(attn.qkv_proj, _FakeFusedQKVIndexer)
+            self.assertFalse(hasattr(attn.indexer, "index_qk_proj"))
+
+
 if __name__ == "__main__":
     unittest.main()

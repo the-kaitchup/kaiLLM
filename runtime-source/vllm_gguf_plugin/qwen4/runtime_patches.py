@@ -1951,6 +1951,16 @@ def _patch_qsa_sm75() -> None:
         skip_temp = vllm_config.lora_config is None and _is_gguf_quant_config(quant_config)
         orig_qkv_cls = qsa_mod.QKVParallelLinear
         orig_idx_cls = qsa_mod.QSAIndexer
+        orig_qkv_idx_cls = getattr(qsa_mod, "Qwen4ExpQSAQKVIndexerLinear", None)
+        restore_unfused_index_qk: list[tuple[object, str, str]] = []
+        # Upstream vLLM 0.34.0 mixed-quant guard: when qkv_proj and
+        # indexer.index_qk_proj use different quant_method types (e.g. Humming
+        # QKV + ignored BF16 indexer), keep indexer.index_qk_proj unfused.
+        guard_mixed_qkv_indexer = (
+            orig_qkv_idx_cls is not None
+            and vllm_config.lora_config is None
+            and quant_config is not None
+        )
 
         def _make_temp_wrapper(cls):
             def _wrapped(*a, **kw):
@@ -1961,10 +1971,48 @@ def _patch_qsa_sm75() -> None:
                     quant_config._qwen4_skip_yaqa_temp = False
             return _wrapped
 
+        def _guarded_qkv_indexer(qkv_proj, index_size, *a, **kw):
+            eff_quant = a[0] if a else kw.get("quant_config")
+            idx = getattr(self, "indexer", None)
+            idx_proj = getattr(idx, "index_qk_proj", None)
+            qkv_qm = getattr(qkv_proj, "quant_method", None)
+            idx_qm = getattr(idx_proj, "quant_method", None)
+            if (
+                eff_quant is not None
+                and qkv_qm is not None
+                and idx_qm is not None
+                and type(qkv_qm) is not type(idx_qm)
+            ):
+                restore_unfused_index_qk.append(
+                    (idx_proj, type(qkv_qm).__name__, type(idx_qm).__name__)
+                )
+                return qkv_proj
+            return orig_qkv_idx_cls(qkv_proj, index_size, *a, **kw)
+
+        def _restore_unfused_if_needed() -> None:
+            if not restore_unfused_index_qk:
+                return
+            idx_proj, qkv_qm_name, idx_qm_name = restore_unfused_index_qk[0]
+            idx = getattr(self, "indexer", None)
+            if idx is not None and not hasattr(idx, "index_qk_proj"):
+                idx.index_qk_proj = idx_proj
+            self.fuse_indexer_projection = False
+            if hasattr(self, "index_qk_size"):
+                delattr(self, "index_qk_size")
+            if not getattr(_patch_qsa_sm75, "_logged_unfused_mixed_indexer", False):
+                _patch_qsa_sm75._logged_unfused_mixed_indexer = True
+                logger.info(
+                    "kaiLLM qwen4 QSA: keeping indexer.index_qk_proj unfused for mixed quantization (%s vs %s)",
+                    qkv_qm_name,
+                    idx_qm_name,
+                )
+
         orig_dtype = vllm_config.model_config.dtype
         if skip_temp:
             qsa_mod.QKVParallelLinear = _make_temp_wrapper(orig_qkv_cls)
             qsa_mod.QSAIndexer = _make_temp_wrapper(orig_idx_cls)
+        if guard_mixed_qkv_indexer:
+            qsa_mod.Qwen4ExpQSAQKVIndexerLinear = _guarded_qkv_indexer
         try:
             if orig_dtype == torch.float16:
                 vllm_config.model_config.dtype = torch.bfloat16
@@ -1980,6 +2028,7 @@ def _patch_qsa_sm75() -> None:
                     )
                 finally:
                     vllm_config.model_config.dtype = orig_dtype
+                _restore_unfused_if_needed()
                 self.kv_cache_torch_dtype = torch.float16
                 self.use_fused_qsa_prepare = False
                 # orig_qsa_init called QSAIndexer while model_config.dtype was temporarily
@@ -2002,7 +2051,10 @@ def _patch_qsa_sm75() -> None:
                 reduce_results=reduce_results,
                 prefix=prefix,
             )
+            _restore_unfused_if_needed()
         finally:
+            if guard_mixed_qkv_indexer:
+                qsa_mod.Qwen4ExpQSAQKVIndexerLinear = orig_qkv_idx_cls
             if skip_temp:
                 qsa_mod.QKVParallelLinear = orig_qkv_cls
                 qsa_mod.QSAIndexer = orig_idx_cls
