@@ -6058,6 +6058,113 @@ def _patch_qwen4_dflash2() -> None:
     spec_cls._kaillm_dflash2_patched = True
 
 
+def _patch_dense_prefill_tc() -> None:
+    """Hook zero-shadow L2-chunked GGUF dense prefill TC (`KAILLM_ACT_QUANT_DENSE_PREFILL_TC`).
+
+    Strictly zero stored weight modification and zero persistent weight shadows:
+    reads unchanged packed GGUF wire bytes on the fly when `M >= min_m` (default 256).
+    """
+    from .dense_prefill_tc import (
+        resolve_dense_prefill_tc_min_m,
+        resolve_dense_prefill_tc_mode,
+        resolve_dense_prefill_tc_n_chunk,
+        run_dense_prefill_tc_group,
+    )
+
+    logged = {"done": False}
+
+    def _log_once(mode: str, min_m: int, n_chunk: int) -> None:
+        if not logged["done"]:
+            logged["done"] = True
+            msg = (
+                f"kaiLLM dense_prefill_tc active: mode={mode} min_m={min_m} n_chunk={n_chunk} "
+                "(zero-shadow ephemeral L2-chunked TC GEMM; 0 persistent weight bytes)."
+            )
+            print(msg, flush=True)
+            logger.info("%s", msg)
+
+    try:
+        from ..quantization import native_fused as nf_mod
+
+        if not getattr(nf_mod, "_kaillm_dense_prefill_tc_patched", False):
+            orig_mmq_run = nf_mod._mmq_run
+
+            @wraps(orig_mmq_run)
+            def _mmq_run_dense_tc(x, weights, types, rows_out, out_f32):
+                if (
+                    not out_f32
+                    and os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "")
+                    and x.ndim == 2
+                ):
+                    mode = resolve_dense_prefill_tc_mode(x.device)
+                    if mode:
+                        min_m = resolve_dense_prefill_tc_min_m()
+                        if int(x.shape[0]) >= min_m:
+                            res = run_dense_prefill_tc_group(
+                                x,
+                                weights,
+                                types,
+                                rows_out,
+                                out_f32=False,
+                                out_dtype=torch.bfloat16,
+                                mode_override=mode,
+                                min_m_override=min_m,
+                            )
+                            if res is not None:
+                                _log_once(mode, min_m, resolve_dense_prefill_tc_n_chunk(mode, x.device))
+                                return res
+                return orig_mmq_run(x, weights, types, rows_out, out_f32)
+
+            nf_mod._mmq_run = _mmq_run_dense_tc
+            nf_mod._kaillm_dense_prefill_tc_patched = True
+    except Exception:
+        pass
+
+    try:
+        from ..quantization import compact as compact_mod
+
+        pgl_cls = getattr(compact_mod, "PackedGGUFLinear", None)
+        if pgl_cls is not None and not getattr(pgl_cls, "_kaillm_dense_prefill_tc_patched", False):
+            orig_fwd = pgl_cls._forward_original
+
+            @wraps(orig_fwd)
+            def _forward_original_dense_tc(self, x, bias=None, *, output_dtype=None):
+                if (
+                    self.is_quantized
+                    and self.role != "vocabulary"
+                    and os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "")
+                    and (output_dtype is None or output_dtype == self.dtype)
+                    and self.dtype in (torch.bfloat16, torch.float16)
+                    and x.dtype == self.dtype
+                ):
+                    mode = resolve_dense_prefill_tc_mode(x.device)
+                    if mode:
+                        min_m = resolve_dense_prefill_tc_min_m()
+                        k = int(self.shape[1])
+                        rows = int(x.numel()) // k if k > 0 else 0
+                        if rows >= min_m and int(x.shape[-1]) == k:
+                            x2 = x.reshape(-1, k).contiguous()
+                            res = run_dense_prefill_tc_group(
+                                x2,
+                                (self.weight,),
+                                (int(self.weight_type),),
+                                (int(self.shape[0]),),
+                                out_f32=False,
+                                mode_override=mode,
+                                min_m_override=min_m,
+                            )
+                            if res is not None:
+                                _log_once(mode, min_m, resolve_dense_prefill_tc_n_chunk(mode, x.device))
+                                out = res.reshape(*x.shape[:-1], self.shape[0])
+                                return out if bias is None else out + bias
+                return orig_fwd(self, x, bias, output_dtype=output_dtype)
+
+            pgl_cls._forward_original = _forward_original_dense_tc
+            pgl_cls._kaillm_dense_prefill_tc_patched = True
+    except Exception:
+        pass
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -6088,6 +6195,10 @@ def install() -> None:
     try:
         _patch_qwen4_dflash2()
     except ImportError:
+        pass
+    try:
+        _patch_dense_prefill_tc()
+    except Exception:
         pass
     try:
         from . import prefill_metrics

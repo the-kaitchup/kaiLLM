@@ -5224,6 +5224,201 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         ):
             self.assertIn(token, rp_src)
 
+    def test_spec_crit_mode_digits_stop_mask(self):
+        """#522: KAILLM_T2_SPEC_CRIT_MODE=digits_stop protects ONLY 0-9 digits + hesitation + specials/stop."""
+        import importlib.util
+
+        rsu_path = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source"
+            / "vllm-overrides"
+            / "vllm"
+            / "v1"
+            / "worker"
+            / "gpu"
+            / "spec_decode"
+            / "rejection_sampler_utils.py"
+        )
+        try:
+            spec = importlib.util.spec_from_file_location("_test_rsu_digits_stop", str(rsu_path))
+            rsu = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(rsu)
+        except Exception:
+            self.skipTest("vllm rejection_sampler_utils dependencies not installed in this Python env")
+
+        self.assertEqual(rsu._resolve_crit_mode("digits_stop"), "digits_stop")
+        self.assertEqual(rsu._resolve_crit_mode("digits"), "digits_stop")
+        self.assertEqual(rsu._resolve_crit_mode("math_stop"), "math_stop")
+        self.assertEqual(rsu._resolve_crit_mode("math_key_stop"), "math_key_stop")
+        self.assertEqual(rsu._resolve_crit_mode("stop"), "stop")
+
+        vocab = {
+            "hello": 0,
+            "def": 1,
+            "7": 2,
+            "Ġ42": 3,
+            "+": 4,
+            "=": 5,
+            "{": 6,
+            ":": 7,
+            '"': 8,
+            ".": 9,
+            "_": 10,
+            "Wait": 11,
+            "ĠHmm,": 12,
+            "Actually": 13,
+            "Alternatively": 14,
+            "</think>": 15,
+            "<|im_end|>": 16,
+            "true": 17,
+        }
+        tok = SimpleNamespace(get_vocab=lambda: vocab, all_special_ids=[16])
+
+        with mock.patch.dict(os.environ, {"KAILLM_T2_SPEC_PROTECT_HESITATION": "1"}, clear=False):
+            m_dig = rsu.build_critical_token_mask(len(vocab), tok, crit_mode="digits_stop")
+            m_math = rsu.build_critical_token_mask(len(vocab), tok, crit_mode="math_stop")
+            m_stop = rsu.build_critical_token_mask(len(vocab), tok, crit_mode="stop")
+
+        # digits_stop protects ONLY digits (2, 3), hesitation (11..14), and stop/specials (15, 16)
+        protected_dig = {i for i in range(len(vocab)) if int(m_dig[i].item()) == 1}
+        self.assertEqual(protected_dig, {2, 3, 11, 12, 13, 14, 15, 16})
+        # math_stop also protects +-*/=%{}<>": (4..8)
+        self.assertTrue(all(int(m_math[i].item()) == 1 for i in (4, 5, 6, 7, 8)))
+        # stop protects ONLY 15, 16
+        protected_stop = {i for i in range(len(vocab)) if int(m_stop[i].item()) == 1}
+        self.assertEqual(protected_stop, {15, 16})
+
+        # KAILLM_T2_SPEC_PROTECT_HESITATION=0 disables hesitation protection in digits_stop
+        with mock.patch.dict(os.environ, {"KAILLM_T2_SPEC_PROTECT_HESITATION": "0"}, clear=False):
+            m_dig_nohes = rsu.build_critical_token_mask(len(vocab), tok, crit_mode="digits_stop")
+        protected_nohes = {i for i in range(len(vocab)) if int(m_dig_nohes[i].item()) == 1}
+        self.assertEqual(protected_nohes, {2, 3, 15, 16})
+
+    def test_zero_shadow_dense_prefill_tc_accuracy_chunking_and_hooks(self):
+        """#522: Zero-shadow ephemeral chunked GGUF dense prefill TC (fp8/int8/bf16/mxfp4), bit-exact wire preservation & hooks."""
+        from vllm_gguf_plugin.qwen4 import dense_prefill_tc as dptc
+        from vllm_gguf_plugin.qwen4 import mtp_quant as mq
+
+        # 1. Mode resolution across sm_120 (RTX 5090) and sm_86 (RTX 3090)
+        fake_cuda = SimpleNamespace(type="cuda")
+        with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": ""}, clear=False):
+            self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "")
+        with mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "auto"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "fp8")
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "mxfp4"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "mxfp4")
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "nvfp4"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "nvfp4")
+        with mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 6)):
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "auto"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "int8")
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "fp8"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "int8")
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "mxfp4"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "int8")
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "bf16"}, clear=False):
+                self.assertEqual(dptc.resolve_dense_prefill_tc_mode(fake_cuda), "bf16")
+
+        # 2. Build merged Q8_0 (40 rows, non-16-aligned!) + Q4_0 (24 rows) GGUF weights, K=64, M=37 (non-16-aligned!)
+        torch.manual_seed(123)
+        M, K, N0, N1 = 37, 64, 40, 24
+        nb = K // 32
+        x = torch.randn((M, K), dtype=torch.bfloat16)
+
+        def _make_q8_0(n_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+            w_q8 = torch.zeros((n_rows, nb, 34), dtype=torch.uint8)
+            scales = (torch.rand((n_rows, nb, 1), dtype=torch.float32) * 0.04 + 0.01).to(torch.float16)
+            qs = torch.randint(-90, 90, (n_rows, nb, 32), dtype=torch.int8)
+            w_q8[..., :2] = scales.view(torch.uint8)
+            w_q8[..., 2:] = qs.view(torch.uint8)
+            w_f32 = (scales.float() * qs.float()).view(n_rows, K)
+            return w_q8.view(n_rows, nb * 34).contiguous(), w_f32
+
+        w0_q8, w0_ref = _make_q8_0(N0)
+        w1_q8_tmp, _ = _make_q8_0(N1)
+        w1_q4 = mq.convert_gguf_q8_0_to_q4_0(w1_q8_tmp)
+        # Reconstruct exact Q4_0 reference
+        blk1 = w1_q4.view(N1, nb, 18)
+        d1 = blk1[..., :2].contiguous().view(torch.float16).float()
+        nibs1 = blk1[..., 2:].to(torch.int32)
+        w1_ref = (torch.cat(((nibs1 & 0xF) - 8, (nibs1 >> 4) - 8), dim=-1).float() * d1).view(N1, K)
+        y_ref = x.float() @ torch.cat((w0_ref, w1_ref), dim=0).t()
+
+        w0_orig_bytes = w0_q8.clone()
+        w1_orig_bytes = w1_q4.clone()
+
+        # Verify decode M < min_m and out_f32=True cleanly return None (fall back to MMVQ/MMQ)
+        self.assertIsNone(
+            dptc.run_dense_prefill_tc_group(
+                x[:16], [w0_q8, w1_q4], [8, 2], [N0, N1], mode_override="fp8", min_m_override=32
+            )
+        )
+        self.assertIsNone(
+            dptc.run_dense_prefill_tc_group(
+                x, [w0_q8, w1_q4], [8, 2], [N0, N1], out_f32=True, mode_override="fp8", min_m_override=32
+            )
+        )
+
+        # Verify bf16, fp8, int8, and mxfp4 (cleanly falls back to fp8 on CPU) accuracy + bit-exact wire preservation
+        for mode, min_cos in (("bf16", 0.9999), ("fp8", 0.9985), ("int8", 0.9995), ("mxfp4", 0.9985)):
+            y = dptc.run_dense_prefill_tc_group(
+                x, [w0_q8, w1_q4], [8, 2], [N0, N1], mode_override=mode, min_m_override=32, n_chunk_override=128
+            )
+            self.assertIsNotNone(y, f"mode={mode} returned None")
+            self.assertEqual(tuple(y.shape), (M, N0 + N1))
+            self.assertEqual(y.dtype, torch.bfloat16)
+            cos = torch.nn.functional.cosine_similarity(y.float().reshape(-1), y_ref.reshape(-1), dim=0).item()
+            self.assertGreater(cos, min_cos, f"mode={mode} cosine too low: {cos}")
+            # Zero stored weight modification!
+            self.assertTrue(torch.equal(w0_q8, w0_orig_bytes))
+            self.assertTrue(torch.equal(w1_q4, w1_orig_bytes))
+
+        # 3. Verify native_fused._mmq_run hook dispatch & fallback
+        from vllm_gguf_plugin.quantization import native_fused as nf_mod
+
+        orig_calls = []
+        saved_mmq = nf_mod._mmq_run
+        saved_patched = getattr(nf_mod, "_kaillm_dense_prefill_tc_patched", False)
+        try:
+            def _spy_orig(xin, ws, ts, rs, f32):
+                orig_calls.append((int(xin.shape[0]), bool(f32)))
+                return torch.zeros((xin.shape[0], sum(rs)), dtype=torch.float32 if f32 else torch.bfloat16)
+
+            nf_mod._mmq_run = _spy_orig
+            nf_mod._kaillm_dense_prefill_tc_patched = False
+            rp._patch_dense_prefill_tc()
+
+            # Off -> calls orig
+            with mock.patch.dict(os.environ, {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "0"}, clear=False):
+                nf_mod._mmq_run(x, [w0_q8, w1_q4], [8, 2], [N0, N1], False)
+            self.assertEqual(orig_calls, [(M, False)])
+
+            # On & M >= min_m -> uses zero-shadow TC (orig NOT called!)
+            with mock.patch.dict(
+                os.environ,
+                {"KAILLM_ACT_QUANT_DENSE_PREFILL_TC": "fp8", "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "32"},
+                clear=False,
+            ):
+                y_hook = nf_mod._mmq_run(x, [w0_q8, w1_q4], [8, 2], [N0, N1], False)
+                self.assertEqual(tuple(y_hook.shape), (M, N0 + N1))
+                self.assertEqual(len(orig_calls), 1)
+                # M < min_m -> falls back to orig
+                nf_mod._mmq_run(x[:16], [w0_q8, w1_q4], [8, 2], [N0, N1], False)
+                self.assertEqual(len(orig_calls), 2)
+        finally:
+            nf_mod._mmq_run = saved_mmq
+            nf_mod._kaillm_dense_prefill_tc_patched = saved_patched
+
+        # 4. Verify ZERO stride_* in do_not_specialize across dense_prefill_tc.py
+        dptc_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "dense_prefill_tc.py"
+        ).read_text(encoding="utf-8")
+        for line in dptc_src.splitlines():
+            if "do_not_specialize=" in line:
+                self.assertNotIn("stride_", line, f"stride_* in do_not_specialize: {line}")
+
 
 if __name__ == "__main__":
     unittest.main()

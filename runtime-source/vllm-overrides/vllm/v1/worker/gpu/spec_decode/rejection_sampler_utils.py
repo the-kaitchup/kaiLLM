@@ -30,10 +30,12 @@ _REGISTERED_STOP_IDS: tuple[int, ...] | None = None
 #   KAILLM_T2_SPEC_CRIT_MODE=all (default):     digits + ops + JSON/code/XML delimiters + '#' + booleans + hesitation + specials/stop
 #   KAILLM_T2_SPEC_CRIT_MODE=math_key_stop:     digits '0-9' + ops '+-*/=%' + JSON/XML/key '{}<>":._' + hesitation + specials/stop
 #   KAILLM_T2_SPEC_CRIT_MODE=math_stop:         digits '0-9' + ops '+-*/=%' + JSON/XML '{}<>":' + hesitation + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=digits_stop:       ONLY digits '0-9' + hesitation + specials/stop (no Python/code delimiter stalls!)
 #   KAILLM_T2_SPEC_CRIT_MODE=stop:              ONLY specials/stop/</think>/<|im_end|> (paired with 3-token repeat guard)
 _CRITICAL_TOKEN_CHARS: frozenset[str] = frozenset('0123456789+-*/=%<>{}[]":\\^#')
 _CRITICAL_MATH_CHARS: frozenset[str] = frozenset('0123456789+-*/=%{}<>":')
 _CRITICAL_MATH_KEY_CHARS: frozenset[str] = frozenset('0123456789+-*/=%{}<>":._')
+_CRITICAL_DIGITS_CHARS: frozenset[str] = frozenset('0123456789')
 _CRITICAL_TOKEN_WORDS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "not", "no", "yes"}
 )
@@ -58,8 +60,10 @@ def _resolve_crit_mode(crit_mode: str | None = None) -> str:
         return "all"
     if mode in ("math_key_stop", "math_key", "schema_stop"):
         return "math_key_stop"
-    if mode in ("math_stop", "math", "digits"):
+    if mode in ("math_stop", "math"):
         return "math_stop"
+    if mode in ("digits_stop", "digit_stop", "digits"):
+        return "digits_stop"
     if mode in ("stop", "stop_only", "special"):
         return "stop"
     return "all"
@@ -97,12 +101,17 @@ def _is_critical_token_piece(
     ):
         if norm_raw.rstrip(",.!?…") in _CRITICAL_HESITATION_WORDS:
             return True
-    if mode in ("math_stop", "math_key_stop"):
+    if mode in ("math_stop", "math_key_stop", "digits_stop"):
         if (norm.startswith("<|") and norm.endswith("|>") and len(norm) >= 4) or (
             norm_s in _CRITICAL_STOP_TAGS
         ):
             return True
-        chars = _CRITICAL_MATH_KEY_CHARS if mode == "math_key_stop" else _CRITICAL_MATH_CHARS
+        if mode == "digits_stop":
+            chars = _CRITICAL_DIGITS_CHARS
+        elif mode == "math_key_stop":
+            chars = _CRITICAL_MATH_KEY_CHARS
+        else:
+            chars = _CRITICAL_MATH_CHARS
         for ch in norm:
             if ch in chars:
                 return True
