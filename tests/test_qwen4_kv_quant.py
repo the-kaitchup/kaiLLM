@@ -4101,25 +4101,29 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                     "not": 12,
                     "\u0120hello": 13,
                     "<tool_call>": 14,
+                    "{": 15,
+                    "}": 16,
+                    "<": 17,
+                    ">": 18,
                 }
 
         tok = _FakeTok()
-        m_all = rsu.build_critical_token_mask(16, tok, crit_mode="all")
-        m_math = rsu.build_critical_token_mask(16, tok, crit_mode="math_stop")
-        m_stop = rsu.build_critical_token_mask(16, tok, crit_mode="stop")
+        m_all = rsu.build_critical_token_mask(20, tok, crit_mode="all")
+        m_math = rsu.build_critical_token_mask(20, tok, crit_mode="math_stop")
+        m_stop = rsu.build_critical_token_mask(20, tok, crit_mode="stop")
 
         # Specials & stop tags protected in ALL 3 modes
         for tid in (0, 1, 14):
             self.assertEqual(int(m_all[tid]), 1)
             self.assertEqual(int(m_math[tid]), 1)
             self.assertEqual(int(m_stop[tid]), 1)
-        # Digits & arithmetic ops protected in all & math_stop, NOT stop
-        for tid in (2, 3, 4, 5):
+        # Digits, arithmetic ops, and JSON/XML delimiters ({, }, <, >, ", :) protected in all & math_stop, NOT stop
+        for tid in (2, 3, 4, 5, 6, 8, 15, 16, 17, 18):
             self.assertEqual(int(m_all[tid]), 1)
             self.assertEqual(int(m_math[tid]), 1)
             self.assertEqual(int(m_stop[tid]), 0)
-        # Code/JSON delimiters & booleans protected ONLY in all (NOT math_stop or stop!)
-        for tid in (6, 7, 8, 9, 10, 11, 12):
+        # Code delimiters (#, [, ]) & booleans (None, not) protected ONLY in all (NOT math_stop or stop!)
+        for tid in (7, 9, 10, 11, 12):
             self.assertEqual(int(m_all[tid]), 1)
             self.assertEqual(int(m_math[tid]), 0)
             self.assertEqual(int(m_stop[tid]), 0)
@@ -4132,9 +4136,9 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         rsu.register_spec_critical_token_mask(m_all, crit_mode="all")
         rsu.register_spec_critical_token_mask(m_math, crit_mode="math_stop")
         rsu.register_spec_critical_token_mask(m_stop, crit_mode="stop")
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "all"), m_all))
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "math_stop"), m_math))
-        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 16, "stop"), m_stop))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "all"), m_all))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "math_stop"), m_math))
+        self.assertTrue(torch.equal(rsu._get_critical_token_mask(torch.device("cpu"), 20, "stop"), m_stop))
 
     def test_pure_humming_dense_modes_and_qsa_warmup_fixes(self):
         """#404/#405: pure activation-only Humming modes (0 weight mod) + QSA stride do_not_specialize + kai_moe_i4 mask."""

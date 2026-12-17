@@ -28,10 +28,10 @@ _REGISTERED_STOP_IDS: tuple[int, ...] | None = None
 # Critical-token protection bitmask (uint8[vocab_size], ~248 KB on GPU) for
 # KAILLM_T2_SPEC_PROTECT_CRITICAL=1 / KAILLM_T2_SPEC_ACCEPT_NONCRIT=1:
 #   KAILLM_T2_SPEC_CRIT_MODE=all (default): digits + ops + JSON/code/XML delimiters + '#' + booleans + specials/stop
-#   KAILLM_T2_SPEC_CRIT_MODE=math_stop:     digits '0-9' + arithmetic ops '+-*/=%' + specials/stop/</think>/<|im_end|>
-#   KAILLM_T2_SPEC_CRIT_MODE=stop:          ONLY specials/stop/</think>/<|im_end|> (paired with 2-token repeat guard)
+#   KAILLM_T2_SPEC_CRIT_MODE=math_stop:     digits '0-9' + arithmetic ops '+-*/=%' + JSON/XML '{}<>":' + specials/stop
+#   KAILLM_T2_SPEC_CRIT_MODE=stop:          ONLY specials/stop/</think>/<|im_end|> (paired with 3-token repeat guard)
 _CRITICAL_TOKEN_CHARS: frozenset[str] = frozenset('0123456789+-*/=%<>{}[]":\\^#')
-_CRITICAL_MATH_CHARS: frozenset[str] = frozenset('0123456789+-*/=%')
+_CRITICAL_MATH_CHARS: frozenset[str] = frozenset('0123456789+-*/=%{}<>":')
 _CRITICAL_TOKEN_WORDS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "not", "no", "yes"}
 )
