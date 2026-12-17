@@ -1757,21 +1757,43 @@ def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 7
     return False, f"Server health check timed out after {timeout_s:.0f}s"
 
 
-def _stop_server(proc: subprocess.Popen) -> None:
+def _stop_server(proc: subprocess.Popen, *, term_timeout_s: float = 20.0, kill_timeout_s: float = 30.0) -> None:
     if proc.poll() is not None:
         return
+    pgid: int | None = None
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        cand = os.getpgid(proc.pid)
+        if cand == proc.pid:
+            pgid = cand
     except (ProcessLookupError, PermissionError, OSError):
-        proc.terminate()
+        pgid = None
     try:
-        proc.wait(timeout=20.0)
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=term_timeout_s)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
         except (ProcessLookupError, PermissionError, OSError):
-            proc.kill()
-        proc.wait(timeout=5.0)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _scrape_metrics(base_url: str) -> dict[str, float]:

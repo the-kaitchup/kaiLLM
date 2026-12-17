@@ -615,6 +615,45 @@ class AutotuneTests(unittest.TestCase):
         self.assertIn("| `p01` | L1 |", md)
         self.assertIn("LongCtx 16k", md)
 
+    def test_stop_server_handles_slow_sigkill_teardown_without_raising(self):
+        import subprocess
+        from unittest import mock
+
+        class _StubProc:
+            def __init__(self):
+                self.pid = 999999
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                raise subprocess.TimeoutExpired(cmd=["kaillm", "serve"], timeout=timeout or 0.0)
+
+        proc = _StubProc()
+        with mock.patch("kaillm.autotune.os.getpgid", side_effect=ProcessLookupError):
+            autotune._stop_server(proc, term_timeout_s=0.1, kill_timeout_s=0.2)
+        self.assertTrue(proc.terminated)
+        self.assertTrue(proc.killed)
+        self.assertEqual(proc.wait_calls, [0.1, 0.2])
+
+        # Also verify process-group killpg is invoked when child owns its own session pgid
+        proc2 = _StubProc()
+        with mock.patch("kaillm.autotune.os.getpgid", return_value=proc2.pid), \
+             mock.patch("kaillm.autotune.os.killpg") as m_killpg:
+            autotune._stop_server(proc2, term_timeout_s=0.1, kill_timeout_s=0.2)
+        self.assertEqual(m_killpg.call_count, 2)
+        self.assertEqual(proc2.wait_calls, [0.1, 0.2])
+
 
 if __name__ == "__main__":
     unittest.main()
