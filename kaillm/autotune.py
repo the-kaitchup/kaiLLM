@@ -1013,10 +1013,17 @@ def build_phase2b_probe_pool(
     capability: str | None = "12.0",
 ) -> list[dict[str, Any]]:
     """Build a 100% #375-compliant 3-axis discovery candidate pool (ZERO target weight
-    modification, ZERO target MoE/layer/PLE pruning) covering:
-      - Axis A: Pure activation-only quant (8-bit `i8_row`/`fp8_moe` -> 4-bit `mxfp4_row`/`i4_row`/`i4_moe`/`i4_moe_group`) + lossless `ITQ_FUSED_COMBINE=1`
-      - Axis B: Pure KV/GDN/QSA (`GDN_SINGLE_SLOT=1`, `k8v4 -> k4v2 -> tq25`, QSA sparse budget `2048 -> 32`, `QSA_PREFILL_MODE=window`, `bf16-GDN`)
-      - Axis C: Pure speculators (`MTP` w/ draft-only quant/pruning/shortlist, `DFlash2-W4A16 K=7`, `NgramGPU K=5`) + Critical-Token-Protected ConfGate / `ACCEPT_NONCRIT`.
+    modification, ZERO persistent shadows, ZERO target MoE/layer/PLE pruning) covering:
+      - Axis A: Pure activation-only quant (`i8_row`/`fp8_moe` -> `mxfp4_row`/`i4_row`/
+        `mxfp4_moe`/`i4_moe`) + zero-shadow L2-chunked `KAILLM_ACT_QUANT_DENSE_PREFILL_TC`
+        (`bf16` -> `auto` [`fp8`/`int8`], `MIN_M=256`, 0 persistent weight bytes) + `ITQ_FUSED_COMBINE=1`.
+      - Axis B: Pure KV/GDN/QSA (`GDN_SINGLE_SLOT=1` FP32 GDN, `k8v4 -> k4v2/k8v4 -> tq25`,
+        `QSA 2048 -> 128`, `FRESH_BF16_PREFILL=1`, `INDEXER_KV_DTYPE=fp8`, and LongCtx-safe
+        progressive `grouped_topk` `G=4..32`, `EXACT_TAIL=64`; NEVER `window`!).
+      - Axis C: MTP Turbo 1-CG (`u4` draft dense, `q4_0` 2-kernel fused MoE, O(1) index-share,
+        1-kernel step loop & sampler, `WAIT_PENALTY=2.5`), `DFlash2-W4A16 K=7`, `NgramGPU K=5`,
+        and bounded `CRIT_MODE=all -> math_key_stop -> math_stop -> digits_stop` with
+        hesitation protection (`PROTECT_HESITATION=1`).
     """
     is_humming = family.get("format") == "humming" or bool(family.get("humming"))
     has_mtp = int(family.get("mtp_layers", 1 if not is_humming else 0) or 0) > 0
@@ -1093,34 +1100,53 @@ def build_phase2b_probe_pool(
 
     pure_common: dict[str, str] = {
         "KAILLM_GDN_SINGLE_SLOT": "1",
+        "KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL": "1",
+        "KAILLM_QWEN4_INDEXER_KV_DTYPE": "fp8",
     }
     if bool(family.get("itq")):
         pure_common["KAILLM_ITQ_FUSED_COMBINE"] = "1"
-    dense_pure_i8: dict[str, str] = (
-        {} if is_humming else {"KAILLM_ACT_QUANT_DENSE": "pure_i8_tok_prenorm"}
-    )
 
-    # Speculator-only sharp MTP tiers (`MTP_MOE_TOPK=8`, q4_0 MoE, sym4_i8 dense, u4 shortlist;
-    # NO MTP_REPEAT_PENALTY — uses zero-distortion 3-token repeat guard; target weights untouched!).
-    def _sharp_mtp(qsa_b: int, shortlist: int = 32768, wait_p: str | None = None) -> dict[str, str]:
-        cfg = {
+    def _dense_tc(mode: str | None) -> dict[str, str]:
+        if is_humming or not mode:
+            return {}
+        return {
+            "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": mode,
+            "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "256",
+        }
+
+    def _grouped_qsa(grp: int | None, qsa_b: int) -> dict[str, str]:
+        if grp is None:
+            return {}
+        return {
+            "KAILLM_QWEN4_QSA_PREFILL_MODE": "grouped_topk",
+            "KAILLM_QWEN4_QSA_PREFILL_GROUP": str(grp),
+            "KAILLM_QWEN4_QSA_PREFILL_EXACT_TAIL": "64",
+            "KAILLM_QWEN4_QSA_PREFILL_BUDGET": str(qsa_b),
+        }
+
+    # MTP Turbo 1-CG (`u4` W4A16 draft dense, 2-kernel fused `q4_0` MoE, O(1) index-share,
+    # 1-kernel step loop & sampler, sharp `MTP_MOE_TOPK=8`, `WAIT_PENALTY=2.5`).
+    def _sharp_mtp(qsa_b: int, shortlist: int = 32768, wait_p: str = "2.5") -> dict[str, str]:
+        return {
             "KAILLM_ACT_QUANT_MTP": "u4_fp8" if has_fp8 else "u4",
             "KAILLM_ACT_QUANT_MTP_MOE": "1",
             "KAILLM_QWEN4_MTP_MOE_QUANT": "q4_0",
-            "KAILLM_QWEN4_MTP_DENSE_MODE": "sym4_i8",
+            "KAILLM_QWEN4_MTP_DENSE_MODE": "u4",
             "KAILLM_QWEN4_MTP_MOE_TOPK": "8",
             "KAILLM_QWEN4_MTP_QSA_BUDGET": str(qsa_b),
             "KAILLM_QWEN4_MTP_LMHEAD_QUANT": "u4",
             "KAILLM_QWEN4_MTP_LMHEAD_SHORTLIST": str(shortlist),
+            "KAILLM_QWEN4_MTP_WAIT_PENALTY": wait_p,
+            "KAILLM_QWEN4_MTP_INDEX_SHARE": "1",
+            "KAILLM_QWEN4_MTP_FUSED_LOOP": "1",
+            "KAILLM_QWEN4_MTP_FUSED_Q4_MOE": "1",
+            "KAILLM_QWEN4_MTP_FUSED_SAMPLE": "1",
         }
-        if wait_p is not None:
-            cfg["KAILLM_QWEN4_MTP_WAIT_PENALTY"] = wait_p
-        return cfg
 
-    # Tier 1–2: Exact Lossless -> Tight Crit(all) ConfGate (FP32 GDN, GDN1, KV_SINK=16, QSA >= 768)
+    # Tier 1–3: Exact Lossless -> ConfGate (`all -> math_key_stop`, `exact -> G=4 -> G=8`)
     _add(
         "p01_lossless_8bit_k4_k8v4",
-        "Pure 8-bit Act + GDN1 + k8v4 + QSA1024 + Lossless MTP K=4",
+        "Pure 8-bit Act + GDN1 + k8v4 + QSA1024 + Lossless MTP-Turbo K=4",
         act=act_8bit,
         kv="k8v4",
         qsa_budget=1024,
@@ -1136,7 +1162,7 @@ def build_phase2b_probe_pool(
     )
     _add(
         "p02_pure_cg15_k4_k8v4",
-        "Pure 8-bit Act + GDN1 + k8v4 + QSA1024 + MTP(k8,u4-32k) K=4 Crit(all) CG(1.5)",
+        "Pure 8-bit Act + GDN1 + k8v4 + QSA1024 + MTP-Turbo(u4,k8,32k) K=4 Crit(all) CG(1.5)",
         act=act_8bit,
         kv="k8v4",
         qsa_budget=1024,
@@ -1144,7 +1170,7 @@ def build_phase2b_probe_pool(
         loop_breaker="strong",
         env={
             **pure_common,
-            **_sharp_mtp(1024, 32768, "1.5"),
+            **_sharp_mtp(1024, 32768),
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "128",
             "KAILLM_T2_LOSSY_SPEC": "1",
@@ -1155,6 +1181,7 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "16",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
             "KAILLM_T2_SPEC_CRIT_MODE": "all",
             "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
             "KAILLM_T2_SPEC_CONF_THR": "0.82",
@@ -1166,7 +1193,7 @@ def build_phase2b_probe_pool(
     )
     _add(
         "p03_pure_cg25_k6_k4v2",
-        "Pure 8-bit Act + GDN1 + k4v2/k8v4 + QSA768 + MTP(k8,u4-32k) K=6 Crit(all) CG(2.5)",
+        "Pure 8-bit Act + DenseTC(bf16) + GDN1 + k4v2/k8v4 + QSA768(G4) + MTP-Turbo K=6 Crit(math_key_stop) CG(2.5)",
         act=act_8bit,
         kv="k4v2",
         qsa_budget=768,
@@ -1174,7 +1201,9 @@ def build_phase2b_probe_pool(
         loop_breaker="strong",
         env={
             **pure_common,
-            **_sharp_mtp(768, 32768, "1.5"),
+            **_dense_tc("bf16"),
+            **_grouped_qsa(4, 768),
+            **_sharp_mtp(768, 32768),
             "KAILLM_QWEN4_KV_EDGE_MODE": "k8v4",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "128",
@@ -1186,7 +1215,8 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "16",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "all",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+            "KAILLM_T2_SPEC_CRIT_MODE": "math_key_stop",
             "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
             "KAILLM_T2_SPEC_CONF_THR": "0.75",
             "KAILLM_T2_SPEC_TIGHT_GAP": "0.35",
@@ -1195,12 +1225,9 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_BETA": "2.8",
         },
     )
-
-    # Tier 3–10: Pure 3-Axis Bounded Tiered `math_stop` ConfGate -> NonCrit ladder
-    # (ALL FP32 GDN, GDN1, full QSA prefill, KV_SINK=16, KV_RECENT >= 64, QSA >= 128, top_k=8!)
     _add(
-        "p04_pure_cg35_k8_mathstop0",
-        "Pure Act + pure_i8 dense + GDN1 + k4v2/k8v4 + QSA512 + MTP(k8,u4-32k) K=8 Crit(math_stop,0) CG(3.5)",
+        "p04_pure_cg35_k8_mks0",
+        "Pure 8-bit Act + DenseTC(auto) + GDN1 + k4v2/k8v4 + QSA512(G8) + MTP-Turbo K=8 Crit(math_key_stop) CG(3.5)",
         act=act_8bit,
         kv="k4v2",
         qsa_budget=512,
@@ -1208,8 +1235,9 @@ def build_phase2b_probe_pool(
         loop_breaker="strong",
         env={
             **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(512, 32768, "1.5"),
+            **_dense_tc("auto"),
+            **_grouped_qsa(8, 512),
+            **_sharp_mtp(512, 32768),
             "KAILLM_QWEN4_KV_EDGE_MODE": "k8v4",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "128",
@@ -1221,7 +1249,8 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "16",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+            "KAILLM_T2_SPEC_CRIT_MODE": "math_key_stop",
             "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
             "KAILLM_T2_SPEC_CONF_THR": "0.70",
             "KAILLM_T2_SPEC_TIGHT_GAP": "0.50",
@@ -1230,21 +1259,32 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_BETA": "3.5",
         },
     )
-    _add(
-        "p05_pure_4bit_nc40_k10_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1 + tq25/k4v2 + QSA384 + MTP(k8,u4-16k) K=10 Crit(math_stop,0.0) NC(4.0)",
-        act=act_4bit_safe,
-        kv="tq25",
-        qsa_budget=384,
-        spec_tokens=10,
-        loop_breaker="strong",
-        env={
+
+    # Tier 4–10: Pure 4-bit Act + Zero-Shadow DenseTC(auto) + TQ2.5 + grouped_topk(G8..G32)
+    # + MTP-Turbo(u4,k8,16k) K=10..31 (`math_key_stop -> math_stop -> digits_stop`).
+    for cid, lbl, act_m, qsa_b, grp, edge, rec, k_val, cmode, cgap, nc_gap in (
+        ("p05_pure_nc50_k10_tq25", "4-bit Act + DenseTC(auto) + tq25/k4v2 + QSA384(G8) + MTP-Turbo K=10 mks(0) NC(5.0)",
+         act_4bit_safe, 384, 8, "k4v2", 96, 10, "math_key_stop", "0.0", "5.0"),
+        ("p06_pure_nc65_k12_tq25", "4-bit Act + DenseTC(auto) + tq25/k4v2 + QSA256(G16) + MTP-Turbo K=12 ms(0.5) NC(6.5)",
+         act_4bit_fast, 256, 16, "k4v2", 96, 12, "math_stop", "0.5", "6.5"),
+        ("p07_pure_nc75_k14_tq25", "4-bit Act + DenseTC(auto) + tq25 + QSA256(G16) + MTP-Turbo K=14 ms(1.0) NC(7.5)",
+         act_4bit_fast, 256, 16, None, 64, 14, "math_stop", "1.0", "7.5"),
+        ("p08_pure_nc80_k16_digits", "4-bit Act + DenseTC(auto) + tq25 + QSA192(G16) + MTP-Turbo K=16 digits(0) NC(8.0)",
+         act_4bit_fast, 192, 16, None, 64, 16, "digits_stop", "0.0", "8.0"),
+        ("p09_pure_nc88_k20_digits", "4-bit Act + DenseTC(auto) + tq25 + QSA160(G16) + MTP-Turbo K=20 digits(0.25) NC(8.8)",
+         act_4bit_fast, 160, 16, None, 64, 20, "digits_stop", "0.25", "8.8"),
+        ("p10_pure_nc95_k24_digits", "4-bit Act + DenseTC(auto) + tq25 + QSA128(G24) + MTP-Turbo K=24 digits(0.5) NC(9.5)",
+         act_4bit_fast, 128, 24, None, 64, 24, "digits_stop", "0.5", "9.5"),
+        ("p11_pure_nc110_k31_digits", "4-bit Act + DenseTC(auto) + tq25 + QSA128(G32) + MTP-Turbo K=31 digits(1.0) NC(11.0)",
+         act_4bit_fast, 128, 32, None, 64, 31, "digits_stop", "1.0", "11.0"),
+    ):
+        env_i = {
             **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(384, 16384, "1.5"),
-            "KAILLM_QWEN4_KV_EDGE_MODE": "k4v2",
+            **_dense_tc("auto"),
+            **_grouped_qsa(grp, qsa_b),
+            **_sharp_mtp(qsa_b, 16384),
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "96",
+            "KAILLM_QWEN4_KV_RECENT_TOKENS": str(rec),
             "KAILLM_T2_LOSSY_SPEC": "1",
             "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
             "KAILLM_T2_SPEC_CONF_GATE": "1",
@@ -1253,156 +1293,20 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+            "KAILLM_T2_SPEC_CRIT_MODE": cmode,
+            "KAILLM_T2_SPEC_CRIT_GAP": cgap,
             "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "4.0",
-        },
-    )
-    _add(
-        "p06_pure_4bit_nc50_k12_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1 + tq25/k4v2 + QSA256 + MTP(k8,u4-16k) K=12 Crit(math_stop,0.4) NC(5.0)",
-        act=act_4bit_fast,
-        kv="tq25",
-        qsa_budget=256,
-        spec_tokens=12,
-        loop_breaker="strong",
-        env={
-            **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(256, 16384, "1.5"),
-            "KAILLM_QWEN4_KV_EDGE_MODE": "k4v2",
-            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "96",
-            "KAILLM_T2_LOSSY_SPEC": "1",
-            "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
-            "KAILLM_T2_SPEC_CONF_GATE": "1",
-            "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-            "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-            "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-            "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-            "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "0.4",
-            "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "5.0",
-        },
-    )
-    _add(
-        "p07_pure_4bit_nc65_k14_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1 + tq25 + QSA192 + MTP(k8,u4-16k) K=14 Crit(math_stop,1.2) NC(6.5)",
-        act=act_4bit_fast,
-        kv="tq25",
-        qsa_budget=192,
-        spec_tokens=14,
-        loop_breaker="strong",
-        env={
-            **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(192, 16384, "1.6"),
-            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
-            "KAILLM_T2_LOSSY_SPEC": "1",
-            "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
-            "KAILLM_T2_SPEC_CONF_GATE": "1",
-            "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-            "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-            "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-            "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-            "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "1.2",
-            "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "6.5",
-        },
-    )
-    _add(
-        "p08_pure_4bit_nc72_k16_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1(fp32) + tq25 + QSA160 + MTP(k8,u4-16k) K=16/15 Crit(math_stop,1.5) NC(7.2)",
-        act=act_4bit_fast,
-        kv="tq25",
-        qsa_budget=160,
-        spec_tokens=16 if has_fp4 else 15,
-        loop_breaker="strong",
-        mamba_ssm_cache_dtype="auto",
-        env={
-            **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(160, 16384, "1.6"),
-            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
-            "KAILLM_T2_LOSSY_SPEC": "1",
-            "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
-            "KAILLM_T2_SPEC_CONF_GATE": "1",
-            "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-            "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-            "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-            "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-            "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "1.5",
-            "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "7.2",
-        },
-    )
-    _add(
-        "p09_pure_4bit_nc80_k18_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1(fp32) + tq25 + QSA128 + MTP(k8,u4-16k) K=18/16 Crit(math_stop,1.8) NC(8.0)",
-        act=act_4bit_fast,
-        kv="tq25",
-        qsa_budget=128,
-        spec_tokens=18 if has_fp4 else 16,
-        loop_breaker="strong",
-        mamba_ssm_cache_dtype="auto",
-        env={
-            **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(128, 16384, "1.6"),
-            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
-            "KAILLM_T2_LOSSY_SPEC": "1",
-            "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
-            "KAILLM_T2_SPEC_CONF_GATE": "1",
-            "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-            "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-            "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-            "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-            "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "1.8",
-            "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "8.0",
-        },
-    )
-    _add(
-        "p10_pure_4bit_nc85_k20_tq25",
-        "Pure 4-bit Act + pure_i8 dense + GDN1(fp32) + tq25 + QSA128 + MTP(k8,u4-16k) K=20/16 Crit(math_stop,2.0) NC(8.5)",
-        act=act_4bit_fast,
-        kv="tq25",
-        qsa_budget=128,
-        spec_tokens=20 if has_fp4 else 16,
-        loop_breaker="strong",
-        mamba_ssm_cache_dtype="auto",
-        env={
-            **pure_common,
-            **dense_pure_i8,
-            **_sharp_mtp(128, 16384, "1.6"),
-            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
-            "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
-            "KAILLM_T2_LOSSY_SPEC": "1",
-            "KAILLM_T2_LOSSY_ACCEPT_ALL": "0",
-            "KAILLM_T2_SPEC_CONF_GATE": "1",
-            "KAILLM_T2_SPEC_DIRECT_SHORTLIST": "1",
-            "KAILLM_T2_SPEC_NO_BI_GUARD": "1",
-            "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
-            "KAILLM_T2_SPEC_PROTECT_STOP": "1",
-            "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "2.0",
-            "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "8.5",
-        },
-    )
+            "KAILLM_T2_SPEC_NONCRIT_GAP": nc_gap,
+        }
+        if edge:
+            env_i["KAILLM_QWEN4_KV_EDGE_MODE"] = edge
+        _add(
+            cid, lbl,
+            act=act_m, kv="tq25", qsa_budget=qsa_b,
+            spec_tokens=k_val, loop_breaker="strong", mamba_ssm_cache_dtype="auto",
+            env=env_i,
+        )
 
     # Multi-Speculator pure candidates (100% #375-compliant, ZERO target pruning or weight mod!):
     # DFlash2-W4A16 (parallel 5L dense drafter, 0.38 GiB, drops MTP's 11th QSA layer, optimal K=7!)
@@ -1421,8 +1325,8 @@ def build_phase2b_probe_pool(
         mamba_ssm_cache_dtype="auto",
         env={
             **pure_common,
-            "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT": "u4",
-            "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST": "32768",
+            "KAILLM_DFLASH_LMHEAD_QUANT": "u4",
+            "KAILLM_DFLASH_LMHEAD_SHORTLIST": "32768",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "128",
             "KAILLM_T2_LOSSY_SPEC": "0",
@@ -1432,7 +1336,7 @@ def build_phase2b_probe_pool(
     )
     _add(
         "df02_dflash_critcg_k7_k4v2",
-        "DFlash2-W4A16 K=7 (u4-32k) + pure Act + GDN1 + k4v2/k8v4 + QSA512 + Crit(math_stop,0) CG(3.5)",
+        "DFlash2-W4A16 K=7 (u4-32k) + DenseTC(auto) + GDN1 + k4v2/k8v4 + QSA512(G8) + Crit(math_key_stop,0) CG(3.5)",
         act=act_4bit_safe,
         kv="k4v2",
         qsa_budget=512,
@@ -1443,9 +1347,11 @@ def build_phase2b_probe_pool(
         mamba_ssm_cache_dtype="auto",
         env={
             **pure_common,
-            **dense_pure_i8,
-            "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT": "u4",
-            "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST": "32768",
+            **_dense_tc("auto"),
+            **_grouped_qsa(8, 512),
+            "KAILLM_DFLASH_LMHEAD_QUANT": "u4",
+            "KAILLM_DFLASH_LMHEAD_SHORTLIST": "32768",
+            "KAILLM_DFLASH_WAIT_PENALTY": "2.5",
             "KAILLM_QWEN4_KV_EDGE_MODE": "k8v4",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "128",
@@ -1457,7 +1363,8 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "16",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+            "KAILLM_T2_SPEC_CRIT_MODE": "math_key_stop",
             "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
             "KAILLM_T2_SPEC_CONF_THR": "0.70",
             "KAILLM_T2_SPEC_TIGHT_GAP": "0.50",
@@ -1467,8 +1374,8 @@ def build_phase2b_probe_pool(
         },
     )
     _add(
-        "df03_dflash_noncrit65_k7_tq25",
-        "DFlash2-W4A16 K=7 (u4-16k) + 4-bit Act + GDN1(fp32) + tq25/k4v2 + QSA256 + Crit(math_stop,0.8) NC(6.5)",
+        "df03_dflash_noncrit75_k7_tq25",
+        "DFlash2-W4A16 K=7 (u4-16k) + 4-bit Act + DenseTC(auto) + tq25 + QSA256(G16) + Crit(math_stop,1.0) NC(7.5)",
         act=act_4bit_fast,
         kv="tq25",
         qsa_budget=256,
@@ -1479,9 +1386,11 @@ def build_phase2b_probe_pool(
         mamba_ssm_cache_dtype="auto",
         env={
             **pure_common,
-            **dense_pure_i8,
-            "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT": "u4",
-            "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST": "16384",
+            **_dense_tc("auto"),
+            **_grouped_qsa(16, 256),
+            "KAILLM_DFLASH_LMHEAD_QUANT": "u4",
+            "KAILLM_DFLASH_LMHEAD_SHORTLIST": "16384",
+            "KAILLM_DFLASH_WAIT_PENALTY": "2.5",
             "KAILLM_QWEN4_KV_EDGE_MODE": "k4v2",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "96",
@@ -1493,15 +1402,16 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
             "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "0.8",
+            "KAILLM_T2_SPEC_CRIT_GAP": "1.0",
             "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "6.5",
+            "KAILLM_T2_SPEC_NONCRIT_GAP": "7.5",
         },
     )
     _add(
-        "df04_dflash_noncrit85_k7_tq25",
-        "DFlash2-W4A16 K=7 (u4-16k) + 4-bit Act + GDN1(fp32) + tq25 + QSA128 + Crit(math_stop,2.0) NC(8.5)",
+        "df04_dflash_digits100_k7_tq25",
+        "DFlash2-W4A16 K=7 (u4-16k) + 4-bit Act + DenseTC(auto) + tq25 + QSA128(G24) + Crit(digits_stop,0.5) NC(10.0)",
         act=act_4bit_fast,
         kv="tq25",
         qsa_budget=128,
@@ -1512,9 +1422,11 @@ def build_phase2b_probe_pool(
         mamba_ssm_cache_dtype="auto",
         env={
             **pure_common,
-            **dense_pure_i8,
-            "KAILLM_QWEN4_DFLASH_LMHEAD_QUANT": "u4",
-            "KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST": "16384",
+            **_dense_tc("auto"),
+            **_grouped_qsa(24, 128),
+            "KAILLM_DFLASH_LMHEAD_QUANT": "u4",
+            "KAILLM_DFLASH_LMHEAD_SHORTLIST": "16384",
+            "KAILLM_DFLASH_WAIT_PENALTY": "2.5",
             "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
             "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
             "KAILLM_T2_LOSSY_SPEC": "1",
@@ -1525,10 +1437,11 @@ def build_phase2b_probe_pool(
             "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             "KAILLM_T2_SPEC_PROTECT_STOP": "1",
             "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
-            "KAILLM_T2_SPEC_CRIT_MODE": "math_stop",
-            "KAILLM_T2_SPEC_CRIT_GAP": "2.0",
+            "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+            "KAILLM_T2_SPEC_CRIT_MODE": "digits_stop",
+            "KAILLM_T2_SPEC_CRIT_GAP": "0.5",
             "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
-            "KAILLM_T2_SPEC_NONCRIT_GAP": "8.5",
+            "KAILLM_T2_SPEC_NONCRIT_GAP": "10.0",
         },
     )
     _add(
@@ -1564,8 +1477,8 @@ def _lvl_tag(lvl: int) -> str:
 
 
 def render_markdown_table(profile: dict[str, Any]) -> str:
-    """Render clean Markdown Pareto tables with strictly one value per cell,
-    plain English headers, and explicit Prefill vs Decode separation."""
+    """Render 5 crisp <=8-column Markdown Pareto tables with strictly one value per cell,
+    plain-English headers, and explicit Prefill vs Decode separation."""
     gpu = profile.get("gpu") or {}
     model = profile.get("model") or {}
     wt_bytes = int(model.get("vram_weight_bytes") or 0)
@@ -1582,95 +1495,126 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
         else f"`{base_name}` (no MTP) + `{base_kv}` KV"
     )
 
+    def _fmt_eff_dec(e: dict[str, Any], b_key: str) -> str:
+        st = (e.get("batch_status") or {}).get(b_key)
+        if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+            return "KV-OOM"
+        val = (e.get("batch_effective_tok_s") or {}).get(b_key)
+        if val is None:
+            val = _entry_batch_tok_s(e, int(b_key), effective=True)
+        return _fmt_num(val) if val is not None else "-"
+
+    def _fmt_raw_dec(e: dict[str, Any], b_key: str) -> str:
+        st = (e.get("batch_status") or {}).get(b_key)
+        if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+            return "KV-OOM"
+        val = (e.get("batch_tok_s") or {}).get(b_key)
+        return _fmt_num(val) if val is not None else "-"
+
+    def _fmt_pp(e: dict[str, Any], b_key: str) -> str:
+        st = (e.get("batch_status") or {}).get(b_key)
+        if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
+            return "KV-OOM"
+        pp_b = e.get("batch_pp_tok_s") or {}
+        val = pp_b.get(b_key) if pp_b.get(b_key) is not None else (e.get("pp8k_tok_s") if b_key == "1" else None)
+        return _fmt_num(val, ".0f") if val is not None else "-"
+
+    def _fmt_status(e: dict[str, Any]) -> str:
+        status_str = str(e.get("status", "?"))
+        if status_str == "planned":
+            feas = e.get("feasibility") or {}
+            if feas.get("feasible") is False:
+                return "planned-oom"
+            if feas.get("max_feasible_batch"):
+                return f"planned-B{feas['max_feasible_batch']}"
+        return status_str
+
     lines = [
         f"### {model.get('name', '?')} on {gpu.get('name', '?')} (`sm_{str(gpu.get('compute_capability', '?')).replace('.', '')}`)",
         "",
         f"- **Format**: `{model.get('checkpoint_format', '?')}`{wt_seg} | "
         f"**MTP**: `{model.get('has_mtp', False)}` | **Context**: `{profile.get('max_model_len', 73728)}` | **Mode**: `{profile.get('mode', '?')}`",
-        f"- **Baseline (`Base`)**: {base_spec_desc}. Token Efficiency is strictly a penalty (`<= 1.000`): `Effective Decode = Raw Decode × Token Efficiency`, and all speedups and Pareto rankings use Effective Decode.",
+        f"- **Baseline (`Base`)**: {base_spec_desc}. Pure 3-axis (40/40 layers, MoE `top_k=8`, FP32 GDN, 0% target weight mod). Token Efficiency is strictly a penalty (`<= 1.000`): `Effective Decode = Raw Decode × Token Efficiency`.",
         "",
-        "#### Effective Decode Speed & Quality (8k-in / 64k-out, Token-Efficiency Penalized, tok/s)",
+        "#### Table 1 — Configuration",
         "",
-        "| Level | Profile | Status | Token Efficiency | Effective Decode B=1 | Effective Decode B=2 | Effective Decode B=4 | Effective Decode B=8 | Effective Speedup vs Base | Effective Speedup vs No-MTP | EAR (vs BF16) | KLD (vs Base) | Long KLD (vs Base) | LongCtx Acc | Short Val Acc | Pareto |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Level | Profile | Activation Quant | KV Cache | QSA Budget | Speculator | Spec Tokens | Loop Breaker |",
+        "|---|---|---|---|---:|---|---:|---|",
     ]
-
-    for e in entries:
-        eff_b = e.get("batch_effective_tok_s") or {}
-        b_st = e.get("batch_status") or {}
-
-        def _fmt_eff_dec(b_key: str) -> str:
-            st = b_st.get(b_key)
-            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
-                return "KV-OOM"
-            val = eff_b.get(b_key)
-            if val is None:
-                val = _entry_batch_tok_s(e, int(b_key), effective=True)
-            return _fmt_num(val) if val is not None else "-"
-
-        ear_val = e.get("ear_short") if e.get("ear_short") is not None else _entry_ear(e)
-        dkl_val = e.get("delta_kld_short") if e.get("delta_kld_short") is not None else e.get("kld_short")
-        status_str = str(e.get("status", "?"))
-        if status_str == "planned":
-            feas = e.get("feasibility") or {}
-            if feas.get("feasible") is False:
-                status_str = "planned-oom"
-            elif feas.get("max_feasible_batch"):
-                status_str = f"planned-B{feas['max_feasible_batch']}"
-        lines.append(
-            f"| {_lvl_tag(int(e['level']))} | `{e['name']}` | {status_str} | "
-            f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | "
-            f"{_fmt_eff_dec('1')} | {_fmt_eff_dec('2')} | {_fmt_eff_dec('4')} | {_fmt_eff_dec('8')} | "
-            f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | {_fmt_num(e.get('speedup_vs_nomtp_b1'), '.2f', 'x')} | "
-            f"{_fmt_num(ear_val, '.4f')} | {_fmt_num(dkl_val, '.4f')} | "
-            f"{_fmt_num(e.get('kld_long'), '.4f')} | {_fmt_num(e.get('long_ctx_acc'), '.3f')} | "
-            f"{_fmt_num(e.get('val_acc'), '.3f')} | {'★' if e.get('pareto_optimal') else ''} |"
-        )
-
-    lines.extend([
-        "",
-        "#### Raw Decode, Prefill Speed, Runtime Health & Configuration (8k-in / 64k-out, tok/s)",
-        "",
-        "| Level | Raw Decode B=1 | Raw Decode B=2 | Raw Decode B=4 | Raw Decode B=8 | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | Raw Token Efficiency | Chat Decode | Chat MTP Len | 8-Gram Diversity | VRAM GiB | Preemptions | Activation Quant | KV Cache | QSA Budget | MoE Top-K | Speculator | Spec Tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---|---:|",
-    ])
     for e in entries:
         sp = e.get("spec") or {}
-        raw_b = e.get("batch_tok_s") or {}
-        pp_b = e.get("batch_pp_tok_s") or {}
-        b_st = e.get("batch_status") or {}
-
-        def _fmt_raw_dec(b_key: str) -> str:
-            st = b_st.get(b_key)
-            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
-                return "KV-OOM"
-            val = raw_b.get(b_key)
-            return _fmt_num(val) if val is not None else "-"
-
-        def _fmt_pp(b_key: str) -> str:
-            st = b_st.get(b_key)
-            if st in ("kv_exceeds_vram", "kv_oom_infeasible", "oom"):
-                return "KV-OOM"
-            val = pp_b.get(b_key) if pp_b.get(b_key) is not None else (e.get("pp8k_tok_s") if b_key == "1" else None)
-            return _fmt_num(val, ".0f") if val is not None else "-"
-
-        vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
         spec_toks = sp.get("spec_tokens")
         spec_method = e.get("spec_method") or sp.get("spec_method") or ("mtp" if (spec_toks and int(spec_toks) > 0) else "none")
         spec_lbl = speculator_display_name(spec_method, spec_toks)
         lines.append(
+            f"| {_lvl_tag(int(e['level']))} | `{e['name']}` | `{sp.get('activation_quant', '-')}` | "
+            f"`{sp.get('kv_mode', '-')}` | {sp.get('qsa_budget', '-')} | {spec_lbl} | "
+            f"{0 if not spec_toks else int(spec_toks)} | `{sp.get('loop_breaker', '-')}` |"
+        )
+
+    lines.extend([
+        "",
+        "#### Table 2 — Effective Decode Throughput (8k-in / 64k-out, Token-Efficiency Penalized, tok/s)",
+        "",
+        "| Level | Status | Token Efficiency | Effective Decode B=1 | Effective Decode B=2 | Effective Decode B=4 | Effective Decode B=8 | Pareto |",
+        "|---|---|---:|---:|---:|---:|---:|:---:|",
+    ])
+    for e in entries:
+        lines.append(
+            f"| {_lvl_tag(int(e['level']))} | {_fmt_status(e)} | "
+            f"{_fmt_num(e.get('token_efficiency', 1.0), '.3f')} | "
+            f"{_fmt_eff_dec(e, '1')} | {_fmt_eff_dec(e, '2')} | {_fmt_eff_dec(e, '4')} | {_fmt_eff_dec(e, '8')} | "
+            f"{'★' if e.get('pareto_optimal') else ''} |"
+        )
+
+    lines.extend([
+        "",
+        "#### Table 3 — Speedups & Raw Decode Throughput (8k-in / 64k-out, tok/s)",
+        "",
+        "| Level | Effective Speedup B=1 | Effective Speedup B=8 | Speedup vs No-MTP | Raw Decode B=1 | Raw Decode B=2 | Raw Decode B=4 | Raw Decode B=8 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for e in entries:
+        lines.append(
             f"| {_lvl_tag(int(e['level']))} | "
-            f"{_fmt_raw_dec('1')} | {_fmt_raw_dec('2')} | {_fmt_raw_dec('4')} | {_fmt_raw_dec('8')} | "
-            f"{_fmt_pp('1')} | {_fmt_pp('2')} | "
-            f"{_fmt_pp('4')} | {_fmt_pp('8')} | "
+            f"{_fmt_num(e.get('speedup_b1'), '.2f', 'x')} | "
+            f"{_fmt_num(e.get('speedup_b8'), '.2f', 'x')} | "
+            f"{_fmt_num(e.get('speedup_vs_nomtp_b1'), '.2f', 'x')} | "
+            f"{_fmt_raw_dec(e, '1')} | {_fmt_raw_dec(e, '2')} | {_fmt_raw_dec(e, '4')} | {_fmt_raw_dec(e, '8')} |"
+        )
+
+    lines.extend([
+        "",
+        "#### Table 4 — Prefill Throughput & Runtime Health (8k-in, tok/s)",
+        "",
+        "| Level | Prefill B=1 | Prefill B=2 | Prefill B=4 | Prefill B=8 | Prefill Speedup | VRAM GiB | Preemptions |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for e in entries:
+        vram_gib = (float(e["peak_vram_mib"]) / 1024.0) if e.get("peak_vram_mib") is not None else None
+        lines.append(
+            f"| {_lvl_tag(int(e['level']))} | "
+            f"{_fmt_pp(e, '1')} | {_fmt_pp(e, '2')} | {_fmt_pp(e, '4')} | {_fmt_pp(e, '8')} | "
             f"{_fmt_num(e.get('pp8k_speedup'), '.2f', 'x')} | "
-            f"{_fmt_num(e.get('raw_token_efficiency', e.get('token_efficiency', 1.0)), '.3f')} | "
-            f"{_fmt_num(e.get('chat_decode_tok_s'))} | {_fmt_num(e.get('chat_mtp_mean_accept_len'), '.2f')} | "
-            f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} | "
-            f"{_fmt_num(vram_gib, '.2f')} | {int(e.get('preemptions') or 0)} | "
-            f"`{sp.get('activation_quant', '-')}` | `{sp.get('kv_mode', '-')}` | "
-            f"{sp.get('qsa_budget', '-')} | {sp.get('moe_topk', '-')} | "
-            f"{spec_lbl} | {0 if not spec_toks else int(spec_toks)} |"
+            f"{_fmt_num(vram_gib, '.2f')} | {int(e.get('preemptions') or 0)} |"
+        )
+
+    lines.extend([
+        "",
+        "#### Table 5 — Accuracy, LongCtx Quality & Natural-Chat Diversity",
+        "",
+        "| Level | EAR (vs BF16) | KLD (vs Base) | Long KLD (vs Base) | LongCtx Acc | Short Val Acc | Chat Decode | 8-Gram Diversity |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for e in entries:
+        ear_val = e.get("ear_short") if e.get("ear_short") is not None else _entry_ear(e)
+        dkl_val = e.get("delta_kld_short") if e.get("delta_kld_short") is not None else e.get("kld_short")
+        lines.append(
+            f"| {_lvl_tag(int(e['level']))} | "
+            f"{_fmt_num(ear_val, '.4f')} | {_fmt_num(dkl_val, '.4f')} | "
+            f"{_fmt_num(e.get('kld_long'), '.4f')} | {_fmt_num(e.get('long_ctx_acc'), '.3f')} | "
+            f"{_fmt_num(e.get('val_acc'), '.3f')} | {_fmt_num(e.get('chat_decode_tok_s'))} | "
+            f"{_fmt_num(e.get('unique_8gram_ratio'), '.2f')} |"
         )
 
     recs = profile.get("recommended_levels") or {}

@@ -19,9 +19,9 @@ Follow the 5-Phase kaiLLM Pure 3-Axis Autotune Protocol in `docs/AUTOTUNE_AGENT_
 1. Phase 0 (Recon): Run `kaillm doctor` and `kaillm autotune {MODEL} --dry-run`. Verify checkpoint format (ITQ/GGUF/Humming), active VRAM weight bytes, `lm_head` & dense weight dtypes, MTP/DFlash2/Engram presence, native CUDA extensions (`_C_gguf` / `kai_moe_i4` on `sm_86`, MXFP4/FP8 TC on `sm_120`, `humming` schema compatibility), and theoretical bandwidth ceiling (`BW_GBps / active_weight_GB`).
 2. Phase 1 (Amdahl Profile on `Base` = Lossless MTP): Serve `Base` (`--trust-me-bro 0`, stock lossless MTP `K=3` where supported + exact BF16 KV + exact activations; plus optional `No-MTP Ref` via `--spec-tokens 0`), capture real CUDA-graphed `PP8k` Prefill and `B=1/2/4/8` Decode microsecond breakdown (speculator draft + `lm_head` vs target verify: routed MoE, GDN dense/state, QSA attn/KV, target `lm_head`, shared expert, HC, Engram, rejection sampler). Identify the top bottlenecks before tuning.
 3. Phase 2 (Pure 3-Axis Candidate Screening & Sanity-Gated 10-Level Spacing): Run fast candidate screening across ONLY the 3 pure axes (ZERO target weight modification, ZERO target pruning!):
-   - Axis A (Pure Activation-Only Quant): MoE `i8_row -> mxfp4_row` (`sm_100+`) / `i4_row` (`sm_75..sm_89`) + `KAILLM_ITQ_FUSED_COMBINE=1` + `KAILLM_ACT_QUANT_DENSE=pure_i8_tok_prenorm` on `Q8_0` GGUF/ITQ dense (ephemeral on-the-fly INT8 activations via bit-exact `repack_gguf`, zero weight shadows); Humming `fp8_moe/i8_moe -> fp8_all/i8_all -> mxfp4_moe/i4_moe`. Keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8`.
-   - Axis B (Pure KV Cache, Recurrent State & QSA Attention): FP32 FlashInfer GDN (`mamba_ssm_cache_dtype=auto`, NEVER `bfloat16`!) with bit-exact `KAILLM_GDN_SINGLE_SLOT=1`, QSA KV `bf16 -> k8v4 -> k4v2/k8v4 -> tq25/k4v2 -> tq25` (`KV_SINK=16`, `KV_RECENT >= 64`), decode `QSA_BUDGET 2048 -> 128` (strictly floored `>= 128`), and full exact QSA prefill (NEVER `QSA_PREFILL_MODE=window`, which blinds 16k–57k long-context recall!).
-   - Axis C (Speculator-Only Optimization & Bounded Tiered Verification): Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4` `32k -> 16k` shortlist) or `DFlash2-W4A16 K=7` (`u4/32k..16k`, `DIRECT_SHORTLIST=0`) or `NgramGPU` (`0 MB`), paired with bounded tiered `CRIT_MODE=all -> math_stop` (protecting digits, arithmetic ops, JSON/XML structure `{}<>":`, and stop tokens; `CRIT_GAP=0.0..2.0`, `NONCRIT_GAP=4.0..8.5`), `PROTECT_STOP=1`, zero-distortion 3-token repeat guard (NO `MTP_REPEAT_PENALTY`!), and `--loop-breaker strong`.
+   - Axis A (Pure Activation-Only Quant & Zero-Shadow Prefill TC): MoE `i8_row -> mxfp4_row` (`sm_100+`) / `i4_row` (`sm_75..sm_89`) + `KAILLM_ITQ_FUSED_COMBINE=1` + zero-shadow ephemeral L2-chunked `KAILLM_ACT_QUANT_DENSE_PREFILL_TC` (`off` L1 -> `bf16` L2 -> `auto` [`fp8` 5090 / `int8` 3090] L3..L10, `MIN_M=256`, 0 persistent weight bytes; skipped on Humming; NEVER `pure_i8_tok_prenorm` which adds decode overhead!); Humming `fp8_moe/i8_moe -> fp8_all/i8_all -> mxfp4_moe/i4_moe`. Keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8`.
+   - Axis B (Pure KV Cache, Recurrent State & LongCtx-Safe QSA Attention): FP32 FlashInfer GDN (`mamba_ssm_cache_dtype=auto`, NEVER `bfloat16`!) with bit-exact `KAILLM_GDN_SINGLE_SLOT=1`, QSA KV `bf16 -> k8v4 -> k4v2/k8v4 -> tq25/k4v2 -> tq25` (`KV_SINK=16`, `KV_RECENT >= 64`), decode `QSA_BUDGET 2048 -> 128` (strictly floored `>= 128`), Fresh-BF16 TC QSA prefill (`KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL=1`), `fp8` indexer KV (`sm_89+`), and LongCtx-safe progressive `grouped_topk` prefill (`exact` Base/L1 -> `G=4` L2 -> `G=8` L3..L4 -> `G=16` L5..L8 -> `G=24` L9 -> `G=32` L10, `EXACT_TAIL=64`; NEVER `QSA_PREFILL_MODE=window`, which blinds 16k–57k long-context recall!).
+   - Axis C (MTP Turbo 1-CG / DFlash2-W4A16 & Bounded Tiered Verification): Sharp `MTP_MOE_TOPK=8` (`q4_0` 2-kernel fused draft MoE, `u4` W4A16 draft dense, `u4` `32k -> 16k` shortlist, O(1) MTP QSA Index-Share, 1-kernel step loop & sampler, `WAIT_PENALTY=2.5`) or `DFlash2-W4A16 K<=7` (`u4/32k..16k`, `DIRECT_SHORTLIST=0`, `WAIT_PENALTY=2.5`) or `NgramGPU` (`0 MB`), paired with bounded tiered `CRIT_MODE=all -> math_key_stop -> math_stop -> digits_stop` (`PROTECT_STOP=1`, `PROTECT_CRITICAL=1`, `PROTECT_HESITATION=1`), zero-distortion 3-token repeat guard (NO `MTP_REPEAT_PENALTY`!), and `--loop-breaker strong`.
    Every level `L1..L10` MUST pass the 6-item `T=0.0` Sanity Gate (`>= 4/6` on GSM8K + JSON + Tool + Instruction) before entering the locked ladder.
 4. Phase 3 (3-Stage Quality & Token-Efficiency Gate):
    - Stage 1A: Paired FP64 ΔKL@10 (vs Base) and EAR@10 (vs BF16) with 95% bootstrap CI on fast teacher-forced suites (`hc2`, `hc2-L`, `voxel-dev`).
@@ -31,7 +31,7 @@ Follow the 5-Phase kaiLLM Pure 3-Axis Autotune Protocol in `docs/AUTOTUNE_AGENT_
 5. Phase 4 & 5 (Preemption-Free Speed Matrix & Deliverables): Run a multi-batch warmup (B=1 + B=4) to eliminate cold Triton JIT spikes, measure Batch 1, 2, 4, 8 at 8k-in/64k-out with `num_preemptions_total == 0` verified via `/metrics`, explicitly separating **Prefill (`PP8k` B=1..8)** and **Decode (`TG` B=1..8 + `Speedup vs Base` + `Speedup vs No-MTP`)**, extract the 2D Pareto frontier on `(effective_decode_tok_s, max(ΔKL_short, ΔKL_long))`, save `~/.cache/kaillm/autotune/<gpu>__<model>.json`, and output **strictly one-value-per-cell**, plain-English Markdown + CSV + HTML Pareto tables.
 
 Hard Rules (Automatic Block on Any Violation):
-- **STRICT ZERO TARGET WEIGHT MODIFICATION & ZERO PERSISTENT WEIGHT SHADOWS**: Every target checkpoint keeps 100% of its original stored weights untouched. Weight quantization/shortlisting is allowed **ONLY** on speculators/drafters (`MTP`, `DFlash2`). Never set `KAILLM_QWEN4_LMHEAD_QUANT`, `KAILLM_T2_Q5_LM_HEAD`, `KAILLM_T2_Q4_DENSE`, `KAILLM_T2_Q4_LMHEAD`, `KAILLM_ACT_QUANT_DENSE_FP8 != off`, `KAILLM_ACT_QUANT_DENSE_HADAMARD != 0`, or `pres_i8_*`/`pres_fp8_*` dense shadows (only pure activation-only `pure_i8_{tok,grp}[_prenorm]` on `Q8_0` GGUF/ITQ dense is cleared).
+- **STRICT ZERO TARGET WEIGHT MODIFICATION & ZERO PERSISTENT WEIGHT SHADOWS**: Every target checkpoint keeps 100% of its original stored weights untouched. Weight quantization/shortlisting is allowed **ONLY** on speculators/drafters (`MTP`, `DFlash2`). Never set `KAILLM_QWEN4_LMHEAD_QUANT`, `KAILLM_T2_Q5_LM_HEAD`, `KAILLM_T2_Q4_DENSE`, `KAILLM_T2_Q4_LMHEAD`, `KAILLM_ACT_QUANT_DENSE_FP8 != off`, `KAILLM_ACT_QUANT_DENSE_HADAMARD != 0`, or `pres_i8_*`/`pres_fp8_*` dense shadows (only zero-shadow ephemeral L2-chunked `KAILLM_ACT_QUANT_DENSE_PREFILL_TC=bf16|auto` at `M >= 256` with `0` persistent bytes is cleared).
 - **STRICT ZERO TARGET PRUNING**: All 40 target layers, all MoE `top_k=8` experts, all GDN/QSA layers, and all PLE/Engram paths execute unconditionally in both prefill and decode. Never set `KAILLM_QWEN4_MOE_TOPK < 8`, `SKIP_DECODE_LAYERS`, `SKIP_MOE_*`, `MOE_BATCH_TOP_E`, `MOE_PROB_THRESH`, `MOE_CUM_PROB`, `MOE_PRUNE_PREFILL`, `SKIP_GDN_LAYERS`, `SKIP_QSA_LAYERS`, `SKIP_PLE_*`, or `SKIP_LAYERS_PREFILL`.
 - **NO USELESS LEVELS**: Every level `L1..L10` must pass `Sanity >= 4/6` with coherent text AND retain real 16k–57k long-context recall. Never ship `QSA_PREFILL_MODE=window` (destroys 16k–57k LongCtx!), unbounded `NONCRIT_GAP=-1`, `CRIT_MODE=stop`, `TRUST_DRAFT_ALL=1`, `QSA_BUDGET < 128`, `KV_RECENT < 64`, `KV_SINK < 16`, or `MTP_REPEAT_PENALTY > 0`.
 - **FP32 GDN EVERYWHERE**: NEVER use `--mamba-ssm-cache-dtype bfloat16` (causes severe acceptance-length stall and reasoning collapse); always keep FP32 FlashInfer GDN (`auto`) with bit-exact `KAILLM_GDN_SINGLE_SLOT=1`.
@@ -79,41 +79,60 @@ Start `Base` (`--trust-me-bro 0`, stock lossless MTP `K=3` where supported + exa
 **Never hardcode unverified levels or sacrifice coherence for fake raw tok/s.** Instead:
 1. Define **`Base` (`--trust-me-bro 0`)** as **Lossless MTP (`K=3` where supported) + exact BF16 KV + exact activations** (optionally recording an exact `No-MTP Ref` for absolute speedup context).
 2. Screen candidates across the 3 pure axes (~3–4 min/candidate: non-cached 8k Prefill `B=1/4/8`, Decode `B=1/2/4/8`, plus 6-item `T=0.0` Sanity Gate):
-   - **Axis A — Pure Activation-Only Quantization (0% target weight mod, 0 shadows)**:
-     - ITQ (Chimachima) & GGUF (GSQ-RCO): `i8_row` (`L1..L3`) → `mxfp4_row` (`sm_100+` `L4..L10`) / `i4_row` (`sm_75..sm_89` `L5..L10`) with fused direct chunk decoders (`KAILLM_ITQ_FUSED_COMBINE=1` on ITQ) + `KAILLM_ACT_QUANT_DENSE=pure_i8_tok_prenorm` (`L3..L10`, bit-exact `repack_gguf` on `Q8_0` only, skips `Q4_K`/`Q6_K` automatically). Always keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8` instead of all-256-expert TC!
+   - **Axis A — Pure Activation-Only Quantization & Zero-Shadow Prefill TC (0% target weight mod, 0 shadows)**:
+     - ITQ (Chimachima) & GGUF (GSQ-RCO): `i8_row` (`L1..L3`) → `mxfp4_row` (`sm_100+` `L4..L10`) / `i4_row` (`sm_75..sm_89` `L5..L10`) with fused direct chunk decoders (`KAILLM_ITQ_FUSED_COMBINE=1` on ITQ) + zero-shadow ephemeral L2-chunked `KAILLM_ACT_QUANT_DENSE_PREFILL_TC` (`off` Base/L1 → `bf16` L2 → `auto` [`fp8` 5090 / `int8` 3090] L3..L10, `MIN_M=256`, `0` persistent bytes, works across all 19 GGML/IQ formats; NEVER `pure_i8_tok_prenorm`!). Always keep `DECODE_ROWS=2048` / `MOE_MIN_R=2048` so `B=1..8` verify stays on direct packed-weight `grouped_bm8`.
      - Humming (Dokidoki 20 GB): `fp8_moe`/`i8_moe` (`L1..L2`) → `fp8_all`/`i8_all` (`L3`) → `mxfp4_moe` (`sm_100+`, `fp4+fp8`) / `i4_moe_group` (`L4` `sm_86`) → `i4_moe` (`L5..L10` `sm_86`, native INT4 MMA on all 40/40 Dokidoki MoE layers!).
-   - **Axis B — Pure KV Cache, Recurrent State & QSA Attention**:
+   - **Axis B — Pure KV Cache, Recurrent State & LongCtx-Safe QSA Attention**:
      - `KAILLM_GDN_SINGLE_SLOT=1` (bit-exact, halves GDN VRAM, auto-disabled by `serve.py` if `--enable-prefix-caching`/`--consensus`) + **FP32 FlashInfer GDN (`auto`) everywhere** (NEVER `bfloat16`!).
      - Layer-adaptive PM-KVQ single-launch fused KV compression: `k8v4` (`L1`) → `k4v2` w/ `k8v4` edges (`L2..L3`) → `tq25` w/ `k4v2` edges (`L4..L5`) → uniform `tq25` (`L6..L10`), strictly keeping **`KV_SINK=16`** and **`KV_RECENT >= 64`** (`128 → 96 → 64`).
-     - Decode `QSA_BUDGET`: `1024 → 768 → 512 → 384 → 256 → 256 → 192 → 160 → 128 → 128` (**strictly floored `>= 128`**: `QSA <= 64` + `KV_RECENT <= 48` starves reasoning/JSON/tool prompts on both GPUs!).
-     - **Full Exact QSA Prefill everywhere**: NEVER enable `KAILLM_QWEN4_QSA_PREFILL_MODE=window` — live 60-pt `LongCtx` proved windowed QSA prefill blinds 16k/32k/57k retrieval (`93.3% -> 1.7%`). Prefill acceleration comes cleanly from 8-bit/4-bit activation quantization (`i8_row`, `pure_i8_tok_prenorm`, `mxfp4_row`/`i4_row`).
-   - **Axis C — Speculator-Only Optimization & Bounded Tiered Verification**:
-     - Sharp `MTP_MOE_TOPK=8` (`q4_0` draft MoE, `sym4_i8` draft dense, `u4` `32k → 16k` shortlist, `MTP_QSA_BUDGET == qsa_budget >= 128`, `WAIT_PENALTY=1.5..1.6`) — NEVER prune draft to `MTP_MOE_TOPK=0` or `u3/8k`, and NEVER enable `MTP_REPEAT_PENALTY` (rely on the zero-distortion 3-token repeat guard `prev1|prev2|prev3` in `_rejection_kernel`!).
-     - On models without embedded MTP (e.g., Dokidoki 20 GB on 24 GB RTX 3090), pair seamlessly with **`--dflash quant-mind/Qwen4-35B-A3B-DFlash2-W4A16`** (`K=7`, `u4/32k..16k`, `DIRECT_SHORTLIST=0`, `0.38 GiB` VRAM, drops MTP's 11th QSA layer!).
-     - Strictly bounded tiered verification (`KAILLM_T2_LOSSY_ACCEPT_ALL=0`, `PROTECT_STOP=1`, `PROTECT_CRITICAL=1`, `--loop-breaker strong`):
-       - `L1..L2`: `CRIT_MODE=all`, `CRIT_GAP=0.0`, `EXACT_PERIOD=16`, `ConfGate(1.5 → 2.5)`
-       - `L3`: `CRIT_MODE=math_stop` (protects digits, ops, JSON/XML `{}<>":`, and stop tokens), `CRIT_GAP=0.0`, `EXACT_PERIOD=16`, `ConfGate(3.5)`
-       - `L4..L10`: `CRIT_MODE=math_stop`, `CRIT_GAP=0.0 → 2.0`, `ACCEPT_NONCRIT=1`, bounded `NONCRIT_GAP=4.0 → 8.5` (NEVER unbounded `-1`!).
-     - GPU-aware high-`K` cap: `K = 4..20` on Blackwell (`sm_120`) and `K = 4..16` on Ampere (`sm_86`, matching `sm_86`'s `AL ~ 15–16` ceiling).
+     - Decode `QSA_BUDGET`: `1024 → 768 → 512 → 384 → 256 → 256 → 192 → 160 → 128 → 128` (**strictly floored `>= 128`**).
+     - **LongCtx-Safe Progressive `grouped_topk` QSA Prefill (`d2c992c`)**: `KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL=1` + `KAILLM_QWEN4_INDEXER_KV_DTYPE=fp8` (`sm_89+`) + `exact` (`Base/L1`) → `grouped_topk` (`G=4` L2 → `G=8` L3..L4 → `G=16` L5..L8 → `G=24` L9 → `G=32` L10, `EXACT_TAIL=64`). NEVER enable `KAILLM_QWEN4_QSA_PREFILL_MODE=window` (blinds 16k–57k recall: `93.3% -> 1.7%`!).
+   - **Axis C — MTP Turbo 1-CG / DFlash2-W4A16 & Bounded Tiered Verification**:
+     - **MTP Turbo 1-CG (`8fe501a`)**: sharp `MTP_MOE_TOPK=8`, 2-kernel fused `q4_0` MoE (`mtp_q4_0_moe.cu`), `u4` W4A16 draft dense (eliminates 6 Triton quant launches/step), `u4` `32k → 16k` shortlist, O(1) MTP QSA Index-Share, 1-kernel step loop & sampler (`45 → 20` kernels/step), `WAIT_PENALTY=2.5`, NO `MTP_REPEAT_PENALTY`.
+     - On models without embedded MTP (Dokidoki 20 GB), pair cleanly with **`--dflash quant-mind/Qwen4-35B-A3B-DFlash2-W4A16`** (optimal 1-block `K <= 7`, `u4/32k..16k`, `DIRECT_SHORTLIST=0`, `WAIT_PENALTY=2.5`, `0.38 GiB` VRAM, drops MTP's 11th QSA layer!).
+     - Strictly bounded tiered verification (`KAILLM_T2_LOSSY_ACCEPT_ALL=0`, `PROTECT_STOP=1`, `PROTECT_CRITICAL=1`, `PROTECT_HESITATION=1`, `--loop-breaker strong`):
+       - `L1`: `CRIT_MODE=all:0.0`, `EXACT_PERIOD=16`, `ConfGate(1.5)`, `K=4`
+       - `L2..L3`: `CRIT_MODE=math_key_stop:0.0` (protects JSON keys `.`/`_` + digits/ops/stop), `EXACT_PERIOD=16`, `ConfGate(2.5 → 3.5)`, `K=6 → 8`
+       - `L4`: `CRIT_MODE=math_key_stop:0.0`, `ACCEPT_NONCRIT=1`, `NC(5.0)`, `K=10`
+       - `L5..L6`: `CRIT_MODE=math_stop:0.5 → 1.0`, `NC(6.5 → 7.5)`, `K=12 → 14`
+       - `L7..L10`: `CRIT_MODE=digits_stop:0.0 → 1.0` (protects `0-9` digits + stop/`</think>` + hesitation), `NC(8.0 → 11.0)`, `K=16 → 20 → 24 → 31` (`K=7` on DFlash2).
 3. Run **`autotune.select_spaced_10_levels()`** (exact Uniform Log-Speedup DP over the strict 2D Pareto frontier) to confirm zero dominated or redundant levels and verify every level passes `Sanity >= 4/6`.
 
-#### Reference Locked Qwen4-35B-A3B Pure 3-Axis Ladder (`kaillm/trust_me_bro.py`, Zero Target Weight Mod, Zero Target Pruning)
+#### Reference Locked Qwen4-35B-A3B Pure 3-Axis Ladder (`kaillm/trust_me_bro.py`, 0% Target Weight Mod, 0% Target Pruning)
 
-| Level | Profile (`sm_120`) | Act Quant (`sm_120` \| `sm_86` ITQ/GGUF) | Dense Act (ITQ/GGUF) | KV Cache | KV Edge | KV Recent | QSA Budget | QSA Prefill | MoE Top-K | Spec K (`sm_120` \| `sm_86`) | Crit Mode / Gap | Verify Gate |
-|---|---|---|---|---|---|---:|---:|---|---:|---|---|---|
-| Base | `base_lossless_mtp` | `none` \| `none` | `none` | `bf16` | - | 0 | 2048 | `full` | 8 | 3 \| 3 | off | Lossless |
-| L1 | `pure_cg15_k4_k8v4` | `i8_row` \| `i8_row` | `none` | `k8v4` | - | 128 | 1024 | `full` | 8 | 4 \| 4 | `all` / `0.0` | `CG(1.5)` |
-| L2 | `pure_cg25_k6_k4v2` | `i8_row` \| `i8_row` | `none` | `k4v2` | `k8v4` | 128 | 768 | `full` | 8 | 6 \| 6 | `all` / `0.0` | `CG(2.5)` |
-| L3 | `pure_cg35_k8_mathstop0` | `i8_row` \| `i8_row` | `pure_i8_tok_prenorm` | `k4v2` | `k8v4` | 128 | 512 | `full` | 8 | 8 \| 8 | `math_stop` / `0.0` | `CG(3.5)` |
-| L4 | `pure_nc40_k10_tq25` | `mxfp4_row` \| `i8_row` | `pure_i8_tok_prenorm` | `tq25` | `k4v2` | 96 | 384 | `full` | 8 | 10 \| 10 | `math_stop` / `0.0` | `NC(4.0)` |
-| L5 | `pure_nc50_k12_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | `k4v2` | 96 | 256 | `full` | 8 | 12 \| 12 | `math_stop` / `0.4` | `NC(5.0)` |
-| L6 | `pure_nc60_k13_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 256 | `full` | 8 | 13 \| 13 | `math_stop` / `0.8` | `NC(6.0)` |
-| L7 | `pure_nc65_k14_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 192 | `full` | 8 | 14 \| 14 | `math_stop` / `1.2` | `NC(6.5)` |
-| L8 | `pure_nc72_k16_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 160 | `full` | 8 | 16 \| 15 | `math_stop` / `1.5` | `NC(7.2)` |
-| L9 | `pure_nc80_k18_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 128 | `full` | 8 | 18 \| 16 | `math_stop` / `1.8` | `NC(8.0)` |
-| L10 | `pure_nc85_k20_tq25` | `mxfp4_row` \| `i4_row` | `pure_i8_tok_prenorm` | `tq25` | - | 64 | 128 | `full` | 8 | 20 \| 16 | `math_stop` / `2.0` | `NC(8.5)` |
+##### Table A — Activation, Zero-Shadow Dense Prefill TC, KV Cache & QSA (`<= 8` cols)
 
-*All `L1..L10`: FP32 GDN (`auto`) + `KAILLM_GDN_SINGLE_SLOT=1` + `KV_SINK=16` + `MTP_MOE_TOPK=8` (`q4_0`, `u4/32k..16k`, no `rpen`) + `loop_breaker=strong` + all 40 target layers untouched. For Humming (`Dokidoki 20 GB`), Activation Quant adapts automatically to `fp8_moe -> fp8_all -> mxfp4_moe` (`sm_120`) / `i8_moe -> i8_all -> i4_moe_group -> i4_moe` (`sm_86`, 40/40 MoE native INT4 MMA), omits `KAILLM_ACT_QUANT_DENSE`, and pairs with `--dflash` (`K=7`, `DIRECT_SHORTLIST=0`) or standalone MTP.*
+| Level | Profile | Act (`sm_120`) | Act (`sm_86`) | Dense TC | KV Cache | QSA Budget | QSA Prefill |
+|---|---|---|---|---|---|---:|---|
+| Base | `base_lossless_mtp` | `none` | `none` | `off` | `bf16` | 2048 | `exact` |
+| L1 | `pure_cg15_k4_k8v4` | `i8_row` | `i8_row` | `off` | `k8v4` | 1024 | `exact` |
+| L2 | `pure_cg25_k6_k4v2` | `i8_row` | `i8_row` | `bf16` | `k4v2` | 768 | `grouped_G4` |
+| L3 | `pure_cg35_k8_mks0` | `i8_row` | `i8_row` | `auto` | `k4v2` | 512 | `grouped_G8` |
+| L4 | `pure_nc50_k10_tq25` | `mxfp4_row` | `i8_row` | `auto` | `tq25` | 384 | `grouped_G8` |
+| L5 | `pure_nc65_k12_tq25` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 256 | `grouped_G16` |
+| L6 | `pure_nc75_k14_tq25` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 256 | `grouped_G16` |
+| L7 | `pure_nc80_k16_digits` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 192 | `grouped_G16` |
+| L8 | `pure_nc88_k20_digits` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 160 | `grouped_G16` |
+| L9 | `pure_nc95_k24_digits` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 128 | `grouped_G24` |
+| L10 | `pure_nc110_k31_digits` | `mxfp4_row` | `i4_row` | `auto` | `tq25` | 128 | `grouped_G32` |
+
+##### Table B — KV Guardrails, MTP Turbo & Bounded Verification (`<= 8` cols)
+
+| Level | KV Edge | KV Recent | MoE Top-K | MTP K | Crit Mode | Crit Gap | Verify Gate |
+|---|---|---:|---:|---:|---|---:|---|
+| Base | - | 0 | 8 | 3 | `off` | - | Lossless |
+| L1 | - | 128 | 8 | 4 | `all` | 0.0 | `CG(1.5)` |
+| L2 | `k8v4` | 128 | 8 | 6 | `math_key_stop` | 0.0 | `CG(2.5)` |
+| L3 | `k8v4` | 128 | 8 | 8 | `math_key_stop` | 0.0 | `CG(3.5)` |
+| L4 | `k4v2` | 96 | 8 | 10 | `math_key_stop` | 0.0 | `NC(5.0)` |
+| L5 | `k4v2` | 96 | 8 | 12 | `math_stop` | 0.5 | `NC(6.5)` |
+| L6 | - | 64 | 8 | 14 | `math_stop` | 1.0 | `NC(7.5)` |
+| L7 | - | 64 | 8 | 16 | `digits_stop` | 0.0 | `NC(8.0)` |
+| L8 | - | 64 | 8 | 20 | `digits_stop` | 0.25 | `NC(8.8)` |
+| L9 | - | 64 | 8 | 24 | `digits_stop` | 0.5 | `NC(9.5)` |
+| L10 | - | 64 | 8 | 31 | `digits_stop` | 1.0 | `NC(11.0)` |
+
+*All `L1..L10`: FP32 GDN (`auto`) + `KAILLM_GDN_SINGLE_SLOT=1` + `FRESH_BF16_PREFILL=1` + `INDEXER_KV_DTYPE=fp8` (`sm_89+`) + `KV_SINK=16` + MTP Turbo 1-CG (`MTP_MOE_TOPK=8`, `u4` dense, `q4_0` fused MoE, `u4/32k..16k`, `WAIT_PENALTY=2.5`, `PROTECT_HESITATION=1`) + `loop_breaker=strong` + all 40 target layers untouched. For Humming (`Dokidoki 20 GB`), Activation Quant adapts automatically to `fp8_moe -> fp8_all -> mxfp4_moe` (`sm_120`) / `i8_moe -> i8_all -> i4_moe_group -> i4_moe` (`sm_86`), omits `DENSE_PREFILL_TC`, and pairs with `--dflash` (`DFlash2-W4A16`, optimal 1-block `K <= 7`, `DIRECT_SHORTLIST=0`, `WAIT_PENALTY=2.5`).*
 
 **Architecture Adaptation Rules for Future Models**:
 - **No embedded MTP head**: Use `--dflash <drafter>` (parallel dense drafter, minimal VRAM) or standalone MTP; if neither exists, fall back cleanly to zero-VRAM `--spec-method ngram_gpu` alongside pure activation quant, KV quantization, and sparse/windowed attention.

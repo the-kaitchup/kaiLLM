@@ -56,10 +56,9 @@ class TrustMeBro10Tests(unittest.TestCase):
         expected_recent = [0, 128, 128, 128, 96, 96, 64, 64, 64, 64, 64]
         expected_topk = [8] * 11
         expected_lb = ["off"] + ["strong"] * 10
-        expected_k_by_cap = {
-            "12.0": [3, 4, 6, 8, 10, 12, 13, 14, 16, 18, 20],
-            "8.6": [3, 4, 6, 8, 10, 12, 13, 14, 15, 16, 16],
-        }
+        expected_k = [3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 31]
+        expected_qsa_grp = [None, None, "4", "8", "8", "16", "16", "16", "16", "24", "32"]
+        expected_dense_tc = [None, None, "bf16", "auto", "auto", "auto", "auto", "auto", "auto", "auto", "auto"]
         expected_act = {
             ("itq", "12.0"): ["none", "i8_row", "i8_row", "i8_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row"],
             ("itq", "8.6"): ["none", "i8_row", "i8_row", "i8_row", "i8_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row"],
@@ -73,6 +72,7 @@ class TrustMeBro10Tests(unittest.TestCase):
             "KAILLM_QWEN4_LMHEAD_QUANT",
             "KAILLM_T2_Q5_LM_HEAD",
             "KAILLM_ACT_QUANT_LMHEAD",
+            "KAILLM_ACT_QUANT_DENSE",
             "KAILLM_QWEN4_SKIP_MOE_LAYERS",
             "KAILLM_QWEN4_SKIP_MOE_PREFILL",
             "KAILLM_QWEN4_MOE_BATCH_TOP_E",
@@ -87,10 +87,8 @@ class TrustMeBro10Tests(unittest.TestCase):
             "KAILLM_QWEN4_SKIP_PLE_PREFILL",
             "KAILLM_QWEN4_MTP_REPEAT_PENALTY",
             "KAILLM_ITQ_PREFILL_MIN_R",
-            "KAILLM_QWEN4_QSA_PREFILL_MODE",
             "KAILLM_QWEN4_QSA_PREFILL_WINDOW",
         )
-        allowed_dense_modes = {"pure_i8_tok", "pure_i8_grp", "pure_i8_tok_prenorm", "pure_i8_grp_prenorm"}
 
         for fmt in ("itq", "gguf", "humming"):
             fam = {
@@ -108,8 +106,9 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual([s.qsa_budget for s in specs], expected_qsa)
                 self.assertEqual([s.kv_recent_tokens for s in specs], expected_recent)
                 self.assertEqual([s.moe_topk for s in specs], expected_topk)
-                self.assertEqual([s.spec_tokens for s in specs], expected_k_by_cap[cap])
+                self.assertEqual([s.spec_tokens for s in specs], expected_k)
                 self.assertEqual([s.loop_breaker for s in specs], expected_lb)
+                self.assertEqual([s.environment.get("KAILLM_QWEN4_QSA_PREFILL_GROUP") for s in specs], expected_qsa_grp)
 
                 # Base (0) is strictly lossless!
                 self.assertEqual(specs[0].spec_mode, "mtp_lossless")
@@ -118,8 +117,10 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertEqual(specs[0].activation_quant, "none")
                 self.assertNotIn("KAILLM_ACT_QUANT_MTP", specs[0].environment)
                 self.assertNotIn("KAILLM_GDN_SINGLE_SLOT", specs[0].environment)
+                self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", specs[0].environment)
 
-                # L1..L3: Bounded Critical-Token ConfGate with exact_period=16
+                # L1..L3: Bounded Critical-Token ConfGate with exact_period=16 & hesitation protection
+                expected_cm_13 = {1: "all", 2: "math_key_stop", 3: "math_key_stop"}
                 for lvl in (1, 2, 3):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
@@ -129,14 +130,19 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(env.get("KAILLM_T2_SPEC_NO_BI_GUARD"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_STOP"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_CRITICAL"), "1")
-                    self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_MODE"), "all" if lvl <= 2 else "math_stop")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_HESITATION"), "1")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_MODE"), expected_cm_13[lvl])
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_GAP"), "0.0")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_EXACT_PERIOD"), "16")
                     self.assertNotIn("KAILLM_T2_SPEC_ACCEPT_NONCRIT", env)
 
-                # L4..L10: Bounded math_stop + NonCrit(4.0..8.5), NEVER unbounded -1 or ACCEPT_ALL=1!
-                expected_cg = {4: "0.0", 5: "0.4", 6: "0.8", 7: "1.2", 8: "1.5", 9: "1.8", 10: "2.0"}
-                expected_nc = {4: "4.0", 5: "5.0", 6: "6.0", 7: "6.5", 8: "7.2", 9: "8.0", 10: "8.5"}
+                # L4..L10: Bounded math_key_stop -> math_stop -> digits_stop + NonCrit(5.0..11.0)!
+                expected_cm_410 = {
+                    4: "math_key_stop", 5: "math_stop", 6: "math_stop",
+                    7: "digits_stop", 8: "digits_stop", 9: "digits_stop", 10: "digits_stop",
+                }
+                expected_cg = {4: "0.0", 5: "0.5", 6: "1.0", 7: "0.0", 8: "0.25", 9: "0.5", 10: "1.0"}
+                expected_nc = {4: "5.0", 5: "6.5", 6: "7.5", 7: "8.0", 8: "8.8", 9: "9.5", 10: "11.0"}
                 for lvl in range(4, 11):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
@@ -144,14 +150,15 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CONF_GATE"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_STOP"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_CRITICAL"), "1")
-                    self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_MODE"), "math_stop")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_HESITATION"), "1")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_MODE"), expected_cm_410[lvl])
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_GAP"), expected_cg[lvl])
                     self.assertEqual(env.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_NONCRIT_GAP"), expected_nc[lvl])
                     self.assertGreater(float(env["KAILLM_T2_SPEC_NONCRIT_GAP"]), 0.0)
 
-                # HARD RULES (#375/#376/#405/#467): ZERO target weight mod, ZERO pruning, FP32 GDN,
-                # QSA >= 128, KV_RECENT >= 64, KV_SINK=16, sharp MTP_MOE_TOPK=8 across ALL levels!
+                # HARD RULES (#375/#376/#533): ZERO target weight mod, ZERO persistent shadows,
+                # ZERO pruning, FP32 GDN, QSA >= 128, KV_RECENT >= 64, KV_SINK=16, MTP-Turbo!
                 for s in specs:
                     env = s.environment
                     for fk in forbidden_target_keys:
@@ -169,25 +176,37 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(s.vllm_kv_cache_dtype, "auto")
                     self.assertGreaterEqual(int(env.get("KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M", "0")), 16)
                     self.assertGreaterEqual(s.qsa_budget, 128)
-                    dense_mode = env.get("KAILLM_ACT_QUANT_DENSE")
-                    if fmt == "humming" or s.level < 3:
-                        self.assertIsNone(dense_mode)
-                    else:
-                        self.assertIn(dense_mode, allowed_dense_modes)
-                        self.assertEqual(dense_mode, "pure_i8_tok_prenorm")
+                    exp_tc = None if fmt == "humming" else expected_dense_tc[s.level]
+                    self.assertEqual(env.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), exp_tc)
+                    if exp_tc is not None:
+                        self.assertEqual(env.get("KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M"), "256")
+                    self.assertNotEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_MODE"), "window")
 
                 for lvl in range(1, 11):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_GDN_SINGLE_SLOT"), "1")
                     self.assertEqual(env.get("KAILLM_QWEN4_KV_SINK_TOKENS"), "16")
                     self.assertGreaterEqual(int(env["KAILLM_QWEN4_KV_RECENT_TOKENS"]), 64)
+                    self.assertEqual(env.get("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_INDEXER_KV_DTYPE"), "fp8")
                     self.assertEqual(env.get("KAILLM_QWEN4_MTP_MOE_TOPK"), "8")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_DENSE_MODE"), "u4")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_WAIT_PENALTY"), "2.5")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_INDEX_SHARE"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_FUSED_LOOP"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_FUSED_Q4_MOE"), "1")
+                    self.assertEqual(env.get("KAILLM_QWEN4_MTP_FUSED_SAMPLE"), "1")
                     self.assertEqual(env.get("KAILLM_QWEN4_MTP_QSA_BUDGET"), str(specs[lvl].qsa_budget))
                     if fmt == "itq":
                         self.assertEqual(env.get("KAILLM_ITQ_FUSED_COMBINE"), "1")
                     else:
                         self.assertNotIn("KAILLM_ITQ_FUSED_COMBINE", env)
-                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", env)
+                    if lvl == 1:
+                        self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", env)
+                    else:
+                        self.assertEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_MODE"), "grouped_topk")
+                        self.assertEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_EXACT_TAIL"), "64")
+                        self.assertEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_BUDGET"), str(specs[lvl].qsa_budget))
 
     def test_draft_quant_toggle_disables_all_draft_weight_quant_cleanly(self):
         fam = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
@@ -261,16 +280,20 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(prep["num_speculative_tokens"], 8)
                     self.assertEqual(prep["qwen4_kv_mode"], "k4v2")
                     self.assertEqual(prep["environment"]["KAILLM_QWEN4_KV_EDGE_MODE"], "k8v4")
-                    self.assertEqual(prep["environment"]["KAILLM_ACT_QUANT_DENSE"], "pure_i8_tok_prenorm")
-                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", prep["environment"])
+                    self.assertNotIn("KAILLM_ACT_QUANT_DENSE", prep["environment"])
+                    self.assertEqual(prep["environment"]["KAILLM_ACT_QUANT_DENSE_PREFILL_TC"], "auto")
+                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_MODE"], "grouped_topk")
+                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_GROUP"], "8")
                     self.assertEqual(prep["loop_breaker"], "hmm3:2.5")
                 elif lvl == 10:
-                    self.assertEqual(prep["num_speculative_tokens"], 20 if cap == "12.0" else 16)
+                    self.assertEqual(prep["num_speculative_tokens"], 31)
                     self.assertEqual(prep["loop_breaker"], "hmm3:2.5")
                     self.assertEqual(prep["moe_topk"], 8)
                     self.assertEqual(prep["qsa_budget"], 128)
                     self.assertEqual(prep["activation_quant"], "mxfp4_row" if cap == "12.0" else "int4_row")
-                    self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", prep["environment"])
+                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_MODE"], "grouped_topk")
+                    self.assertEqual(prep["environment"]["KAILLM_QWEN4_QSA_PREFILL_GROUP"], "32")
+                    self.assertEqual(prep["environment"]["KAILLM_T2_SPEC_CRIT_MODE"], "digits_stop")
                     self.assertNotIn("KAILLM_QWEN4_SKIP_DECODE_LAYERS", prep["environment"])
                     self.assertNotIn("KAILLM_QWEN4_SKIP_PLE_ON_DECODE", prep["environment"])
 
@@ -300,8 +323,9 @@ class TrustMeBro10Tests(unittest.TestCase):
         ]))
         prep_l6 = serve.prepare_command(args_l6, selected, family=doki)
         self.assertEqual(prep_l6["speculative_method"], "mtp")
-        self.assertEqual(prep_l6["num_speculative_tokens"], 13)
+        self.assertEqual(prep_l6["num_speculative_tokens"], 14)
         self.assertNotIn("KAILLM_ACT_QUANT_DENSE", prep_l6["environment"])
+        self.assertNotIn("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", prep_l6["environment"])
 
         args_ref = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "0", "--speculative-config", ext_spec, "--spec-tokens", "0",
@@ -423,6 +447,10 @@ class TrustMeBro10Tests(unittest.TestCase):
             self.assertIn(f"| L{lvl} |", md)
         self.assertIn("| Spec Tokens |", md)
         self.assertNotIn("(K=", md)
+        for line in md.splitlines():
+            if line.startswith("|") and line.endswith("|"):
+                ncols = len([c for c in line.strip("|").split("|")])
+                self.assertLessEqual(ncols, 8, f"Table row exceeds 8 columns ({ncols}): {line}")
 
     def test_serve_prepends_cu13_nvrtc_and_high_k_exact_cudagraphs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,8 +484,9 @@ class TrustMeBro10Tests(unittest.TestCase):
         p = serve.parser()
         selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
 
-        # 1. --dflash builds multi-batch DFlash2 speculative config, inherits K<=31 from --trust-me-bro,
-        #    forces DIRECT_SHORTLIST=0, and applies DFlash2 u4 lm_head shortlist (32k L1..L3, 16k L4..L10)
+        # 1. --dflash builds multi-batch DFlash2 speculative config, defaults to optimal 1-block K<=7
+        #    (unless explicit --spec-tokens or KAILLM_DFLASH_CASCADE_BLOCKS is set), forces
+        #    DIRECT_SHORTLIST=0, and applies DFlash2 u4 lm_head shortlist (32k L1..L3, 16k L4..L10)
         args_df = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "3", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
             "--max-num-seqs", "8", "--compute-capability", "12.0", "--dry-run",
@@ -465,12 +494,13 @@ class TrustMeBro10Tests(unittest.TestCase):
         prep_df = serve.prepare_command(args_df, selected, family=doki)
         self.assertEqual(prep_df["speculative_method"], "dflash")
         self.assertEqual(prep_df["speculative_model"], tmb.DFLASH2_DEFAULT_MODEL)
-        self.assertEqual(prep_df["num_speculative_tokens"], 8)
+        self.assertEqual(prep_df["num_speculative_tokens"], 7)
         self.assertEqual(prep_df["environment"]["KAILLM_T2_SPEC_DIRECT_SHORTLIST"], "0")
         self.assertEqual(prep_df["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_QUANT"], "u4")
         self.assertEqual(prep_df["environment"]["KAILLM_DFLASH_LMHEAD_QUANT"], "u4")
         self.assertEqual(prep_df["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"], "32768")
         self.assertEqual(prep_df["environment"]["KAILLM_DFLASH_LMHEAD_SHORTLIST"], "32768")
+        self.assertEqual(prep_df["environment"]["KAILLM_DFLASH_WAIT_PENALTY"], "2.5")
 
         args_df6 = p.parse_args(serve._normalize_argv([
             "doki_dir", "--trust-me-bro", "6", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
@@ -478,10 +508,18 @@ class TrustMeBro10Tests(unittest.TestCase):
         ]))
         prep_df6 = serve.prepare_command(args_df6, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm86"}, "conditional_adapter": None}, family=doki)
         self.assertEqual(prep_df6["activation_quant"], "i4_moe")
-        self.assertEqual(prep_df6["num_speculative_tokens"], 13)
+        self.assertEqual(prep_df6["num_speculative_tokens"], 7)
         self.assertEqual(prep_df6["environment"]["KAILLM_T2_SPEC_DIRECT_SHORTLIST"], "0")
         self.assertEqual(prep_df6["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"], "16384")
         self.assertEqual(prep_df6["environment"]["KAILLM_DFLASH_LMHEAD_SHORTLIST"], "16384")
+
+        # Explicit --spec-tokens 21 still works for cascaded multi-block DFlash2
+        args_df_cas = p.parse_args(serve._normalize_argv([
+            "doki_dir", "--trust-me-bro", "10", "--dflash", tmb.DFLASH2_DEFAULT_MODEL,
+            "--spec-tokens", "21", "--max-num-seqs", "8", "--compute-capability", "12.0", "--dry-run",
+        ]))
+        prep_df_cas = serve.prepare_command(args_df_cas, selected, family=doki)
+        self.assertEqual(prep_df_cas["num_speculative_tokens"], 21)
 
         # 2. --spec-method ngram_gpu builds 0-VRAM GPU prompt-lookup spec config
         args_ng = p.parse_args(serve._normalize_argv([

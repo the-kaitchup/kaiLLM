@@ -206,17 +206,24 @@ class AutotuneTests(unittest.TestCase):
             csv_txt = autotune.render_csv_table(loaded)
             self.assertIn("| L5 |", md)
             self.assertIn("| Base |", md)
-            self.assertIn("Effective Decode Speed & Quality", md)
-            self.assertIn("Raw Decode, Prefill Speed, Runtime Health & Configuration", md)
+            self.assertIn("Table 1 — Configuration", md)
+            self.assertIn("Table 2 — Effective Decode Throughput", md)
+            self.assertIn("Table 3 — Speedups & Raw Decode Throughput", md)
+            self.assertIn("Table 4 — Prefill Throughput & Runtime Health", md)
+            self.assertIn("Table 5 — Accuracy, LongCtx Quality & Natural-Chat Diversity", md)
             self.assertIn("Effective Decode B=1", md)
             self.assertIn("Raw Decode B=1", md)
             self.assertIn("| Speculator |", md)
             self.assertIn("LongCtx Acc", md)
             self.assertIn("★", md)
+            for line in md.splitlines():
+                if line.startswith("|") and line.endswith("|"):
+                    ncols = len([c for c in line.strip("|").split("|")])
+                    self.assertLessEqual(ncols, 8, f"Autotune table exceeds 8 cols ({ncols}): {line}")
             self.assertIn("token_efficiency", csv_txt)
             self.assertIn("prefill_b1_tok_s", csv_txt)
             self.assertIn("long_ctx_acc", csv_txt)
-            self.assertIn("pure_nc50_k12_tq25", csv_txt)
+            self.assertIn("pure_nc65_k12_tq25", csv_txt)
 
     def test_cli_autotune_dry_run_and_render_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -535,6 +542,7 @@ class AutotuneTests(unittest.TestCase):
             "KAILLM_QWEN4_LMHEAD_QUANT",
             "KAILLM_T2_Q5_LM_HEAD",
             "KAILLM_ACT_QUANT_LMHEAD",
+            "KAILLM_ACT_QUANT_DENSE",
             "KAILLM_QWEN4_SKIP_MOE_LAYERS",
             "KAILLM_QWEN4_SKIP_MOE_PREFILL",
             "KAILLM_QWEN4_MOE_BATCH_TOP_E",
@@ -549,10 +557,8 @@ class AutotuneTests(unittest.TestCase):
             "KAILLM_QWEN4_SKIP_PLE_PREFILL",
             "KAILLM_QWEN4_MTP_REPEAT_PENALTY",
             "KAILLM_ITQ_PREFILL_MIN_R",
-            "KAILLM_QWEN4_QSA_PREFILL_MODE",
             "KAILLM_QWEN4_QSA_PREFILL_WINDOW",
         )
-        allowed_dense_modes = {"pure_i8_tok", "pure_i8_grp", "pure_i8_tok_prenorm", "pure_i8_grp_prenorm"}
         for fmt, cap in (("itq", "12.0"), ("gguf", "8.6"), ("humming", "12.0"), ("humming", "8.6")):
             fam = {"architecture": "qwen4exp", "format": "humming" if fmt == "humming" else "gguf",
                    "humming": fmt == "humming", "itq": fmt == "itq", "mtp_layers": 0 if fmt == "humming" else 1}
@@ -560,8 +566,8 @@ class AutotuneTests(unittest.TestCase):
             self.assertGreaterEqual(len(pool), 12)
             self.assertEqual(pool[0]["id"], "base")
             self.assertNotIn("KAILLM_ACT_QUANT_MTP", pool[0]["environment"])
-            # Confirm 100% #375/#376/#405/#467 compliance: ZERO target weight mod, ZERO target pruning,
-            # full top_k=8, FP32 GDN, QSA >= 128, bounded noncrit_gap > 0!
+            # Confirm 100% #375/#376/#533 compliance: ZERO target weight mod, ZERO target pruning,
+            # full top_k=8, FP32 GDN, QSA >= 128, bounded noncrit_gap > 0, never window prefill!
             for c in pool:
                 env = c["environment"]
                 self.assertGreaterEqual(int(env["KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M"]), 16)
@@ -573,11 +579,12 @@ class AutotuneTests(unittest.TestCase):
                 self.assertEqual(env.get("KAILLM_T2_Q4_LMHEAD"), "0")
                 self.assertEqual(c.get("mamba_ssm_cache_dtype"), "auto")
                 self.assertGreaterEqual(int(c["qsa_budget"]), 128)
+                self.assertNotEqual(env.get("KAILLM_QWEN4_QSA_PREFILL_MODE"), "window")
                 if "KAILLM_T2_SPEC_NONCRIT_GAP" in env:
                     self.assertGreater(float(env["KAILLM_T2_SPEC_NONCRIT_GAP"]), 0.0)
-                if "KAILLM_ACT_QUANT_DENSE" in env:
+                if "KAILLM_ACT_QUANT_DENSE_PREFILL_TC" in env:
                     self.assertNotEqual(fmt, "humming")
-                    self.assertIn(env["KAILLM_ACT_QUANT_DENSE"], allowed_dense_modes)
+                    self.assertIn(env["KAILLM_ACT_QUANT_DENSE_PREFILL_TC"], {"bf16", "auto", "fp8", "int8"})
                 for fk in forbidden_target_keys:
                     self.assertNotIn(fk, env, f"Forbidden target flag {fk} in {c['id']}")
                 self.assertLessEqual(int(c["spec_tokens"]), 31)
