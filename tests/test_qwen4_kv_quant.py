@@ -3272,7 +3272,8 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                 res = qsa_ops.warmup_qsa_sparse_paged_attention(
                     kv_t, bt, num_query_heads=16, selection_width=512
                 )
-            self.assertEqual([w for w, _ in warm_calls], [512, 1024])
+            # Matches upstream qwen4_exp_qsa_warmup (`output_width = token_topk + compress_ratio - 1`).
+            self.assertEqual([w for w, _ in warm_calls], [515, 1027])
             self.assertEqual(warm_calls[0][1], (True, False))
             self.assertEqual(len(res), 2)
         finally:
@@ -4673,6 +4674,98 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("_kaillm_dflash_prune_patched", rp_src)
         self.assertIn("_kaillm_dflash_kept_layers", rp_src)
         self.assertIn("KAILLM_DFLASH_MAX_LAYERS", rp_src)
+
+    def test_grouped_prefill_plan_vectorized_and_tight_alloc(self):
+        """Patch 2b (#504): verify vectorized grouped plan, tight logits buffer, output_width warmup & do_not_specialize."""
+        # 1. Single-request plan (num_reqs=1): zero CPU loop, exact indices & cache reuse
+        qsl1 = torch.tensor([0, 200], dtype=torch.int32)
+        plan1 = rp._build_grouped_prefill_plan(qsl1, num_rows=200, grp_size=16, exact_tail=64, cr=4)
+        self.assertIsNotNone(plan1)
+        (
+            n_grp, n_tail, max_g, max_t, grp_rep, grp_probe, grp_qsl,
+            tail_rows, tail_qsl, row_is_tail, row_src, row_probe,
+            sub_lo, sub_hi, sub_rb, sub_par,
+        ) = plan1
+        # p_len = 200 - 64 = 136 -> ceil(136/16) = 9 groups (last group is [128..136), len=8)
+        self.assertEqual(n_grp, 9)
+        self.assertEqual(n_tail, 64)
+        self.assertEqual(max_g, 9)
+        self.assertEqual(max_t, 64)
+        self.assertEqual(grp_qsl.tolist(), [0, 9])
+        self.assertEqual(tail_qsl.tolist(), [0, 64])
+        self.assertEqual(grp_rep[0].item(), 7)
+        self.assertEqual(grp_rep[8].item(), 131)  # (128 + 136 - 1) // 2
+        self.assertEqual(grp_probe[0].item(), 3)
+        self.assertEqual(grp_probe[8].item(), 131)  # 128 + 3
+        self.assertEqual(int(row_is_tail[:136].sum().item()), 0)
+        self.assertEqual(int(row_is_tail[136:].sum().item()), 64)
+        self.assertEqual(tail_rows[0].item(), 136)
+        self.assertEqual(tail_rows[-1].item(), 199)
+        self.assertEqual(sub_lo.tolist(), [0, 16, 32, 48, 64, 80, 96, 112, 128])
+        self.assertEqual(sub_hi.tolist(), [16, 32, 48, 64, 80, 96, 112, 128, 136])
+        # Second call hits single-req cache identically
+        plan1b = rp._build_grouped_prefill_plan(qsl1, num_rows=200, grp_size=16, exact_tail=64, cr=4)
+        self.assertIs(plan1b, plan1)
+
+        # 2. Multi-request mixed chunk plan (B=8 Step 3: Req 0 tiny 7-tok tail + Req 1 160-tok fresh)
+        qsl2 = torch.tensor([7, 14, 174], dtype=torch.int32)
+        plan2 = rp._build_grouped_prefill_plan(qsl2, num_rows=167, grp_size=16, exact_tail=64, cr=4)
+        self.assertIsNotNone(plan2)
+        (
+            n_grp2, n_tail2, max_g2, max_t2, grp_rep2, grp_probe2, grp_qsl2,
+            tail_rows2, tail_qsl2, row_is_tail2, row_src2, row_probe2,
+            sub_lo2, sub_hi2, sub_rb2, sub_par2,
+        ) = plan2
+        # Req 0: len=7 <= 64 -> 0 groups, 7 tail rows [0..7)
+        # Req 1: len=160 -> p_len=96 (6 groups [7..103)), 64 tail rows [103..167)
+        self.assertEqual(n_grp2, 6)
+        self.assertEqual(n_tail2, 71)
+        self.assertEqual(grp_qsl2.tolist(), [0, 0, 6])
+        self.assertEqual(tail_qsl2.tolist(), [0, 7, 71])
+        self.assertTrue(bool((sub_lo2 >= 7).all()))
+        self.assertTrue(bool((sub_rb2 == 7).all()))
+        self.assertEqual((sub_lo2 - 7).tolist(), [0, 16, 32, 48, 64, 80])
+        self.assertEqual(int(row_is_tail2[:7].sum().item()), 7)
+        self.assertEqual(int(row_is_tail2[7:103].sum().item()), 0)
+        self.assertEqual(int(row_is_tail2[103:].sum().item()), 64)
+
+        # 3. Verify _qsa_select_prefill_tight allocates exact-sized logits workspace (NOT 512 MB!)
+        alloc_sizes: list[int] = []
+
+        def _fake_prefill_logits(q, kc, pt, qsl, vis, ws, mql, lw, query_offset, num_queries):
+            alloc_sizes.append(int(ws.numel()) * ws.element_size())
+            return ws[: num_queries * lw].view(num_queries, lw).zero_()
+
+        def _fake_topk(logits, vis, ttk, cr, bi, tws):
+            bi.fill_(0)
+
+        fake_ops = SimpleNamespace(_prefill_logits=_fake_prefill_logits, _topk=_fake_topk)
+        q_t = torch.zeros((64, 8, 128), dtype=torch.bfloat16)
+        kc_t = torch.zeros((4, 272, 128), dtype=torch.bfloat16)
+        pt_t = torch.zeros((1, 8), dtype=torch.int32)
+        vis_t = torch.full((64,), 100, dtype=torch.int32)
+        bi_t = torch.full((64, 16), -1, dtype=torch.int32)
+        rp._qsa_select_prefill_tight(
+            fake_ops, None, q_t, kc_t, pt_t, torch.tensor([0, 64], dtype=torch.int32),
+            vis_t, 64, 4, 64, bi_t, 8192,
+        )
+        # 64 rows * 2048 cols * 4 bytes = 524,288 bytes (0.5 MB vs upstream 512 MB!)
+        self.assertEqual(alloc_sizes, [64 * 2048 * 4])
+
+        # 4. Verify output_width warmup fix, prefill use_shadow parity, & zero stride_* specialization loss
+        root = Path(__file__).resolve().parents[1] / "runtime-source" / "vllm_gguf_plugin"
+        rp_src = (root / "qwen4" / "runtime_patches.py").read_text(encoding="utf-8")
+        kvq_src = (root / "qwen4" / "qsa_kv_quant.py").read_text(encoding="utf-8")
+        imp_src = (root / "inkling" / "itq_moe_prefill.py").read_text(encoding="utf-8")
+        self.assertIn('getattr(idx_ref, "output_width", None)', rp_src)
+        self.assertIn("use_shadow = (state.shadow is not None) and (not use_prefill_config)", kvq_src)
+        self.assertIn("is_dense_far = vis_lo <= k_far", kvq_src)
+        self.assertIn('"fresh_start_tok"', kvq_src)
+        self.assertIn('@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])', imp_src)
+        for src_name, src_txt in (("qsa_kv_quant.py", kvq_src), ("itq_moe_prefill.py", imp_src)):
+            for line in src_txt.splitlines():
+                if "do_not_specialize=" in line:
+                    self.assertNotIn("stride_", line, f"stride_* in do_not_specialize in {src_name}: {line}")
 
 
 if __name__ == "__main__":

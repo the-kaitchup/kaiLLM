@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks"])
 def dense_moe_i8_blk128_kernel(
     x_ptr,          # int8 [tokens, K]
     xs_ptr,         # float32 [tokens, K // 128]
@@ -93,7 +93,7 @@ def dense_moe_i8_blk128_kernel(
         tl.store(y_ptrs, out, mask=token_mask[:, None] & (offs_n[None, :] < N))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks"])
 def dense_moe_bf16_kernel(
     x_ptr,          # bf16 [tokens, K]
     w_ptr,          # int8 [E, N, K]
@@ -365,7 +365,7 @@ def moe_dense_bf16_fast(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks"])
 def dense_moe_fp8_blk128_kernel(
     x_ptr,          # float8_e4m3fn [tokens, K]
     xs_ptr,         # float32 [tokens, K // 128]
@@ -483,7 +483,7 @@ def moe_dense_fp8_blk128(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_i8_row_kernel(
     x_ptr,          # int8 [tokens, K] (already FWHT256-rotated -> outlier-free!)
     xs_ptr,         # float32 [tokens]
@@ -602,7 +602,7 @@ def moe_dense_i8_row(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_fp8_row_kernel(
     x_ptr,          # float8_e4m3fn [tokens, K] (already FWHT256-rotated -> outlier-free!)
     xs_ptr,         # float32 [tokens]
@@ -721,7 +721,7 @@ def moe_dense_fp8_row(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_i8_row_fwht256_combine_kernel(
     x_ptr,          # int8 [R, K]
     xs_ptr,         # float32 [R]
@@ -854,7 +854,7 @@ def moe_dense_i8_row_fwht256_combine(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_fp8_row_fwht256_combine_kernel(
     x_ptr,          # float8_e4m3fn [R, K]
     xs_ptr,         # float32 [R]
@@ -1144,7 +1144,7 @@ def dequantize_mxfp4_gs32(q: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
     return (vals * scale_bits.unsqueeze(-1)).reshape(*lead_shape, K)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_mxfp4_row_kernel(
     x_ptr,          # uint8 [M_x, K // 2] (FWHT256-rotated E2M1 activations)
     xs_ptr,         # uint8 [M_x, K // 32] (UE8M0 scales)
@@ -1282,7 +1282,7 @@ def moe_dense_mxfp4_row(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens", "num_m_blocks", "e_start", "e_count"])
 def dense_moe_mxfp4_row_fwht256_combine_kernel(
     x_ptr,          # uint8 [R, K // 2]
     xs_ptr,         # uint8 [R, K // 32]

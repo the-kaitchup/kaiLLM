@@ -1480,6 +1480,7 @@ if HAS_TRITON:
             "num_k_work",
             "num_main_blocks",
             "num_reqs",
+            "fresh_start_tok",
         ]
     )
     def _qsa_prepare_quant_kernel(
@@ -1547,6 +1548,7 @@ if HAS_TRITON:
         stride_sh_kv_b,
         num_reqs,
         fresh_k_out_ptr,
+        fresh_start_tok,
         # --- Constexpr specialization ---
         HQ: tl.constexpr,
         D: tl.constexpr,
@@ -1631,11 +1633,12 @@ if HAS_TRITON:
 
             if is_k:
                 if SAVE_FRESH_K:
-                    k_out_off = (token * MAIN_HK + kv_head) * MAIN_D
-                    tl.store(
-                        fresh_k_out_ptr + k_out_off + dims,
-                        vec.to(fresh_k_out_ptr.dtype.element_ty),
-                    )
+                    if token >= fresh_start_tok:
+                        k_out_off = ((token - fresh_start_tok) * MAIN_HK + kv_head) * MAIN_D
+                        tl.store(
+                            fresh_k_out_ptr + k_out_off + dims,
+                            vec.to(fresh_k_out_ptr.dtype.element_ty),
+                        )
                 slot = tl.load(main_slots_ptr + token).to(tl.int64)
                 total_main_slots = num_main_blocks.to(tl.int64) * MAIN_PAGE_SIZE
                 if slot >= 0 and slot < total_main_slots:
@@ -1688,9 +1691,17 @@ if HAS_TRITON:
             else:
                 out = (token * MAIN_HQ + head) * MAIN_D
                 if PRE_ROTATE_Q:
-                    s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
-                    q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
-                    tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
+                    if SAVE_FRESH_K:
+                        if token < fresh_start_tok:
+                            s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+                            q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
+                            tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
+                        else:
+                            tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
+                    else:
+                        s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+                        q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
+                        tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
                 else:
                     tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
                 gate = tl.load(src + MAIN_D + dims)
@@ -2491,6 +2502,7 @@ def qsa_prepare_quant(
     seq_lens: torch.Tensor | None = None,
     pre_rotate_q: bool = True,
     fresh_k_out: torch.Tensor | None = None,
+    fresh_start_tok: int = 0,
     _tile_h_q_override: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused QSA indexer prepare + main QK-norm/RoPE/gate + quantized KV store.
@@ -2643,6 +2655,7 @@ def qsa_prepare_quant(
         stride_sh_kv_b,
         num_reqs,
         fresh_k_out if fresh_k_out is not None else main_q_out,
+        int(fresh_start_tok),
         HQ=num_q_heads,
         D=head_dim,
         TILE_T_Q=TILE_T_Q,
@@ -2727,7 +2740,7 @@ def qsa_kv_quant_attention(
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
     selection_width = int(logical_indices.shape[1]) - 1
-    use_shadow = state.shadow is not None
+    use_shadow = (state.shadow is not None) and (not use_prefill_config)
     block_n, partial_warps, partial_stages, num_tiles, num_splits = _select_quant_launch_config(
         num_rows,
         num_kv_heads,
@@ -2934,7 +2947,7 @@ def warmup_qsa_kv_quant(
         fresh_k_warm = torch.empty((1, num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         for tile_h_q in (2, 4):
             for use_sh in (False, True) if state.shadow is not None else (False,):
-                for pre_r, fk in ((True, None), (False, fresh_k_warm)):
+                for pre_r, fk in ((True, None), (True, fresh_k_warm)):
                     qsa_prepare_quant(
                         idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
                         idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
@@ -2949,9 +2962,10 @@ def warmup_qsa_kv_quant(
                         seq_lens=slens if use_sh else None,
                         pre_rotate_q=pre_r,
                         fresh_k_out=fk,
+                        fresh_start_tok=0,
                         _tile_h_q_override=tile_h_q,
                     )
-        # Warm fresh-BF16 block-shared & exact prefill Triton kernels (zero PP1 cold JIT!).
+        # Warm fresh-BF16 block-shared & exact prefill Triton kernels (zero PP1/B2 cold JIT!).
         q_w = torch.zeros((1, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         g_w = torch.zeros_like(q_w)
         o_w = torch.empty_like(q_w)
@@ -2960,7 +2974,9 @@ def warmup_qsa_kv_quant(
         )
         z1 = torch.zeros((1,), dtype=torch.int32, device=dev)
         o1 = torch.ones((1,), dtype=torch.int32, device=dev)
-        gb1 = torch.full((1, 4), -1, dtype=torch.int32, device=dev)
+        blk_topk_w = max(1, (selection_width - max(0, compress_ratio - 1)) // max(1, compress_ratio))
+        k_far_w = max(4, blk_topk_w - 4)
+        gb1 = torch.full((1, k_far_w), -1, dtype=torch.int32, device=dev)
         qsa_bf16_grouped_fresh_prefill(
             q_w, fresh_k_warm, v_w, z1, o1, z1, z1, z1, gb1,
             output=o_w, output_gate=g_w, compress_ratio=compress_ratio,
@@ -2971,8 +2987,8 @@ def warmup_qsa_kv_quant(
             q_w, fresh_k_warm, v_w, li1, z1, z1, z1,
             output=o_w, output_gate=g_w,
         )
-        bi_w = torch.full((1, max(1, selection_width // max(1, compress_ratio))), -1, dtype=torch.int32, device=dev)
-        qsa_scatter_grouped_blocks(z1, z1, z1, z1, gb1, bi_w, bi_w, bi_w.shape[1])
+        bi_w = torch.full((1, blk_topk_w), -1, dtype=torch.int32, device=dev)
+        qsa_scatter_grouped_blocks(z1, z1, z1, z1, gb1, bi_w, bi_w, blk_topk_w)
     except Exception as exc:
         logger.warning("qsa_prepare_quant warmup skipped: %s", exc)
 
@@ -3559,13 +3575,18 @@ if HAS_TRITON:
         blk_lane = offs_n // COMPRESS_RATIO
         sub_lane = offs_n % COMPRESS_RATIO
         num_far = tl.minimum(vis_lo, k_far)
+        is_dense_far = vis_lo <= k_far
         for b0 in range(0, num_far, BLOCKS_PER_TILE):
             b_col = b0 + blk_lane
             b_in = b_col < num_far
-            blk_id = tl.load(
-                grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
-                mask=b_in,
-                other=-1,
+            blk_id = tl.where(
+                is_dense_far,
+                b_col,
+                tl.load(
+                    grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
+                    mask=b_in & (~is_dense_far),
+                    other=-1,
+                ),
             )
             tok_local = blk_id * COMPRESS_RATIO + sub_lane
             tok_valid = b_in & (blk_id >= 0) & (blk_id < vis_lo)
@@ -3717,14 +3738,19 @@ if HAS_TRITON:
         blk_lane = offs_n // COMPRESS_RATIO
         sub_lane = offs_n % COMPRESS_RATIO
         num_far = tl.minimum(vis_lo, k_far)
+        is_dense_far = vis_lo <= k_far
         bt_row = block_table_ptr + req_id * stride_bt
         for b0 in range(0, num_far, BLOCKS_PER_TILE):
             b_col = b0 + blk_lane
             b_in = b_col < num_far
-            blk_id = tl.load(
-                grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
-                mask=b_in,
-                other=-1,
+            blk_id = tl.where(
+                is_dense_far,
+                b_col,
+                tl.load(
+                    grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
+                    mask=b_in & (~is_dense_far),
+                    other=-1,
+                ),
             )
             tok_lpos = blk_id * COMPRESS_RATIO + sub_lane
             tok_valid = b_in & (blk_id >= 0) & (blk_id < vis_lo) & (tok_lpos >= 0)
