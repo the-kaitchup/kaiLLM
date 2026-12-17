@@ -1582,16 +1582,22 @@ if HAS_TRITON:
         RECENT_CAP: tl.constexpr,
         PRE_ROTATE_Q: tl.constexpr,
         SAVE_FRESH_K: tl.constexpr,
+        SKIP_INDEXER: tl.constexpr = False,
     ) -> None:
         pid = tl.program_id(0)
-        num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
-        if pid >= num_index_work:
+        if SKIP_INDEXER:
+            run_main = True
+            main_pid = pid
+        else:
+            num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
+            run_main = pid >= num_index_work
             main_pid = pid - num_index_work
+        if run_main:
             token = (main_pid // (MAIN_HQ + MAIN_HK)).to(tl.int64)
             head = main_pid % (MAIN_HQ + MAIN_HK)
             HALF: tl.constexpr = D // 4
             ROT_DIM: tl.constexpr = D // 2
-            dims = tl.arange(0, MAIN_D)
+            m_dims = tl.arange(0, MAIN_D)
             row = main_qkv_ptr + token * main_qkv_stride_token
             is_k = head >= MAIN_HQ
             kv_head = (head - MAIN_HQ).to(tl.int64)
@@ -1602,14 +1608,14 @@ if HAS_TRITON:
                 src = row + 2 * head * MAIN_D
                 weight_ptr = main_q_norm_weight_ptr
 
-            x = tl.load(src + dims).to(tl.float32)
+            x = tl.load(src + m_dims).to(tl.float32)
             inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / MAIN_D + main_eps)
-            w = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
+            w = tl.load(weight_ptr + m_dims).to(tl.float32) + 1.0
             y_bf16 = (x * inv_rms * w).to(tl.bfloat16).to(tl.float32)
 
-            in_rot = dims < ROT_DIM
-            pair_idx = dims % HALF
-            partner_dims = tl.where(dims < HALF, dims + HALF, dims - HALF)
+            in_rot = m_dims < ROT_DIM
+            pair_idx = m_dims % HALF
+            partner_dims = tl.where(m_dims < HALF, m_dims + HALF, m_dims - HALF)
             safe_partner = tl.where(in_rot, partner_dims, 0)
             xp = tl.load(src + safe_partner, mask=in_rot, other=0.0).to(tl.float32)
             wp = tl.load(weight_ptr + safe_partner, mask=in_rot, other=0.0).to(tl.float32) + 1.0
@@ -1627,7 +1633,7 @@ if HAS_TRITON:
 
             cos_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + pair_idx, mask=in_rot, other=1.0).to(tl.float32)
             sin_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + HALF + pair_idx, mask=in_rot, other=0.0).to(tl.float32)
-            signed_sin = tl.where(dims < HALF, -sin_v, sin_v)
+            signed_sin = tl.where(m_dims < HALF, -sin_v, sin_v)
             rot_val = (y_bf16 * cos_v + yp * signed_sin).to(tl.bfloat16).to(tl.float32)
             vec = tl.where(in_rot, rot_val, y_bf16)
 
@@ -1636,13 +1642,13 @@ if HAS_TRITON:
                     if token >= fresh_start_tok:
                         k_out_off = ((token - fresh_start_tok) * MAIN_HK + kv_head) * MAIN_D
                         tl.store(
-                            fresh_k_out_ptr + k_out_off + dims,
+                            fresh_k_out_ptr + k_out_off + m_dims,
                             vec.to(fresh_k_out_ptr.dtype.element_ty),
                         )
                 slot = tl.load(main_slots_ptr + token).to(tl.int64)
                 total_main_slots = num_main_blocks.to(tl.int64) * MAIN_PAGE_SIZE
                 if slot >= 0 and slot < total_main_slots:
-                    v_in = tl.load(src + MAIN_HK * MAIN_D + dims).to(tl.bfloat16).to(tl.float32)
+                    v_in = tl.load(src + MAIN_HK * MAIN_D + m_dims).to(tl.bfloat16).to(tl.float32)
                     _quant_store_kv_1d(
                         vec,
                         v_in,
@@ -1693,19 +1699,22 @@ if HAS_TRITON:
                 if PRE_ROTATE_Q:
                     if SAVE_FRESH_K:
                         if token < fresh_start_tok:
-                            s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+                            s_rot = tl.load(s_rot_ptr + m_dims).to(tl.float32)
                             q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
-                            tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
+                            tl.store(main_q_out_ptr + out + m_dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
                         else:
-                            tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
+                            tl.store(main_q_out_ptr + out + m_dims, vec.to(main_q_out_ptr.dtype.element_ty))
                     else:
-                        s_rot = tl.load(s_rot_ptr + dims).to(tl.float32)
+                        s_rot = tl.load(s_rot_ptr + m_dims).to(tl.float32)
                         q_out_vec = _fwht_1d(vec * s_rot, MAIN_D, LOG2_D, INV_SQRT_D)
-                        tl.store(main_q_out_ptr + out + dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
+                        tl.store(main_q_out_ptr + out + m_dims, q_out_vec.to(main_q_out_ptr.dtype.element_ty))
                 else:
-                    tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
-                gate = tl.load(src + MAIN_D + dims)
-                tl.store(main_gate_out_ptr + out + dims, gate)
+                    tl.store(main_q_out_ptr + out + m_dims, vec.to(main_q_out_ptr.dtype.element_ty))
+                gate = tl.load(src + MAIN_D + m_dims)
+                tl.store(main_gate_out_ptr + out + m_dims, gate)
+            return
+
+        if SKIP_INDEXER:
             return
 
         if pid >= num_k_work:
@@ -2312,7 +2321,8 @@ def _select_quant_launch_config(
     num_warps = 4
     num_stages = 1 if (has_qjl or block_n >= 64) else 2
 
-    if base_programs > 1024:
+    num_tiles = (selection_width + block_n - 1) // block_n
+    if base_programs > 1024 or num_tiles <= 6:
         target_splits = 1
     elif base_programs <= 24:
         target_splits = 32
@@ -2323,7 +2333,6 @@ def _select_quant_launch_config(
     else:
         target_splits = 2
 
-    num_tiles = (selection_width + block_n - 1) // block_n
     num_splits = max(1, min(target_splits, num_tiles))
     return block_n, num_warps, num_stages, num_tiles, num_splits
 
@@ -2503,6 +2512,7 @@ def qsa_prepare_quant(
     pre_rotate_q: bool = True,
     fresh_k_out: torch.Tensor | None = None,
     fresh_start_tok: int = 0,
+    skip_indexer: bool = False,
     _tile_h_q_override: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused QSA indexer prepare + main QK-norm/RoPE/gate + quantized KV store.
@@ -2514,7 +2524,7 @@ def qsa_prepare_quant(
     redundant query rotations.
     """
     cfg = state.config
-    num_tokens = q.shape[0]
+    num_tokens = int(main_qkv.shape[0])
     main_head_dim = cfg.head_dim
     num_main_kv_heads = int(main_kv_cache.shape[2])
     num_main_q_heads = int(main_qkv.shape[1]) // (2 * main_head_dim) - num_main_kv_heads
@@ -2523,20 +2533,46 @@ def qsa_prepare_quant(
     if num_tokens == 0:
         return main_q_out, main_gate_out
 
-    state.ensure_device(q.device)
+    state.ensure_device(main_qkv.device)
     assert state.s_rot is not None
     if int(main_kv_cache.shape[-1]) != cfg.slot_bytes:
         raise ValueError(
             f"main_kv_cache slot_bytes={main_kv_cache.shape[-1]} != expected {cfg.slot_bytes}"
         )
-    num_q_heads, head_dim = int(q_out.shape[1]), int(q_out.shape[2])
-    assert cos_sin_cache.shape[-1] * 2 == head_dim
-    assert q.shape == (num_tokens, num_q_heads * head_dim)
-    assert k.shape == (num_tokens, head_dim)
-    assert q.stride(-1) == 1 and k.stride(-1) == 1 and q_out.stride(-1) == 1
+    if skip_indexer:
+        head_dim = int(cos_sin_cache.shape[-1]) * 2
+        num_q_heads = 1
+        q_out_arg = main_q_out
+        q_arg = main_qkv
+        k_arg = main_qkv
+        st_cache_arg = state_cache if (state_cache is not None and state_cache.ndim == 3) else main_q_out
+        comp_cache_arg = compressed_cache if (compressed_cache is not None and compressed_cache.ndim == 3) else main_q_out
+        st_slots_arg = state_slots if state_slots is not None else main_slot_mapping
+        st_bt_arg = state_block_table if (state_block_table is not None and state_block_table.ndim == 2) else main_slot_mapping.view(-1, 1)
+        qsl_arg = query_start_loc if query_start_loc is not None else main_slot_mapping
+        comp_slots_arg = compressed_slots if compressed_slots is not None else main_slot_mapping
+        k_work_arg = k_work_metadata if k_work_metadata is not None else main_slot_mapping
+        num_k_work = 0
+    else:
+        num_q_heads, head_dim = int(q_out.shape[1]), int(q_out.shape[2])
+        assert cos_sin_cache.shape[-1] * 2 == head_dim
+        assert q.shape == (num_tokens, num_q_heads * head_dim)
+        assert k.shape == (num_tokens, head_dim)
+        assert q.stride(-1) == 1 and k.stride(-1) == 1 and q_out.stride(-1) == 1
+        assert state_cache.stride(-1) == 1 and compressed_cache.stride(-1) == 1
+        assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
+        q_out_arg = q_out
+        q_arg = q
+        k_arg = k
+        st_cache_arg = state_cache
+        comp_cache_arg = compressed_cache
+        st_slots_arg = state_slots
+        st_bt_arg = state_block_table
+        qsl_arg = query_start_loc
+        comp_slots_arg = compressed_slots
+        k_work_arg = k_work_metadata
+        num_k_work = int(k_work_metadata.shape[0])
     assert cos_sin_cache.is_contiguous()
-    assert state_cache.stride(-1) == 1 and compressed_cache.stride(-1) == 1
-    assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
     assert main_qkv.stride(-1) == 1 and main_slot_mapping.shape == (num_tokens,)
 
     is_2d_positions = positions.ndim == 2
@@ -2574,7 +2610,7 @@ def qsa_prepare_quant(
         t2r_arg, slen_arg = token_to_req, seq_lens
         num_reqs = int(seq_lens.shape[0])
     else:
-        sh_slot, sh_fp, sh_k, sh_v = _dummy_shadow_args(q.device)
+        sh_slot, sh_fp, sh_k, sh_v = _dummy_shadow_args(main_qkv.device)
         sh_lock = sh_fp
         stride_sh_tag_h = stride_sh_kv_h = stride_sh_kv_b = 1
         sink_cap = recent_cap = 0
@@ -2588,41 +2624,41 @@ def qsa_prepare_quant(
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
-    num_k_work = int(k_work_metadata.shape[0])
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
     num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
+    grid_n = num_main_work if skip_indexer else (num_k_work + num_q_work + num_main_work)
 
-    _qsa_prepare_quant_kernel[(num_k_work + num_q_work + num_main_work,)](
-        q,
-        q.stride(0),
-        k,
-        k.stride(0),
+    _qsa_prepare_quant_kernel[(grid_n,)](
+        q_arg,
+        q_arg.stride(0),
+        k_arg,
+        k_arg.stride(0),
         positions,
         pos_stride_axis,
         pos_stride_token,
         cos_sin_cache,
-        q_norm_weight,
-        k_norm_weight,
+        q_norm_weight if q_norm_weight is not None else main_q_norm_weight,
+        k_norm_weight if k_norm_weight is not None else main_k_norm_weight,
         eps,
-        q_out,
-        q_out.stride(0),
-        q_out.stride(1),
-        state_cache,
-        state_cache.stride(0),
-        state_cache.stride(1),
-        state_slots,
-        state_block_table,
-        state_block_table.stride(0),
-        query_start_loc,
+        q_out_arg,
+        q_out_arg.stride(0),
+        q_out_arg.stride(1),
+        st_cache_arg,
+        st_cache_arg.stride(0),
+        st_cache_arg.stride(1),
+        st_slots_arg,
+        st_bt_arg,
+        st_bt_arg.stride(0),
+        qsl_arg,
         logical_positions,
-        compressed_slots,
-        k_work_metadata,
-        compressed_cache,
-        compressed_cache.stride(0),
-        compressed_cache.stride(1),
+        comp_slots_arg,
+        k_work_arg,
+        comp_cache_arg,
+        comp_cache_arg.stride(0),
+        comp_cache_arg.stride(1),
         num_tokens,
-        state_cache.shape[0],
-        compressed_cache.shape[0],
+        st_cache_arg.shape[0],
+        comp_cache_arg.shape[0],
         num_k_work,
         main_qkv,
         main_qkv.stride(0),
@@ -2661,8 +2697,8 @@ def qsa_prepare_quant(
         TILE_T_Q=TILE_T_Q,
         TILE_H_Q=TILE_H_Q,
         COMPRESS_RATIO=compress_ratio,
-        STATE_SIZE=state_cache.shape[1],
-        COMP_PAGE_SIZE=compressed_cache.shape[1],
+        STATE_SIZE=1 if skip_indexer else st_cache_arg.shape[1],
+        COMP_PAGE_SIZE=1 if skip_indexer else comp_cache_arg.shape[1],
         IS_2D_POSITIONS=is_2d_positions,
         IS_K_MROPE=is_k_mrope,
         CACHE_HAS_ROPE_POS=cache_has_rope_pos,
@@ -2688,6 +2724,7 @@ def qsa_prepare_quant(
         RECENT_CAP=recent_cap,
         PRE_ROTATE_Q=pre_rotate_q,
         SAVE_FRESH_K=(fresh_k_out is not None),
+        SKIP_INDEXER=bool(skip_indexer),
         num_warps=4,
     )
     return main_q_out, main_gate_out
@@ -2965,6 +3002,26 @@ def warmup_qsa_kv_quant(
                         fresh_start_tok=0,
                         _tile_h_q_override=tile_h_q,
                     )
+        # Warm SKIP_INDEXER=True MTP decode main-only prepare path (zero runtime JIT!).
+        for use_sh in (False, True) if state.shadow is not None else (False,):
+            qsa_prepare_quant(
+                idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
+                idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
+                comp_cache, comp_slots, k_work,
+                compress_ratio=compress_ratio,
+                mrope_section=mrope_section,
+                rope_pos_offset=rope_pos_offset,
+                main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
+                main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
+                state=state,
+                token_to_req=t2r_1 if use_sh else None,
+                seq_lens=slens if use_sh else None,
+                pre_rotate_q=True,
+                fresh_k_out=None,
+                fresh_start_tok=0,
+                skip_indexer=True,
+                _tile_h_q_override=2,
+            )
         # Warm fresh-BF16 block-shared & exact prefill Triton kernels (zero PP1/B2 cold JIT!).
         q_w = torch.zeros((1, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         g_w = torch.zeros_like(q_w)
@@ -4479,3 +4536,845 @@ def advance_dflash_cascade_block(
                     sm[qb + j] = (bid * bs + (np_j % bs)) if bid != 0 else pad_slot_id
                 else:
                     sm[qb + j] = pad_slot_id
+
+
+# ---------------------------------------------------------------------------
+# MTP Turbo 1-CG Primitives (#514):
+#   1. qsa_prepare_main_only_stock: stock BF16/FP8 main Q/K/V prepare without indexer
+#   2. compact_mtp_decode_topk: copy step-0 compacted top-k into MTP decode buffer (+64 recency slots)
+#   3. fused_mtp_step_init_meta / fused_mtp_step_advance: 1-kernel replacement for all 7
+#      per-step MTP bookkeeping kernels + O(1) newly-drafted token recency append
+#   4. fused_shortlist_sample: 1-kernel bias + greedy/Murmur3-Gumbel + shortlist_ids gather
+# ---------------------------------------------------------------------------
+
+MTP_TOPK_EXTRA_SLOTS = 64
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_tokens", "num_main_blocks"])
+    def _qsa_prepare_main_only_stock_kernel(
+        positions_ptr,
+        pos_stride_axis,
+        pos_stride_token,
+        cos_sin_ptr,
+        main_qkv_ptr,
+        main_qkv_stride_token,
+        main_q_norm_weight_ptr,
+        main_k_norm_weight_ptr,
+        main_eps,
+        main_q_out_ptr,
+        main_gate_out_ptr,
+        main_kv_ptr,
+        stride_c_block,
+        stride_c_tok,
+        stride_c_head,
+        main_slots_ptr,
+        main_k_scale,
+        main_v_scale,
+        num_tokens,
+        num_main_blocks,
+        IS_2D_POSITIONS: tl.constexpr,
+        MROPE_H: tl.constexpr,
+        MROPE_W: tl.constexpr,
+        ROT_DIM: tl.constexpr,
+        MAIN_HQ: tl.constexpr,
+        MAIN_HK: tl.constexpr,
+        MAIN_D: tl.constexpr,
+        MAIN_PAGE_SIZE: tl.constexpr,
+        IS_FP8_KV: tl.constexpr,
+    ) -> None:
+        main_pid = tl.program_id(0)
+        token = (main_pid // (MAIN_HQ + MAIN_HK)).to(tl.int64)
+        if token >= num_tokens:
+            return
+        head = main_pid % (MAIN_HQ + MAIN_HK)
+        HALF: tl.constexpr = ROT_DIM // 2
+        dims = tl.arange(0, MAIN_D)
+        row = main_qkv_ptr + token * main_qkv_stride_token
+        is_k = head >= MAIN_HQ
+        kv_head = (head - MAIN_HQ).to(tl.int64)
+        if is_k:
+            src = row + (2 * MAIN_HQ + kv_head) * MAIN_D
+            weight_ptr = main_k_norm_weight_ptr
+        else:
+            src = row + 2 * head * MAIN_D
+            weight_ptr = main_q_norm_weight_ptr
+
+        x = tl.load(src + dims).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / MAIN_D + main_eps)
+        w = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
+        y_bf16 = (x * inv_rms * w).to(tl.bfloat16).to(tl.float32)
+
+        in_rot = dims < ROT_DIM
+        pair_idx = dims % HALF
+        partner_dims = tl.where(dims < HALF, dims + HALF, dims - HALF)
+        safe_partner = tl.where(in_rot, partner_dims, 0)
+        xp = tl.load(src + safe_partner, mask=in_rot, other=0.0).to(tl.float32)
+        wp = tl.load(weight_ptr + safe_partner, mask=in_rot, other=0.0).to(tl.float32) + 1.0
+        yp = (xp * inv_rms * wp).to(tl.bfloat16).to(tl.float32)
+
+        pos = tl.load(positions_ptr + token * pos_stride_token).to(tl.int64)
+        if IS_2D_POSITIONS:
+            pos_h = tl.load(positions_ptr + pos_stride_axis + token * pos_stride_token).to(tl.int64)
+            pos_w = tl.load(positions_ptr + 2 * pos_stride_axis + token * pos_stride_token).to(tl.int64)
+            is_h = (pair_idx % 3 == 1) & (pair_idx < 3 * MROPE_H)
+            is_w = (pair_idx % 3 == 2) & (pair_idx < 3 * MROPE_W)
+            pos_full = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos))
+        else:
+            pos_full = tl.full((MAIN_D,), 0, dtype=tl.int64) + pos
+
+        cos_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + pair_idx, mask=in_rot, other=1.0).to(tl.float32)
+        sin_v = tl.load(cos_sin_ptr + pos_full * ROT_DIM + HALF + pair_idx, mask=in_rot, other=0.0).to(tl.float32)
+        signed_sin = tl.where(dims < HALF, -sin_v, sin_v)
+        rot_val = (y_bf16 * cos_v + yp * signed_sin).to(tl.bfloat16).to(tl.float32)
+        vec = tl.where(in_rot, rot_val, y_bf16)
+
+        if is_k:
+            slot = tl.load(main_slots_ptr + token).to(tl.int64)
+            total_main_slots = num_main_blocks.to(tl.int64) * MAIN_PAGE_SIZE
+            if slot >= 0 and slot < total_main_slots:
+                dst = (
+                    main_kv_ptr
+                    + (slot // MAIN_PAGE_SIZE) * stride_c_block
+                    + (slot % MAIN_PAGE_SIZE) * stride_c_tok
+                    + kv_head * stride_c_head
+                )
+                v_in = tl.load(src + MAIN_HK * MAIN_D + dims).to(tl.bfloat16)
+                if IS_FP8_KV:
+                    k_store = (vec.to(tl.bfloat16).to(tl.float32) / main_k_scale).to(main_kv_ptr.dtype.element_ty)
+                    v_store = (v_in.to(tl.float32) / main_v_scale).to(main_kv_ptr.dtype.element_ty)
+                else:
+                    k_store = vec.to(main_kv_ptr.dtype.element_ty)
+                    v_store = v_in.to(main_kv_ptr.dtype.element_ty)
+                tl.store(dst + dims, k_store)
+                tl.store(dst + MAIN_D + dims, v_store)
+        else:
+            out = (token * MAIN_HQ + head) * MAIN_D
+            tl.store(main_q_out_ptr + out + dims, vec.to(main_q_out_ptr.dtype.element_ty))
+            gate = tl.load(src + MAIN_D + dims)
+            tl.store(main_gate_out_ptr + out + dims, gate)
+
+    @triton.jit(do_not_specialize=["num_reqs", "src_sel_width", "dst_sel_width"])
+    def _compact_mtp_decode_topk_kernel(
+        src_ptr,
+        src_stride_row,
+        last_token_indices_ptr,
+        dst_ptr,
+        dst_stride_row,
+        num_reqs,
+        src_sel_width,
+        dst_sel_width,
+        BLOCK_C: tl.constexpr,
+    ) -> None:
+        req = tl.program_id(0)
+        if req >= num_reqs:
+            return
+        src_row = tl.load(last_token_indices_ptr + req).to(tl.int64)
+        src_base = src_ptr + src_row * src_stride_row
+        dst_base = dst_ptr + req.to(tl.int64) * dst_stride_row
+
+        cnt = tl.load(src_base + src_sel_width)
+        cnt = tl.minimum(tl.maximum(cnt, 0), src_sel_width)
+        tl.store(dst_base + dst_sel_width, cnt)
+
+        for off in range(0, dst_sel_width, BLOCK_C):
+            cols = off + tl.arange(0, BLOCK_C)
+            in_dst = cols < dst_sel_width
+            in_src = cols < src_sel_width
+            val = tl.load(src_base + cols, mask=in_src, other=-1)
+            tl.store(dst_base + cols, tl.where(in_src, val, -1), mask=in_dst)
+
+    @triton.jit(
+        do_not_specialize=[
+            "num_reqs",
+            "hidden_size",
+            "max_model_len",
+            "cur_step_val",
+            "block_table_cols",
+            "dst_sel_width",
+        ]
+    )
+    def _fused_mtp_step_kernel(
+        draft_tokens_ptr,
+        output_draft_tokens_ptr,
+        output_draft_tokens_stride,
+        src_hidden_ptr,
+        src_hidden_stride,
+        dst_hidden_ptr,
+        dst_hidden_stride,
+        input_ids_ptr,
+        positions_ptr,
+        sample_src_positions_ptr,
+        seq_lens_ptr,
+        query_start_loc_ptr,
+        idx_mapping_ptr,
+        main_block_table_ptr,
+        main_block_table_stride,
+        main_slot_mapping_ptr,
+        raw_t2r_ptr,
+        raw_lpos_ptr,
+        decode_topk_ptr,
+        decode_topk_stride,
+        current_draft_step_ptr,
+        num_reqs,
+        hidden_size,
+        max_model_len,
+        cur_step_val,
+        block_table_cols,
+        dst_sel_width,
+        MAIN_BLOCK_SIZE: tl.constexpr,
+        PAD_SLOT_ID: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        IS_INIT: tl.constexpr,
+        DO_ADVANCE: tl.constexpr,
+        HAS_DECODE_TOPK: tl.constexpr,
+        HAS_CUR_STEP: tl.constexpr,
+    ) -> None:
+        req = tl.program_id(0)
+        if req >= num_reqs:
+            return
+        req_i64 = req.to(tl.int64)
+
+        if not IS_INIT:
+            dtok = tl.load(draft_tokens_ptr + req_i64)
+            tl.store(
+                output_draft_tokens_ptr + req_i64 * output_draft_tokens_stride + cur_step_val,
+                dtok,
+            )
+            if not DO_ADVANCE:
+                return
+            tl.store(input_ids_ptr + req_i64, dtok.to(input_ids_ptr.dtype.element_ty))
+            spos = tl.load(sample_src_positions_ptr + req_i64)
+            tl.store(sample_src_positions_ptr + req_i64, spos + 1)
+            for h0 in range(0, hidden_size, BLOCK_H):
+                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_mask = h_offs < hidden_size
+                hv = tl.load(src_hidden_ptr + req_i64 * src_hidden_stride + h_offs, mask=h_mask)
+                tl.store(dst_hidden_ptr + req_i64 * dst_hidden_stride + h_offs, hv, mask=h_mask)
+
+        num_mapped = tl.load(query_start_loc_ptr + num_reqs)
+        req_state_idx = tl.load(idx_mapping_ptr + req_i64)
+        cur_seq = tl.load(seq_lens_ptr + req_i64)
+        cur_pos = tl.load(positions_ptr + req_i64)
+        active = (req < num_mapped) & (req_state_idx >= 0) & (cur_seq > 0)
+
+        if IS_INIT:
+            eff_pos = cur_pos
+            eff_seq = cur_seq
+        else:
+            eff_pos = tl.where(active, tl.minimum(cur_pos + 1, max_model_len - 1), cur_pos)
+            eff_seq = tl.where(active, tl.minimum(cur_seq + 1, max_model_len), cur_seq)
+            tl.store(positions_ptr + req_i64, eff_pos)
+            tl.store(seq_lens_ptr + req_i64, eff_seq)
+
+        lpos = tl.where(active, eff_seq - 1, -1)
+        tl.store(raw_t2r_ptr + req_i64, tl.where(active, req, 0).to(tl.int32))
+        tl.store(raw_lpos_ptr + req_i64, lpos.to(tl.int64))
+
+        b_num = tl.maximum(eff_pos, 0).to(tl.int64) // MAIN_BLOCK_SIZE
+        valid_slot = active & (eff_pos >= 0) & (b_num < block_table_cols)
+        safe_b = tl.minimum(b_num, tl.maximum(block_table_cols - 1, 0))
+        b_id = tl.load(
+            main_block_table_ptr + req_i64 * main_block_table_stride + safe_b,
+            mask=valid_slot,
+            other=0,
+        ).to(tl.int64)
+        slot = tl.where(
+            valid_slot,
+            b_id * MAIN_BLOCK_SIZE + (tl.maximum(eff_pos, 0).to(tl.int64) % MAIN_BLOCK_SIZE),
+            PAD_SLOT_ID,
+        )
+        tl.store(main_slot_mapping_ptr + req_i64, slot.to(tl.int64))
+
+        if HAS_DECODE_TOPK:
+            dt_row = decode_topk_ptr + req_i64 * decode_topk_stride
+            if active:
+                if lpos >= 0:
+                    cnt = tl.load(dt_row + dst_sel_width)
+                    if cnt >= 0:
+                        if cnt < dst_sel_width:
+                            prev_idx = tl.maximum(cnt - 1, 0)
+                            prev_val = tl.load(dt_row + prev_idx)
+                            lpos_i32 = lpos.to(tl.int32)
+                            should_append = (cnt == 0) | (prev_val != lpos_i32)
+                            if should_append:
+                                tl.store(dt_row + cnt, lpos_i32)
+                                tl.store(dt_row + dst_sel_width, cnt + 1)
+            else:
+                tl.store(dt_row + dst_sel_width, 0)
+
+        if HAS_CUR_STEP:
+            if req == 0:
+                next_step = cur_step_val if IS_INIT else (cur_step_val + 1)
+                tl.store(
+                    current_draft_step_ptr,
+                    tl.full((), next_step, dtype=current_draft_step_ptr.dtype.element_ty),
+                )
+
+    @triton.jit
+    def _sl_rotl32(val, shift: tl.constexpr):
+        return (val << shift) | (val >> (32 - shift))
+
+    @triton.jit
+    def _sl_murmur3_mix(h, key):
+        key *= 0xCC9E2D51
+        key = _sl_rotl32(key, 15)
+        key *= 0x1B873593
+        h ^= key
+        h = _sl_rotl32(h, 13)
+        return h * 5 + 0xE6546B64
+
+    @triton.jit
+    def _sl_murmur3_uniform32(seed, pos, offset):
+        s = seed.to(tl.int64)
+        p = pos.to(tl.int64)
+        off = offset.to(tl.uint32)
+        h = (s ^ s).to(tl.uint32)
+        h = _sl_murmur3_mix(h, (s & 0xFFFFFFFF).to(tl.uint32))
+        h = _sl_murmur3_mix(h, ((s >> 32) & 0xFFFFFFFF).to(tl.uint32))
+        h = _sl_murmur3_mix(h, (p & 0xFFFFFFFF).to(tl.uint32))
+        h = _sl_murmur3_mix(h, off)
+        h ^= 16
+        h ^= h >> 16
+        h *= 0x85EBCA6B
+        h ^= h >> 13
+        h *= 0xC2B2AE35
+        r32 = h ^ (h >> 16)
+        hi16 = (r32 >> 16).to(tl.int32)
+        lo16 = (r32 & 0xFFFF).to(tl.int32)
+        return (
+            hi16.to(tl.float32) * 1.52587890625e-05
+            + (lo16.to(tl.float32) + 0.5) * 2.3283064365386963e-10
+        )
+
+    @triton.jit
+    def _sl_log1p_neg_stable(u):
+        poly = 1.0 / 8.0
+        poly = 1.0 / 7.0 + u * poly
+        poly = 1.0 / 6.0 + u * poly
+        poly = 1.0 / 5.0 + u * poly
+        poly = 1.0 / 4.0 + u * poly
+        poly = 1.0 / 3.0 + u * poly
+        poly = 1.0 / 2.0 + u * poly
+        poly = 1.0 + u * poly
+        series = -u * poly
+        direct = tl.log(tl.maximum(1.0 - u, 5.960464477539063e-08))
+        return tl.where(u < 0.25, series, direct)
+
+    @triton.jit(do_not_specialize=["vocab_short"])
+    def _fused_shortlist_sample_kernel(
+        logits_ptr,
+        logits_stride,
+        bias_ptr,
+        shortlist_ids_ptr,
+        idx_mapping_ptr,
+        temp_ptr,
+        seeds_ptr,
+        pos_ptr,
+        out_tokens_ptr,
+        vocab_short,
+        HAS_BIAS: tl.constexpr,
+        FORCE_GREEDY: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ) -> None:
+        req = tl.program_id(0).to(tl.int64)
+        req_state_idx = tl.load(idx_mapping_ptr + req).to(tl.int64)
+        is_valid = req_state_idx >= 0
+        if FORCE_GREEDY:
+            temp = tl.full((), 0.0, dtype=tl.float32)
+            seed = tl.full((), 0, dtype=tl.int64)
+            pos = tl.full((), 0, dtype=tl.int64)
+        else:
+            temp = tl.load(temp_ptr + req_state_idx, mask=is_valid, other=0.0).to(tl.float32)
+            seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid, other=0).to(tl.int64)
+            pos = tl.load(pos_ptr + req).to(tl.int64) + tl.full((), 1 << 30, dtype=tl.int64)
+
+        row_ptr = logits_ptr + req * logits_stride
+        best_val = tl.full((), -3.4e38, dtype=tl.float32)
+        best_idx = tl.full((), 0, dtype=tl.int32)
+        is_temp_nz = temp != 0.0
+        safe_temp = tl.where(is_temp_nz, temp, 1.0)
+        inv_temp = 1.0 / safe_temp
+
+        for col0 in range(0, vocab_short, BLOCK_N):
+            cols = col0 + tl.arange(0, BLOCK_N)
+            mask = cols < vocab_short
+            v = tl.load(row_ptr + cols, mask=mask, other=-3.4e38).to(tl.float32)
+            if HAS_BIAS:
+                b = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                v = v + b
+            if not FORCE_GREEDY:
+                if is_temp_nz:
+                    u = _sl_murmur3_uniform32(seed, pos, cols)
+                    gnoise = -tl.log(-_sl_log1p_neg_stable(u))
+                    v = v * inv_temp + gnoise
+            v = tl.where(mask, v, -3.4e38)
+            chunk_val, chunk_rel = tl.max(v, axis=0, return_indices=True)
+            take = (col0 == 0) | (chunk_val > best_val)
+            best_val = tl.where(take, chunk_val, best_val)
+            best_idx = tl.where(take, col0 + chunk_rel.to(tl.int32), best_idx)
+
+        tok_id = tl.load(shortlist_ids_ptr + best_idx.to(tl.int64))
+        tl.store(out_tokens_ptr + req, tok_id.to(out_tokens_ptr.dtype.element_ty))
+
+
+def qsa_prepare_main_only_stock(
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    main_qkv: torch.Tensor,
+    main_q_norm_weight: torch.Tensor,
+    main_k_norm_weight: torch.Tensor,
+    main_eps: float,
+    main_kv_cache: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int] | None = None,
+    main_k_scale: float = 1.0,
+    main_v_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stock BF16/FP8 main-only QSA prepare (skips all indexer norm/RoPE/cache writes on MTP steps 1+)."""
+    num_tokens = int(main_qkv.shape[0])
+    main_head_dim = int(main_q_norm_weight.shape[0])
+    num_main_kv_heads = int(main_kv_cache.shape[2])
+    num_main_q_heads = int(main_qkv.shape[1]) // (2 * main_head_dim) - num_main_kv_heads
+    main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+    main_gate_out = torch.empty_like(main_q_out)
+    if num_tokens == 0:
+        return main_q_out, main_gate_out
+
+    rot_dim = int(cos_sin_cache.shape[-1])
+    is_2d = positions.ndim == 2
+    pos_sa, pos_st = positions.stride() if is_2d else (0, positions.stride(0))
+    section = mrope_section if mrope_section is not None else (0, 0, 0)
+    is_fp8 = main_kv_cache.dtype == torch.float8_e4m3fn
+
+    if HAS_TRITON and main_qkv.is_cuda:
+        num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
+        _qsa_prepare_main_only_stock_kernel[(num_main_work,)](
+            positions,
+            pos_sa,
+            pos_st,
+            cos_sin_cache,
+            main_qkv,
+            main_qkv.stride(0),
+            main_q_norm_weight,
+            main_k_norm_weight,
+            float(main_eps),
+            main_q_out,
+            main_gate_out,
+            main_kv_cache,
+            main_kv_cache.stride(0),
+            main_kv_cache.stride(1),
+            main_kv_cache.stride(2),
+            main_slot_mapping,
+            float(main_k_scale if main_k_scale else 1.0),
+            float(main_v_scale if main_v_scale else 1.0),
+            num_tokens,
+            int(main_kv_cache.shape[0]),
+            IS_2D_POSITIONS=is_2d,
+            MROPE_H=int(section[1]),
+            MROPE_W=int(section[2]),
+            ROT_DIM=rot_dim,
+            MAIN_HQ=num_main_q_heads,
+            MAIN_HK=num_main_kv_heads,
+            MAIN_D=main_head_dim,
+            MAIN_PAGE_SIZE=int(main_kv_cache.shape[1]),
+            IS_FP8_KV=is_fp8,
+            num_warps=4,
+        )
+        return main_q_out, main_gate_out
+
+    # Exact CPU reference path
+    half = rot_dim // 2
+    q_w = main_q_norm_weight.float() + 1.0
+    k_w = main_k_norm_weight.float() + 1.0
+    pos_1d = positions[0] if is_2d else positions
+    page_sz = int(main_kv_cache.shape[1])
+    total_slots = int(main_kv_cache.shape[0]) * page_sz
+    for t in range(num_tokens):
+        row = main_qkv[t]
+        p = int(pos_1d[t].item())
+        cs = cos_sin_cache[p].float()
+        c_v, s_v = cs[:half], cs[half:rot_dim]
+        for h in range(num_main_q_heads):
+            raw_q = row[2 * h * main_head_dim : (2 * h + 1) * main_head_dim].float()
+            gate = row[(2 * h + 1) * main_head_dim : (2 * h + 2) * main_head_dim]
+            inv = torch.rsqrt(raw_q.square().mean() + float(main_eps))
+            y = (raw_q * inv * q_w).to(torch.bfloat16).float()
+            o1 = (y[:half] * c_v - y[half:rot_dim] * s_v).to(torch.bfloat16).float()
+            o2 = (y[half:rot_dim] * c_v + y[:half] * s_v).to(torch.bfloat16).float()
+            out_v = torch.cat((o1, o2, y[rot_dim:]), dim=0)
+            main_q_out[t, h] = out_v.to(main_q_out.dtype)
+            main_gate_out[t, h] = gate.to(main_gate_out.dtype)
+        slot = int(main_slot_mapping[t].item())
+        if 0 <= slot < total_slots:
+            blk, off = slot // page_sz, slot % page_sz
+            for hk in range(num_main_kv_heads):
+                base = (2 * num_main_q_heads + hk) * main_head_dim
+                raw_k = row[base : base + main_head_dim].float()
+                raw_v = row[base + num_main_kv_heads * main_head_dim : base + (num_main_kv_heads + 1) * main_head_dim]
+                inv = torch.rsqrt(raw_k.square().mean() + float(main_eps))
+                y = (raw_k * inv * k_w).to(torch.bfloat16).float()
+                o1 = (y[:half] * c_v - y[half:rot_dim] * s_v).to(torch.bfloat16).float()
+                o2 = (y[half:rot_dim] * c_v + y[:half] * s_v).to(torch.bfloat16).float()
+                k_out = torch.cat((o1, o2, y[rot_dim:]), dim=0)
+                if is_fp8:
+                    ks = float(main_k_scale if main_k_scale else 1.0)
+                    vs = float(main_v_scale if main_v_scale else 1.0)
+                    main_kv_cache[blk, off, hk, :main_head_dim] = (k_out.to(torch.bfloat16).float() / ks).to(main_kv_cache.dtype)
+                    main_kv_cache[blk, off, hk, main_head_dim:] = (raw_v.to(torch.bfloat16).float() / vs).to(main_kv_cache.dtype)
+                else:
+                    main_kv_cache[blk, off, hk, :main_head_dim] = k_out.to(main_kv_cache.dtype)
+                    main_kv_cache[blk, off, hk, main_head_dim:] = raw_v.to(main_kv_cache.dtype)
+    return main_q_out, main_gate_out
+
+
+def compact_mtp_decode_topk(
+    src_topk: torch.Tensor,
+    last_token_indices: torch.Tensor,
+    dst_topk: torch.Tensor,
+    num_reqs: int,
+) -> None:
+    """Copy step-0 compacted top-k rows into MTP's padded decode buffer (`dst_width >= src_width`)."""
+    n_req = int(num_reqs)
+    if n_req <= 0:
+        return
+    src_sel_w = int(src_topk.shape[1]) - 1
+    dst_sel_w = int(dst_topk.shape[1]) - 1
+    if src_sel_w < 0 or dst_sel_w < src_sel_w:
+        raise ValueError(f"Invalid topk buffer widths: src={src_sel_w}, dst={dst_sel_w}")
+    if HAS_TRITON and src_topk.is_cuda:
+        _compact_mtp_decode_topk_kernel[(n_req,)](
+            src_topk,
+            src_topk.stride(0),
+            last_token_indices,
+            dst_topk,
+            dst_topk.stride(0),
+            n_req,
+            src_sel_w,
+            dst_sel_w,
+            BLOCK_C=256,
+            num_warps=4,
+        )
+        return
+    idx = last_token_indices[:n_req].long()
+    sel = src_topk.index_select(0, idx)
+    dst_topk[:n_req, :src_sel_w].copy_(sel[:, :src_sel_w])
+    if dst_sel_w > src_sel_w:
+        dst_topk[:n_req, src_sel_w:dst_sel_w].fill_(-1)
+    dst_topk[:n_req, dst_sel_w].copy_(sel[:, src_sel_w].clamp(0, src_sel_w))
+
+
+def fused_mtp_step_init_meta(
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    main_block_table: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    raw_t2r: torch.Tensor,
+    raw_lpos: torch.Tensor,
+    *,
+    num_reqs: int,
+    main_block_size: int,
+    max_model_len: int,
+    decode_topk: torch.Tensor | None = None,
+    current_draft_step: torch.Tensor | None = None,
+    cur_step_val: int = 1,
+    pad_slot_id: int = -1,
+) -> None:
+    """1-kernel init of MTP step-1 main slot_mapping + QSA lpos + O(1) decode top-k recency append."""
+    n_req = int(num_reqs)
+    if n_req <= 0:
+        return
+    has_dt = decode_topk is not None
+    dst_sel_w = (int(decode_topk.shape[1]) - 1) if has_dt else 0
+    dt_arg = decode_topk if has_dt else raw_t2r
+    dt_stride = decode_topk.stride(0) if has_dt else 1
+    has_cs = current_draft_step is not None
+    cs_arg = current_draft_step if has_cs else positions
+
+    if HAS_TRITON and positions.is_cuda:
+        _fused_mtp_step_kernel[(n_req,)](
+            positions,
+            positions,
+            1,
+            positions,
+            1,
+            positions,
+            1,
+            positions,
+            positions,
+            positions,
+            seq_lens,
+            query_start_loc,
+            idx_mapping,
+            main_block_table,
+            main_block_table.stride(0),
+            main_slot_mapping,
+            raw_t2r,
+            raw_lpos,
+            dt_arg,
+            dt_stride,
+            cs_arg,
+            n_req,
+            0,
+            int(max_model_len),
+            int(cur_step_val),
+            int(main_block_table.shape[1]),
+            dst_sel_w,
+            MAIN_BLOCK_SIZE=int(main_block_size),
+            PAD_SLOT_ID=int(pad_slot_id),
+            BLOCK_H=1024,
+            IS_INIT=True,
+            DO_ADVANCE=False,
+            HAS_DECODE_TOPK=has_dt,
+            HAS_CUR_STEP=has_cs,
+            num_warps=4,
+        )
+        return
+
+    num_mapped = int(query_start_loc[n_req].item())
+    bt_cols = int(main_block_table.shape[1])
+    for r in range(n_req):
+        ridx = int(idx_mapping[r].item())
+        sl = int(seq_lens[r].item())
+        p = int(positions[r].item())
+        active = (r < num_mapped) and (ridx >= 0) and (sl > 0)
+        lpos = (sl - 1) if active else -1
+        raw_t2r[r] = r if active else 0
+        raw_lpos[r] = lpos
+        b_num = p // main_block_size
+        if active and p >= 0 and b_num < bt_cols:
+            bid = int(main_block_table[r, b_num].item())
+            main_slot_mapping[r] = bid * main_block_size + (p % main_block_size)
+        else:
+            main_slot_mapping[r] = pad_slot_id
+        if has_dt:
+            if active and lpos >= 0:
+                cnt = int(decode_topk[r, dst_sel_w].item())
+                if 0 <= cnt < dst_sel_w:
+                    if cnt == 0 or int(decode_topk[r, cnt - 1].item()) != lpos:
+                        decode_topk[r, cnt] = lpos
+                        decode_topk[r, dst_sel_w] = cnt + 1
+            elif not active:
+                decode_topk[r, dst_sel_w] = 0
+    if has_cs:
+        current_draft_step.fill_(int(cur_step_val))
+
+
+def fused_mtp_step_advance(
+    draft_tokens: torch.Tensor,
+    output_draft_tokens: torch.Tensor,
+    src_hidden: torch.Tensor,
+    dst_hidden: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    sample_src_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    main_block_table: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    raw_t2r: torch.Tensor,
+    raw_lpos: torch.Tensor,
+    *,
+    num_reqs: int,
+    cur_step_val: int,
+    do_advance: bool,
+    main_block_size: int,
+    max_model_len: int,
+    decode_topk: torch.Tensor | None = None,
+    current_draft_step: torch.Tensor | None = None,
+    pad_slot_id: int = -1,
+) -> None:
+    """1-kernel MTP step finalize + advance (replaces 7 bookkeeping launches per draft step)."""
+    n_req = int(num_reqs)
+    if n_req <= 0:
+        return
+    hidden_size = int(src_hidden.shape[1]) if src_hidden.ndim >= 2 else 0
+    has_dt = decode_topk is not None
+    dst_sel_w = (int(decode_topk.shape[1]) - 1) if has_dt else 0
+    dt_arg = decode_topk if has_dt else raw_t2r
+    dt_stride = decode_topk.stride(0) if has_dt else 1
+    has_cs = current_draft_step is not None
+    cs_arg = current_draft_step if has_cs else positions
+
+    if HAS_TRITON and draft_tokens.is_cuda:
+        _fused_mtp_step_kernel[(n_req,)](
+            draft_tokens,
+            output_draft_tokens,
+            output_draft_tokens.stride(0),
+            src_hidden,
+            src_hidden.stride(0),
+            dst_hidden,
+            dst_hidden.stride(0),
+            input_ids,
+            positions,
+            sample_src_positions,
+            seq_lens,
+            query_start_loc,
+            idx_mapping,
+            main_block_table,
+            main_block_table.stride(0),
+            main_slot_mapping,
+            raw_t2r,
+            raw_lpos,
+            dt_arg,
+            dt_stride,
+            cs_arg,
+            n_req,
+            hidden_size,
+            int(max_model_len),
+            int(cur_step_val),
+            int(main_block_table.shape[1]),
+            dst_sel_w,
+            MAIN_BLOCK_SIZE=int(main_block_size),
+            PAD_SLOT_ID=int(pad_slot_id),
+            BLOCK_H=1024,
+            IS_INIT=False,
+            DO_ADVANCE=bool(do_advance),
+            HAS_DECODE_TOPK=has_dt,
+            HAS_CUR_STEP=has_cs,
+            num_warps=4,
+        )
+        return
+
+    output_draft_tokens[:n_req, cur_step_val].copy_(draft_tokens[:n_req])
+    if not do_advance:
+        return
+    dst_hidden[:n_req, :hidden_size].copy_(src_hidden[:n_req, :hidden_size])
+    input_ids[:n_req].copy_(draft_tokens[:n_req].to(input_ids.dtype))
+    sample_src_positions[:n_req] += 1
+    num_mapped = int(query_start_loc[n_req].item())
+    bt_cols = int(main_block_table.shape[1])
+    for r in range(n_req):
+        ridx = int(idx_mapping[r].item())
+        sl = int(seq_lens[r].item())
+        p = int(positions[r].item())
+        active = (r < num_mapped) and (ridx >= 0) and (sl > 0)
+        if active:
+            new_p = min(p + 1, max_model_len - 1)
+            new_sl = min(sl + 1, max_model_len)
+            positions[r] = new_p
+            seq_lens[r] = new_sl
+        else:
+            new_p, new_sl = p, sl
+        lpos = (new_sl - 1) if active else -1
+        raw_t2r[r] = r if active else 0
+        raw_lpos[r] = lpos
+        b_num = new_p // main_block_size
+        if active and new_p >= 0 and b_num < bt_cols:
+            bid = int(main_block_table[r, b_num].item())
+            main_slot_mapping[r] = bid * main_block_size + (new_p % main_block_size)
+        else:
+            main_slot_mapping[r] = pad_slot_id
+        if has_dt:
+            if active and lpos >= 0:
+                cnt = int(decode_topk[r, dst_sel_w].item())
+                if 0 <= cnt < dst_sel_w:
+                    if cnt == 0 or int(decode_topk[r, cnt - 1].item()) != lpos:
+                        decode_topk[r, cnt] = lpos
+                        decode_topk[r, dst_sel_w] = cnt + 1
+            elif not active:
+                decode_topk[r, dst_sel_w] = 0
+    if has_cs:
+        current_draft_step.fill_(int(cur_step_val) + 1)
+
+
+def _cpu_murmur3_uniform32(seed: int, pos: int, n: int) -> torch.Tensor:
+    """Bit-exact CPU reference for vLLM's Murmur3-32 uniform draw on offsets `0..n-1`."""
+    import numpy as np
+
+    mask32 = np.uint64(0xFFFFFFFF)
+    s64 = np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)
+    p64 = np.uint64(int(pos) & 0xFFFFFFFFFFFFFFFF)
+    s_lo = np.uint32(s64 & mask32)
+    s_hi = np.uint32((s64 >> np.uint64(32)) & mask32)
+    p_lo = np.uint32(p64 & mask32)
+
+    def _rotl(v, sh):
+        return ((v << np.uint32(sh)) | (v >> np.uint32(32 - sh)))
+
+    def _mix(h, k):
+        k = k * np.uint32(0xCC9E2D51)
+        k = _rotl(k, 15)
+        k = k * np.uint32(0x1B873593)
+        h = h ^ k
+        h = _rotl(h, 13)
+        return h * np.uint32(5) + np.uint32(0xE6546B64)
+
+    with np.errstate(over="ignore"):
+        h0 = np.uint32(0)
+        h0 = _mix(h0, s_lo)
+        h0 = _mix(h0, s_hi)
+        h0 = _mix(h0, p_lo)
+        offs = np.arange(n, dtype=np.uint32)
+        h = _mix(np.full(n, h0, dtype=np.uint32), offs) ^ np.uint32(16)
+        h ^= h >> np.uint32(16)
+        h = h * np.uint32(0x85EBCA6B)
+        h ^= h >> np.uint32(13)
+        h = h * np.uint32(0xC2B2AE35)
+        r32 = h ^ (h >> np.uint32(16))
+    hi16 = (r32 >> np.uint32(16)).astype(np.int32).astype(np.float32)
+    lo16 = (r32 & np.uint32(0xFFFF)).astype(np.int32).astype(np.float32)
+    u = hi16 * np.float32(1.52587890625e-05) + (lo16 + np.float32(0.5)) * np.float32(2.3283064365386963e-10)
+    return torch.from_numpy(u)
+
+
+def fused_shortlist_sample(
+    logits_short: torch.Tensor,
+    shortlist_ids: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    sample_src_positions: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    force_greedy: bool = False,
+) -> torch.Tensor:
+    """1-kernel fused shortlist bias + greedy/Murmur3-Gumbel sampling + global token ID gather."""
+    num_reqs, vocab_short = int(logits_short.shape[0]), int(logits_short.shape[1])
+    out = torch.empty((num_reqs,), dtype=torch.int64, device=logits_short.device)
+    if num_reqs == 0:
+        return out
+    has_bias = bias is not None and torch.is_tensor(bias) and int(bias.numel()) == vocab_short
+    if HAS_TRITON and logits_short.is_cuda:
+        b_arg = bias if has_bias else logits_short
+        _fused_shortlist_sample_kernel[(num_reqs,)](
+            logits_short,
+            logits_short.stride(0),
+            b_arg,
+            shortlist_ids,
+            idx_mapping,
+            temperature,
+            seeds,
+            sample_src_positions,
+            out,
+            vocab_short,
+            HAS_BIAS=has_bias,
+            FORCE_GREEDY=bool(force_greedy),
+            BLOCK_N=1024,
+            num_warps=8,
+        )
+        return out
+
+    # Exact CPU reference path
+    work = logits_short.float()
+    if has_bias:
+        work = work + bias.float().unsqueeze(0)
+    for r in range(num_reqs):
+        ridx = int(idx_mapping[r].item())
+        temp = 0.0 if (force_greedy or ridx < 0) else float(temperature[ridx].item())
+        row = work[r]
+        if temp != 0.0:
+            seed = int(seeds[ridx].item())
+            pos = int(sample_src_positions[r].item()) + (1 << 30)
+            u = _cpu_murmur3_uniform32(seed, pos, vocab_short).to(row.device)
+            poly = (((((((1.0 / 8.0) * u + 1.0 / 7.0) * u + 1.0 / 6.0) * u + 1.0 / 5.0) * u + 1.0 / 4.0) * u + 1.0 / 3.0) * u + 1.0 / 2.0) * u + 1.0
+            log1m = torch.where(u < 0.25, -u * poly, torch.log(torch.clamp(1.0 - u, min=5.960464477539063e-08)))
+            gnoise = -torch.log(-log1m)
+            row = row / temp + gnoise
+        local_idx = int(torch.argmax(row).item())
+        out[r] = shortlist_ids[local_idx]
+    return out

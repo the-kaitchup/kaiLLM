@@ -667,6 +667,220 @@ def _maybe_downquant_gguf_mtp_moe(mtp_module: torch.nn.Module) -> tuple[int, int
     return converted, freed_bytes
 
 
+_MTP_Q4_MOE_LIBS: dict[str, object] = {}
+_MTP_Q4_MOE_BUILD_CONTRACT = "mtp-q4-0-moe-fused-v1"
+
+
+def _load_mtp_q4_0_moe_lib(device: torch.device):
+    """Compile (cached) and load the speculator-only fused 2-kernel Q4_0 MTP MoE CUDA library."""
+    import ctypes
+    import json
+    from pathlib import Path
+
+    from ..native.cuda_architecture import bind_library_architecture, device_architecture
+    from ..native.platform_compat import load_shared_library
+    from ..quantization.yaqa_cuda import build_cuda_library
+
+    arch = device_architecture(torch.cuda.get_device_capability(device))
+    if arch is None:
+        return None
+    src = Path(__file__).parents[1] / "native" / "kernels" / "mtp_q4_0_moe.cu"
+    if not src.is_file():
+        return None
+    identity = build_cuda_library(src, _MTP_Q4_MOE_BUILD_CONTRACT, "mtp_q4_0_moe", architecture=arch)
+    key = json.dumps(identity, sort_keys=True)
+    bind_library_architecture(key, arch)
+    lib = _MTP_Q4_MOE_LIBS.get(key)
+    if lib is None:
+        lib = load_shared_library(identity["library"])
+        p, i = ctypes.c_void_p, ctypes.c_int
+        for name in ("mtp_q4_0_w13_swiglu_bf16", "mtp_q4_0_w13_swiglu_f16"):
+            fn = getattr(lib, name)
+            fn.argtypes = [p, p, p, p, i, i, i, i, p]
+            fn.restype = i
+        for name in ("mtp_q4_0_w2_reduce_bf16", "mtp_q4_0_w2_reduce_f16"):
+            fn = getattr(lib, name)
+            fn.argtypes = [p, p, p, p, p, i, i, i, i, p]
+            fn.restype = i
+        _MTP_Q4_MOE_LIBS[key] = lib
+    return lib
+
+
+def run_mtp_q4_0_moe_fused(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    """Run speculator-only fused 2-kernel Q4_0 MoE decode (`w13_swiglu` + `w2_reduce`).
+
+    Collapses 8 separate kernels (`w13` + `fp32->bf16` + `silu_and_mul` + `w2` + `fp32->bf16` +
+    `weights->bf16` + `mul_` + `moe_sum`) into 2 zero-atomic, zero-cast CUDA kernels.
+    Returns `[T, H]` in `x.dtype`, or `None` if unsupported (caller falls back cleanly).
+    """
+    if (
+        not x.is_cuda
+        or not w13.is_cuda
+        or not w2.is_cuda
+        or x.ndim != 2
+        or w13.ndim != 3
+        or w2.ndim != 3
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or w13.dtype != torch.uint8
+        or w2.dtype != torch.uint8
+    ):
+        return None
+    T, K = int(x.shape[0]), int(x.shape[1])
+    if T == 0:
+        return torch.empty_like(x)
+    top_k = int(topk_ids.shape[1])
+    two_I = int(w13.shape[1])
+    H = int(w2.shape[1])
+    if two_I % 2 != 0:
+        return None
+    I = two_I // 2
+    if (
+        K <= 0
+        or I <= 0
+        or H <= 0
+        or (K % 32) != 0
+        or (I % 32) != 0
+        or int(w13.shape[2]) != (K // 32) * _Q4_0_BLOCK_BYTES
+        or int(w2.shape[2]) != (I // 32) * _Q4_0_BLOCK_BYTES
+    ):
+        return None
+    dev = x.device
+    if torch.cuda.get_device_capability(dev) < (8, 0):
+        return None
+    lib = _load_mtp_q4_0_moe_lib(dev)
+    if lib is None:
+        return None
+
+    xc = x if x.is_contiguous() else x.contiguous()
+    ids32 = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+    wf32 = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
+    R = T * top_k
+    inter = torch.empty((R, I), dtype=torch.float32, device=dev)
+    out = torch.empty((T, H), dtype=xc.dtype, device=dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    sfx = "bf16" if xc.dtype == torch.bfloat16 else "f16"
+
+    rc1 = getattr(lib, f"mtp_q4_0_w13_swiglu_{sfx}")(
+        xc.data_ptr(), w13.data_ptr(), ids32.data_ptr(), inter.data_ptr(),
+        R, top_k, I, K, stream,
+    )
+    if rc1 != 0:
+        raise RuntimeError(f"mtp_q4_0_w13_swiglu_{sfx} failed: cuda error {rc1}")
+    rc2 = getattr(lib, f"mtp_q4_0_w2_reduce_{sfx}")(
+        inter.data_ptr(), w2.data_ptr(), ids32.data_ptr(), wf32.data_ptr(), out.data_ptr(),
+        T, top_k, H, I, stream,
+    )
+    if rc2 != 0:
+        raise RuntimeError(f"mtp_q4_0_w2_reduce_{sfx} failed: cuda error {rc2}")
+    return out
+
+
+class _FusedMTPQ4MoEMethod(torch.nn.Module):
+    """Speculator-only `quant_method` wrapper routing `Q4_0` MTP decode MoE to 2 fused CUDA kernels."""
+
+    def __init__(self, orig_method, *, max_tokens: int = 64) -> None:
+        super().__init__()
+        object.__setattr__(self, "_orig_method", orig_method)
+        self._max_tokens = int(max_tokens)
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            orig = object.__getattribute__(self, "_orig_method")
+            return getattr(orig, name)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts=None,
+        shared_experts_input: torch.Tensor | None = None,
+    ):
+        orig = object.__getattribute__(self, "_orig_method")
+        if (
+            x.ndim == 2
+            and 1 <= int(x.shape[0]) <= self._max_tokens
+            and x.is_cuda
+            and not getattr(layer, "apply_router_weight_on_input", False)
+            and str(getattr(getattr(layer, "activation", ""), "value", getattr(layer, "activation", ""))).lower() == "silu"
+            and int(getattr(getattr(layer, "w13_qweight_type", None), "weight_type", 0)) == _GGML_TYPE_Q4_0
+            and int(getattr(getattr(layer, "w2_qweight_type", None), "weight_type", 0)) == _GGML_TYPE_Q4_0
+        ):
+            out = run_mtp_q4_0_moe_fused(
+                x, layer.w13_qweight, layer.w2_qweight, topk_weights, topk_ids
+            )
+            if out is not None:
+                return out
+        return orig.apply(
+            layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+        )
+
+
+def maybe_attach_mtp_fused_q4_moe(mtp_module: torch.nn.Module) -> int:
+    """Attach speculator-only fused 2-kernel Q4_0 MoE decode wrapper on `mtp.layers.*.mlp.experts`."""
+    if os.environ.get("KAILLM_QWEN4_MTP_FUSED_Q4_MOE", "1").strip().lower() in (
+        "0", "off", "false", "no",
+    ):
+        return 0
+    pred = getattr(mtp_module, "model", None)
+    if pred is None:
+        return 0
+    max_t = int(os.environ.get("KAILLM_QWEN4_MTP_FUSED_Q4_MOE_MAX_T", "64") or "64")
+    attached = 0
+    warmed_dev = None
+    for layer in getattr(pred, "layers", ()):
+        mlp = getattr(layer, "mlp", None)
+        exp_runner = getattr(mlp, "experts", None) if mlp is not None else None
+        routed = getattr(exp_runner, "routed_experts", exp_runner) if exp_runner is not None else None
+        if routed is None:
+            continue
+        qm = getattr(routed, "quant_method", None)
+        if qm is None or isinstance(qm, _FusedMTPQ4MoEMethod):
+            continue
+        w13 = getattr(routed, "w13_qweight", None)
+        w2 = getattr(routed, "w2_qweight", None)
+        t13 = getattr(routed, "w13_qweight_type", None)
+        t2 = getattr(routed, "w2_qweight_type", None)
+        if (
+            not torch.is_tensor(w13)
+            or not torch.is_tensor(w2)
+            or not w13.is_cuda
+            or not w2.is_cuda
+            or int(getattr(t13, "weight_type", 0)) != _GGML_TYPE_Q4_0
+            or int(getattr(t2, "weight_type", 0)) != _GGML_TYPE_Q4_0
+        ):
+            continue
+        if torch.cuda.get_device_capability(w13.device) < (8, 0):
+            continue
+        try:
+            if warmed_dev != w13.device:
+                if _load_mtp_q4_0_moe_lib(w13.device) is None:
+                    continue
+                warmed_dev = w13.device
+        except Exception as exc:
+            logger.warning("kaiLLM qwen4 MTP fused Q4_0 MoE skipped: %s", exc)
+            continue
+        routed.quant_method = _FusedMTPQ4MoEMethod(qm, max_tokens=max_t)
+        attached += 1
+    if attached > 0:
+        msg = (
+            f"kaiLLM qwen4 MTP fused Q4_0 MoE: attached 2-kernel decode path on {attached} "
+            f"layer(s) (T<={max_t}; collapses 8 kernels -> 2 kernels)."
+        )
+        print(msg, flush=True)
+        logger.info("%s", msg)
+    return attached
+
+
 def _build_quantized_linear_method(
     *,
     weight_bf16: torch.Tensor | None = None,
@@ -1175,17 +1389,21 @@ def maybe_quantize_qwen4_mtp(mtp_module: torch.nn.Module) -> dict[str, object] |
     # 1. Optional embedded GGUF Q8_0 -> Q4_0 MTP MoE down-quantization.
     gguf_moe_conv, gguf_moe_freed = _maybe_downquant_gguf_mtp_moe(mtp_module)
 
+    # 1b. Attach speculator-only fused 2-kernel Q4_0 MoE decode on MTP layer(s).
+    fused_q4_attached = maybe_attach_mtp_fused_q4_moe(mtp_module)
+
     # 2. Optional L2-resident shortlist / quantized MTP lm_head (works on BF16 and GGUF drafts).
     sl_info = maybe_build_mtp_shortlist_lm_head(mtp_module)
 
     # 3. Standalone BF16 MTP quantization (`KAILLM_ACT_QUANT_MTP`).
     mode = os.environ.get("KAILLM_ACT_QUANT_MTP", "").strip().lower()
     if not mode or mode in ("0", "off", "false", "none"):
-        if gguf_moe_conv > 0 or sl_info is not None:
+        if gguf_moe_conv > 0 or fused_q4_attached > 0 or sl_info is not None:
             return {
                 "mode": "phase2b",
                 "gguf_moe_converted": gguf_moe_conv,
                 "gguf_moe_freed_mb": round(gguf_moe_freed / 1e6, 1),
+                "fused_q4_moe_attached": fused_q4_attached,
                 "shortlist": sl_info,
             }
         return None

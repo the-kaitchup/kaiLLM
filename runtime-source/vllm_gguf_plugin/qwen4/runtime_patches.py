@@ -1598,7 +1598,11 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                             perm = perm.to(hidden_states.device)
                             self._kaillm_mtp_perm = perm
                         hidden_states = hidden_states.index_select(-1, perm)
-                    sbias = getattr(self.lm_head, "_kaillm_shortlist_bias", None)
+                    sbias = (
+                        None
+                        if getattr(self, "_kaillm_skip_shortlist_bias", False)
+                        else getattr(self.lm_head, "_kaillm_shortlist_bias", None)
+                    )
                     logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=sbias)
                     lp = getattr(self, "logits_processor", None)
                     if lp is not None:
@@ -1877,9 +1881,11 @@ def _patch_qsa_sm75() -> None:
         from .qsa_sm75 import qsa_sparse_paged_attention_sm75
 
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
         if num_tokens == 0:
+            output.zero_()
             return output
+        if num_tokens < int(output.shape[0]):
+            output[num_tokens:].zero_()
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         qsa_sparse_paged_attention_sm75(
             query[:num_tokens],
@@ -2377,9 +2383,215 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     ):
                         if hasattr(t_lm_head, attr):
                             delattr(t_lm_head, attr)
+                # Enable MTP QSA index-share + O(1) recency append on steps 1..K-1
+                # (100% speculator-only: skips K-1 full-context indexer scans & prep).
+                if (
+                    hasattr(self, "share_mtp_topk_indices")
+                    and os.environ.get("KAILLM_QWEN4_MTP_INDEX_SHARE", "1").strip().lower()
+                    not in ("0", "off", "false", "no")
+                    and int(getattr(getattr(self.vllm_config, "parallel_config", None), "prefill_context_parallel_size", 1) or 1) == 1
+                    and hasattr(getattr(draft_model, "model", None), "set_skip_topk")
+                    and hasattr(getattr(draft_model, "model", None), "_iter_qsa_attentions")
+                ):
+                    from .qsa_kv_quant import MTP_TOPK_EXTRA_SLOTS
+
+                    self.share_mtp_topk_indices = True
+                    n_alloc = 0
+                    for attn in draft_model.model._iter_qsa_attentions():
+                        dst_cols = int(attn.indexer.packed_output_width) + MTP_TOPK_EXTRA_SLOTS
+                        buf = torch.full(
+                            (int(self.max_num_reqs), dst_cols),
+                            -1,
+                            dtype=torch.int32,
+                            device=self.device,
+                        )
+                        buf[:, -1] = 0
+                        attn._kaillm_mtp_decode_topk_buf = buf
+                        n_alloc += 1
+                    if n_alloc > 0:
+                        msg = (
+                            f"kaiLLM qwen4 MTP index-share enabled on {n_alloc} QSA layer(s) "
+                            f"(+{MTP_TOPK_EXTRA_SLOTS} recency slots; skips indexer on draft steps 1+)."
+                        )
+                        print(msg, flush=True)
+                        logger.info("%s", msg)
 
         cls.load_model = load_model_with_shortlist
+
+        orig_gen_fused = getattr(cls, "_generate_fused_drafts", None)
+        if callable(orig_gen_fused):
+            @wraps(orig_gen_fused)
+            def _generate_fused_drafts_turbo(
+                self,
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                num_speculative_steps,
+            ):
+                draft_model = getattr(self, "model", None)
+                use_turbo = (
+                    draft_model is not None
+                    and _is_qwen4_draft(draft_model)
+                    and bool(getattr(self, "share_mtp_topk_indices", False))
+                    and bool(getattr(self, "advance_draft_positions", True))
+                    and attn_metadata is not None
+                    and int(num_tokens_padded) == int(num_reqs)
+                    and int(getattr(getattr(self, "block_tables", None), "cp_size", 1) or 1) == 1
+                    and os.environ.get("KAILLM_QWEN4_MTP_FUSED_LOOP", "1").strip().lower()
+                    not in ("0", "off", "false", "no")
+                )
+                qsa_attn = None
+                main_meta = None
+                raw_meta = None
+                decode_topk_buf = None
+                main_block_size = 0
+                if use_turbo:
+                    attns = list(draft_model.model._iter_qsa_attentions())
+                    if len(attns) == 1:
+                        qsa_attn = attns[0]
+                        decode_topk_buf = getattr(qsa_attn, "_kaillm_mtp_decode_topk_buf", None)
+                        main_meta = attn_metadata.get(getattr(qsa_attn, "layer_name", ""))
+                        raw_prefix = getattr(getattr(getattr(qsa_attn, "indexer", None), "raw_key_cache", None), "prefix", "")
+                        raw_meta = attn_metadata.get(raw_prefix)
+                        kv_c = getattr(qsa_attn, "kv_cache", None)
+                        if torch.is_tensor(kv_c) and kv_c.ndim == 4 and kv_c.shape[2] > 0:
+                            main_block_size = int(kv_c.shape[2])
+                        else:
+                            cc = getattr(getattr(self, "vllm_config", None), "cache_config", None)
+                            main_block_size = int(getattr(cc, "block_size", 0) or 0)
+                if not (
+                    use_turbo
+                    and qsa_attn is not None
+                    and decode_topk_buf is not None
+                    and main_meta is not None
+                    and raw_meta is not None
+                    and main_block_size > 0
+                    and getattr(main_meta, "block_table", None) is not None
+                    and getattr(main_meta, "slot_mapping", None) is not None
+                    and getattr(raw_meta, "token_to_req", None) is not None
+                    and getattr(raw_meta, "logical_positions", None) is not None
+                ):
+                    return orig_gen_fused(
+                        self,
+                        num_reqs,
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                        num_speculative_steps,
+                    )
+
+                from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+                from .qsa_kv_quant import fused_mtp_step_advance, fused_mtp_step_init_meta
+
+                pad_id = int(PAD_SLOT_ID)
+                fused_mtp_step_init_meta(
+                    self.input_buffers.positions,
+                    self.input_buffers.seq_lens,
+                    self.input_buffers.query_start_loc,
+                    self.idx_mapping,
+                    main_meta.block_table,
+                    main_meta.slot_mapping,
+                    raw_meta.token_to_req,
+                    raw_meta.logical_positions,
+                    num_reqs=num_reqs,
+                    main_block_size=main_block_size,
+                    max_model_len=self.max_model_len,
+                    decode_topk=decode_topk_buf,
+                    current_draft_step=self.current_draft_step,
+                    cur_step_val=1,
+                    pad_slot_id=pad_id,
+                )
+                idx_mapping = self.idx_mapping[:num_reqs]
+                sample_src_positions = self.sample_src_positions[:num_reqs]
+                for step in range(1, num_speculative_steps):
+                    self._prepare_eplb_forward(num_reqs)
+                    last_hidden_states, hidden_states = self._run_model(
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                    )
+                    draft_tokens = self.sample_draft(
+                        last_hidden_states[:num_reqs],
+                        sample_src_positions,
+                        idx_mapping,
+                        self.temperature,
+                        self.seeds,
+                        self.current_draft_step,
+                        self.draft_logits,
+                    )
+                    fused_mtp_step_advance(
+                        draft_tokens,
+                        self.draft_tokens,
+                        hidden_states,
+                        self.hidden_states,
+                        self.input_buffers.input_ids,
+                        self.input_buffers.positions,
+                        self.sample_src_positions,
+                        self.input_buffers.seq_lens,
+                        self.input_buffers.query_start_loc,
+                        self.idx_mapping,
+                        main_meta.block_table,
+                        main_meta.slot_mapping,
+                        raw_meta.token_to_req,
+                        raw_meta.logical_positions,
+                        num_reqs=num_reqs,
+                        cur_step_val=step,
+                        do_advance=(step < num_speculative_steps - 1),
+                        main_block_size=main_block_size,
+                        max_model_len=self.max_model_len,
+                        decode_topk=decode_topk_buf,
+                        current_draft_step=self.current_draft_step,
+                        pad_slot_id=pad_id,
+                    )
+
+            cls._generate_fused_drafts = _generate_fused_drafts_turbo
+
         cls._kaillm_qwen4_draft_graphs = True
+
+    try:
+        from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp_spec_mod
+
+        mtp_spec_cls = getattr(mtp_spec_mod, "MTPSpeculator", None)
+        if mtp_spec_cls is not None and not getattr(mtp_spec_cls, "_kaillm_mtp_index_share_patched", False):
+            orig_on_prefill_end = mtp_spec_cls.on_prefill_end
+
+            @wraps(orig_on_prefill_end)
+            def _on_prefill_end_decode_buf(self, num_reqs: int) -> None:
+                draft_model = getattr(self, "model", None)
+                if (
+                    getattr(self, "share_mtp_topk_indices", False)
+                    and int(getattr(self, "num_speculative_steps", 0) or 0) > 1
+                    and draft_model is not None
+                    and _is_qwen4_draft(draft_model)
+                ):
+                    from .qsa_kv_quant import compact_mtp_decode_topk
+
+                    compacted_any = False
+                    for attn in draft_model.model._iter_qsa_attentions():
+                        dst_buf = getattr(attn, "_kaillm_mtp_decode_topk_buf", None)
+                        if dst_buf is not None:
+                            compact_mtp_decode_topk(
+                                attn.topk_indices_buffer,
+                                self.last_token_indices,
+                                dst_buf,
+                                num_reqs,
+                            )
+                            compacted_any = True
+                    if compacted_any:
+                        return
+                return orig_on_prefill_end(self, num_reqs)
+
+            mtp_spec_cls.on_prefill_end = _on_prefill_end_decode_buf
+            mtp_spec_cls._kaillm_mtp_index_share_patched = True
+    except Exception:
+        pass
 
     base_cls = base_spec_mod.DraftModelSpeculator
     if not getattr(base_cls, "_kaillm_shortlist_sample_patched", False):
@@ -2553,6 +2765,62 @@ def _patch_mtp_draft_cudagraphs() -> None:
                     record_draft_recent_token(sampled, idx_mapping, draft_step, recent_buf)
                 self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
                 return sampled
+
+            # Fast 1-kernel fused shortlist sampling (bias + greedy/Murmur3-Gumbel + shortlist_ids gather):
+            # collapses 5 launches + [B, S] bias HBM round-trip into 1 kernel on CUDA!
+            can_fused_shortlist = (
+                hidden_states.is_cuda
+                and (draft_logits is None or (direct_shortlist and self.draft_watermarker is None))
+                and not getattr(self, "use_fp64_gumbel", False)
+                and repeat_pen <= 0.0
+                and not use_confgate_topk
+                and not (trust_draft_all and trust_topk > 0)
+                and getattr(self, "acceptance_estimator", None) is None
+                and os.environ.get("KAILLM_QWEN4_MTP_FUSED_SAMPLE", "1").strip().lower()
+                not in ("0", "off", "false", "no")
+            )
+            if can_fused_shortlist:
+                from .qsa_kv_quant import fused_shortlist_sample
+
+                lp = getattr(draft_model, "logits_processor", None)
+                has_lp_transform = lp is not None and (
+                    getattr(lp, "soft_cap", None) is not None
+                    or getattr(lp, "scale", 1.0) != 1.0
+                )
+                lm_h = getattr(draft_model, "lm_head", None)
+                sbias = getattr(lm_h, "_kaillm_shortlist_bias", None) if (lm_h is not None and not has_lp_transform) else None
+                if sbias is not None:
+                    draft_model._kaillm_skip_shortlist_bias = True
+                    try:
+                        logits_short = self.compute_draft_logits(hidden_states, spec_step_idx)
+                    finally:
+                        draft_model._kaillm_skip_shortlist_bias = False
+                else:
+                    logits_short = self.compute_draft_logits(hidden_states, spec_step_idx)
+                if shortlist_ids.device != logits_short.device:
+                    shortlist_ids = shortlist_ids.to(logits_short.device)
+                    draft_model._kaillm_mtp_shortlist_ids = shortlist_ids
+                greedy_env = os.environ.get("KAILLM_QWEN4_MTP_GREEDY_DRAFT", "0").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+                force_greedy = (
+                    (draft_logits is None)
+                    or (trust_draft_all and self.draft_watermarker is None and trust_greedy)
+                    or greedy_env
+                )
+                return fused_shortlist_sample(
+                    logits_short,
+                    shortlist_ids,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    bias=sbias,
+                    force_greedy=force_greedy,
+                )
 
             logits_short = self.compute_draft_logits(hidden_states, spec_step_idx)
             if shortlist_ids.device != logits_short.device:
@@ -3427,6 +3695,7 @@ def _patch_qsa_kv_quant() -> None:
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
 
     from .qsa_kv_quant import (
+        MTP_TOPK_EXTRA_SLOTS,
         QSAKVLayerState,
         build_qsa_kv_config,
         qsa_bf16_exact_fresh_prefill,
@@ -3435,6 +3704,7 @@ def _patch_qsa_kv_quant() -> None:
         qsa_kv_quant_attention,
         qsa_kv_quant_store,
         qsa_paged_grouped_prefill,
+        qsa_prepare_main_only_stock,
         qsa_prepare_quant,
         qsa_scatter_grouped_blocks,
         warmup_qsa_kv_quant,
@@ -3540,6 +3810,94 @@ def _patch_qsa_kv_quant() -> None:
             if attn_obj is None and len(args) >= 4:
                 attn_obj = args[3]
             state = getattr(attn_obj, "_kaillm_qsa_kv_state", None) if attn_obj is not None else None
+            # MTP index-share fast path (steps 1..K-1): skip 100% of indexer norm/RoPE/raw+compressed
+            # cache writes, indexer scoring, topk, and expand! Only prepare main Q/K/V + main KV write.
+            if (
+                getattr(self, "skip_topk", False)
+                and attn_obj is not None
+                and getattr(attn_obj, "_kaillm_mtp_decode_topk_buf", None) is not None
+            ):
+                out_arg = args[2] if len(args) >= 3 else kwargs.get("out")
+                if not getattr(attn_obj, "use_fused_qsa_prepare", False):
+                    if out_arg is not None:
+                        return out_arg, None
+                else:
+                    qkv_arg = kwargs.get("qkv")
+                    sm_arg = kwargs.get("slot_mapping")
+                    pos_arg = args[1] if len(args) >= 2 else kwargs.get("positions")
+                    if qkv_arg is not None and sm_arg is not None and out_arg is not None and pos_arg is not None:
+                        n_tok = int(out_arg.shape[0])
+                        if n_tok > 0:
+                            fc = get_forward_context()
+                            meta = fc.attn_metadata
+                            if isinstance(meta, list):
+                                meta = meta[0]
+                            if isinstance(meta, dict):
+                                raw_prefix = getattr(getattr(self, "raw_key_cache", None), "prefix", None)
+                                raw_meta = meta.get(raw_prefix) if raw_prefix is not None else None
+                                if raw_meta is not None:
+                                    main_kv = attn_obj.kv_cache.transpose(1, 2)
+                                    if state is not None:
+                                        t2r_m = getattr(raw_meta, "token_to_req", None) if state.config.uses_shadow_cache else None
+                                        slens_m = getattr(raw_meta, "seq_lens", None) if state.config.uses_shadow_cache else None
+                                        lpos_m = getattr(raw_meta, "logical_positions", None)
+                                        pre_rot = bool(getattr(attn_obj, "_kaillm_qsa_query_pre_rotated", True))
+                                        main_outputs = qsa_prepare_quant(
+                                            None,
+                                            None,
+                                            pos_arg[..., :n_tok],
+                                            self.rotary_emb.cos_sin_cache,
+                                            None,
+                                            None,
+                                            float(self.q_layernorm.variance_epsilon),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            lpos_m[:n_tok] if lpos_m is not None else sm_arg[:n_tok],
+                                            None,
+                                            None,
+                                            None,
+                                            compress_ratio=self.compress_ratio,
+                                            mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+                                            rope_pos_offset=None,
+                                            main_qkv=qkv_arg[:n_tok],
+                                            main_q_norm_weight=attn_obj.q_norm.weight,
+                                            main_k_norm_weight=attn_obj.k_norm.weight,
+                                            main_eps=float(attn_obj.q_norm.variance_epsilon),
+                                            main_kv_cache=main_kv,
+                                            main_slot_mapping=sm_arg[:n_tok],
+                                            state=state,
+                                            token_to_req=t2r_m,
+                                            seq_lens=slens_m,
+                                            pre_rotate_q=pre_rot,
+                                            fresh_k_out=None,
+                                            fresh_start_tok=0,
+                                            skip_indexer=True,
+                                            _tile_h_q_override=2,
+                                        )
+                                        return out_arg, main_outputs
+                                    if (
+                                        getattr(attn_obj, "kv_cache_dtype", "auto") in ("fp8", "fp8_e4m3")
+                                        and current_platform.has_device_capability(89)
+                                    ):
+                                        main_kv = main_kv.view(torch.float8_e4m3fn)
+                                    if main_kv.dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                                        main_outputs = qsa_prepare_main_only_stock(
+                                            pos_arg[..., :n_tok],
+                                            self.rotary_emb.cos_sin_cache,
+                                            qkv_arg[:n_tok],
+                                            attn_obj.q_norm.weight,
+                                            attn_obj.k_norm.weight,
+                                            float(attn_obj.q_norm.variance_epsilon),
+                                            main_kv,
+                                            sm_arg[:n_tok],
+                                            mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+                                            main_k_scale=float(getattr(attn_obj, "_k_scale_float", 1.0) or 1.0),
+                                            main_v_scale=float(getattr(attn_obj, "_v_scale_float", 1.0) or 1.0),
+                                        )
+                                        return out_arg, main_outputs
             if state is None or not getattr(attn_obj, "use_fused_qsa_prepare", False):
                 return orig_idx_fwd_quant(self, *args, **kwargs)
             t2r = slens = None
@@ -4175,12 +4533,48 @@ def _patch_qsa_kv_quant() -> None:
         _QSA_PREFILL_WINDOW_CTX.fresh_grouped = None
         paged_lpos = getattr(_QSA_PREFILL_WINDOW_CTX, "paged_lpos", None)
         _QSA_PREFILL_WINDOW_CTX.paged_lpos = None
+        use_mtp_decode_buf = bool(
+            getattr(getattr(layer, "indexer", None), "skip_topk", False)
+            and getattr(layer, "_kaillm_mtp_decode_topk_buf", None) is not None
+        )
         if state is None:
             allow_blk_prefill = (
                 os.environ.get("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL", "1").strip().lower()
                 not in ("0", "false", "no", "off")
             )
             num_tokens_stock = int(attn_metadata.num_actual_tokens)
+            if (
+                use_mtp_decode_buf
+                and num_tokens_stock > 0
+                and output_scale is None
+                and output_block_scale is None
+                and query.dtype == torch.bfloat16
+                and self.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
+            ):
+                key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+                k_sc = v_sc = None
+                if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                    if current_platform.has_device_capability(89):
+                        key_cache = key_cache.view(torch.float8_e4m3fn)
+                        value_cache = value_cache.view(torch.float8_e4m3fn)
+                    k_sc = layer._k_scale_float
+                    v_sc = layer._v_scale_float
+                if num_tokens_stock < int(output.shape[0]):
+                    output[num_tokens_stock:].zero_()
+                qsa_ops.qsa_sparse_paged_attention(
+                    query[:num_tokens_stock],
+                    key_cache,
+                    value_cache,
+                    layer._kaillm_mtp_decode_topk_buf[:num_tokens_stock],
+                    attn_metadata.block_table,
+                    token_to_req[:num_tokens_stock],
+                    False,
+                    output[:num_tokens_stock],
+                    k_scale=k_sc,
+                    v_scale=v_sc,
+                    output_gate=output_gate[:num_tokens_stock],
+                )
+                return output
             if (
                 allow_blk_prefill
                 and fresh_grouped is not None
@@ -4274,9 +4668,11 @@ def _patch_qsa_kv_quant() -> None:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("QSA KV quant does not support fused output quantization")
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
         if num_tokens == 0:
+            output.zero_()
             return output
+        if num_tokens < int(output.shape[0]):
+            output[num_tokens:].zero_()
         if (
             fresh_data is not None
             and fresh_data[0] is layer
@@ -4373,10 +4769,15 @@ def _patch_qsa_kv_quant() -> None:
                     output_gate=g_fr,
                 )
             return output
+        active_topk_buf = (
+            layer._kaillm_mtp_decode_topk_buf[:num_tokens]
+            if use_mtp_decode_buf
+            else layer.topk_indices_buffer[:num_tokens]
+        )
         qsa_kv_quant_attention(
             query[:num_tokens],
             kv_cache,
-            layer.topk_indices_buffer[:num_tokens],
+            active_topk_buf,
             attn_metadata.block_table,
             token_to_req[:num_tokens],
             use_prefill_config,
@@ -4434,6 +4835,10 @@ def _patch_qsa_kv_quant() -> None:
 
     def _collect_selection_widths(attn_refs: list[object], default_width: int) -> list[int]:
         widths: set[int] = set()
+        mtp_idx_share = (
+            os.environ.get("KAILLM_QWEN4_MTP_INDEX_SHARE", "1").strip().lower()
+            not in ("0", "off", "false", "no")
+        )
         for attn_ref in attn_refs:
             idx_ref = getattr(attn_ref, "indexer", None)
             if idx_ref is None:
@@ -4446,6 +4851,11 @@ def _patch_qsa_kv_quant() -> None:
                     w = tk + cr_w - 1
             if isinstance(w, int) and w > 0:
                 widths.add(w)
+                if mtp_idx_share and (
+                    getattr(attn_ref, "_kaillm_mtp_decode_topk_buf", None) is not None
+                    or _is_mtp_prefix(str(getattr(attn_ref, "layer_name", "") or ""))
+                ):
+                    widths.add(w + MTP_TOPK_EXTRA_SLOTS)
         return sorted(widths) if widths else [int(default_width)]
 
     @wraps(orig_warmup_qsa)
@@ -4498,6 +4908,23 @@ def _patch_qsa_kv_quant() -> None:
                         )
                         bi_w = torch.full((1, blk_topk_w), -1, dtype=torch.int32, device=dev)
                         qsa_scatter_grouped_blocks(z1, z1, z1, z1, gb1, bi_w, bi_w, blk_topk_w)
+                        # Warm stock main-only prepare for MTP index-share (zero mid-run JIT!).
+                        idx_ref0 = getattr(ref_attn, "indexer", None)
+                        rot0 = getattr(idx_ref0, "rotary_emb", None) if idx_ref0 is not None else None
+                        cs0 = getattr(rot0, "cos_sin_cache", None) if rot0 is not None else None
+                        if torch.is_tensor(cs0) and cs0.device == dev:
+                            hkv_w = int(kc_w.shape[2])
+                            qkv_w = torch.zeros((1, (2 * num_query_heads + 2 * hkv_w) * hd), dtype=torch.bfloat16, device=dev)
+                            nw_w = torch.zeros((hd,), dtype=torch.bfloat16, device=dev)
+                            pos_w = torch.zeros((1,), dtype=torch.int64, device=dev)
+                            sm_w = torch.full((1,), -1, dtype=torch.int64, device=dev)
+                            stock_main_kv = stock_kv.transpose(1, 2)
+                            if getattr(ref_attn, "kv_cache_dtype", "auto") in ("fp8", "fp8_e4m3") and current_platform.has_device_capability(89):
+                                stock_main_kv = stock_main_kv.view(torch.float8_e4m3fn)
+                            qsa_prepare_main_only_stock(
+                                pos_w, cs0, qkv_w, nw_w, nw_w, 1e-6, stock_main_kv, sm_w,
+                                mrope_section=getattr(rot0, "mrope_section", None),
+                            )
                 except Exception as exc:
                     logger.warning("qsa_paged_grouped_prefill warmup skipped: %s", exc)
                 ran_any = True

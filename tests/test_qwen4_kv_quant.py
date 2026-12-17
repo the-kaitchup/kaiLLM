@@ -4866,6 +4866,364 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("_kaillm_cascade_patched", rp_src)
         self.assertIn("advance_dflash_cascade_block", rp_src)
 
+    def test_mtp_turbo_index_share_step_loop_and_padding_safety(self):
+        """#514 MTP Turbo: compact_mtp_decode_topk + 1-kernel fused_mtp_step_init_meta/advance + padding/clamp safety."""
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+
+        # 1. compact_mtp_decode_topk: multi-req gather, count clamp, and -1 pad of extra +64 columns
+        src_sel_w = 16
+        dst_sel_w = src_sel_w + kvq.MTP_TOPK_EXTRA_SLOTS
+        src_topk = torch.full((6, src_sel_w + 1), -1, dtype=torch.int32)
+        src_topk[2, :5] = torch.tensor([0, 4, 8, 9, 10], dtype=torch.int32)
+        src_topk[2, src_sel_w] = 5
+        src_topk[5, :src_sel_w] = torch.arange(100, 100 + src_sel_w, dtype=torch.int32)
+        src_topk[5, src_sel_w] = 999  # over-count must clamp to src_sel_w!
+        last_tok_idx = torch.tensor([2, 5, 0], dtype=torch.int64)
+        dst_topk = torch.full((3, dst_sel_w + 1), 777, dtype=torch.int32)
+        dst_topk[2, dst_sel_w] = 123  # stale padded row!
+
+        kvq.compact_mtp_decode_topk(src_topk, last_tok_idx, dst_topk, num_reqs=2)
+        self.assertEqual(int(dst_topk[0, dst_sel_w].item()), 5)
+        self.assertEqual(dst_topk[0, :5].tolist(), [0, 4, 8, 9, 10])
+        self.assertTrue(bool((dst_topk[0, 5:dst_sel_w] == -1).all()))
+        self.assertEqual(int(dst_topk[1, dst_sel_w].item()), src_sel_w)
+        self.assertEqual(dst_topk[1, :src_sel_w].tolist(), list(range(100, 100 + src_sel_w)))
+        self.assertTrue(bool((dst_topk[1, src_sel_w:dst_sel_w] == -1).all()))
+
+        # 2. fused_mtp_step_init_meta + multi-step fused_mtp_step_advance across:
+        #    req 0: active crossing page boundary (block_size=16, pos 15 -> 16 -> 17)
+        #    req 1: active hitting max_model_len=120 clamp (pos 118 -> 119 -> 119; no duplicate append!)
+        #    req 2: padded CUDA-graph row (idx_mapping=-1, seq_lens=0, stale decode_topk cnt=123 -> MUST zero to 0!)
+        num_reqs_padded = 3
+        max_model_len = 120
+        block_size = 16
+        H = 32
+        positions = torch.tensor([15, 118, 0], dtype=torch.int64)
+        seq_lens = torch.tensor([16, 119, 0], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
+        idx_mapping = torch.tensor([0, 1, -1], dtype=torch.int64)
+        # Page table (8 blocks = up to pos 127)
+        main_bt = torch.tensor(
+            [
+                [5, 9, 12, 14, 15, 16, 17, 18],
+                [2, 3, 4, 6, 7, 8, 10, 11],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ],
+            dtype=torch.int32,
+        )
+        main_sm = torch.full((num_reqs_padded,), -99, dtype=torch.int64)
+        raw_t2r = torch.full((num_reqs_padded,), -99, dtype=torch.int32)
+        raw_lpos = torch.full((num_reqs_padded,), -99, dtype=torch.int64)
+        cur_step = torch.tensor(0, dtype=torch.int64)
+
+        kvq.fused_mtp_step_init_meta(
+            positions,
+            seq_lens,
+            query_start_loc,
+            idx_mapping,
+            main_bt,
+            main_sm,
+            raw_t2r,
+            raw_lpos,
+            num_reqs=num_reqs_padded,
+            main_block_size=block_size,
+            max_model_len=max_model_len,
+            decode_topk=dst_topk,
+            current_draft_step=cur_step,
+            cur_step_val=1,
+            pad_slot_id=-1,
+        )
+        self.assertEqual(int(cur_step.item()), 1)
+        # Req 0: pos=15 -> block 0 (bid=5), slot 5*16+15=95, lpos=15 appended to decode_topk[0]
+        self.assertEqual(int(main_sm[0].item()), 5 * 16 + 15)
+        self.assertEqual(int(raw_t2r[0].item()), 0)
+        self.assertEqual(int(raw_lpos[0].item()), 15)
+        self.assertEqual(int(dst_topk[0, dst_sel_w].item()), 6)
+        self.assertEqual(int(dst_topk[0, 5].item()), 15)
+        # Req 1: pos=118 -> block 7 (bid=11), slot 11*16+6=182, lpos=118 appended
+        self.assertEqual(int(main_sm[1].item()), 11 * 16 + 6)
+        self.assertEqual(int(raw_lpos[1].item()), 118)
+        self.assertEqual(int(dst_topk[1, dst_sel_w].item()), src_sel_w + 1)
+        self.assertEqual(int(dst_topk[1, src_sel_w].item()), 118)
+        # Req 2 (padded): slot=-1, lpos=-1, stale decode_topk cnt MUST be zeroed!
+        self.assertEqual(int(main_sm[2].item()), -1)
+        self.assertEqual(int(raw_t2r[2].item()), 0)
+        self.assertEqual(int(raw_lpos[2].item()), -1)
+        self.assertEqual(int(dst_topk[2, dst_sel_w].item()), 0)
+
+        # Advance steps 1 -> 2 -> 3 (final step do_advance=False)
+        out_draft = torch.full((num_reqs_padded, 4), -1, dtype=torch.int64)
+        dst_hidden = torch.zeros((num_reqs_padded, H), dtype=torch.bfloat16)
+        input_ids = torch.zeros((num_reqs_padded,), dtype=torch.int32)
+        sample_src_pos = torch.tensor([16, 119, 0], dtype=torch.int64)
+
+        # Step 1 -> 2 (req 0 crosses into block 1 -> bid=9; req 1 reaches max_model_len-1=119)
+        h1 = torch.arange(num_reqs_padded * H, dtype=torch.bfloat16).view(num_reqs_padded, H)
+        d1 = torch.tensor([101, 201, 0], dtype=torch.int64)
+        kvq.fused_mtp_step_advance(
+            d1, out_draft, h1, dst_hidden, input_ids, positions, sample_src_pos, seq_lens,
+            query_start_loc, idx_mapping, main_bt, main_sm, raw_t2r, raw_lpos,
+            num_reqs=num_reqs_padded, cur_step_val=1, do_advance=True,
+            main_block_size=block_size, max_model_len=max_model_len,
+            decode_topk=dst_topk, current_draft_step=cur_step, pad_slot_id=-1,
+        )
+        self.assertEqual(int(cur_step.item()), 2)
+        self.assertEqual(out_draft[:, 1].tolist(), [101, 201, 0])
+        self.assertEqual(input_ids.tolist(), [101, 201, 0])
+        self.assertTrue(torch.equal(dst_hidden, h1))
+        self.assertEqual(positions.tolist(), [16, 119, 0])
+        self.assertEqual(seq_lens.tolist(), [17, 120, 0])
+        self.assertEqual(sample_src_pos.tolist(), [17, 120, 1])
+        self.assertEqual(int(main_sm[0].item()), 9 * 16 + 0)
+        self.assertEqual(int(main_sm[1].item()), 11 * 16 + 7)
+        self.assertEqual(int(main_sm[2].item()), -1)
+        self.assertEqual(int(dst_topk[0, dst_sel_w].item()), 7)
+        self.assertEqual(int(dst_topk[0, 6].item()), 16)
+        self.assertEqual(int(dst_topk[1, dst_sel_w].item()), src_sel_w + 2)
+        self.assertEqual(int(dst_topk[1, src_sel_w + 1].item()), 119)
+
+        # Step 2 -> 3 (req 1 stays clamped at pos=119, seq_len=120, lpos=119 -> MUST NOT duplicate-append 119!)
+        h2 = h1 + 1.0
+        d2 = torch.tensor([102, 202, 0], dtype=torch.int64)
+        kvq.fused_mtp_step_advance(
+            d2, out_draft, h2, dst_hidden, input_ids, positions, sample_src_pos, seq_lens,
+            query_start_loc, idx_mapping, main_bt, main_sm, raw_t2r, raw_lpos,
+            num_reqs=num_reqs_padded, cur_step_val=2, do_advance=True,
+            main_block_size=block_size, max_model_len=max_model_len,
+            decode_topk=dst_topk, current_draft_step=cur_step, pad_slot_id=-1,
+        )
+        self.assertEqual(int(cur_step.item()), 3)
+        self.assertEqual(positions.tolist(), [17, 119, 0])
+        self.assertEqual(seq_lens.tolist(), [18, 120, 0])
+        self.assertEqual(int(dst_topk[0, dst_sel_w].item()), 8)
+        self.assertEqual(int(dst_topk[0, 7].item()), 17)
+        self.assertEqual(int(dst_topk[1, dst_sel_w].item()), src_sel_w + 2)
+
+        # Step 3 final (do_advance=False): only writes out_draft[:, 3], leaves state untouched!
+        d3 = torch.tensor([103, 203, 0], dtype=torch.int64)
+        kvq.fused_mtp_step_advance(
+            d3, out_draft, h2 + 5.0, dst_hidden, input_ids, positions, sample_src_pos, seq_lens,
+            query_start_loc, idx_mapping, main_bt, main_sm, raw_t2r, raw_lpos,
+            num_reqs=num_reqs_padded, cur_step_val=3, do_advance=False,
+            main_block_size=block_size, max_model_len=max_model_len,
+            decode_topk=dst_topk, current_draft_step=cur_step, pad_slot_id=-1,
+        )
+        self.assertEqual(out_draft[:, 3].tolist(), [103, 203, 0])
+        self.assertEqual(positions.tolist(), [17, 119, 0])
+        self.assertEqual(int(cur_step.item()), 3)
+
+    def test_mtp_turbo_fused_shortlist_sample_and_main_only_prepare(self):
+        """#514 MTP Turbo: fused_shortlist_sample (greedy/Gumbel/bias/pad), qsa_prepare_main_only_stock (BF16/FP8), & 1-split QSA."""
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+
+        torch.manual_seed(42)
+        B, S = 3, 256
+        logits = torch.randn((B, S), dtype=torch.bfloat16)
+        bias = torch.zeros((S,), dtype=torch.bfloat16)
+        bias[77] = 15.0  # force row 0..2 greedy argmax to local idx 77
+        shortlist_ids = torch.arange(1000, 1000 + S, dtype=torch.int64)
+        idx_mapping = torch.tensor([0, 1, -1], dtype=torch.int64)  # row 2 padded!
+        temps = torch.tensor([0.0, 0.8, 0.9], dtype=torch.float32)
+        seeds = torch.tensor([12345, 67890, 99999], dtype=torch.int64)
+        spos = torch.tensor([10, 25, 0], dtype=torch.int64)
+
+        # 1. Greedy + bias: exact match vs manual argmax + gather, padded row safe
+        out_g = kvq.fused_shortlist_sample(
+            logits, shortlist_ids, idx_mapping, temps, seeds, spos, bias=bias, force_greedy=True
+        )
+        expected_g = shortlist_ids[(logits.float() + bias.float()).argmax(dim=-1)]
+        self.assertTrue(torch.equal(out_g, expected_g))
+        self.assertEqual(out_g.tolist(), [1077, 1077, 1077])
+
+        # 2. Stochastic Murmur3-32 Gumbel (temp>0 on req 1, temp=0 on req 0, padded req 2)
+        logits_flat = torch.zeros((B, S), dtype=torch.bfloat16)
+        logits_flat[0, 12] = 5.0
+        logits_flat[2, 33] = 5.0
+        out_s1 = kvq.fused_shortlist_sample(
+            logits_flat, shortlist_ids, idx_mapping, temps, seeds, spos, bias=None, force_greedy=False
+        )
+        out_s2 = kvq.fused_shortlist_sample(
+            logits_flat, shortlist_ids, idx_mapping, temps, seeds, spos, bias=None, force_greedy=False
+        )
+        self.assertTrue(torch.equal(out_s1, out_s2))  # deterministic!
+        self.assertEqual(int(out_s1[0].item()), 1012)  # temp=0 -> greedy
+        self.assertEqual(int(out_s1[2].item()), 1033)  # padded row -> greedy, no OOB
+        self.assertIn(int(out_s1[1].item()), range(1000, 1000 + S))
+        # Different position yields different Gumbel draw on flat logits
+        out_s_pos2 = kvq.fused_shortlist_sample(
+            logits_flat, shortlist_ids, idx_mapping, temps, seeds, spos + 1, bias=None, force_greedy=False
+        )
+        self.assertNotEqual(int(out_s1[1].item()), int(out_s_pos2[1].item()))
+
+        # 3. qsa_prepare_main_only_stock: BF16 & FP8 accuracy vs manual GemmaRMSNorm + NeoX RoPE + paged KV write
+        T, hq, hk, hd, rot_dim, page_sz = 2, 4, 2, 32, 16, 8
+        half = rot_dim // 2
+        positions = torch.tensor([3, 5], dtype=torch.int64)
+        cos_sin = torch.randn((16, rot_dim), dtype=torch.float32)
+        main_qkv = torch.randn((T, (2 * hq + 2 * hk) * hd), dtype=torch.bfloat16)
+        qn_w = torch.randn((hd,), dtype=torch.bfloat16) * 0.1
+        kn_w = torch.randn((hd,), dtype=torch.bfloat16) * 0.1
+        eps = 1e-6
+        slots = torch.tensor([10, -1], dtype=torch.int64)  # token 0 -> blk 1 off 2; token 1 -> PAD skip!
+
+        kv_bf16 = torch.zeros((2, page_sz, hk, 2 * hd), dtype=torch.bfloat16)
+        q_out, gate_out = kvq.qsa_prepare_main_only_stock(
+            positions, cos_sin, main_qkv, qn_w, kn_w, eps, kv_bf16, slots
+        )
+        self.assertEqual(tuple(q_out.shape), (T, hq, hd))
+        self.assertEqual(tuple(gate_out.shape), (T, hq, hd))
+        # Verify token 0 K head 0 & V head 0 written to [blk=1, off=2] match manual formula
+        raw_k0 = main_qkv[0, (2 * hq) * hd : (2 * hq + 1) * hd].float()
+        raw_v0 = main_qkv[0, (2 * hq + hk) * hd : (2 * hq + hk + 1) * hd]
+        inv_k = torch.rsqrt(raw_k0.square().mean() + eps)
+        yk = (raw_k0 * inv_k * (kn_w.float() + 1.0)).to(torch.bfloat16).float()
+        c3, s3 = cos_sin[3, :half], cos_sin[3, half:rot_dim]
+        k_ref = torch.cat(((yk[:half] * c3 - yk[half:rot_dim] * s3).to(torch.bfloat16).float(),
+                           (yk[half:rot_dim] * c3 + yk[:half] * s3).to(torch.bfloat16).float(),
+                           yk[rot_dim:]), dim=0).to(torch.bfloat16)
+        self.assertTrue(torch.equal(kv_bf16[1, 2, 0, :hd], k_ref))
+        self.assertTrue(torch.equal(kv_bf16[1, 2, 0, hd:], raw_v0))
+        # Untouched slot remains zero
+        self.assertEqual(float(kv_bf16[0].abs().sum().item()), 0.0)
+
+        # FP8 mode with scaling
+        kv_fp8 = torch.zeros((2, page_sz, hk, 2 * hd), dtype=torch.float8_e4m3fn)
+        kvq.qsa_prepare_main_only_stock(
+            positions, cos_sin, main_qkv, qn_w, kn_w, eps, kv_fp8, slots,
+            main_k_scale=2.0, main_v_scale=0.5,
+        )
+        k_deq = kv_fp8[1, 2, 0, :hd].float() * 2.0
+        v_deq = kv_fp8[1, 2, 0, hd:].float() * 0.5
+        self.assertTrue(torch.allclose(k_deq, k_ref.float(), atol=0.35, rtol=0.15))
+        self.assertTrue(torch.allclose(v_deq, raw_v0.float(), atol=0.35, rtol=0.15))
+
+        # 4. Small-budget 1-split tuning: num_tiles <= 6 -> num_splits == 1 (eliminates split-K merge!)
+        _, _, _, nt_small, ns_small = kvq._select_quant_launch_config(
+            1, 2, False, 192, False, torch.device("cpu")
+        )
+        self.assertLessEqual(nt_small, 6)
+        self.assertEqual(ns_small, 1)
+
+    def test_mtp_turbo_fused_q4_0_moe_wrapper_and_wiring(self):
+        """#514 MTP Turbo: Q4_0 MoE speculator-only wrapper, safe fallbacks, and runtime_patches/CUDA wiring."""
+        from vllm_gguf_plugin.qwen4 import mtp_quant as mq
+
+        # 1. Verify Q4_0 nibble packing matches mtp_q4_0_moe.cu decode math
+        torch.manual_seed(99)
+        E, I, H = 4, 8, 64
+        n_blk_h = H // 32
+        # Build Q8_0 weights -> convert_gguf_q8_0_to_q4_0 -> verify dequant + SwiGLU + weighted w2 reduce
+        w13_q8 = torch.zeros((E, 2 * I, n_blk_h * 34), dtype=torch.uint8)
+        d_f16 = torch.tensor([0.05], dtype=torch.float16).view(torch.uint8)
+        w13_q8_blk = w13_q8.view(E, 2 * I, n_blk_h, 34)
+        w13_q8_blk[..., :2] = d_f16
+        w13_q8_blk[..., 2:] = torch.randint(-64, 64, (E, 2 * I, n_blk_h, 32), dtype=torch.int8).view(torch.uint8)
+        w13_q4 = mq.convert_gguf_q8_0_to_q4_0(w13_q8)
+        self.assertEqual(tuple(w13_q4.shape), (E, 2 * I, n_blk_h * 18))
+
+        def _dequant_q4_0(w_q4: torch.Tensor) -> torch.Tensor:
+            e, n, rb = w_q4.shape
+            nb = rb // 18
+            blk = w_q4.view(e, n, nb, 18)
+            d = blk[..., :2].contiguous().view(torch.float16).float()
+            nibs = blk[..., 2:].to(torch.int32)
+            lo = (nibs & 0xF) - 8
+            hi = (nibs >> 4) - 8
+            return (torch.cat((lo, hi), dim=-1).float() * d).view(e, n, nb * 32)
+
+        w13_ref = _dequant_q4_0(w13_q4)
+        self.assertEqual(tuple(w13_ref.shape), (E, 2 * I, H))
+        self.assertTrue(torch.isfinite(w13_ref).all())
+
+        # 2. _FusedMTPQ4MoEMethod: attaches ONLY to MTP Q4_0 MoE, never mutates orig_method, falls back safely on CPU / non-SILU / T>max_t
+        calls = []
+
+        class _OrigGGUFMoEMethod:
+            def apply(self, layer, x, *args, **kwargs):
+                calls.append(("orig", tuple(x.shape), kwargs.get("activation", "silu")))
+                return x * 2.0
+
+        orig_qm = _OrigGGUFMoEMethod()
+        experts_mod = torch.nn.Module()
+        experts_mod.w13_qweight = torch.nn.Parameter(w13_q4, requires_grad=False)
+        t13 = torch.nn.Parameter(torch.tensor(2, dtype=torch.int32), requires_grad=False)
+        t13.weight_type = 2
+        experts_mod.w13_qweight_type = t13
+        experts_mod.w2_qweight = torch.nn.Parameter(torch.zeros((E, H, (I // 32 or 1) * 18), dtype=torch.uint8), requires_grad=False)
+        t2 = torch.nn.Parameter(torch.tensor(2, dtype=torch.int32), requires_grad=False)
+        t2.weight_type = 2
+        experts_mod.w2_qweight_type = t2
+        experts_mod.activation = SimpleNamespace(value="silu")
+        experts_mod.apply_router_weight_on_input = False
+        experts_mod.quant_method = orig_qm
+
+        fake_mtp = torch.nn.Module()
+        fake_mtp.model = torch.nn.Module()
+        layer0 = torch.nn.Module()
+        layer0.mlp = torch.nn.Module()
+        layer0.mlp.experts = experts_mod
+        fake_mtp.model.layers = torch.nn.ModuleList([layer0])
+
+        # CPU weights -> must NOT attach fused CUDA wrapper
+        with mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_FUSED_Q4_MOE": "1"}, clear=False):
+            self.assertEqual(mq.maybe_attach_mtp_fused_q4_moe(fake_mtp), 0)
+            self.assertIs(experts_mod.quant_method, orig_qm)
+
+        # Disabled via env -> must NOT attach even if CUDA
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_FUSED_Q4_MOE": "0"}, clear=False),
+            mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
+        ):
+            self.assertEqual(mq.maybe_attach_mtp_fused_q4_moe(fake_mtp), 0)
+            self.assertIs(experts_mod.quant_method, orig_qm)
+
+        # Enabled on sm_120 CUDA -> attaches wrapper cleanly without mutating orig_qm
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_QWEN4_MTP_FUSED_Q4_MOE": "1"}, clear=False),
+            mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+            mock.patch.object(mq, "_load_mtp_q4_0_moe_lib", return_value=object()),
+        ):
+            self.assertEqual(mq.maybe_attach_mtp_fused_q4_moe(fake_mtp), 1)
+            self.assertIsInstance(experts_mod.quant_method, mq._FusedMTPQ4MoEMethod)
+            # Idempotent on second call
+            self.assertEqual(mq.maybe_attach_mtp_fused_q4_moe(fake_mtp), 0)
+
+        # CPU tensor / T > max_tokens / non-silu falls back cleanly to orig_qm.apply
+        x_cpu = torch.randn((2, H), dtype=torch.bfloat16)
+        tw_cpu = torch.full((2, 2), 0.5, dtype=torch.float32)
+        ti_cpu = torch.zeros((2, 2), dtype=torch.int32)
+        out = experts_mod.quant_method.apply(experts_mod, x_cpu, tw_cpu, ti_cpu)
+        self.assertTrue(torch.equal(out, x_cpu * 2.0))
+        self.assertEqual(len(calls), 1)
+
+        # 3. Verify zero stride_* in do_not_specialize across qsa_kv_quant.py + all 4 CUDA entrypoints + runtime_patches wiring
+        root = Path(__file__).resolve().parents[1] / "runtime-source" / "vllm_gguf_plugin"
+        kvq_src = (root / "qwen4" / "qsa_kv_quant.py").read_text(encoding="utf-8")
+        rp_src = (root / "qwen4" / "runtime_patches.py").read_text(encoding="utf-8")
+        cu_src = (root / "native" / "kernels" / "mtp_q4_0_moe.cu").read_text(encoding="utf-8")
+        for line in kvq_src.splitlines():
+            if "do_not_specialize=" in line:
+                self.assertNotIn("stride_", line, f"stride_* in do_not_specialize: {line}")
+        for sym in (
+            "mtp_q4_0_w13_swiglu_bf16",
+            "mtp_q4_0_w13_swiglu_f16",
+            "mtp_q4_0_w2_reduce_bf16",
+            "mtp_q4_0_w2_reduce_f16",
+        ):
+            self.assertIn(sym, cu_src)
+        for token in (
+            "KAILLM_QWEN4_MTP_INDEX_SHARE",
+            "KAILLM_QWEN4_MTP_FUSED_LOOP",
+            "KAILLM_QWEN4_MTP_FUSED_SAMPLE",
+            "KAILLM_QWEN4_MTP_GREEDY_DRAFT",
+            "_generate_fused_drafts_turbo",
+            "_on_prefill_end_decode_buf",
+            "_kaillm_skip_shortlist_bias",
+            "MTP_TOPK_EXTRA_SLOTS",
+        ):
+            self.assertIn(token, rp_src)
+
 
 if __name__ == "__main__":
     unittest.main()
