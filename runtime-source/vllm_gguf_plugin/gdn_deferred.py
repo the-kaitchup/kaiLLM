@@ -37,7 +37,7 @@ from vllm.triton_utils import tl, triton
 _EPOCH: torch.Tensor | None = None
 _CUDA = None          # kai_gdn_deferred.cu (KAILLM_GDN_DEFERRED_CUDA=0 keeps the Triton kernel)
 CUDA_SOURCE = Path(__file__).parent / "native/kernels/kai_gdn_deferred.cu"
-CUDA_CONTRACT = "sm86-kai-gdn-deferred-v3-batched"
+CUDA_CONTRACT = "sm86-kai-gdn-deferred-v4-maxt32"
 
 
 def _cuda_lib(device):
@@ -299,7 +299,7 @@ def fused_gdn_decode_deferred(ctx, mixed_qkv, a, b, A_log, dt_bias, state_indice
     req_idx_arg = None if req_indices is None else req_indices[:num_requests]
     if req_idx_arg is not None and (req_idx_arg.dtype != torch.int32 or not req_idx_arg.is_contiguous()):
         req_idx_arg = req_idx_arg.to(torch.int32).contiguous()
-    lib = _cuda_lib(out.device) if (K == 128 and V == 128 and maxt <= 16) else None
+    lib = _cuda_lib(out.device) if (K == 128 and V == 128 and maxt <= 32) else None
     use_cuda = lib is not None and _cuda_supports(
         mixed_qkv, a, b, state, state_indices, cu_seqlens,
         num_accepted_tokens, output_gate, out, req_indices=req_idx_arg,

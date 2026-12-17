@@ -4229,6 +4229,27 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("base_decode_cap = 2048 if (E <= 256 and qt in _GROUPED_TYPES) else 512", iq_src)
         self.assertIn('aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))', iq_src)
 
+    def test_gdn_deferred_maxt32_cuda_contract_and_phased_smem(self):
+        """Verify kai_gdn_deferred.cu & gdn_deferred.py extend CUDA deferred path from MAXT=16 to MAXT=32."""
+        root = Path(__file__).resolve().parents[1] / "runtime-source" / "vllm_gguf_plugin"
+        py_src = (root / "gdn_deferred.py").read_text(encoding="utf-8")
+        cu_src = (root / "native" / "kernels" / "kai_gdn_deferred.cu").read_text(encoding="utf-8")
+
+        self.assertIn('CUDA_CONTRACT = "sm86-kai-gdn-deferred-v4-maxt32"', py_src)
+        self.assertIn("K == 128 and V == 128 and maxt <= 32", py_src)
+        self.assertNotIn("maxt <= 16", py_src)
+
+        self.assertIn("constexpr int MAXT_SMALL = 16;", cu_src)
+        self.assertIn("constexpr int MAXT_LARGE = 32;", cu_src)
+        self.assertIn("union GdnDeferredSmem", cu_src)
+        self.assertIn("static_assert(sizeof(GdnDeferredSmem<MAXT_LARGE>) <= 48 * 1024", cu_src)
+        self.assertIn("if (T <= 0 || T > maxt || T > MAXT) return;", cu_src)
+        self.assertIn("min(min(accepted, n_prev), min(maxt, MAXT))", cu_src)
+        self.assertIn("for (int t = warp; t < T; t += THREADS / 32)", cu_src)
+        self.assertNotIn("if (warp < T)", cu_src)
+        self.assertIn("launch_gdn_deferred<true, float, MAXT_LARGE>", cu_src)
+        self.assertIn("launch_gdn_deferred<true, __nv_bfloat16, MAXT_LARGE>", cu_src)
+
 
 if __name__ == "__main__":
     unittest.main()
