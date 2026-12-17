@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Idempotent runtime patches that run Mistral 5 on consumer/workstation Blackwell.
 
-Mistral's vLLM fork (``vllm.models.mistral.mistral_large5``) gates its kernels to
-SM90 (Hopper) and SM100 (datacenter Blackwell). On ``sm_120``/``sm_121`` the
-stock fork fails while building the model. These patches keep every model
-computation of the fork and only change kernel *routing* on the 12.x family:
+Mistral's vLLM fork (``vllm.models.mistral.mistral_large5``) builds its MXFP4
+routed experts with an SM100-only FlashInfer CuTe DSL kernel, so on
+``sm_120``/``sm_121`` the stock fork stops while building the model
+("ML5 MXFP4 CuTe experts: kernel does not support current device"). These
+patches keep every model computation of the fork and only change routing:
 
-1. ``fp8_scales._read_tensor_names`` lists local checkpoints without the
-   optional Run:ai streamer (the model card says single-GPU installs can omit
+1. ``fp8_scales.list_safetensors`` lists local checkpoints without the optional
+   Run:ai streamer (the model card says single-GPU installs can omit
    ``[runai]``, but the fork still imports it for local directories).
-2. Routed MXFP4 experts use the fork's Hopper route (``moe_backend=humming`` and
-   ``Mxfp4MoEMethod`` for packed checkpoints, the Hopper online method for BF16
-   trainer checkpoints) instead of the SM100-only FlashInfer CuTe DSL kernel.
-   Humming ships native ``sm_120`` block-scaled MMA kernels.
-3. ``MISTRAL_SPARSE_MQA`` accepts compute capability 12.x and therefore runs the
-   fork's Triton sparse-MQA kernels (the same ones Hopper uses).
+2. On 12.x, routed MXFP4 experts use the fork's Hopper route
+   (``moe_backend=humming`` and ``Mxfp4MoEMethod`` for packed checkpoints, the
+   Hopper online method for BF16 trainer checkpoints) instead of the SM100-only
+   CuTe DSL kernel. Humming ships native ``sm_120`` block-scaled MMA kernels and
+   is the fork's only W4A16 MXFP4 backend with the clamped ReLU^2 activation.
+
+The sparse-MQA attention needs no patch: the fork passes
+``MistralSparseMQABackend`` to its attention layers directly, so the backend's
+SM90/SM100 capability list is never consulted, and its Triton kernels run on
+12.x as they do on Hopper.
 
 Each patch is applied once and recorded in :data:`APPLIED`. Mistral's fork
 configures vLLM logging only after general plugins load, so install-time INFO
@@ -30,7 +35,6 @@ import glob
 import logging
 import os
 from functools import wraps
-from typing import Any
 
 try:
     from vllm.logger import init_logger
@@ -113,27 +117,6 @@ def _patch_local_safetensors_listing() -> None:
     _mark("local_safetensors_listing", "fp8_scales lists local checkpoints without runai_model_streamer")
 
 
-def _patch_sparse_mqa_capability() -> None:
-    from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa
-
-    backend = sparse_mqa.MistralSparseMQABackend
-    current = backend.__dict__.get("supports_compute_capability")
-    if getattr(getattr(current, "__func__", None), "_kaillm_mistral5", False):
-        return
-    original = backend.supports_compute_capability
-
-    def supports_compute_capability(cls, capability: Any) -> bool:
-        if getattr(capability, "major", None) == _SM12X_MAJOR:
-            minor = getattr(capability, "minor", "x")
-            _mark_used("sparse_mqa_sm12x", f"MISTRAL_SPARSE_MQA admitted on sm_{_SM12X_MAJOR}{minor} (Triton sparse-MQA kernels)")
-            return True
-        return original(capability)
-
-    supports_compute_capability._kaillm_mistral5 = True  # type: ignore[attr-defined]
-    backend.supports_compute_capability = classmethod(supports_compute_capability)
-    _mark("sparse_mqa_sm12x", "MISTRAL_SPARSE_MQA admits compute capability 12.x (Triton sparse-MQA kernels)")
-
-
 def _patch_routed_experts_route() -> None:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
@@ -179,7 +162,6 @@ def _patch_routed_experts_route() -> None:
 
 PATCHES = (
     ("local_safetensors_listing", _patch_local_safetensors_listing, False),
-    ("sparse_mqa_sm12x", _patch_sparse_mqa_capability, True),
     ("routed_experts_sm12x", _patch_routed_experts_route, True),
 )
 
