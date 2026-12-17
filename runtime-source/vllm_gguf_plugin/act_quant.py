@@ -689,9 +689,12 @@ def resolve_activation_quant(
         else:
             result["resolved"] = "int8_row"
             result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "int8_row"
-        # Raising DECODE_ROWS to 2048 keeps up to B=8 K=31 (R=2048) on grouped ITQ GEMV
-        # instead of falling off a cliff into dense all-256-expert TC prefill (#425).
-        result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "2048"
+        # Match qwen4/moe.py (#446): fused 4-bit TC beats grouped_bm8 past R=768
+        # (sm_120 MXFP4 43.9ms vs 45.9ms at R=832), while 8-bit keeps decode_cap=2048.
+        if eff in _FP4_MODES or eff in _I4_MODES:
+            result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "768"
+        else:
+            result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "2048"
         if capability and parse_capability(capability) >= (9, 0):
             result["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"] = "128"
         return result

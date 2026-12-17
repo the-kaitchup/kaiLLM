@@ -447,6 +447,7 @@ class ActQuantTests(unittest.TestCase):
             r_itq = act_quant.resolve_activation_quant(req, family=itq, capability="12.0")
             self.assertEqual(r_itq["resolved"], "mxfp4_row")
             self.assertEqual(r_itq["environment"]["KAILLM_ITQ_PREFILL_MODE"], "mxfp4_row")
+            self.assertEqual(r_itq["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "768")
             self.assertNotIn("KAILLM_ACT_QUANT_DENSE_FP8", r_itq["environment"])
             self.assertIsNone(r_itq["fallback_reason"])
 
@@ -460,6 +461,7 @@ class ActQuantTests(unittest.TestCase):
             r_itq = act_quant.resolve_activation_quant(req, family=itq, capability="8.6")
             self.assertEqual(r_itq["resolved"], "int4_row")
             self.assertEqual(r_itq["environment"]["KAILLM_ITQ_PREFILL_MODE"], "int4_row")
+            self.assertEqual(r_itq["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "768")
             self.assertIsNone(r_itq["fallback_reason"])
 
             r_gguf = act_quant.resolve_activation_quant(req, family=gguf, capability="8.6")
