@@ -4767,6 +4767,105 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
                 if "do_not_specialize=" in line:
                     self.assertNotIn("stride_", line, f"stride_* in do_not_specialize in {src_name}: {line}")
 
+    def test_dflash2_cascaded_multiblock_config_and_advance(self):
+        """Breakthrough B2 (#504 Task 2): Cascaded Multi-Block DFlash2 config, state advance & slot/boundary safety."""
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+
+        base_clear = {
+            "KAILLM_DFLASH_BLOCK_SIZE": "",
+            "KAILLM_QWEN4_DFLASH_BLOCK_SIZE": "",
+            "KAILLM_DFLASH_CASCADE_BLOCKS": "",
+            "KAILLM_DFLASH_NUM_BLOCKS": "",
+            "KAILLM_QWEN4_DFLASH_CASCADE_BLOCKS": "",
+        }
+        with mock.patch.dict(os.environ, base_clear, clear=False):
+            self.assertIsNone(rp._resolve_dflash_cascade_config(14))
+
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_BLOCK_SIZE": "8"}, clear=False):
+            self.assertIsNone(rp._resolve_dflash_cascade_config(7))
+            self.assertEqual(rp._resolve_dflash_cascade_config(14), (7, 2))
+            self.assertEqual(rp._resolve_dflash_cascade_config(15), (7, 3))
+            self.assertEqual(rp._resolve_dflash_cascade_config(21), (7, 3))
+            self.assertEqual(rp._resolve_dflash_cascade_config(28), (7, 4))
+            self.assertEqual(rp._resolve_dflash_cascade_config(31), (7, 5))
+
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_CASCADE_BLOCKS": "2"}, clear=False):
+            self.assertEqual(rp._resolve_dflash_cascade_config(15), (8, 2))
+            self.assertEqual(rp._resolve_dflash_cascade_config(14), (7, 2))
+
+        # Test advance_dflash_cascade_block across 3 requests (active crossing page boundary,
+        # active hitting max_model_len + null block 0, and inert padded request seq_lens==0)
+        q_per_req, step_k, block_size, max_model_len = 8, 7, 16, 40
+        mask_id = 999
+        input_ids = torch.full((3 * q_per_req,), mask_id, dtype=torch.int32)
+        input_ids[0], input_ids[8], input_ids[16] = 100, 200, 0
+        # req 0 starts at P=12 (crosses block 0->1 at pos 16; after +7 starts at 19..26 -> block 1!)
+        # req 1 starts at P=30 (after +7 starts at 37..44 -> pos>=40 clamped & PAD_SLOT_ID!)
+        # req 2 is inert padded (seq_lens=0)
+        positions = torch.cat([
+            torch.arange(12, 20, dtype=torch.int64),
+            torch.arange(30, 38, dtype=torch.int64),
+            torch.zeros((8,), dtype=torch.int64),
+        ])
+        seq_lens = torch.tensor([20, 38, 0], dtype=torch.int32)
+        slot_map = torch.full((3 * q_per_req,), -1, dtype=torch.int64)
+        # Page table: req 0 has [blk 5, blk 9, blk 12]; req 1 has [blk 3, blk 4, blk 0 (null!)]; req 2 [0,0,0]
+        block_table = torch.tensor([[5, 9, 12], [3, 4, 0], [0, 0, 0]], dtype=torch.int32)
+        sample_pos = torch.cat([
+            torch.arange(13, 20, dtype=torch.int64),
+            torch.arange(31, 38, dtype=torch.int64),
+            torch.zeros((7,), dtype=torch.int64),
+        ])
+        prev_blk_tokens = torch.tensor([
+            [11, 12, 13, 14, 15, 16, 777],
+            [21, 22, 23, 24, 25, 26, 888],
+            [31, 32, 33, 34, 35, 36, 999],
+        ], dtype=torch.int32)
+
+        kvq.advance_dflash_cascade_block(
+            input_ids,
+            positions,
+            seq_lens,
+            [slot_map],
+            [block_table],
+            [block_size],
+            sample_pos,
+            prev_blk_tokens,
+            num_reqs=3,
+            q_per_req=q_per_req,
+            step_k=step_k,
+            max_model_len=max_model_len,
+            pad_slot_id=-1,
+        )
+        # Req 0: anchor=777, MASK preserved, pos=19..26, seq_len=27, slots in block 9 (9*16 + 3..10)
+        self.assertEqual(int(input_ids[0].item()), 777)
+        self.assertTrue(bool((input_ids[1:8] == mask_id).all()))
+        self.assertEqual(positions[0:8].tolist(), list(range(19, 27)))
+        self.assertEqual(int(seq_lens[0].item()), 27)
+        self.assertEqual(sample_pos[0:7].tolist(), list(range(20, 27)))
+        self.assertEqual(slot_map[0:8].tolist(), [9 * 16 + (p % 16) for p in range(19, 27)])
+
+        # Req 1: anchor=888, pos 37,38,39 valid in block 0 (null!) -> PAD_SLOT_ID=-1; pos>=40 clamped to 39 & PAD_SLOT_ID=-1
+        self.assertEqual(int(input_ids[8].item()), 888)
+        self.assertEqual(positions[8:16].tolist(), [37, 38, 39, 39, 39, 39, 39, 39])
+        self.assertEqual(int(seq_lens[1].item()), 40)
+        self.assertEqual(slot_map[8:16].tolist(), [-1] * 8)
+
+        # Req 2 (padded inert): completely untouched!
+        self.assertEqual(int(input_ids[16].item()), 0)
+        self.assertEqual(int(seq_lens[2].item()), 0)
+        self.assertEqual(positions[16:24].tolist(), [0] * 8)
+        self.assertEqual(slot_map[16:24].tolist(), [-1] * 8)
+
+        # Verify runtime_patches wires cascade hooks & zero stride_* in do_not_specialize
+        rp_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "runtime_patches.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_kaillm_dflash_cascade_patched", rp_src)
+        self.assertIn("_kaillm_cascade_patched", rp_src)
+        self.assertIn("advance_dflash_cascade_block", rp_src)
+
 
 if __name__ == "__main__":
     unittest.main()

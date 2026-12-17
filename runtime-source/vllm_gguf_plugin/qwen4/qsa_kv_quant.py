@@ -4330,3 +4330,152 @@ def qsa_paged_grouped_prefill(
                     out_v = out_v.to(output.dtype).float() * torch.sigmoid(gate_view[qg, hq].float())
                 output[qg, hq] = out_v.to(output.dtype)
     return output
+
+
+# ---------------------------------------------------------------------------
+# Breakthrough B2 (#504 Task 2): Cascaded Multi-Block DFlash2 (block_size=8 x N)
+# ---------------------------------------------------------------------------
+# Runs DFlash2-W4A16 at its exact trained block_size (8 tokens = 1 anchor + 7 MASK)
+# across N cascaded blocks inside ONE SINGLE FULL CUDA GRAPH:
+#   Block 0: [bonus, MASK x 7] @ [P .. P+7]      -> drafts d_1..d_7, writes KV[P..P+7]
+#   Block 1: [d_7,   MASK x 7] @ [P+7 .. P+14]   -> drafts d_8..d_14, overwrites KV[P+7], writes KV[P+8..P+14]
+#   Block b: [d_{7b},MASK x 7] @ [P+7b .. P+7b+7]-> drafts d_{7b+1}..d_{7b+7}
+# Zero host-device syncs, zero target weight mod, zero target pruning!
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_reqs", "block_table_stride", "max_model_len"])
+    def _advance_dflash_cascade_block_kernel(
+        input_ids_ptr,
+        positions_ptr,
+        seq_lens_ptr,
+        slot_mapping_ptr,
+        block_table_ptr,
+        sample_pos_ptr,
+        prev_blk_tokens_ptr,
+        stride_prev_row,
+        num_reqs,
+        block_table_stride,
+        block_size: tl.constexpr,
+        max_model_len,
+        Q_PER_REQ: tl.constexpr,
+        STEP_K: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        PAD_SLOT_ID: tl.constexpr,
+        ADVANCE_STATE: tl.constexpr,
+    ) -> None:
+        req = tl.program_id(0)
+        if req >= num_reqs:
+            return
+        cur_seq = tl.load(seq_lens_ptr + req)
+        if cur_seq <= 0:
+            return
+
+        q_base = req * Q_PER_REQ
+        q_offs = tl.arange(0, BLOCK_Q)
+        q_mask = q_offs < Q_PER_REQ
+        old_pos = tl.load(positions_ptr + q_base + q_offs, mask=q_mask, other=0)
+        if ADVANCE_STATE:
+            new_pos = old_pos + STEP_K
+            in_bounds = q_mask & (new_pos < max_model_len)
+            clamped_pos = tl.minimum(new_pos, max_model_len - 1)
+            tl.store(positions_ptr + q_base + q_offs, clamped_pos, mask=q_mask)
+            # Anchor of next block = last drafted token of previous block (d_{STEP_K * b})
+            anchor_tok = tl.load(
+                prev_blk_tokens_ptr + req.to(tl.int64) * stride_prev_row + (STEP_K - 1)
+            )
+            tl.store(input_ids_ptr + q_base, anchor_tok.to(input_ids_ptr.dtype.element_ty))
+            tl.store(seq_lens_ptr + req, tl.minimum(cur_seq + STEP_K, max_model_len))
+            s_base = req * STEP_K
+            s_offs = tl.arange(0, BLOCK_S)
+            s_mask = s_offs < STEP_K
+            old_sp = tl.load(sample_pos_ptr + s_base + s_offs, mask=s_mask, other=0)
+            tl.store(sample_pos_ptr + s_base + s_offs, old_sp + STEP_K, mask=s_mask)
+        else:
+            new_pos = old_pos
+            in_bounds = q_mask & (new_pos >= 0) & (new_pos < max_model_len)
+
+        b_num = tl.minimum(tl.maximum(new_pos, 0) // block_size, block_table_stride - 1)
+        b_id = tl.load(
+            block_table_ptr + req.to(tl.int64) * block_table_stride + b_num,
+            mask=in_bounds,
+            other=0,
+        ).to(tl.int64)
+        new_slot = tl.where(
+            in_bounds & (b_id != 0),
+            b_id * block_size + (new_pos % block_size),
+            PAD_SLOT_ID,
+        )
+        tl.store(slot_mapping_ptr + q_base + q_offs, new_slot, mask=q_mask)
+
+
+def advance_dflash_cascade_block(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    slot_mappings: list[torch.Tensor],
+    block_tables: list[torch.Tensor],
+    block_sizes: list[int],
+    sample_pos: torch.Tensor,
+    prev_blk_tokens: torch.Tensor,
+    *,
+    num_reqs: int,
+    q_per_req: int,
+    step_k: int,
+    max_model_len: int,
+    pad_slot_id: int = -1,
+) -> None:
+    """In-place CUDA-graph-safe state advance between cascaded DFlash2 blocks."""
+    if num_reqs <= 0 or not slot_mappings:
+        return
+    if HAS_TRITON and input_ids.is_cuda:
+        block_q = max(8, triton.next_power_of_2(int(q_per_req)))
+        block_s = max(8, triton.next_power_of_2(int(step_k)))
+        for idx, (sm, bt, bs) in enumerate(zip(slot_mappings, block_tables, block_sizes)):
+            _advance_dflash_cascade_block_kernel[(num_reqs,)](
+                input_ids,
+                positions,
+                seq_lens,
+                sm,
+                bt,
+                sample_pos,
+                prev_blk_tokens,
+                prev_blk_tokens.stride(0),
+                int(num_reqs),
+                int(bt.shape[1]),
+                block_size=int(bs),
+                max_model_len=int(max_model_len),
+                Q_PER_REQ=int(q_per_req),
+                STEP_K=int(step_k),
+                BLOCK_Q=block_q,
+                BLOCK_S=block_s,
+                PAD_SLOT_ID=int(pad_slot_id),
+                ADVANCE_STATE=(idx == 0),
+                num_warps=1,
+            )
+        return
+
+    # Exact CPU reference path
+    for r in range(int(num_reqs)):
+        cur_seq = int(seq_lens[r].item())
+        if cur_seq <= 0:
+            continue
+        qb = r * q_per_req
+        old_pos = positions[qb : qb + q_per_req].clone()
+        new_pos = old_pos + step_k
+        positions[qb : qb + q_per_req] = new_pos.clamp(max=max_model_len - 1)
+        input_ids[qb] = prev_blk_tokens[r, step_k - 1].to(input_ids.dtype)
+        seq_lens[r] = min(cur_seq + step_k, max_model_len)
+        sb = r * step_k
+        sample_pos[sb : sb + step_k] = sample_pos[sb : sb + step_k] + step_k
+        for sm, bt, bs in zip(slot_mappings, block_tables, block_sizes):
+            ncols = int(bt.shape[1])
+            for j in range(q_per_req):
+                np_j = int(new_pos[j].item())
+                if 0 <= np_j < max_model_len:
+                    bn = min(np_j // bs, ncols - 1)
+                    bid = int(bt[r, bn].item())
+                    sm[qb + j] = (bid * bs + (np_j % bs)) if bid != 0 else pad_slot_id
+                else:
+                    sm[qb + j] = pad_slot_id

@@ -4662,6 +4662,55 @@ def _wrap_hc_aux_tap(hc_mod: torch.nn.Module | None, model_ref: torch.nn.Module,
 
 
 _DFLASH_LAYER_WEIGHT_RE = re.compile(r"^(model\.)?layers\.(\d+)\.(.*)$")
+_DFLASH_CASCADE_PREP_CTX = threading.local()
+
+
+def _resolve_dflash_cascade_config(total_k: int) -> tuple[int, int] | None:
+    """Resolve `(step_k, num_blocks)` for Cascaded Multi-Block DFlash2 (`#504` Task 2).
+
+    Runs DFlash2-W4A16 at its exact trained `block_size` (e.g. `8` -> `step_k=7`) across
+    `num_blocks = ceil(total_k / step_k)` cascaded blocks captured into ONE FULL CUDA GRAPH,
+    feeding block `b`'s last drafted token (`d_{step_k * (b+1)}`) as block `b+1`'s anchor
+    and reusing all prior draft KV slots (`[0 .. P + step_k*b - 1]`).
+    100% speculator-only (zero target weight mod / zero target pruning).
+
+    Controlled by:
+      - `KAILLM_DFLASH_BLOCK_SIZE` / `KAILLM_QWEN4_DFLASH_BLOCK_SIZE` (e.g. `8` -> `step_k=7`)
+      - or `KAILLM_DFLASH_CASCADE_BLOCKS` / `KAILLM_DFLASH_NUM_BLOCKS` (e.g. `2`, `3`, `4`)
+    Returns `None` when disabled or when `total_k <= step_k` (single block).
+    """
+    k_tot = int(total_k)
+    if k_tot <= 1:
+        return None
+    raw_bs = (
+        os.environ.get("KAILLM_DFLASH_BLOCK_SIZE", "").strip()
+        or os.environ.get("KAILLM_QWEN4_DFLASH_BLOCK_SIZE", "").strip()
+    )
+    if raw_bs:
+        bs = int(raw_bs)
+        if bs <= 1:
+            return None
+        step_k = bs - 1
+        if step_k >= k_tot:
+            return None
+        num_blocks = (k_tot + step_k - 1) // step_k
+        return (step_k, num_blocks) if num_blocks >= 2 else None
+
+    raw_nb = (
+        os.environ.get("KAILLM_DFLASH_CASCADE_BLOCKS", "").strip()
+        or os.environ.get("KAILLM_DFLASH_NUM_BLOCKS", "").strip()
+        or os.environ.get("KAILLM_QWEN4_DFLASH_CASCADE_BLOCKS", "").strip()
+    )
+    if not raw_nb:
+        return None
+    n_blk = int(raw_nb)
+    if n_blk < 2:
+        return None
+    step_k = max(1, (k_tot + n_blk - 1) // n_blk)
+    if step_k >= k_tot:
+        return None
+    num_blocks = (k_tot + step_k - 1) // step_k
+    return (step_k, num_blocks) if num_blocks >= 2 else None
 
 
 def _resolve_dflash_kept_layers(total_layers: int) -> tuple[int, ...] | None:
@@ -5060,7 +5109,36 @@ def _patch_qwen4_dflash2() -> None:
             df_causal_cls.load_weights = _df_load_weights_with_prune
             q3_df_mod._kaillm_dflash_prune_patched = True
 
-    # 4. DFlashSpeculator.load_draft_model: quant isolation, residual_perm bridge, optional draft shortlist.
+    # 3c. Cascaded Multi-Block DFlash2 (`KAILLM_DFLASH_BLOCK_SIZE=8` or `KAILLM_DFLASH_CASCADE_BLOCKS=2..4`):
+    # keeps DFlashGroupedConv at exact trained `block_size = 1 + step_k` (8) and unrolls `num_blocks`
+    # cascaded blocks inside ONE SINGLE FULL CUDA GRAPH with zero host-device syncs!
+    try:
+        from vllm.model_executor.models import qwen3_dflash2 as q3_df2_mod
+    except ImportError:
+        q3_df2_mod = None
+    if q3_df2_mod is not None and not getattr(q3_df2_mod, "_kaillm_dflash_cascade_patched", False):
+        df2_layer_cls = getattr(q3_df2_mod, "DFlash2Qwen3DecoderLayer", None)
+        if df2_layer_cls is not None:
+            orig_df2_layer_init = df2_layer_cls.__init__
+
+            @wraps(orig_df2_layer_init)
+            def _df2_layer_init_with_cascade(self, vllm_config, *args, **kwargs):
+                spec_cfg = getattr(vllm_config, "speculative_config", None)
+                orig_k = getattr(spec_cfg, "num_speculative_tokens", None) if spec_cfg is not None else None
+                cascade = _resolve_dflash_cascade_config(orig_k) if isinstance(orig_k, int) else None
+                if cascade is None or spec_cfg is None:
+                    return orig_df2_layer_init(self, vllm_config, *args, **kwargs)
+                step_k, _ = cascade
+                spec_cfg.num_speculative_tokens = step_k
+                try:
+                    return orig_df2_layer_init(self, vllm_config, *args, **kwargs)
+                finally:
+                    spec_cfg.num_speculative_tokens = orig_k
+
+            df2_layer_cls.__init__ = _df2_layer_init_with_cascade
+            q3_df2_mod._kaillm_dflash_cascade_patched = True
+
+    # 4. DFlashSpeculator.load_draft_model + Cascaded Multi-Block DFlash2 speculator hooks.
     try:
         from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec_mod
     except ImportError:
@@ -5069,6 +5147,234 @@ def _patch_qwen4_dflash2() -> None:
     spec_cls = getattr(df_spec_mod, "DFlashSpeculator", None)
     if spec_cls is None or getattr(spec_cls, "_kaillm_dflash2_patched", False):
         return
+
+    # 4a. Cascaded Multi-Block DFlash2Speculator (__init__, _generate_draft) & DFlashSpeculator (propose)
+    df2_spec_cls = getattr(df2_spec_mod, "DFlash2Speculator", None) if df2_spec_mod is not None else None
+    if df2_spec_cls is not None and not getattr(df2_spec_cls, "_kaillm_cascade_patched", False):
+        from .qsa_kv_quant import advance_dflash_cascade_block
+
+        orig_df2_spec_init = df2_spec_cls.__init__
+        orig_df2_gen_draft = df2_spec_cls._generate_draft
+        orig_df_propose = spec_cls.propose
+        orig_df_prepare_inputs = getattr(df_spec_mod, "prepare_dflash_inputs", None)
+        orig_df_build_uniform = getattr(spec_cls, "_build_uniform_attn_metadata", None)
+
+        @wraps(orig_df2_spec_init)
+        def _df2_spec_init_with_cascade(self, vllm_config, device):
+            orig_df2_spec_init(self, vllm_config, device)
+            p_cfg = getattr(vllm_config, "parallel_config", None)
+            pcp = int(getattr(p_cfg, "prefill_context_parallel_size", 1) or 1)
+            dcp = int(getattr(p_cfg, "decode_context_parallel_size", 1) or 1)
+            cascade = (
+                _resolve_dflash_cascade_config(self.num_speculative_steps)
+                if (pcp == 1 and dcp == 1)
+                else None
+            )
+            if cascade is None:
+                self._kaillm_cascade_num_blocks = 1
+                self._kaillm_cascade_step_k = int(self.num_speculative_steps)
+                return
+            step_k, num_blocks = cascade
+            total_k = int(self.num_speculative_steps)
+            self._kaillm_cascade_step_k = step_k
+            self._kaillm_cascade_num_blocks = num_blocks
+            # Capture FULL CUDA graphs at exact trained block_size = 1 + step_k (e.g. 8)!
+            self.num_query_per_req = 1 + step_k
+            take_ks = tuple(min(step_k, total_k - b * step_k) for b in range(num_blocks))
+            self._kaillm_cascade_take_ks = take_ks
+            self._kaillm_cascade_samplers = [
+                df2_spec_mod.CandidateSampler(self.max_num_reqs, tk, self.top_k, device)
+                for tk in take_ks
+            ]
+            self._kaillm_cascade_blk_tokens = [
+                torch.empty((self.max_num_reqs, tk), dtype=self.draft_tokens.dtype, device=device)
+                for tk in take_ks
+            ]
+            logger.info(
+                "kaiLLM DFlash2 cascaded multi-block enabled: K=%d -> %d blocks x block_size=%d "
+                "(take_ks=%s, single FULL CUDA graph)",
+                total_k,
+                num_blocks,
+                1 + step_k,
+                list(take_ks),
+            )
+
+        @wraps(orig_df2_gen_draft)
+        def _df2_gen_draft_cascaded(
+            self,
+            num_reqs: int,
+            num_tokens_padded: int,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode=None,
+        ):
+            num_blocks = int(getattr(self, "_kaillm_cascade_num_blocks", 1))
+            if num_blocks <= 1:
+                if cudagraph_runtime_mode is None:
+                    return orig_df2_gen_draft(
+                        self,
+                        num_reqs,
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                    )
+                return orig_df2_gen_draft(
+                    self,
+                    num_reqs,
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                )
+
+            step_k = int(self._kaillm_cascade_step_k)
+            take_ks = self._kaillm_cascade_take_ks
+            samplers = self._kaillm_cascade_samplers
+            blk_tok_bufs = self._kaillm_cascade_blk_tokens
+            num_sample = num_reqs * step_k
+            gids = getattr(self, "draft_kv_cache_group_ids", None)
+            can_advance = (
+                attn_metadata is not None
+                and slot_mappings is not None
+                and bool(gids)
+            )
+            if can_advance:
+                sm_list = [self.block_tables.slot_mappings[gid] for gid in gids]
+                bt_list = [self.block_tables.input_block_tables[gid] for gid in gids]
+                bs_list = [int(self.block_tables.block_sizes[gid]) for gid in gids]
+                pad_slot_id = int(getattr(df_spec_mod, "PAD_SLOT_ID", -1))
+            else:
+                sm_list = bt_list = bs_list = []
+                pad_slot_id = -1
+
+            for b in range(num_blocks):
+                if b > 0:
+                    if not can_advance:
+                        break
+                    advance_dflash_cascade_block(
+                        self.input_buffers.input_ids,
+                        self.input_buffers.positions,
+                        self.input_buffers.seq_lens,
+                        sm_list,
+                        bt_list,
+                        bs_list,
+                        self.sample_pos,
+                        blk_tok_bufs[b - 1][:num_reqs],
+                        num_reqs=num_reqs,
+                        q_per_req=self.num_query_per_req,
+                        step_k=step_k,
+                        max_model_len=self.max_model_len,
+                        pad_slot_id=pad_slot_id,
+                    )
+                    if getattr(self, "supports_decode_metadata_update", False):
+                        self._update_draft_decode_metadata(attn_metadata, num_reqs)
+
+                if cudagraph_runtime_mode is None:
+                    last_hidden_states = self._run_model(
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                    )
+                else:
+                    last_hidden_states = self._run_model(
+                        num_tokens_padded,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                    )
+                hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
+                    num_reqs, step_k, -1
+                )
+                candidate_ids, unary_logits = self.model.compute_candidates(
+                    hidden_states.flatten(0, 1)
+                )
+                candidate_ids = candidate_ids.view(num_reqs, step_k, self.top_k)
+                unary_logits = unary_logits.view_as(candidate_ids)
+                scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+
+                take_k = int(take_ks[b])
+                offset = b * step_k
+                if take_k < step_k:
+                    c_ids = candidate_ids[:, :take_k]
+                    sc_blk = scores[:, :take_k]
+                    sp_blk = self.sample_pos[:num_sample].view(num_reqs, step_k)[:, :take_k].reshape(-1)
+                    im_blk = self.sample_idx_mapping[:num_sample].view(num_reqs, step_k)[:, :take_k].reshape(-1)
+                else:
+                    c_ids = candidate_ids
+                    sc_blk = scores
+                    sp_blk = self.sample_pos[:num_sample]
+                    im_blk = self.sample_idx_mapping[:num_sample]
+                blk_out = blk_tok_bufs[b][:num_reqs]
+                dl_blk = (
+                    self.draft_logits[:, offset : offset + take_k, :]
+                    if self.draft_logits is not None
+                    else None
+                )
+                samplers[b].sample(
+                    c_ids,
+                    sc_blk,
+                    num_reqs,
+                    sp_blk,
+                    im_blk,
+                    self.temperature,
+                    self.seeds,
+                    blk_out,
+                    dl_blk,
+                    self.use_fp64_gumbel,
+                )
+                self.draft_tokens[:num_reqs, offset : offset + take_k].copy_(blk_out)
+
+        if callable(orig_df_prepare_inputs):
+            @wraps(orig_df_prepare_inputs)
+            def _prepare_dflash_inputs_cascade(*args, **kwargs):
+                step_k = getattr(_DFLASH_CASCADE_PREP_CTX, "step_k", None)
+                if step_k is not None:
+                    if "num_speculative_steps" in kwargs:
+                        kwargs["num_speculative_steps"] = int(step_k)
+                    elif len(args) > 23:
+                        args = list(args)
+                        args[23] = int(step_k)
+                        args = tuple(args)
+                return orig_df_prepare_inputs(*args, **kwargs)
+
+            df_spec_mod.prepare_dflash_inputs = _prepare_dflash_inputs_cascade
+
+        if callable(orig_df_build_uniform):
+            @wraps(orig_df_build_uniform)
+            def _build_uniform_attn_cascade(self, *args, **kwargs):
+                if int(getattr(self, "_kaillm_cascade_num_blocks", 1)) > 1:
+                    total_span = 1 + int(self.num_speculative_steps)
+                    if "step" in kwargs:
+                        kwargs["step"] = max(int(kwargs["step"]), total_span)
+                    if hasattr(self, "draft_max_seq_len") and hasattr(self, "max_model_len"):
+                        self.draft_max_seq_len = min(
+                            int(self.draft_max_seq_len) + int(self.num_speculative_steps),
+                            int(self.max_model_len),
+                        )
+                return orig_df_build_uniform(self, *args, **kwargs)
+
+            spec_cls._build_uniform_attn_metadata = _build_uniform_attn_cascade
+
+        @wraps(orig_df_propose)
+        def _df_propose_with_cascade(self, *args, **kwargs):
+            if int(getattr(self, "_kaillm_cascade_num_blocks", 1)) <= 1:
+                return orig_df_propose(self, *args, **kwargs)
+            prev_step_k = getattr(_DFLASH_CASCADE_PREP_CTX, "step_k", None)
+            _DFLASH_CASCADE_PREP_CTX.step_k = int(self._kaillm_cascade_step_k)
+            try:
+                return orig_df_propose(self, *args, **kwargs)
+            finally:
+                _DFLASH_CASCADE_PREP_CTX.step_k = prev_step_k
+
+        df2_spec_cls.__init__ = _df2_spec_init_with_cascade
+        df2_spec_cls._generate_draft = _df2_gen_draft_cascaded
+        spec_cls.propose = _df_propose_with_cascade
+        df2_spec_cls._kaillm_cascade_patched = True
 
     orig_load_draft = spec_cls.load_draft_model
 
