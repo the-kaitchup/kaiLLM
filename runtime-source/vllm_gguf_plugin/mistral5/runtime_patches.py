@@ -16,8 +16,12 @@ computation of the fork and only change kernel *routing* on the 12.x family:
 3. ``MISTRAL_SPARSE_MQA`` accepts compute capability 12.x and therefore runs the
    fork's Triton sparse-MQA kernels (the same ones Hopper uses).
 
-Each patch is applied once, logged, and recorded in :data:`APPLIED` so the
-serving proof can list exactly what changed. Nothing is patched on SM90/SM100.
+Each patch is applied once and recorded in :data:`APPLIED`. Mistral's fork
+configures vLLM logging only after general plugins load, so install-time INFO
+lines never reach the server log; instead each wrapper logs one
+``kaiLLM mistral5 route ...`` line (recorded in :data:`USED`) the first time it
+changes routing, which happens while the model is built. Those lines are the
+serving proof of what changed. Nothing is rerouted on SM90/SM100.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ except ImportError:  # pragma: no cover - exercised only without vLLM
     logger = logging.getLogger("vllm.kaillm.mistral5")
 
 APPLIED: dict[str, str] = {}
+USED: dict[str, str] = {}
 _INSTALLED = False
 
 #: Escape hatch for kernel experiments: humming (default) or any moe_backend
@@ -72,7 +77,14 @@ def is_sm12x() -> bool:
 def _mark(name: str, detail: str) -> None:
     if name not in APPLIED:
         APPLIED[name] = detail
-        logger.info("kaiLLM mistral5 patch %s: %s", name, detail)
+        logger.debug("kaiLLM mistral5 patch %s: %s", name, detail)
+
+
+def _mark_used(name: str, detail: str) -> None:
+    """Log, once per process, that a patch changed routing (see module docstring)."""
+    if name not in USED:
+        USED[name] = detail
+        logger.info("kaiLLM mistral5 route %s: %s", name, detail)
 
 
 def _local_safetensors(path: str) -> list[str] | None:
@@ -92,6 +104,7 @@ def _patch_local_safetensors_listing() -> None:
     def list_safetensors(path: str = "") -> list[str]:
         local = _local_safetensors(path)
         if local is not None:
+            _mark_used("local_safetensors_listing", f"listed {len(local)} local safetensors without runai_model_streamer")
             return local
         return original(path=path)
 
@@ -111,6 +124,8 @@ def _patch_sparse_mqa_capability() -> None:
 
     def supports_compute_capability(cls, capability: Any) -> bool:
         if getattr(capability, "major", None) == _SM12X_MAJOR:
+            minor = getattr(capability, "minor", "x")
+            _mark_used("sparse_mqa_sm12x", f"MISTRAL_SPARSE_MQA admitted on sm_{_SM12X_MAJOR}{minor} (Triton sparse-MQA kernels)")
             return True
         return original(capability)
 
@@ -133,6 +148,7 @@ def _patch_routed_experts_route() -> None:
         def _get_quant_method(self, prefix, quant_config, moe_config):
             if quant_config is not None and getattr(moe_config, "moe_backend", None) == "auto" and is_sm12x():
                 moe_config.moe_backend = os.environ.get(MOE_BACKEND_ENV, "humming") or "humming"
+                _mark_used("routed_experts_moe_backend", f"routed experts moe_backend auto -> {moe_config.moe_backend} on sm_12x")
             return original_get(self, prefix, quant_config, moe_config)
 
         _get_quant_method._kaillm_mistral5 = True  # type: ignore[attr-defined]
@@ -146,7 +162,9 @@ def _patch_routed_experts_route() -> None:
         def get_quant_method(self, layer, prefix):
             if is_sm12x() and isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
                 if self.packed_routed_experts:
+                    _mark_used("routed_experts_sm12x", "packed MXFP4 routed experts -> Mxfp4MoEMethod (fork Hopper route) on sm_12x")
                     return Mxfp4MoEMethod(moe=layer.moe_config)
+                _mark_used("routed_experts_sm12x", "BF16 routed experts -> MistralHopperOnlineMxfp4MoEMethod on sm_12x")
                 return ml5_mx.MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
             return original_method(self, layer, prefix)
 
