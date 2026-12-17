@@ -1311,6 +1311,7 @@ def _rejection_kernel(
                             rep2_hit_td = is_valid_draft & (
                                 (draft_sampled == prev_token)
                                 | (draft_sampled == prev2_token)
+                                | (draft_sampled == prev3_token)
                             )
                             allow_crit_relax_td = allow_relax & (~rep2_hit_td)
                             if PROTECT_STOP:
@@ -1452,6 +1453,7 @@ def _rejection_kernel(
                             rep2_hit_g = is_valid_draft & (
                                 (draft_sampled == prev_token)
                                 | (draft_sampled == prev2_token)
+                                | (draft_sampled == prev3_token)
                             )
                             allow_crit_relax_g = allow_relax & (~rep2_hit_g)
                             if PROTECT_STOP:
@@ -1812,6 +1814,7 @@ def _rejection_kernel(
                             rep2_hit_tdn = is_valid_draft & (
                                 (draft_sampled == prev_token)
                                 | (draft_sampled == prev2_token)
+                                | (draft_sampled == prev3_token)
                             )
                             allow_crit_relax_tdn = allow_relax & (~rep2_hit_tdn)
                             if PROTECT_STOP:
@@ -1950,6 +1953,7 @@ def _rejection_kernel(
                             rep2_hit_ng = is_valid_draft & (
                                 (draft_sampled == prev_token)
                                 | (draft_sampled == prev2_token)
+                                | (draft_sampled == prev3_token)
                             )
                             allow_crit_relax_ng = allow_relax & (~rep2_hit_ng)
                             if PROTECT_STOP:

@@ -4255,6 +4255,19 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("launch_gdn_deferred<true, float, MAXT_LARGE>", cu_src)
         self.assertIn("launch_gdn_deferred<true, __nv_bfloat16, MAXT_LARGE>", cu_src)
 
+        # Verify #445 3-token repeat guard in all 4 PROTECT_CRITICAL sites & DFlash repeat penalty under ConfGate
+        rej_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm-overrides" / "vllm" / "v1" / "worker" / "gpu" / "spec_decode" / "rejection_sampler_utils.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(rej_src.count("| (draft_sampled == prev3_token)"), 4)
+        rp_src = (root / "qwen4" / "runtime_patches.py").read_text(encoding="utf-8")
+        idx_drp = rp_src.index('os.environ.get("KAILLM_QWEN4_DFLASH_REPEAT_PENALTY"')
+        idx_trust = rp_src.index('if trust_all and exact_per <= 0:', idx_drp)
+        self.assertLess(idx_drp, idx_trust)
+        self.assertIn("candidate_ids[:, :-2, 0:1, None] == candidate_ids[:, 2:, None, :]", rp_src)
+        self.assertIn("candidate_ids[:, :-3, 0:1, None] == candidate_ids[:, 3:, None, :]", rp_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4057,6 +4057,23 @@ def _patch_qwen4_dflash2() -> None:
             draft_logits,
             use_fp64,
         ):
+            raw_drp = os.environ.get("KAILLM_QWEN4_DFLASH_REPEAT_PENALTY", "0").strip()
+            dflash_rpen = float(raw_drp) if raw_drp else 0.0
+            if (
+                dflash_rpen > 0.0
+                and candidate_ids.ndim == 3
+                and scores.ndim == 4
+                and candidate_ids.shape[1] > 1
+            ):
+                same_tok = candidate_ids[:, :-1, :, None] == candidate_ids[:, 1:, None, :]
+                if candidate_ids.shape[1] > 2:
+                    same2 = candidate_ids[:, :-2, 0:1, None] == candidate_ids[:, 2:, None, :]
+                    same_tok[:, 1:] = same_tok[:, 1:] | same2
+                if candidate_ids.shape[1] > 3:
+                    same3 = candidate_ids[:, :-3, 0:1, None] == candidate_ids[:, 3:, None, :]
+                    same_tok[:, 2:] = same_tok[:, 2:] | same3
+                scores = scores.clone()
+                scores[:, 1:] = scores[:, 1:] - same_tok.to(scores.dtype) * dflash_rpen
             trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in (
                 "1",
                 "true",
@@ -4065,12 +4082,6 @@ def _patch_qwen4_dflash2() -> None:
             )
             exact_per = int(os.environ.get("KAILLM_T2_SPEC_EXACT_PERIOD", "0") or "0")
             if trust_all and exact_per <= 0:
-                raw_drp = os.environ.get("KAILLM_QWEN4_DFLASH_REPEAT_PENALTY", "0").strip()
-                dflash_rpen = float(raw_drp) if raw_drp else 0.0
-                if dflash_rpen > 0.0 and candidate_ids.ndim == 3 and candidate_ids.shape[1] > 1:
-                    same_tok = candidate_ids[:, :-1, :, None] == candidate_ids[:, 1:, None, :]
-                    scores = scores.clone()
-                    scores[:, 1:] = scores[:, 1:] - same_tok.to(scores.dtype) * dflash_rpen
                 raw_dg = os.environ.get("KAILLM_QWEN4_DFLASH_TRUST_GREEDY", "1").strip().lower()
                 if raw_dg not in ("0", "false", "no", "off"):
                     return orig_cs_sample(
