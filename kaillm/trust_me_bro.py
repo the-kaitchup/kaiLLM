@@ -448,23 +448,12 @@ def resolve_qwen4_level(
         if lv == 0:
             return "none"
         if fmt == "humming":
+            # compatible-vllm's HummingMoEMethod supports 8-bit dynamic activations
+            # (fp8_moe/fp8_all on sm_89+, i8_moe/i8_all on sm_86); 4-bit MoE activations
+            # (mxfp4_moe/i4_moe) are unsupported by Humming schema.
             if lv <= 2:
                 return "fp8_moe" if has_fp8 else "i8_moe"
-            if lv == 3:
-                return "fp8_all" if has_fp8 else "i8_all"
-            if lv == 4:
-                if is_blackwell:
-                    return "mxfp4_moe"
-                if has_int4_tc:
-                    return "i4_moe_group"
-                return "fp8_all" if has_fp8 else "i8_all"
-            # L5..L10: native 4-bit MoE activations (`mxfp4_moe` -> fp4+fp8 on sm_120;
-            # `i4_moe` -> 40/40 MoE native INT4 MMA on sm_86; `fp8_moe` on Hopper sm_90).
-            if is_blackwell:
-                return "mxfp4_moe"
-            if has_int4_tc:
-                return "i4_moe"
-            return "fp8_moe" if has_fp8 else "i8_moe"
+            return "fp8_all" if has_fp8 else "i8_all"
 
         # GGUF (GSQ-RCO) & ITQ (Chimachima):
         #   - L1..L3: universal fused INT8 MoE (`i8_row`; `fp8_row` on Ada/Hopper GGUF)

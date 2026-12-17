@@ -1035,8 +1035,8 @@ def build_phase2b_probe_pool(
     base_act = "none"
     act_8bit = ("fp8_moe" if has_fp8 else "i8_moe") if is_humming else ("fp8_row" if has_fp8 else "i8_row")
     if is_humming:
-        act_4bit_safe = "mxfp4_moe" if has_fp4 else ("i4_moe_group" if has_i4 else act_8bit)
-        act_4bit_fast = "mxfp4_moe" if has_fp4 else ("i4_moe" if has_i4 else act_8bit)
+        act_4bit_safe = "fp8_all" if has_fp8 else "i8_all"
+        act_4bit_fast = act_4bit_safe
     else:
         act_4bit_safe = "mxfp4_row" if has_fp4 else ("i4_row" if has_i4 else act_8bit)
         act_4bit_fast = act_4bit_safe

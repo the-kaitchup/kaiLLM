@@ -64,8 +64,8 @@ class TrustMeBro10Tests(unittest.TestCase):
             ("itq", "8.6"): ["none", "i8_row", "i8_row", "i8_row", "i8_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row"],
             ("gguf", "12.0"): ["none", "i8_row", "i8_row", "i8_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row", "mxfp4_row"],
             ("gguf", "8.6"): ["none", "i8_row", "i8_row", "i8_row", "i8_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row", "i4_row"],
-            ("humming", "12.0"): ["none", "fp8_moe", "fp8_moe", "fp8_all", "mxfp4_moe", "mxfp4_moe", "mxfp4_moe", "mxfp4_moe", "mxfp4_moe", "mxfp4_moe", "mxfp4_moe"],
-            ("humming", "8.6"): ["none", "i8_moe", "i8_moe", "i8_all", "i4_moe_group", "i4_moe", "i4_moe", "i4_moe", "i4_moe", "i4_moe", "i4_moe"],
+            ("humming", "12.0"): ["none", "fp8_moe", "fp8_moe", "fp8_all", "fp8_all", "fp8_all", "fp8_all", "fp8_all", "fp8_all", "fp8_all", "fp8_all"],
+            ("humming", "8.6"): ["none", "i8_moe", "i8_moe", "i8_all", "i8_all", "i8_all", "i8_all", "i8_all", "i8_all", "i8_all", "i8_all"],
         }
         forbidden_target_keys = (
             "KAILLM_QWEN4_QSA_KV_DTYPE",
@@ -507,7 +507,7 @@ class TrustMeBro10Tests(unittest.TestCase):
             "--max-num-seqs", "8", "--compute-capability", "8.6", "--dry-run",
         ]))
         prep_df6 = serve.prepare_command(args_df6, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm86"}, "conditional_adapter": None}, family=doki)
-        self.assertEqual(prep_df6["activation_quant"], "i4_moe")
+        self.assertEqual(prep_df6["activation_quant"], "i8_all")
         self.assertEqual(prep_df6["num_speculative_tokens"], 7)
         self.assertEqual(prep_df6["environment"]["KAILLM_T2_SPEC_DIRECT_SHORTLIST"], "0")
         self.assertEqual(prep_df6["environment"]["KAILLM_QWEN4_DFLASH_LMHEAD_SHORTLIST"], "16384")
