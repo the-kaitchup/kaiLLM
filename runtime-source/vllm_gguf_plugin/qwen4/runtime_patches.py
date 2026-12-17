@@ -2967,6 +2967,41 @@ _ACTIVE_QSA_KV_STATES: dict[tuple[str, int], list[object]] = {}
 _ACTIVE_STOCK_QSA_ATTNS: dict[str, list[object]] = {}
 _QSA_PREPARE_CTX = threading.local()
 _QSA_PREFILL_WINDOW_CTX = threading.local()
+_QSA_FRESH_PREFILL_CTX = threading.local()
+
+
+def _parse_qsa_prefill_grouped_config(
+    token_topk: int, compress_ratio: int
+) -> tuple[bool, int, int, int]:
+    """Return `(enabled, group_size, exact_tail, eff_block_topk)` for `KAILLM_QWEN4_QSA_PREFILL_MODE=grouped_topk`.
+
+    Chunk-grouped Lightning-Indexer prefill (100% `#375`-clean, preserves LongCtx distant needles):
+      - Pools prefix queries into groups of `group_size` (default `16`) using midpoint exact-RoPE
+        representative queries (`16x` faster indexer scoring & top-k!) while keeping every
+        intra-group causal local block AND keeping the trailing `exact_tail` (default `64`) tokens
+        per request at `G=1` (100% token-exact indexing).
+      - Pairs with Fresh-BF16 Block-Shared Tensor-Core QSA Prefill (`BLOCK_Q=16`) to eliminate
+        quantized-KV dequant overhead on fresh prefill while still writing quantized KV for decode.
+    """
+    mode = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_MODE", "").strip().lower()
+    if mode not in ("grouped_topk", "strided_topk", "chunk_topk", "topk"):
+        return False, 0, 0, 0
+    cr = max(1, int(compress_ratio))
+    block_topk = max(1, int(token_topk) // cr)
+    raw_grp = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_GROUP", "16").strip()
+    req_grp = int(raw_grp) if raw_grp else 16
+    group_size = max(cr, min(64, (req_grp // cr) * cr))
+    if group_size <= 0:
+        group_size = cr
+    raw_tail = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_EXACT_TAIL", "64").strip()
+    exact_tail = max(0, int(raw_tail)) if raw_tail else 64
+    raw_bud = os.environ.get("KAILLM_QWEN4_QSA_PREFILL_BUDGET", "").strip()
+    if raw_bud:
+        bud_toks = max(cr, min(int(token_topk), int(raw_bud)))
+        eff_block_topk = max(1, bud_toks // cr)
+    else:
+        eff_block_topk = block_topk
+    return True, group_size, exact_tail, eff_block_topk
 
 
 def _parse_qsa_prefill_window_config(token_topk: int, compress_ratio: int) -> tuple[bool, int, int]:
@@ -3121,10 +3156,14 @@ def _patch_qsa_kv_quant() -> None:
     from .qsa_kv_quant import (
         QSAKVLayerState,
         build_qsa_kv_config,
+        qsa_bf16_exact_fresh_prefill,
+        qsa_bf16_grouped_fresh_prefill,
         qsa_kv_config_for_layer,
         qsa_kv_quant_attention,
         qsa_kv_quant_store,
+        qsa_paged_grouped_prefill,
         qsa_prepare_quant,
+        qsa_scatter_grouped_blocks,
         warmup_qsa_kv_quant,
     )
 
@@ -3177,9 +3216,25 @@ def _patch_qsa_kv_quant() -> None:
             ctx = getattr(_QSA_PREPARE_CTX, "active", None)
             if ctx is None:
                 return orig_idx_qsa_prepare(*args, **kwargs)
-            state, t2r, slens, pre_rotate_q = ctx
+            attn_obj, state, t2r, slens, pre_rotate_q, want_fresh = ctx
             kwargs.pop("main_k_scale", None)
             kwargs.pop("main_v_scale", None)
+            fresh_k = None
+            if want_fresh:
+                main_qkv = kwargs.get("main_qkv")
+                main_kv_cache = kwargs.get("main_kv_cache")
+                qsl_arg = args[11] if len(args) > 11 else kwargs.get("query_start_loc")
+                if main_qkv is not None and main_kv_cache is not None and qsl_arg is not None:
+                    n_tok = int(main_qkv.shape[0])
+                    hk = int(main_kv_cache.shape[2])
+                    d = int(state.config.head_dim)
+                    hq = int(main_qkv.shape[1]) // (2 * d) - hk
+                    fresh_k = torch.empty((n_tok, hk, d), dtype=torch.bfloat16, device=main_qkv.device)
+                    v_off = (2 * hq + hk) * d
+                    fresh_v = main_qkv[:, v_off : v_off + hk * d].view(n_tok, hk, d)
+                    req_bases = (qsl_arg[:-1] - qsl_arg[0]).to(dtype=torch.int32).contiguous()
+                    _QSA_FRESH_PREFILL_CTX.data = (attn_obj, fresh_k, fresh_v, req_bases)
+                    pre_rotate_q = False
             return qsa_prepare_quant(
                 *args,
                 **kwargs,
@@ -3187,6 +3242,7 @@ def _patch_qsa_kv_quant() -> None:
                 token_to_req=t2r,
                 seq_lens=slens,
                 pre_rotate_q=pre_rotate_q,
+                fresh_k_out=fresh_k,
             )
 
         @wraps(orig_idx_fwd_quant)
@@ -3198,23 +3254,50 @@ def _patch_qsa_kv_quant() -> None:
             if state is None or not getattr(attn_obj, "use_fused_qsa_prepare", False):
                 return orig_idx_fwd_quant(self, *args, **kwargs)
             t2r = slens = None
-            if state.config.uses_shadow_cache:
-                try:
-                    meta = get_forward_context().attn_metadata
-                    if isinstance(meta, list):
-                        meta = meta[0]
-                    if isinstance(meta, dict):
-                        raw_cache = getattr(self, "raw_key_cache", None)
-                        raw_prefix = getattr(raw_cache, "prefix", None)
-                        side_meta = meta.get(raw_prefix) if raw_prefix is not None else None
-                        if side_meta is not None:
+            want_fresh = False
+            allow_fresh = (
+                os.environ.get("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            )
+            try:
+                meta = get_forward_context().attn_metadata
+                if isinstance(meta, list):
+                    meta = meta[0]
+                if isinstance(meta, dict):
+                    raw_cache = getattr(self, "raw_key_cache", None)
+                    raw_prefix = getattr(raw_cache, "prefix", None)
+                    side_meta = meta.get(raw_prefix) if raw_prefix is not None else None
+                    if side_meta is not None:
+                        if state.config.uses_shadow_cache:
                             t2r = getattr(side_meta, "token_to_req", None)
                             slens = getattr(side_meta, "seq_lens", None)
-                except Exception:
-                    t2r = slens = None
+                        if (
+                            allow_fresh
+                            and int(getattr(side_meta, "num_decodes", 1)) == 0
+                            and int(getattr(side_meta, "num_prefills", 0)) > 0
+                            and int(getattr(side_meta, "num_prefill_tokens", 0)) >= 64
+                            and int(getattr(side_meta, "max_query_len", 0))
+                            > int(getattr(attn_obj, "_max_decode_query_len", 32))
+                        ):
+                            n_pre = int(getattr(side_meta, "num_prefills", 0))
+                            max_q = int(getattr(side_meta, "max_query_len", 0))
+                            max_s = int(getattr(side_meta, "max_seq_len", 0))
+                            if n_pre == 1 and max_q == max_s:
+                                want_fresh = True
+                            else:
+                                main_meta = meta.get(getattr(attn_obj, "layer_name", ""))
+                                s_t = getattr(main_meta, "seq_lens", None) if main_meta is not None else None
+                                if s_t is not None and int(s_t.sum().item()) == int(
+                                    getattr(side_meta, "num_actual_tokens", -1)
+                                ):
+                                    want_fresh = True
+            except Exception:
+                t2r = slens = None
+                want_fresh = False
             pre_rot = bool(getattr(attn_obj, "_kaillm_qsa_query_pre_rotated", True))
+            _QSA_FRESH_PREFILL_CTX.data = None
             prev_ctx = getattr(_QSA_PREPARE_CTX, "active", None)
-            _QSA_PREPARE_CTX.active = (state, t2r, slens, pre_rot)
+            _QSA_PREPARE_CTX.active = (attn_obj, state, t2r, slens, pre_rot, want_fresh)
             try:
                 return orig_idx_fwd_quant(self, *args, **kwargs)
             finally:
@@ -3260,6 +3343,7 @@ def _patch_qsa_kv_quant() -> None:
         and not getattr(idx_ops, "_kaillm_prefill_window_patched", False)
     ):
         _logged_prefill_win = [False]
+        _logged_prefill_grp = [False]
 
         @wraps(orig_idx_select_prefill)
         def _qsa_select_paged_prefill_window(
@@ -3275,10 +3359,35 @@ def _patch_qsa_kv_quant() -> None:
             max_seq_len,
         ):
             _QSA_PREFILL_WINDOW_CTX.pending = None
+            _QSA_PREFILL_WINDOW_CTX.pending_vec = None
+            _QSA_PREFILL_WINDOW_CTX.fresh_grouped = None
+            _QSA_PREFILL_WINDOW_CTX.paged_lpos = None
+            cr = max(1, int(compress_ratio))
             enabled, win_blocks, sink_blocks = _parse_qsa_prefill_window_config(
-                int(token_topk), int(compress_ratio)
+                int(token_topk), cr
             )
-            if not enabled:
+            if enabled:
+                _fill_qsa_window_block_indices(visible_blocks, block_indices, win_blocks, sink_blocks)
+                _QSA_PREFILL_WINDOW_CTX.pending = (int(block_indices.shape[0]), int(win_blocks))
+                if not _logged_prefill_win[0]:
+                    _logged_prefill_win[0] = True
+                    logger.info(
+                        "kaiLLM qwen4 QSA prefill window enabled: window=%d tokens (%d blocks), sink=%d tokens (%d blocks), budget=%d",
+                        win_blocks * cr,
+                        win_blocks,
+                        sink_blocks * cr,
+                        sink_blocks,
+                        int(token_topk),
+                    )
+                return
+
+            grp_en, grp_size, exact_tail, eff_block_topk = _parse_qsa_prefill_grouped_config(
+                int(token_topk), cr
+            )
+            num_rows = int(q.shape[0])
+            g_blocks = max(1, grp_size // cr)
+            k_far = eff_block_topk - g_blocks
+            if not grp_en or num_rows <= grp_size * 2 or k_far < 4:
                 return orig_idx_select_prefill(
                     q,
                     k_cache,
@@ -3291,16 +3400,167 @@ def _patch_qsa_kv_quant() -> None:
                     block_indices,
                     max_seq_len,
                 )
-            _fill_qsa_window_block_indices(visible_blocks, block_indices, win_blocks, sink_blocks)
-            _QSA_PREFILL_WINDOW_CTX.pending = (int(block_indices.shape[0]), int(win_blocks))
-            if not _logged_prefill_win[0]:
-                _logged_prefill_win[0] = True
+
+            dev = q.device
+            qsl_cpu = query_start_loc.detach().cpu().tolist()
+            q_base = int(qsl_cpu[0])
+            num_reqs = len(qsl_cpu) - 1
+
+            grp_rep_idx: list[int] = []
+            grp_vis_probe_idx: list[int] = []
+            grp_qsl = [0]
+            max_grp_qlen = 0
+
+            sub_lo_list: list[int] = []
+            sub_hi_list: list[int] = []
+            sub_rb_list: list[int] = []
+            sub_parent_list: list[int] = []
+
+            tail_rows: list[int] = []
+            tail_qsl = [0]
+            max_tail_qlen = 0
+
+            row_is_tail = [0] * num_rows
+            row_src_idx = [0] * num_rows
+            row_vis_probe_idx = [0] * num_rows
+
+            for r in range(num_reqs):
+                r_start = int(qsl_cpu[r]) - q_base
+                r_end = int(qsl_cpu[r + 1]) - q_base
+                q_len = max(0, r_end - r_start)
+                t_len = min(q_len, exact_tail)
+                p_len = q_len - t_len
+                g_cnt = 0
+                for g_lo in range(r_start, r_start + p_len, grp_size):
+                    g_hi = min(g_lo + grp_size, r_start + p_len)
+                    g_id = len(grp_rep_idx)
+                    grp_rep_idx.append((g_lo + g_hi - 1) // 2)
+                    # Exact `p // cr == visible_blocks[g_lo + cr - 1] - 1` for EVERY chunk offset `p >= 0`
+                    # (guarantees `v_lo * cr <= p` and `v_t - v_lo <= g_blocks` even when `p % cr == cr - 1`).
+                    v_probe = (g_lo + cr - 1) if (g_hi - g_lo >= cr) else g_lo
+                    grp_vis_probe_idx.append(v_probe)
+                    g_cnt += 1
+                    for t in range(g_lo, g_hi):
+                        row_is_tail[t] = 0
+                        row_src_idx[t] = g_id
+                        row_vis_probe_idx[t] = v_probe
+                    # Split into <=16-row sub-groups for BLOCK_Q=16 BF16 Tensor-Core prefill
+                    for s_lo in range(g_lo, g_hi, 16):
+                        s_hi = min(s_lo + 16, g_hi)
+                        sub_lo_list.append(s_lo)
+                        sub_hi_list.append(s_hi)
+                        sub_rb_list.append(r_start)
+                        sub_parent_list.append(g_id)
+                grp_qsl.append(grp_qsl[-1] + g_cnt)
+                if g_cnt > max_grp_qlen:
+                    max_grp_qlen = g_cnt
+
+                t_cnt = 0
+                for t in range(r_start + p_len, r_end):
+                    tid = len(tail_rows)
+                    tail_rows.append(t)
+                    row_is_tail[t] = 1
+                    row_src_idx[t] = tid
+                    row_vis_probe_idx[t] = t
+                    t_cnt += 1
+                tail_qsl.append(tail_qsl[-1] + t_cnt)
+                if t_cnt > max_tail_qlen:
+                    max_tail_qlen = t_cnt
+
+            n_grp = len(grp_rep_idx)
+            n_tail = len(tail_rows)
+            if n_grp == 0:
+                return orig_idx_select_prefill(
+                    q,
+                    k_cache,
+                    page_table,
+                    query_start_loc,
+                    visible_blocks,
+                    token_topk,
+                    compress_ratio,
+                    max_query_len,
+                    block_indices,
+                    max_seq_len,
+                )
+
+            grp_rep_t = torch.tensor(grp_rep_idx, dtype=torch.long, device=dev)
+            grp_probe_t = torch.tensor(grp_vis_probe_idx, dtype=torch.long, device=dev)
+            grp_vis_lo = (visible_blocks.index_select(0, grp_probe_t) - 1).clamp_min(0)
+            grp_qsl_t = torch.tensor(grp_qsl, dtype=query_start_loc.dtype, device=dev)
+            grp_blocks = torch.full((n_grp, k_far), -1, dtype=torch.int32, device=dev)
+            orig_idx_select_prefill(
+                q.index_select(0, grp_rep_t),
+                k_cache,
+                page_table,
+                grp_qsl_t,
+                grp_vis_lo,
+                k_far * cr,
+                cr,
+                max_grp_qlen,
+                grp_blocks,
+                max_seq_len,
+            )
+
+            if n_tail > 0:
+                tail_rows_t = torch.tensor(tail_rows, dtype=torch.long, device=dev)
+                tail_vis = visible_blocks.index_select(0, tail_rows_t)
+                tail_qsl_t = torch.tensor(tail_qsl, dtype=query_start_loc.dtype, device=dev)
+                tail_blocks = torch.full((n_tail, eff_block_topk), -1, dtype=torch.int32, device=dev)
+                orig_idx_select_prefill(
+                    q.index_select(0, tail_rows_t),
+                    k_cache,
+                    page_table,
+                    tail_qsl_t,
+                    tail_vis,
+                    eff_block_topk * cr,
+                    cr,
+                    max_tail_qlen,
+                    tail_blocks,
+                    max_seq_len,
+                )
+            else:
+                tail_rows_t = torch.empty((0,), dtype=torch.int32, device=dev)
+                tail_blocks = torch.empty((1, eff_block_topk), dtype=torch.int32, device=dev)
+
+            row_is_tail_t = torch.tensor(row_is_tail, dtype=torch.int32, device=dev)
+            row_src_idx_t = torch.tensor(row_src_idx, dtype=torch.int32, device=dev)
+            row_probe_t = torch.tensor(row_vis_probe_idx, dtype=torch.long, device=dev)
+            row_vis_lo_t = (visible_blocks.index_select(0, row_probe_t) - 1).clamp_min(0).to(torch.int32)
+            eff_vis = qsa_scatter_grouped_blocks(
+                row_is_tail_t,
+                row_src_idx_t,
+                row_vis_lo_t,
+                visible_blocks.to(torch.int32),
+                grp_blocks,
+                tail_blocks,
+                block_indices,
+                eff_block_topk,
+            )
+            _QSA_PREFILL_WINDOW_CTX.pending_vec = (num_rows, eff_vis)
+
+            sub_parent_t = torch.tensor(sub_parent_list, dtype=torch.int32, device=dev)
+            sub_vis_lo_t = grp_vis_lo.index_select(0, sub_parent_t.long()).to(torch.int32)
+            _QSA_PREFILL_WINDOW_CTX.fresh_grouped = (
+                torch.tensor(sub_lo_list, dtype=torch.int32, device=dev),
+                torch.tensor(sub_hi_list, dtype=torch.int32, device=dev),
+                torch.tensor(sub_rb_list, dtype=torch.int32, device=dev),
+                sub_vis_lo_t,
+                sub_parent_t,
+                grp_blocks,
+                tail_rows_t.to(torch.int32),
+                cr,
+                num_rows,
+            )
+            if not _logged_prefill_grp[0]:
+                _logged_prefill_grp[0] = True
                 logger.info(
-                    "kaiLLM qwen4 QSA prefill window enabled: window=%d tokens (%d blocks), sink=%d tokens (%d blocks), budget=%d",
-                    win_blocks * int(compress_ratio),
-                    win_blocks,
-                    sink_blocks * int(compress_ratio),
-                    sink_blocks,
+                    "kaiLLM qwen4 QSA grouped_topk prefill enabled: group=%d, exact_tail=%d, "
+                    "prefill_budget=%d (%d far + %d local blocks), total_budget=%d",
+                    grp_size,
+                    exact_tail,
+                    eff_block_topk * cr,
+                    k_far,
+                    g_blocks,
                     int(token_topk),
                 )
 
@@ -3314,7 +3574,9 @@ def _patch_qsa_kv_quant() -> None:
             out,
         ):
             pending = getattr(_QSA_PREFILL_WINDOW_CTX, "pending", None)
+            pending_vec = getattr(_QSA_PREFILL_WINDOW_CTX, "pending_vec", None)
             _QSA_PREFILL_WINDOW_CTX.pending = None
+            _QSA_PREFILL_WINDOW_CTX.pending_vec = None
             eff_visible = visible_blocks
             if pending is not None:
                 n_pre, win_blocks = pending
@@ -3323,6 +3585,18 @@ def _patch_qsa_kv_quant() -> None:
                 if 0 < n_pre <= total_rows and win_blocks < block_topk:
                     eff_visible = visible_blocks.clone()
                     eff_visible[total_rows - n_pre:].clamp_(max=win_blocks)
+            elif pending_vec is not None:
+                n_pre, eff_vec = pending_vec
+                total_rows = int(visible_blocks.shape[0])
+                if 0 < n_pre <= total_rows and int(eff_vec.shape[0]) == n_pre:
+                    eff_visible = visible_blocks.clone()
+                    eff_visible[total_rows - n_pre:].copy_(eff_vec.to(visible_blocks.dtype))
+                    fg = getattr(_QSA_PREFILL_WINDOW_CTX, "fresh_grouped", None)
+                    if fg is not None and n_pre == total_rows:
+                        sub_lo_t = fg[0]
+                        _QSA_PREFILL_WINDOW_CTX.paged_lpos = query_positions.index_select(
+                            0, sub_lo_t.long()
+                        ).to(torch.int32)
             return orig_idx_expand(
                 block_indices,
                 query_positions,
@@ -3429,6 +3703,20 @@ def _patch_qsa_kv_quant() -> None:
         if kv_cfg.is_fp8 and torch.cuda.is_available() and not current_platform.has_device_capability(89):
             kv_cfg = build_qsa_kv_config("k8v8", head_dim=head_dim)
 
+        # Optional native FP8 QSA Lightning Indexer (`KAILLM_QWEN4_INDEXER_KV_DTYPE=fp8` on sm_89+):
+        # 2x faster FP8 Tensor-Core indexer scoring + 2x smaller compressed indexer KV cache!
+        idx_dt_env = os.environ.get("KAILLM_QWEN4_INDEXER_KV_DTYPE", "").strip().lower()
+        attn_cfg = getattr(vllm_config, "attention_config", None)
+        if (
+            idx_dt_env in ("fp8", "fp8_e4m3")
+            and attn_cfg is not None
+            and hasattr(attn_cfg, "indexer_kv_dtype")
+            and current_platform.has_device_capability(89)
+        ):
+            try:
+                attn_cfg.indexer_kv_dtype = "fp8"
+            except Exception:
+                pass
         restore_cache_dtype = False
         if cache_config is not None and (
             orig_cache_dtype not in _STOCK_CACHE_DTYPES
@@ -3623,7 +3911,91 @@ def _patch_qsa_kv_quant() -> None:
         output_block_scale=None,
     ):
         state = getattr(layer, "_kaillm_qsa_kv_state", None)
+        fresh_data = getattr(_QSA_FRESH_PREFILL_CTX, "data", None)
+        _QSA_FRESH_PREFILL_CTX.data = None
+        fresh_grouped = getattr(_QSA_PREFILL_WINDOW_CTX, "fresh_grouped", None)
+        _QSA_PREFILL_WINDOW_CTX.fresh_grouped = None
+        paged_lpos = getattr(_QSA_PREFILL_WINDOW_CTX, "paged_lpos", None)
+        _QSA_PREFILL_WINDOW_CTX.paged_lpos = None
         if state is None:
+            allow_blk_prefill = (
+                os.environ.get("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            )
+            num_tokens_stock = int(attn_metadata.num_actual_tokens)
+            if (
+                allow_blk_prefill
+                and fresh_grouped is not None
+                and paged_lpos is not None
+                and num_tokens_stock > 0
+                and int(fresh_grouped[8]) == num_tokens_stock
+                and output_scale is None
+                and output_block_scale is None
+                and query.dtype == torch.bfloat16
+                and self.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
+            ):
+                key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+                k_sc = v_sc = None
+                if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                    if current_platform.has_device_capability(89):
+                        key_cache = key_cache.view(torch.float8_e4m3fn)
+                        value_cache = value_cache.view(torch.float8_e4m3fn)
+                        k_sc = layer._k_scale_float
+                        v_sc = layer._v_scale_float
+                if key_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                    (
+                        sub_lo,
+                        sub_hi,
+                        _sub_rb,
+                        sub_vis_lo,
+                        sub_parent,
+                        grp_blocks,
+                        tail_rows,
+                        cr_val,
+                        _n_pre_rows,
+                    ) = fresh_grouped
+                    output.zero_()
+                    sub_req = token_to_req[:num_tokens_stock].index_select(0, sub_lo.long()).to(torch.int32)
+                    qsa_paged_grouped_prefill(
+                        query[:num_tokens_stock],
+                        key_cache,
+                        value_cache,
+                        attn_metadata.block_table,
+                        sub_lo,
+                        sub_hi,
+                        sub_req,
+                        paged_lpos,
+                        sub_vis_lo,
+                        sub_parent,
+                        grp_blocks,
+                        output=output[:num_tokens_stock],
+                        output_gate=output_gate[:num_tokens_stock],
+                        k_scale=k_sc,
+                        v_scale=v_sc,
+                        compress_ratio=cr_val,
+                    )
+                    if int(tail_rows.numel()) > 0:
+                        t_idx = tail_rows.long()
+                        tail_out = torch.empty(
+                            (int(t_idx.numel()), output.shape[1], output.shape[2]),
+                            dtype=output.dtype,
+                            device=output.device,
+                        )
+                        qsa_ops.qsa_sparse_paged_attention(
+                            query[:num_tokens_stock].index_select(0, t_idx),
+                            key_cache,
+                            value_cache,
+                            layer.topk_indices_buffer[:num_tokens_stock].index_select(0, t_idx),
+                            attn_metadata.block_table,
+                            token_to_req[:num_tokens_stock].index_select(0, t_idx),
+                            True,
+                            tail_out,
+                            k_scale=k_sc,
+                            v_scale=v_sc,
+                            output_gate=output_gate[:num_tokens_stock].index_select(0, t_idx),
+                        )
+                        output[:num_tokens_stock].index_copy_(0, t_idx, tail_out)
+                    return output
             return orig_forward_qsa(
                 self,
                 layer,
@@ -3646,6 +4018,64 @@ def _patch_qsa_kv_quant() -> None:
         num_tokens = attn_metadata.num_actual_tokens
         output.zero_()
         if num_tokens == 0:
+            return output
+        if (
+            fresh_data is not None
+            and fresh_data[0] is layer
+            and int(fresh_data[1].shape[0]) == num_tokens
+        ):
+            _, fresh_k, fresh_v, req_bases = fresh_data
+            if fresh_grouped is not None and int(fresh_grouped[8]) == num_tokens:
+                (
+                    sub_lo,
+                    sub_hi,
+                    sub_rb,
+                    sub_vis_lo,
+                    sub_parent,
+                    grp_blocks,
+                    tail_rows,
+                    cr_val,
+                    _n_pre_rows,
+                ) = fresh_grouped
+                qsa_bf16_grouped_fresh_prefill(
+                    query[:num_tokens],
+                    fresh_k,
+                    fresh_v,
+                    sub_lo,
+                    sub_hi,
+                    sub_rb,
+                    sub_vis_lo,
+                    sub_parent,
+                    grp_blocks,
+                    output=output[:num_tokens],
+                    output_gate=output_gate[:num_tokens],
+                    compress_ratio=cr_val,
+                )
+                if int(tail_rows.numel()) > 0:
+                    qsa_bf16_exact_fresh_prefill(
+                        query[:num_tokens],
+                        fresh_k,
+                        fresh_v,
+                        layer.topk_indices_buffer[:num_tokens],
+                        tail_rows,
+                        token_to_req[:num_tokens],
+                        req_bases,
+                        output=output[:num_tokens],
+                        output_gate=output_gate[:num_tokens],
+                    )
+            else:
+                all_rows = torch.arange(num_tokens, dtype=torch.int32, device=query.device)
+                qsa_bf16_exact_fresh_prefill(
+                    query[:num_tokens],
+                    fresh_k,
+                    fresh_v,
+                    layer.topk_indices_buffer[:num_tokens],
+                    all_rows,
+                    token_to_req[:num_tokens],
+                    req_bases,
+                    output=output[:num_tokens],
+                    output_gate=output_gate[:num_tokens],
+                )
             return output
         qsa_kv_quant_attention(
             query[:num_tokens],
@@ -3696,6 +4126,7 @@ def _patch_qsa_kv_quant() -> None:
                 warm_kw["state_row_width"] = int(raw_t.shape[-1])
             if torch.is_tensor(comp_t) and comp_t.ndim >= 2 and comp_t.numel() > 0:
                 warm_kw["comp_page_size"] = int(comp_t.shape[1])
+                warm_kw["indexer_dtype"] = comp_t.dtype
             if raw_c is not None and getattr(raw_c, "rope_position_cache", None) is not None:
                 warm_kw["rope_pos_offset"] = getattr(raw_c, "rope_position_offset", None)
         if pre_rot_set:
@@ -3740,6 +4171,30 @@ def _patch_qsa_kv_quant() -> None:
                     )
                     if res:
                         results.extend(res)
+                # Warm block-shared paged prefill + scatter kernel for stock BF16/FP8 QSA too!
+                try:
+                    ref_attn = live_attns[0]
+                    hd = int(getattr(ref_attn, "head_dim", 256))
+                    cr_w = int(getattr(getattr(ref_attn, "indexer", None), "compress_ratio", 4))
+                    kc_w, vc_w = stock_kv.transpose(1, 2).split(hd, dim=-1)
+                    if getattr(ref_attn, "kv_cache_dtype", "auto") in ("fp8", "fp8_e4m3") and current_platform.has_device_capability(89):
+                        kc_w = kc_w.view(torch.float8_e4m3fn)
+                        vc_w = vc_w.view(torch.float8_e4m3fn)
+                    if kc_w.dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                        q_w = torch.zeros((1, num_query_heads, hd), dtype=torch.bfloat16, device=dev)
+                        g_w = torch.zeros_like(q_w)
+                        o_w = torch.empty_like(q_w)
+                        z1 = torch.zeros((1,), dtype=torch.int32, device=dev)
+                        o1 = torch.ones((1,), dtype=torch.int32, device=dev)
+                        gb1 = torch.full((1, 4), -1, dtype=torch.int32, device=dev)
+                        qsa_paged_grouped_prefill(
+                            q_w, kc_w, vc_w, block_table, z1, o1, z1, z1, z1, z1, gb1,
+                            output=o_w, output_gate=g_w, compress_ratio=cr_w,
+                        )
+                        bi_w = torch.full((1, max(1, selection_width // max(1, cr_w))), -1, dtype=torch.int32, device=dev)
+                        qsa_scatter_grouped_blocks(z1, z1, z1, z1, gb1, bi_w, bi_w, bi_w.shape[1])
+                except Exception as exc:
+                    logger.warning("qsa_paged_grouped_prefill warmup skipped: %s", exc)
                 ran_any = True
 
         # Warm each distinct custom-packed (mode, slot_bytes, shadow_cfg, selection_width) bucket so

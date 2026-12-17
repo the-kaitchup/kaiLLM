@@ -4306,6 +4306,278 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("candidate_ids[:, :-2, 0:1, None] == candidate_ids[:, 2:, None, :]", rp_src)
         self.assertIn("candidate_ids[:, :-3, 0:1, None] == candidate_ids[:, 3:, None, :]", rp_src)
 
+    def test_qsa_prefill_grouped_topk_config_and_scatter(self):
+        """Breakthrough A (#493): verify grouped_topk config parsing & scatter across all chunk residues."""
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KAILLM_QWEN4_QSA_PREFILL_MODE", None)
+            self.assertEqual(rp._parse_qsa_prefill_grouped_config(2048, 4), (False, 0, 0, 0))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "KAILLM_QWEN4_QSA_PREFILL_MODE": "grouped_topk",
+                "KAILLM_QWEN4_QSA_PREFILL_GROUP": "16",
+                "KAILLM_QWEN4_QSA_PREFILL_EXACT_TAIL": "64",
+                "KAILLM_QWEN4_QSA_PREFILL_BUDGET": "384",
+            },
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_qsa_prefill_grouped_config(512, 4), (True, 16, 64, 96))
+
+        # Test qsa_scatter_grouped_blocks across ALL 4 chunked-prefill residues (p % 4 in {0,1,2,3})
+        cr = 4
+        grp_size = 16
+        eff_block_topk = 12
+        block_topk = 16
+        k_far = eff_block_topk - (grp_size // cr)  # 8
+        for base_pos in (0, 80, 81, 82, 83):
+            n_rows = 48
+            exact_tail = 8
+            p_len = n_rows - exact_tail
+            lpos = torch.arange(base_pos, base_pos + n_rows, dtype=torch.int32)
+            vis = (lpos + 1) // cr
+            n_grp = (p_len + grp_size - 1) // grp_size
+            row_is_tail = torch.zeros(n_rows, dtype=torch.int32)
+            row_src_idx = torch.zeros(n_rows, dtype=torch.int32)
+            row_vis_lo = torch.zeros(n_rows, dtype=torch.int32)
+            grp_blocks = torch.full((n_grp, k_far), -1, dtype=torch.int32)
+            for g in range(n_grp):
+                g_lo = g * grp_size
+                g_hi = min(g_lo + grp_size, p_len)
+                v_probe = (g_lo + cr - 1) if (g_hi - g_lo >= cr) else g_lo
+                v_lo = max(0, int(vis[v_probe].item()) - 1)
+                self.assertEqual(v_lo, int(lpos[g_lo].item()) // cr)
+                n_pick = min(v_lo, k_far)
+                if n_pick > 0:
+                    # Pick deterministic distant blocks strictly < v_lo (include block 0 sink + top blocks)
+                    picks = sorted(set([0] + list(range(max(0, v_lo - n_pick + 1), v_lo))))[:n_pick]
+                    grp_blocks[g, : len(picks)] = torch.tensor(picks, dtype=torch.int32)
+                for t in range(g_lo, g_hi):
+                    row_src_idx[t] = g
+                    row_vis_lo[t] = v_lo
+            tail_blocks = torch.full((exact_tail, eff_block_topk), -1, dtype=torch.int32)
+            for ti in range(exact_tail):
+                r = p_len + ti
+                row_is_tail[r] = 1
+                row_src_idx[r] = ti
+                v_t = int(vis[r].item())
+                cnt = min(v_t, eff_block_topk)
+                tail_blocks[ti, :cnt] = torch.arange(v_t - cnt, v_t, dtype=torch.int32)
+
+            out_bi = torch.full((n_rows, block_topk), -99, dtype=torch.int32)
+            eff_vis = kvq.qsa_scatter_grouped_blocks(
+                row_is_tail, row_src_idx, row_vis_lo, vis, grp_blocks, tail_blocks, out_bi, eff_block_topk
+            )
+            for r in range(n_rows):
+                v_t = int(vis[r].item())
+                ev = int(eff_vis[r].item())
+                self.assertLessEqual(ev, min(v_t, eff_block_topk))
+                row_vals = out_bi[r, :ev].tolist()
+                self.assertEqual(len(row_vals), len(set(row_vals)), f"Duplicate block at base={base_pos} r={r}")
+                for b in row_vals:
+                    self.assertGreaterEqual(b, 0)
+                    self.assertLess(b, v_t)
+                # Ensure all trailing columns beyond eff_vis are -1 (zero garbage)
+                self.assertTrue(all(x == -1 for x in out_bi[r, ev:].tolist()))
+
+    def test_qsa_bf16_fresh_and_paged_grouped_prefill_parity_and_needle(self):
+        """Breakthrough A (#493): numerical parity, strict causality, non-contiguous V, & needle recall."""
+        from vllm_gguf_plugin.qwen4 import qsa_kv_quant as kvq
+        torch.manual_seed(42)
+        T, Hq, Hkv, D = 96, 16, 2, 64
+        cr = 4
+        G = 16
+        # Non-contiguous V slice matching `main_qkv[:, v_off : v_off + hk * d].view(T, hk, d)`
+        main_qkv = torch.randn((T, (2 * Hq + 2 * Hkv) * D), dtype=torch.bfloat16) * 0.2
+        v_off = (2 * Hq + Hkv) * D
+        fresh_v = main_qkv[:, v_off : v_off + Hkv * D].view(T, Hkv, D)
+        self.assertFalse(fresh_v.is_contiguous())
+        query = torch.randn((T, Hq, D), dtype=torch.bfloat16) * 0.2
+        fresh_k = torch.randn((T, Hkv, D), dtype=torch.bfloat16) * 0.2
+        gate = torch.randn((T, Hq, D), dtype=torch.bfloat16) * 0.5
+
+        # Exact dense causal BF16 reference across 2 requests [0..48) and [48..96)
+        ref_out = torch.zeros_like(query)
+        scale = D ** -0.5
+        for rb, re in ((0, 48), (48, 96)):
+            for t in range(rb, re):
+                for hq in range(Hq):
+                    hkv = hq // (Hq // Hkv)
+                    k_sub = fresh_k[rb : t + 1, hkv].float()
+                    v_sub = fresh_v[rb : t + 1, hkv].float()
+                    sc = (k_sub @ query[t, hq].float()) * scale
+                    pr = torch.softmax(sc, dim=0)
+                    ov = (pr @ v_sub).to(torch.bfloat16).float() * torch.sigmoid(gate[t, hq].float())
+                    ref_out[t, hq] = ov.to(torch.bfloat16)
+
+        # 1. Full-visibility parity for qsa_bf16_grouped_fresh_prefill + qsa_bf16_exact_fresh_prefill
+        # Prefix groups cover [0..32) and [48..80), exact tail covers [32..48) and [80..96)
+        sub_lo, sub_hi, sub_rb, sub_vis_lo, sub_parent = [], [], [], [], []
+        k_far = 16  # >= max vis_lo (8), so all prior blocks are selected -> exact dense parity!
+        grp_blocks_rows = []
+        for rb in (0, 48):
+            for off in (0, 16):
+                g_id = len(grp_blocks_rows)
+                v_lo = off // cr
+                row_b = [-1] * k_far
+                for b in range(v_lo):
+                    row_b[b] = b
+                grp_blocks_rows.append(row_b)
+                sub_lo.append(rb + off)
+                sub_hi.append(rb + off + G)
+                sub_rb.append(rb)
+                sub_vis_lo.append(v_lo)
+                sub_parent.append(g_id)
+        grp_blocks = torch.tensor(grp_blocks_rows, dtype=torch.int32)
+        out_fresh = torch.zeros_like(query)
+        kvq.qsa_bf16_grouped_fresh_prefill(
+            query,
+            fresh_k,
+            fresh_v,
+            torch.tensor(sub_lo, dtype=torch.int32),
+            torch.tensor(sub_hi, dtype=torch.int32),
+            torch.tensor(sub_rb, dtype=torch.int32),
+            torch.tensor(sub_vis_lo, dtype=torch.int32),
+            torch.tensor(sub_parent, dtype=torch.int32),
+            grp_blocks,
+            output=out_fresh,
+            output_gate=gate,
+            compress_ratio=cr,
+        )
+        tail_rows = list(range(32, 48)) + list(range(80, 96))
+        t2r = torch.tensor([0] * 48 + [1] * 48, dtype=torch.int32)
+        req_bases = torch.tensor([0, 48], dtype=torch.int32)
+        sel_w = 64
+        logical_idx = torch.full((T, sel_w + 1), -1, dtype=torch.int32)
+        logical_idx[:, sel_w] = 0
+        for t in tail_rows:
+            rb = 0 if t < 48 else 48
+            cnt = (t - rb) + 1
+            logical_idx[t, :cnt] = torch.arange(cnt, dtype=torch.int32)
+            logical_idx[t, sel_w] = cnt
+        kvq.qsa_bf16_exact_fresh_prefill(
+            query,
+            fresh_k,
+            fresh_v,
+            logical_idx,
+            torch.tensor(tail_rows, dtype=torch.int32),
+            t2r,
+            req_bases,
+            output=out_fresh,
+            output_gate=gate,
+        )
+        max_err = (out_fresh.float() - ref_out.float()).abs().max().item()
+        self.assertLess(max_err, 5e-3, f"Fresh grouped+exact prefill mismatch: {max_err}")
+
+        # 2. Paged BF16 block-shared prefill parity (with non-trivial page shuffling & k/v scales)
+        page_size = 16
+        k_cache = torch.zeros((8, page_size, Hkv, D), dtype=torch.bfloat16)
+        v_cache = torch.zeros((8, page_size, Hkv, D), dtype=torch.bfloat16)
+        block_table = torch.tensor([[5, 2, 7], [1, 6, 3]], dtype=torch.int32)
+        for req_id, rb in enumerate((0, 48)):
+            for pos in range(48):
+                pb = int(block_table[req_id, pos // page_size].item())
+                po = pos % page_size
+                k_cache[pb, po] = fresh_k[rb + pos]
+                v_cache[pb, po] = fresh_v[rb + pos]
+        out_paged = torch.zeros_like(query)
+        sub_req = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+        sub_lpos = torch.tensor([0, 16, 0, 16], dtype=torch.int32)
+        kvq.qsa_paged_grouped_prefill(
+            query,
+            k_cache,
+            v_cache,
+            block_table,
+            torch.tensor(sub_lo, dtype=torch.int32),
+            torch.tensor(sub_hi, dtype=torch.int32),
+            sub_req,
+            sub_lpos,
+            torch.tensor(sub_vis_lo, dtype=torch.int32),
+            torch.tensor(sub_parent, dtype=torch.int32),
+            grp_blocks,
+            output=out_paged,
+            output_gate=gate,
+            k_scale=1.0,
+            v_scale=1.0,
+            compress_ratio=cr,
+        )
+        for s_idx in range(len(sub_lo)):
+            lo_i, hi_i = sub_lo[s_idx], sub_hi[s_idx]
+            err_p = (out_paged[lo_i:hi_i].float() - ref_out[lo_i:hi_i].float()).abs().max().item()
+            self.assertLess(err_p, 5e-3, f"Paged grouped prefill mismatch at sub {s_idx}: {err_p}")
+
+        # 3. Strict causality: corrupting future tokens [16..48) MUST NOT change output at [0..16)
+        fresh_k_mut = fresh_k.clone()
+        fresh_v_mut = fresh_v.clone()
+        fresh_k_mut[16:48] = 9.0
+        fresh_v_mut[16:48] = -9.0
+        out_causal = torch.zeros_like(query)
+        kvq.qsa_bf16_grouped_fresh_prefill(
+            query,
+            fresh_k_mut,
+            fresh_v_mut,
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([16], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            grp_blocks,
+            output=out_causal,
+            output_gate=gate,
+            compress_ratio=cr,
+        )
+        self.assertEqual((out_causal[:16] - out_fresh[:16]).abs().max().item(), 0.0)
+
+        # 4. Distant LongCtx needle-in-haystack recall: needle at pos 5 (block 1), query at pos 80
+        T_n = 96
+        q_n = torch.zeros((T_n, Hq, D), dtype=torch.bfloat16)
+        k_n = torch.zeros((T_n, Hkv, D), dtype=torch.bfloat16)
+        v_n = torch.zeros((T_n, Hkv, D), dtype=torch.bfloat16)
+        needle_dir = torch.randn((D,), dtype=torch.float32)
+        needle_dir = (needle_dir / needle_dir.norm()).to(torch.bfloat16)
+        needle_val = torch.randn((D,), dtype=torch.float32)
+        needle_val = (needle_val / needle_val.norm()).to(torch.bfloat16)
+        k_n[5, :, :] = needle_dir * 8.0
+        v_n[5, :, :] = needle_val
+        q_n[80:96, :, :] = needle_dir * 8.0
+        out_n = torch.zeros_like(q_n)
+        # Only block 1 selected out of 20 distant blocks -> must still nail the distant needle!
+        kvq.qsa_bf16_grouped_fresh_prefill(
+            q_n,
+            k_n,
+            v_n,
+            torch.tensor([80], dtype=torch.int32),
+            torch.tensor([96], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([20], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([[1, -1, -1, -1]], dtype=torch.int32),
+            output=out_n,
+            output_gate=None,
+            compress_ratio=cr,
+        )
+        cos_sim = torch.nn.functional.cosine_similarity(
+            out_n[85, 0].float(), needle_val.float(), dim=0
+        ).item()
+        self.assertGreater(cos_sim, 0.999, f"Distant needle recall failed: cos={cos_sim}")
+
+        # 5. Verify zero stride_* in do_not_specialize on all 4 new kernels & FP8 indexer env wiring
+        kvq_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "qsa_kv_quant.py"
+        ).read_text(encoding="utf-8")
+        for line in kvq_src.splitlines():
+            if "do_not_specialize=" in line:
+                self.assertNotIn("stride_", line, f"Never specialize away strides: {line}")
+        rp_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "runtime_patches.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("KAILLM_QWEN4_INDEXER_KV_DTYPE", rp_src)
+        self.assertIn("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL", rp_src)
+        self.assertIn("qsa_paged_grouped_prefill", rp_src)
+
 
 if __name__ == "__main__":
     unittest.main()

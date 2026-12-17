@@ -1546,6 +1546,7 @@ if HAS_TRITON:
         stride_sh_kv_h,
         stride_sh_kv_b,
         num_reqs,
+        fresh_k_out_ptr,
         # --- Constexpr specialization ---
         HQ: tl.constexpr,
         D: tl.constexpr,
@@ -1578,6 +1579,7 @@ if HAS_TRITON:
         SINK_CAP: tl.constexpr,
         RECENT_CAP: tl.constexpr,
         PRE_ROTATE_Q: tl.constexpr,
+        SAVE_FRESH_K: tl.constexpr,
     ) -> None:
         pid = tl.program_id(0)
         num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
@@ -1628,6 +1630,12 @@ if HAS_TRITON:
             vec = tl.where(in_rot, rot_val, y_bf16)
 
             if is_k:
+                if SAVE_FRESH_K:
+                    k_out_off = (token * MAIN_HK + kv_head) * MAIN_D
+                    tl.store(
+                        fresh_k_out_ptr + k_out_off + dims,
+                        vec.to(fresh_k_out_ptr.dtype.element_ty),
+                    )
                 slot = tl.load(main_slots_ptr + token).to(tl.int64)
                 total_main_slots = num_main_blocks.to(tl.int64) * MAIN_PAGE_SIZE
                 if slot >= 0 and slot < total_main_slots:
@@ -2482,6 +2490,7 @@ def qsa_prepare_quant(
     token_to_req: torch.Tensor | None = None,
     seq_lens: torch.Tensor | None = None,
     pre_rotate_q: bool = True,
+    fresh_k_out: torch.Tensor | None = None,
     _tile_h_q_override: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused QSA indexer prepare + main QK-norm/RoPE/gate + quantized KV store.
@@ -2633,6 +2642,7 @@ def qsa_prepare_quant(
         stride_sh_kv_h,
         stride_sh_kv_b,
         num_reqs,
+        fresh_k_out if fresh_k_out is not None else main_q_out,
         HQ=num_q_heads,
         D=head_dim,
         TILE_T_Q=TILE_T_Q,
@@ -2664,6 +2674,7 @@ def qsa_prepare_quant(
         SINK_CAP=sink_cap,
         RECENT_CAP=recent_cap,
         PRE_ROTATE_Q=pre_rotate_q,
+        SAVE_FRESH_K=(fresh_k_out is not None),
         num_warps=4,
     )
     return main_q_out, main_gate_out
@@ -2865,6 +2876,7 @@ def warmup_qsa_kv_quant(
     rope_pos_offset: int | None = None,
     state_row_width: int | None = None,
     pre_rotate_modes: tuple[bool, ...] = (True, False),
+    indexer_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[tuple[str, int, int], ...]:
     """Ensure all layer states are GPU-resident and JIT-compile all reachable store/prepare/split-K/merge kernels."""
     state_list = [states] if isinstance(states, QSAKVLayerState) else list(states)
@@ -2901,7 +2913,7 @@ def warmup_qsa_kv_quant(
         cos_sin = torch.zeros((16, index_head_dim // 2), dtype=torch.bfloat16, device=dev)
         idx_qn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
         idx_kn = torch.zeros((index_head_dim,), dtype=torch.bfloat16, device=dev)
-        idx_q_out = torch.empty((1, index_n_heads, index_head_dim), dtype=torch.bfloat16, device=dev)
+        idx_q_out = torch.empty((1, index_n_heads, index_head_dim), dtype=indexer_dtype, device=dev)
         st_width = (
             int(state_row_width)
             if state_row_width is not None
@@ -2912,30 +2924,55 @@ def warmup_qsa_kv_quant(
         st_bt = torch.zeros((1, 1), dtype=torch.int32, device=dev)
         qsl = torch.tensor([0, 1], dtype=torch.int32, device=dev)
         lpos_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
-        comp_cache = torch.zeros((1, comp_page_size, index_head_dim), dtype=torch.bfloat16, device=dev)
+        comp_cache = torch.zeros((1, comp_page_size, index_head_dim), dtype=indexer_dtype, device=dev)
         comp_slots = torch.full((1,), -1, dtype=torch.int64, device=dev)
         k_work = torch.full((1, 2), -1, dtype=torch.int32, device=dev)
         main_qkv = torch.zeros((1, 2 * (num_query_heads + num_kv_heads) * cfg.head_dim), dtype=torch.bfloat16, device=dev)
         main_qn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
         main_kn = torch.zeros((cfg.head_dim,), dtype=torch.bfloat16, device=dev)
         main_kv = kv_cache.transpose(1, 2)
+        fresh_k_warm = torch.empty((1, num_kv_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         for tile_h_q in (2, 4):
             for use_sh in (False, True) if state.shadow is not None else (False,):
-                qsa_prepare_quant(
-                    idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
-                    idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
-                    comp_cache, comp_slots, k_work,
-                    compress_ratio=compress_ratio,
-                    mrope_section=mrope_section,
-                    rope_pos_offset=rope_pos_offset,
-                    main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
-                    main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
-                    state=state,
-                    token_to_req=t2r_1 if use_sh else None,
-                    seq_lens=slens if use_sh else None,
-                    pre_rotate_q=True,
-                    _tile_h_q_override=tile_h_q,
-                )
+                for pre_r, fk in ((True, None), (False, fresh_k_warm)):
+                    qsa_prepare_quant(
+                        idx_q, idx_k, idx_pos, cos_sin, idx_qn, idx_kn, 1e-6,
+                        idx_q_out, st_cache, st_slots, st_bt, qsl, lpos_i32,
+                        comp_cache, comp_slots, k_work,
+                        compress_ratio=compress_ratio,
+                        mrope_section=mrope_section,
+                        rope_pos_offset=rope_pos_offset,
+                        main_qkv=main_qkv, main_q_norm_weight=main_qn, main_k_norm_weight=main_kn,
+                        main_eps=1e-6, main_kv_cache=main_kv, main_slot_mapping=slots,
+                        state=state,
+                        token_to_req=t2r_1 if use_sh else None,
+                        seq_lens=slens if use_sh else None,
+                        pre_rotate_q=pre_r,
+                        fresh_k_out=fk,
+                        _tile_h_q_override=tile_h_q,
+                    )
+        # Warm fresh-BF16 block-shared & exact prefill Triton kernels (zero PP1 cold JIT!).
+        q_w = torch.zeros((1, num_query_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
+        g_w = torch.zeros_like(q_w)
+        o_w = torch.empty_like(q_w)
+        v_w = main_qkv[:, (2 * num_query_heads + num_kv_heads) * cfg.head_dim :].view(
+            1, num_kv_heads, cfg.head_dim
+        )
+        z1 = torch.zeros((1,), dtype=torch.int32, device=dev)
+        o1 = torch.ones((1,), dtype=torch.int32, device=dev)
+        gb1 = torch.full((1, 4), -1, dtype=torch.int32, device=dev)
+        qsa_bf16_grouped_fresh_prefill(
+            q_w, fresh_k_warm, v_w, z1, o1, z1, z1, z1, gb1,
+            output=o_w, output_gate=g_w, compress_ratio=compress_ratio,
+        )
+        li1 = torch.full((1, selection_width + 1), -1, dtype=torch.int32, device=dev)
+        li1[:, -1] = 0
+        qsa_bf16_exact_fresh_prefill(
+            q_w, fresh_k_warm, v_w, li1, z1, z1, z1,
+            output=o_w, output_gate=g_w,
+        )
+        bi_w = torch.full((1, max(1, selection_width // max(1, compress_ratio))), -1, dtype=torch.int32, device=dev)
+        qsa_scatter_grouped_blocks(z1, z1, z1, z1, gb1, bi_w, bi_w, bi_w.shape[1])
     except Exception as exc:
         logger.warning("qsa_prepare_quant warmup skipped: %s", exc)
 
@@ -3374,3 +3411,896 @@ def record_draft_recent_token(
         if rs < 0:
             continue
         recent_buf[rs, slot] = int(sampled_local[t].item())
+
+
+# ---------------------------------------------------------------------------
+# Breakthrough A (#493): Indexer-Guided Block-Shared Fresh-BF16 QSA Prefill
+# ---------------------------------------------------------------------------
+# Accelerates QSA prefill WITHOUT blinding LongCtx (zero target weight mod / zero pruning):
+#   1. `_qsa_scatter_grouped_blocks_kernel`: broadcasts group-level Lightning-Indexer top-k
+#      distant blocks (< vis_lo) + exact causal intra-group local blocks ([vis_lo, v_t))
+#      into `block_indices[N, block_topk]` with zero duplicates and zero -1 holes.
+#   2. `_qsa_bf16_grouped_prefill_kernel`: BF16 Tensor-Core sparse prefill sharing one
+#      contiguous K/V load across BLOCK_Q=16 queries (16x less HBM traffic, 0 tq25 dequant).
+#   3. `_qsa_bf16_exact_prefill_kernel`: BF16 Tensor-Core exact sparse prefill for exact-tail
+#      tokens (and G=1 fresh prefill), eliminating quantized-KV dequant on fresh prompts.
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_rows", "k_far", "eff_block_topk", "block_topk"])
+    def _qsa_scatter_grouped_blocks_kernel(
+        row_is_tail_ptr,
+        row_src_idx_ptr,
+        row_vis_lo_ptr,
+        visible_blocks_ptr,
+        grp_blocks_ptr,
+        tail_blocks_ptr,
+        block_indices_ptr,
+        eff_visible_ptr,
+        stride_gb,
+        stride_tb,
+        stride_out,
+        num_rows,
+        k_far,
+        eff_block_topk,
+        block_topk,
+        BLOCK_C: tl.constexpr,
+    ) -> None:
+        row = tl.program_id(0)
+        if row >= num_rows:
+            return
+        is_tail = tl.load(row_is_tail_ptr + row)
+        src = tl.load(row_src_idx_ptr + row).to(tl.int64)
+        v_t = tl.load(visible_blocks_ptr + row)
+        cols = tl.arange(0, BLOCK_C)
+        in_out = cols < block_topk
+        if is_tail != 0:
+            in_eff = cols < eff_block_topk
+            val = tl.load(
+                tail_blocks_ptr + src * stride_tb + tl.minimum(cols, eff_block_topk - 1),
+                mask=in_eff,
+                other=-1,
+            )
+            val = tl.where(in_eff, val, -1)
+            tl.store(block_indices_ptr + row.to(tl.int64) * stride_out + cols, val, mask=in_out)
+            tl.store(eff_visible_ptr + row, tl.minimum(v_t, eff_block_topk))
+        else:
+            if v_t <= eff_block_topk:
+                val = tl.where(cols < v_t, cols, -1)
+                tl.store(block_indices_ptr + row.to(tl.int64) * stride_out + cols, val, mask=in_out)
+                tl.store(eff_visible_ptr + row, v_t)
+            else:
+                v_lo = tl.load(row_vis_lo_ptr + row)
+                n_local = tl.minimum(
+                    tl.maximum(0, v_t - v_lo),
+                    tl.maximum(0, eff_block_topk - k_far),
+                )
+                far_mask = cols < k_far
+                far_val = tl.load(
+                    grp_blocks_ptr + src * stride_gb + tl.minimum(cols, tl.maximum(1, k_far) - 1),
+                    mask=far_mask,
+                    other=-1,
+                )
+                loc_val = v_lo + (cols - k_far)
+                val = tl.where(
+                    far_mask,
+                    far_val,
+                    tl.where(cols < k_far + n_local, loc_val, -1),
+                )
+                tl.store(block_indices_ptr + row.to(tl.int64) * stride_out + cols, val, mask=in_out)
+                tl.store(eff_visible_ptr + row, tl.minimum(v_t, k_far + n_local))
+
+    @triton.jit(do_not_specialize=["k_far", "num_sub"])
+    def _qsa_bf16_grouped_prefill_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        gate_ptr,
+        out_ptr,
+        grp_lo_ptr,
+        grp_hi_ptr,
+        grp_req_base_ptr,
+        grp_vis_lo_ptr,
+        grp_parent_ptr,
+        grp_blocks_ptr,
+        softmax_scale,
+        stride_qt,
+        stride_qh,
+        stride_kt,
+        stride_kh,
+        stride_vt,
+        stride_vh,
+        stride_gt,
+        stride_gh,
+        stride_ot,
+        stride_oh,
+        stride_gb,
+        k_far,
+        num_sub,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        LOCAL_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        COMPRESS_RATIO: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ) -> None:
+        sub_id = tl.program_id(0)
+        hq = tl.program_id(1)
+        if sub_id >= num_sub:
+            return
+        hkv = hq // GROUP_SIZE
+        g_lo = tl.load(grp_lo_ptr + sub_id)
+        g_hi = tl.load(grp_hi_ptr + sub_id)
+        req_base = tl.load(grp_req_base_ptr + sub_id)
+        vis_lo = tl.load(grp_vis_lo_ptr + sub_id)
+        parent_g = tl.load(grp_parent_ptr + sub_id).to(tl.int64)
+
+        offs_q = tl.arange(0, BLOCK_Q)
+        offs_d = tl.arange(0, HEAD_DIM)
+        q_global = g_lo + offs_q
+        q_valid = q_global < g_hi
+        q_local_pos = q_global - req_base
+        safe_qg = tl.where(q_valid, q_global, 0).to(tl.int64)
+
+        q_tile = tl.load(
+            q_ptr + safe_qg[:, None] * stride_qt + hq.to(tl.int64) * stride_qh + offs_d[None, :],
+            mask=q_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+
+        m_i = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_Q, HEAD_DIM), dtype=tl.float32)
+
+        # Phase 1: Shared distant Lightning-Indexer blocks (< vis_lo, strictly causal for all queries)
+        BLOCKS_PER_TILE: tl.constexpr = BLOCK_N // COMPRESS_RATIO
+        offs_n = tl.arange(0, BLOCK_N)
+        blk_lane = offs_n // COMPRESS_RATIO
+        sub_lane = offs_n % COMPRESS_RATIO
+        num_far = tl.minimum(vis_lo, k_far)
+        for b0 in range(0, num_far, BLOCKS_PER_TILE):
+            b_col = b0 + blk_lane
+            b_in = b_col < num_far
+            blk_id = tl.load(
+                grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
+                mask=b_in,
+                other=-1,
+            )
+            tok_local = blk_id * COMPRESS_RATIO + sub_lane
+            tok_valid = b_in & (blk_id >= 0) & (blk_id < vis_lo)
+            tok_global = tl.where(tok_valid, req_base + tok_local, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_ptr + tok_global[:, None] * stride_kt + hkv.to(tl.int64) * stride_kh + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * softmax_scale
+            ok = q_valid[:, None] & tok_valid[None, :] & (tok_local[None, :] <= q_local_pos[:, None])
+            qk = tl.where(ok, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            has_any = m_new > -1.0e20
+            alpha = tl.where(has_any & (m_i > -1.0e20), tl.exp(m_i - m_new), 0.0)
+            p = tl.where(ok, tl.exp(qk - m_new[:, None]), 0.0)
+            v_tile = tl.load(
+                v_ptr + tok_global[:, None] * stride_vt + hkv.to(tl.int64) * stride_vh + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile, out_dtype=tl.float32)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        # Phase 2: Exact contiguous causal intra-group tokens [vis_lo * COMPRESS_RATIO, g_hi - req_base)
+        local_start = vis_lo * COMPRESS_RATIO
+        local_end = g_hi - req_base
+        offs_loc = tl.arange(0, LOCAL_N)
+        for loc0 in range(local_start, local_end, LOCAL_N):
+            loc_pos = loc0 + offs_loc
+            loc_valid = loc_pos < local_end
+            loc_global = tl.where(loc_valid, req_base + loc_pos, 0).to(tl.int64)
+            k_loc = tl.load(
+                k_ptr + loc_global[:, None] * stride_kt + hkv.to(tl.int64) * stride_kh + offs_d[None, :],
+                mask=loc_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            qk = tl.dot(q_tile, tl.trans(k_loc), out_dtype=tl.float32) * softmax_scale
+            ok = q_valid[:, None] & loc_valid[None, :] & (loc_pos[None, :] <= q_local_pos[:, None])
+            qk = tl.where(ok, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            has_any = m_new > -1.0e20
+            alpha = tl.where(has_any & (m_i > -1.0e20), tl.exp(m_i - m_new), 0.0)
+            p = tl.where(ok, tl.exp(qk - m_new[:, None]), 0.0)
+            v_loc = tl.load(
+                v_ptr + loc_global[:, None] * stride_vt + hkv.to(tl.int64) * stride_vh + offs_d[None, :],
+                mask=loc_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_loc, out_dtype=tl.float32)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        out = acc * inv_l[:, None]
+        if HAS_GATE:
+            out = out.to(out_ptr.dtype.element_ty).to(tl.float32)
+            g_val = tl.load(
+                gate_ptr + safe_qg[:, None] * stride_gt + hq.to(tl.int64) * stride_gh + offs_d[None, :],
+                mask=q_valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            out = out * tl.sigmoid(g_val)
+        tl.store(
+            out_ptr + safe_qg[:, None] * stride_ot + hq.to(tl.int64) * stride_oh + offs_d[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=q_valid[:, None],
+        )
+
+    @triton.jit(do_not_specialize=["k_far", "num_sub", "num_cache_blocks", "page_table_width"])
+    def _qsa_paged_grouped_prefill_kernel(
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        block_table_ptr,
+        gate_ptr,
+        out_ptr,
+        grp_lo_ptr,
+        grp_hi_ptr,
+        grp_req_ptr,
+        grp_lpos_base_ptr,
+        grp_vis_lo_ptr,
+        grp_parent_ptr,
+        grp_blocks_ptr,
+        softmax_scale,
+        v_out_scale,
+        stride_qt,
+        stride_qh,
+        stride_kb,
+        stride_kp,
+        stride_kh,
+        stride_vb,
+        stride_vp,
+        stride_vh,
+        stride_bt,
+        stride_gt,
+        stride_gh,
+        stride_ot,
+        stride_oh,
+        stride_gb,
+        k_far,
+        num_sub,
+        num_cache_blocks,
+        page_table_width,
+        PAGE_SIZE: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        LOCAL_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        COMPRESS_RATIO: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ) -> None:
+        sub_id = tl.program_id(0)
+        hq = tl.program_id(1)
+        if sub_id >= num_sub:
+            return
+        hkv = hq // GROUP_SIZE
+        g_lo = tl.load(grp_lo_ptr + sub_id)
+        g_hi = tl.load(grp_hi_ptr + sub_id)
+        req_id = tl.load(grp_req_ptr + sub_id).to(tl.int64)
+        lpos_base = tl.load(grp_lpos_base_ptr + sub_id)
+        vis_lo = tl.load(grp_vis_lo_ptr + sub_id)
+        parent_g = tl.load(grp_parent_ptr + sub_id).to(tl.int64)
+
+        offs_q = tl.arange(0, BLOCK_Q)
+        offs_d = tl.arange(0, HEAD_DIM)
+        q_global = g_lo + offs_q
+        q_valid = q_global < g_hi
+        q_lpos = lpos_base + offs_q
+        safe_qg = tl.where(q_valid, q_global, 0).to(tl.int64)
+
+        q_tile = tl.load(
+            q_ptr + safe_qg[:, None] * stride_qt + hq.to(tl.int64) * stride_qh + offs_d[None, :],
+            mask=q_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+
+        m_i = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_Q, HEAD_DIM), dtype=tl.float32)
+
+        # Phase 1: Shared distant Lightning-Indexer blocks (< vis_lo) from paged BF16/FP8 KV cache
+        BLOCKS_PER_TILE: tl.constexpr = BLOCK_N // COMPRESS_RATIO
+        offs_n = tl.arange(0, BLOCK_N)
+        blk_lane = offs_n // COMPRESS_RATIO
+        sub_lane = offs_n % COMPRESS_RATIO
+        num_far = tl.minimum(vis_lo, k_far)
+        bt_row = block_table_ptr + req_id * stride_bt
+        for b0 in range(0, num_far, BLOCKS_PER_TILE):
+            b_col = b0 + blk_lane
+            b_in = b_col < num_far
+            blk_id = tl.load(
+                grp_blocks_ptr + parent_g * stride_gb + tl.minimum(b_col, tl.maximum(1, k_far) - 1),
+                mask=b_in,
+                other=-1,
+            )
+            tok_lpos = blk_id * COMPRESS_RATIO + sub_lane
+            tok_valid = b_in & (blk_id >= 0) & (blk_id < vis_lo) & (tok_lpos >= 0)
+            safe_tlpos = tl.where(tok_valid, tok_lpos, 0)
+            l_page = safe_tlpos // PAGE_SIZE
+            p_off = (safe_tlpos % PAGE_SIZE).to(tl.int64)
+            tok_valid = tok_valid & (l_page < page_table_width)
+            p_page = tl.load(
+                bt_row + tl.minimum(l_page, tl.maximum(1, page_table_width) - 1),
+                mask=tok_valid,
+                other=-1,
+            )
+            tok_valid = tok_valid & (p_page >= 0) & (p_page < num_cache_blocks)
+            safe_pp = tl.where(tok_valid, p_page, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_cache_ptr
+                + safe_pp[:, None] * stride_kb
+                + p_off[:, None] * stride_kp
+                + hkv.to(tl.int64) * stride_kh
+                + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * softmax_scale
+            ok = q_valid[:, None] & tok_valid[None, :] & (tok_lpos[None, :] <= q_lpos[:, None])
+            qk = tl.where(ok, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            has_any = m_new > -1.0e20
+            alpha = tl.where(has_any & (m_i > -1.0e20), tl.exp(m_i - m_new), 0.0)
+            p = tl.where(ok, tl.exp(qk - m_new[:, None]), 0.0)
+            v_tile = tl.load(
+                v_cache_ptr
+                + safe_pp[:, None] * stride_vb
+                + p_off[:, None] * stride_vp
+                + hkv.to(tl.int64) * stride_vh
+                + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile, out_dtype=tl.float32)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        # Phase 2: Exact causal intra-group tokens [vis_lo * COMPRESS_RATIO, lpos_base + (g_hi - g_lo))
+        local_start = vis_lo * COMPRESS_RATIO
+        local_end = lpos_base + (g_hi - g_lo)
+        offs_loc = tl.arange(0, LOCAL_N)
+        for loc0 in range(local_start, local_end, LOCAL_N):
+            loc_pos = loc0 + offs_loc
+            loc_valid = (loc_pos >= 0) & (loc_pos < local_end)
+            safe_loc = tl.where(loc_valid, loc_pos, 0)
+            l_page = safe_loc // PAGE_SIZE
+            p_off = (safe_loc % PAGE_SIZE).to(tl.int64)
+            loc_valid = loc_valid & (l_page < page_table_width)
+            p_page = tl.load(
+                bt_row + tl.minimum(l_page, tl.maximum(1, page_table_width) - 1),
+                mask=loc_valid,
+                other=-1,
+            )
+            loc_valid = loc_valid & (p_page >= 0) & (p_page < num_cache_blocks)
+            safe_pp = tl.where(loc_valid, p_page, 0).to(tl.int64)
+            k_loc = tl.load(
+                k_cache_ptr
+                + safe_pp[:, None] * stride_kb
+                + p_off[:, None] * stride_kp
+                + hkv.to(tl.int64) * stride_kh
+                + offs_d[None, :],
+                mask=loc_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            qk = tl.dot(q_tile, tl.trans(k_loc), out_dtype=tl.float32) * softmax_scale
+            ok = q_valid[:, None] & loc_valid[None, :] & (loc_pos[None, :] <= q_lpos[:, None])
+            qk = tl.where(ok, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            has_any = m_new > -1.0e20
+            alpha = tl.where(has_any & (m_i > -1.0e20), tl.exp(m_i - m_new), 0.0)
+            p = tl.where(ok, tl.exp(qk - m_new[:, None]), 0.0)
+            v_loc = tl.load(
+                v_cache_ptr
+                + safe_pp[:, None] * stride_vb
+                + p_off[:, None] * stride_vp
+                + hkv.to(tl.int64) * stride_vh
+                + offs_d[None, :],
+                mask=loc_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_loc, out_dtype=tl.float32)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        inv_l = tl.where(l_i > 0.0, v_out_scale / l_i, 0.0)
+        out = acc * inv_l[:, None]
+        if HAS_GATE:
+            out = out.to(out_ptr.dtype.element_ty).to(tl.float32)
+            g_val = tl.load(
+                gate_ptr + safe_qg[:, None] * stride_gt + hq.to(tl.int64) * stride_gh + offs_d[None, :],
+                mask=q_valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            out = out * tl.sigmoid(g_val)
+        tl.store(
+            out_ptr + safe_qg[:, None] * stride_ot + hq.to(tl.int64) * stride_oh + offs_d[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=q_valid[:, None],
+        )
+
+    @triton.jit(do_not_specialize=["num_exact", "selection_width"])
+    def _qsa_bf16_exact_prefill_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        gate_ptr,
+        out_ptr,
+        logical_indices_ptr,
+        row_ids_ptr,
+        token_to_req_ptr,
+        req_base_ptr,
+        softmax_scale,
+        stride_qt,
+        stride_qh,
+        stride_kt,
+        stride_kh,
+        stride_vt,
+        stride_vh,
+        stride_gt,
+        stride_gh,
+        stride_ot,
+        stride_oh,
+        stride_li,
+        num_exact,
+        selection_width,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ) -> None:
+        idx = tl.program_id(0)
+        hkv = tl.program_id(1)
+        if idx >= num_exact:
+            return
+        row = tl.load(row_ids_ptr + idx).to(tl.int64)
+        req = tl.load(token_to_req_ptr + row)
+        req_base = tl.load(req_base_ptr + req)
+        valid_cnt = tl.load(logical_indices_ptr + row * stride_li + selection_width)
+
+        offs_h = tl.arange(0, BLOCK_M)
+        h_valid = offs_h < GROUP_SIZE
+        hq = hkv * GROUP_SIZE + tl.where(h_valid, offs_h, 0)
+        offs_d = tl.arange(0, HEAD_DIM)
+        q_tile = tl.load(
+            q_ptr + row * stride_qt + hq[:, None].to(tl.int64) * stride_qh + offs_d[None, :],
+            mask=h_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+        offs_n = tl.arange(0, BLOCK_N)
+        for c0 in range(0, valid_cnt, BLOCK_N):
+            c_idx = c0 + offs_n
+            c_in = c_idx < valid_cnt
+            tok_local = tl.load(
+                logical_indices_ptr + row * stride_li + tl.minimum(c_idx, tl.maximum(1, selection_width) - 1),
+                mask=c_in,
+                other=-1,
+            )
+            tok_valid = c_in & (tok_local >= 0)
+            tok_global = tl.where(tok_valid, req_base + tok_local, 0).to(tl.int64)
+            k_tile = tl.load(
+                k_ptr + tok_global[:, None] * stride_kt + hkv.to(tl.int64) * stride_kh + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            qk = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32) * softmax_scale
+            ok = h_valid[:, None] & tok_valid[None, :]
+            qk = tl.where(ok, qk, -float("inf"))
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            has_any = m_new > -1.0e20
+            alpha = tl.where(has_any & (m_i > -1.0e20), tl.exp(m_i - m_new), 0.0)
+            p = tl.where(ok, tl.exp(qk - m_new[:, None]), 0.0)
+            v_tile = tl.load(
+                v_ptr + tok_global[:, None] * stride_vt + hkv.to(tl.int64) * stride_vh + offs_d[None, :],
+                mask=tok_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile, out_dtype=tl.float32)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        out = acc * inv_l[:, None]
+        if HAS_GATE:
+            out = out.to(out_ptr.dtype.element_ty).to(tl.float32)
+            g_val = tl.load(
+                gate_ptr + row * stride_gt + hq[:, None].to(tl.int64) * stride_gh + offs_d[None, :],
+                mask=h_valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            out = out * tl.sigmoid(g_val)
+        tl.store(
+            out_ptr + row * stride_ot + hq[:, None].to(tl.int64) * stride_oh + offs_d[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=h_valid[:, None],
+        )
+
+
+def qsa_scatter_grouped_blocks(
+    row_is_tail: torch.Tensor,
+    row_src_idx: torch.Tensor,
+    row_vis_lo: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    grp_blocks: torch.Tensor,
+    tail_blocks: torch.Tensor,
+    block_indices: torch.Tensor,
+    eff_block_topk: int,
+) -> torch.Tensor:
+    """Scatter grouped distant blocks + exact causal local blocks into `block_indices`; return `eff_visible`."""
+    num_rows, block_topk = int(block_indices.shape[0]), int(block_indices.shape[1])
+    eff_visible = torch.empty((num_rows,), dtype=visible_blocks.dtype, device=block_indices.device)
+    if num_rows == 0:
+        return eff_visible
+    k_far = int(grp_blocks.shape[1]) if grp_blocks.ndim == 2 else 0
+    if HAS_TRITON and block_indices.is_cuda:
+        block_c = max(16, triton.next_power_of_2(block_topk))
+        _qsa_scatter_grouped_blocks_kernel[(num_rows,)](
+            row_is_tail,
+            row_src_idx,
+            row_vis_lo,
+            visible_blocks,
+            grp_blocks,
+            tail_blocks,
+            block_indices,
+            eff_visible,
+            grp_blocks.stride(0) if grp_blocks.numel() > 0 else 1,
+            tail_blocks.stride(0) if tail_blocks.numel() > 0 else 1,
+            block_indices.stride(0),
+            num_rows,
+            k_far,
+            int(eff_block_topk),
+            block_topk,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return eff_visible
+
+    # Exact CPU reference path
+    block_indices.fill_(-1)
+    for r in range(num_rows):
+        v_t = int(visible_blocks[r].item())
+        src = int(row_src_idx[r].item())
+        if int(row_is_tail[r].item()) != 0:
+            block_indices[r, :eff_block_topk] = tail_blocks[src, :eff_block_topk]
+            eff_visible[r] = min(v_t, eff_block_topk)
+        elif v_t <= eff_block_topk:
+            if v_t > 0:
+                block_indices[r, :v_t] = torch.arange(v_t, dtype=torch.int32, device=block_indices.device)
+            eff_visible[r] = v_t
+        else:
+            v_lo = int(row_vis_lo[r].item())
+            n_loc = min(max(0, v_t - v_lo), max(0, eff_block_topk - k_far))
+            if k_far > 0:
+                block_indices[r, :k_far] = grp_blocks[src, :k_far]
+            if n_loc > 0:
+                block_indices[r, k_far : k_far + n_loc] = torch.arange(
+                    v_lo, v_lo + n_loc, dtype=torch.int32, device=block_indices.device
+                )
+            eff_visible[r] = min(v_t, k_far + n_loc)
+    return eff_visible
+
+
+def qsa_bf16_grouped_fresh_prefill(
+    query: torch.Tensor,
+    fresh_k: torch.Tensor,
+    fresh_v: torch.Tensor,
+    grp_lo: torch.Tensor,
+    grp_hi: torch.Tensor,
+    grp_req_base: torch.Tensor,
+    grp_vis_lo: torch.Tensor,
+    grp_parent: torch.Tensor,
+    grp_blocks: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None = None,
+    compress_ratio: int = 4,
+) -> torch.Tensor:
+    """Block-shared BF16 Tensor-Core sparse prefill over contiguous fresh K/V (`BLOCK_Q=16`)."""
+    num_sub = int(grp_lo.shape[0])
+    if num_sub == 0:
+        return output
+    _, num_q_heads, head_dim = query.shape
+    num_kv_heads = int(fresh_k.shape[1])
+    group_size = num_q_heads // num_kv_heads
+    k_far = int(grp_blocks.shape[1]) if grp_blocks.ndim == 2 else 0
+    softmax_scale = head_dim ** -0.5
+    has_gate = output_gate is not None
+    gate_view = output_gate.view_as(output) if has_gate else output
+
+    if HAS_TRITON and query.is_cuda and fresh_k.is_cuda:
+        _qsa_bf16_grouped_prefill_kernel[(num_sub, num_q_heads)](
+            query,
+            fresh_k,
+            fresh_v,
+            gate_view,
+            output,
+            grp_lo,
+            grp_hi,
+            grp_req_base,
+            grp_vis_lo,
+            grp_parent,
+            grp_blocks,
+            softmax_scale,
+            query.stride(0),
+            query.stride(1),
+            fresh_k.stride(0),
+            fresh_k.stride(1),
+            fresh_v.stride(0),
+            fresh_v.stride(1),
+            gate_view.stride(0),
+            gate_view.stride(1),
+            output.stride(0),
+            output.stride(1),
+            grp_blocks.stride(0) if grp_blocks.numel() > 0 else 1,
+            k_far,
+            num_sub,
+            BLOCK_Q=16,
+            BLOCK_N=64,
+            LOCAL_N=32,
+            HEAD_DIM=head_dim,
+            COMPRESS_RATIO=int(compress_ratio),
+            GROUP_SIZE=group_size,
+            HAS_GATE=has_gate,
+            num_warps=4,
+            num_stages=2,
+        )
+        return output
+
+    # Exact CPU reference path
+    for s in range(num_sub):
+        lo = int(grp_lo[s].item())
+        hi = int(grp_hi[s].item())
+        rb = int(grp_req_base[s].item())
+        vlo = int(grp_vis_lo[s].item())
+        pg = int(grp_parent[s].item())
+        far_blks = [int(b) for b in grp_blocks[pg, : min(vlo, k_far)].tolist() if 0 <= int(b) < vlo]
+        far_toks = [b * compress_ratio + o for b in far_blks for o in range(compress_ratio)]
+        loc_toks = list(range(vlo * compress_ratio, hi - rb))
+        all_toks = far_toks + loc_toks
+        if not all_toks:
+            continue
+        t_idx = torch.tensor(all_toks, dtype=torch.long, device=query.device)
+        k_sel = fresh_k[rb + t_idx].float()  # [M, Hkv, D]
+        v_sel = fresh_v[rb + t_idx].float()
+        for qg in range(lo, hi):
+            qpos = qg - rb
+            mask = t_idx <= qpos
+            for hq in range(num_q_heads):
+                hkv = hq // group_size
+                qv = query[qg, hq].float()
+                scores = (k_sel[:, hkv] @ qv) * softmax_scale
+                scores = scores.masked_fill(~mask, float("-inf"))
+                probs = torch.softmax(scores, dim=0)
+                probs = torch.where(mask, probs, torch.zeros_like(probs))
+                out_v = probs @ v_sel[:, hkv]
+                if has_gate:
+                    out_v = out_v.to(output.dtype).float() * torch.sigmoid(gate_view[qg, hq].float())
+                output[qg, hq] = out_v.to(output.dtype)
+    return output
+
+
+def qsa_bf16_exact_fresh_prefill(
+    query: torch.Tensor,
+    fresh_k: torch.Tensor,
+    fresh_v: torch.Tensor,
+    logical_indices: torch.Tensor,
+    row_ids: torch.Tensor,
+    token_to_req: torch.Tensor,
+    req_base: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact per-token BF16 Tensor-Core sparse prefill over contiguous fresh K/V."""
+    num_exact = int(row_ids.shape[0])
+    if num_exact == 0:
+        return output
+    _, num_q_heads, head_dim = query.shape
+    num_kv_heads = int(fresh_k.shape[1])
+    group_size = num_q_heads // num_kv_heads
+    selection_width = int(logical_indices.shape[1]) - 1
+    softmax_scale = head_dim ** -0.5
+    has_gate = output_gate is not None
+    gate_view = output_gate.view_as(output) if has_gate else output
+
+    if HAS_TRITON and query.is_cuda and fresh_k.is_cuda:
+        block_m = max(16, triton.next_power_of_2(group_size))
+        _qsa_bf16_exact_prefill_kernel[(num_exact, num_kv_heads)](
+            query,
+            fresh_k,
+            fresh_v,
+            gate_view,
+            output,
+            logical_indices,
+            row_ids,
+            token_to_req,
+            req_base,
+            softmax_scale,
+            query.stride(0),
+            query.stride(1),
+            fresh_k.stride(0),
+            fresh_k.stride(1),
+            fresh_v.stride(0),
+            fresh_v.stride(1),
+            gate_view.stride(0),
+            gate_view.stride(1),
+            output.stride(0),
+            output.stride(1),
+            logical_indices.stride(0),
+            num_exact,
+            selection_width,
+            BLOCK_M=block_m,
+            BLOCK_N=64,
+            HEAD_DIM=head_dim,
+            GROUP_SIZE=group_size,
+            HAS_GATE=has_gate,
+            num_warps=4,
+            num_stages=2,
+        )
+        return output
+
+    # Exact CPU reference path
+    for i in range(num_exact):
+        row = int(row_ids[i].item())
+        req = int(token_to_req[row].item())
+        rb = int(req_base[req].item())
+        cnt = int(logical_indices[row, selection_width].item())
+        if cnt <= 0:
+            continue
+        toks = logical_indices[row, :cnt]
+        toks = toks[toks >= 0].long()
+        if toks.numel() == 0:
+            continue
+        k_sel = fresh_k[rb + toks].float()
+        v_sel = fresh_v[rb + toks].float()
+        for hq in range(num_q_heads):
+            hkv = hq // group_size
+            qv = query[row, hq].float()
+            scores = (k_sel[:, hkv] @ qv) * softmax_scale
+            probs = torch.softmax(scores, dim=0)
+            out_v = probs @ v_sel[:, hkv]
+            if has_gate:
+                out_v = out_v.to(output.dtype).float() * torch.sigmoid(gate_view[row, hq].float())
+            output[row, hq] = out_v.to(output.dtype)
+    return output
+
+
+def qsa_paged_grouped_prefill(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    grp_lo: torch.Tensor,
+    grp_hi: torch.Tensor,
+    grp_req: torch.Tensor,
+    grp_lpos_base: torch.Tensor,
+    grp_vis_lo: torch.Tensor,
+    grp_parent: torch.Tensor,
+    grp_blocks: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    compress_ratio: int = 4,
+) -> torch.Tensor:
+    """Block-shared BF16/FP8 Tensor-Core sparse prefill over paged KV cache (`BLOCK_Q=16`).
+
+    Works for BOTH fresh and chunked prefill on native BF16 and FP8-e4m3 QSA KV caches
+    (`state is None`), sharing every loaded K/V tile across up to 16 queries (`16x` less HBM).
+    """
+    num_sub = int(grp_lo.shape[0])
+    if num_sub == 0:
+        return output
+    _, num_q_heads, head_dim = query.shape
+    num_cache_blocks, page_size, num_kv_heads, _ = key_cache.shape
+    group_size = num_q_heads // num_kv_heads
+    k_far = int(grp_blocks.shape[1]) if grp_blocks.ndim == 2 else 0
+    softmax_scale = (head_dim ** -0.5) * (float(k_scale) if k_scale is not None else 1.0)
+    v_out_scale = float(v_scale) if v_scale is not None else 1.0
+    has_gate = output_gate is not None
+    gate_view = output_gate.view_as(output) if has_gate else output
+
+    if HAS_TRITON and query.is_cuda and key_cache.is_cuda:
+        _qsa_paged_grouped_prefill_kernel[(num_sub, num_q_heads)](
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            gate_view,
+            output,
+            grp_lo,
+            grp_hi,
+            grp_req,
+            grp_lpos_base,
+            grp_vis_lo,
+            grp_parent,
+            grp_blocks,
+            softmax_scale,
+            v_out_scale,
+            query.stride(0),
+            query.stride(1),
+            key_cache.stride(0),
+            key_cache.stride(1),
+            key_cache.stride(2),
+            value_cache.stride(0),
+            value_cache.stride(1),
+            value_cache.stride(2),
+            block_table.stride(0),
+            gate_view.stride(0),
+            gate_view.stride(1),
+            output.stride(0),
+            output.stride(1),
+            grp_blocks.stride(0) if grp_blocks.numel() > 0 else 1,
+            k_far,
+            num_sub,
+            int(num_cache_blocks),
+            int(block_table.shape[1]),
+            PAGE_SIZE=int(page_size),
+            BLOCK_Q=16,
+            BLOCK_N=64,
+            LOCAL_N=32,
+            HEAD_DIM=head_dim,
+            COMPRESS_RATIO=int(compress_ratio),
+            GROUP_SIZE=group_size,
+            HAS_GATE=has_gate,
+            num_warps=4,
+            num_stages=2,
+        )
+        return output
+
+    # Exact CPU reference path
+    for s in range(num_sub):
+        lo = int(grp_lo[s].item())
+        hi = int(grp_hi[s].item())
+        req = int(grp_req[s].item())
+        lbase = int(grp_lpos_base[s].item())
+        vlo = int(grp_vis_lo[s].item())
+        pg = int(grp_parent[s].item())
+        far_blks = [int(b) for b in grp_blocks[pg, : min(vlo, k_far)].tolist() if 0 <= int(b) < vlo]
+        far_toks = [b * compress_ratio + o for b in far_blks for o in range(compress_ratio)]
+        loc_toks = list(range(vlo * compress_ratio, lbase + (hi - lo)))
+        all_toks = [t for t in (far_toks + loc_toks) if t >= 0]
+        if not all_toks:
+            continue
+        t_idx = torch.tensor(all_toks, dtype=torch.long, device=query.device)
+        pages = block_table[req, t_idx // page_size].long()
+        offs = (t_idx % page_size).long()
+        k_sel = key_cache[pages, offs].float()
+        v_sel = value_cache[pages, offs].float()
+        for qg in range(lo, hi):
+            qpos = lbase + (qg - lo)
+            mask = t_idx <= qpos
+            for hq in range(num_q_heads):
+                hkv = hq // group_size
+                qv = query[qg, hq].float()
+                scores = (k_sel[:, hkv] @ qv) * softmax_scale
+                scores = scores.masked_fill(~mask, float("-inf"))
+                probs = torch.softmax(scores, dim=0)
+                probs = torch.where(mask, probs, torch.zeros_like(probs))
+                out_v = (probs @ v_sel[:, hkv]) * v_out_scale
+                if has_gate:
+                    out_v = out_v.to(output.dtype).float() * torch.sigmoid(gate_view[qg, hq].float())
+                output[qg, hq] = out_v.to(output.dtype)
+    return output
