@@ -412,7 +412,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
                 or (tmb_spec.spec_model if is_qwen4_tmb and tmb_spec.spec_model else None)
                 or tmb_mod.DFLASH2_DEFAULT_MODEL
             )
-            default_k = min(int(tmb_spec.spec_tokens), 31) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 7
+            default_k = min(int(tmb_spec.spec_tokens), 63) if (is_qwen4_tmb and tmb_spec.spec_tokens > 0) else 7
             tokens = default_k if args.spec_tokens is None else int(args.spec_tokens)
             spec = tmb_mod.build_speculative_config("dflash", tokens, spec_model=dflash_ref)
         else:
@@ -492,7 +492,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             and "num_speculative_tokens" not in spec
             and tmb_spec.spec_tokens > 0
         ):
-            eff_k = min(int(tmb_spec.spec_tokens), 31) if spec.get("method") == "dflash" else int(tmb_spec.spec_tokens)
+            eff_k = min(int(tmb_spec.spec_tokens), 63) if spec.get("method") == "dflash" else int(tmb_spec.spec_tokens)
             spec["num_speculative_tokens"] = eff_k
             tokens = eff_k
         else:
