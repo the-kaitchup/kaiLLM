@@ -4578,6 +4578,102 @@ class TestQwen4Phase2BAccelerations(unittest.TestCase):
         self.assertIn("KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL", rp_src)
         self.assertIn("qsa_paged_grouped_prefill", rp_src)
 
+    def test_dflash2_speculator_layer_pruning_and_weight_remap(self):
+        """Breakthrough B (#493): speculator-only DFlash2 layer pruning & weight remapping + MTP topk=0."""
+        # 1. Layer selection modes for 5-layer DFlash2
+        base_clear = {
+            "KAILLM_DFLASH_KEEP_LAYERS": "",
+            "KAILLM_QWEN4_DFLASH_KEEP_LAYERS": "",
+            "KAILLM_DFLASH_MAX_LAYERS": "",
+            "KAILLM_QWEN4_DFLASH_MAX_LAYERS": "",
+            "KAILLM_DFLASH_LAYER_SELECT": "",
+            "KAILLM_QWEN4_DFLASH_LAYER_SELECT": "",
+        }
+        with mock.patch.dict(os.environ, base_clear, clear=False):
+            self.assertIsNone(rp._resolve_dflash_kept_layers(5))
+
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "5"}, clear=False):
+            self.assertIsNone(rp._resolve_dflash_kept_layers(5))
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "4"}, clear=False):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 1, 2, 4))
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "3"}, clear=False):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 1, 4))
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "2"}, clear=False):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 4))
+        with mock.patch.dict(os.environ, {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "1"}, clear=False):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (4,))
+        with mock.patch.dict(
+            os.environ,
+            {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "3", "KAILLM_DFLASH_LAYER_SELECT": "prefix"},
+            clear=False,
+        ):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 1, 2))
+        with mock.patch.dict(
+            os.environ,
+            {**base_clear, "KAILLM_DFLASH_MAX_LAYERS": "3", "KAILLM_DFLASH_LAYER_SELECT": "even"},
+            clear=False,
+        ):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 2, 4))
+        with mock.patch.dict(
+            os.environ,
+            {**base_clear, "KAILLM_DFLASH_KEEP_LAYERS": "0, 2, 4"},
+            clear=False,
+        ):
+            self.assertEqual(rp._resolve_dflash_kept_layers(5), (0, 2, 4))
+
+        # 2. Weight remapping & pruning
+        orig_to_new = {0: 0, 1: 1, 4: 2}
+        raw_weights = [
+            ("fc.weight", torch.tensor([1.0])),
+            ("hidden_norm.weight", torch.tensor([2.0])),
+            ("layers.0.self_attn.q_proj.weight", torch.tensor([10.0])),
+            ("layers.1.mlp_conv.base_kernel", torch.tensor([11.0])),
+            ("layers.2.self_attn.q_proj.weight", torch.tensor([12.0])),
+            ("layers.3.mlp.gate_proj.qweight", torch.tensor([13.0])),
+            ("layers.4.self_attn.o_proj.qweight", torch.tensor([14.0])),
+            ("model.layers.4.post_attention_layernorm.weight", torch.tensor([15.0])),
+            ("model.layers.2.input_layernorm.weight", torch.tensor([16.0])),
+            ("norm.weight", torch.tensor([3.0])),
+            ("candidate_selector.hidden_projection.weight", torch.tensor([4.0])),
+            ("lm_head.weight", torch.tensor([5.0])),
+        ]
+        remapped = dict(rp._remap_dflash_pruned_layer_weights(raw_weights, orig_to_new))
+        self.assertEqual(
+            set(remapped.keys()),
+            {
+                "fc.weight",
+                "hidden_norm.weight",
+                "layers.0.self_attn.q_proj.weight",
+                "layers.1.mlp_conv.base_kernel",
+                "layers.2.self_attn.o_proj.qweight",
+                "model.layers.2.post_attention_layernorm.weight",
+                "norm.weight",
+                "candidate_selector.hidden_projection.weight",
+                "lm_head.weight",
+            },
+        )
+        self.assertEqual(float(remapped["layers.2.self_attn.o_proj.qweight"].item()), 14.0)
+        self.assertEqual(float(remapped["model.layers.2.post_attention_layernorm.weight"].item()), 15.0)
+
+        # 3. Verify MTP_MOE_TOPK=0 parses cleanly ONLY on MTP prefix (never target!)
+        fake_cfg = SimpleNamespace(num_experts_per_tok=8, num_hidden_layers=40)
+        with mock.patch.dict(
+            os.environ,
+            {"KAILLM_QWEN4_MTP_MOE_TOPK": "0", "KAILLM_QWEN4_MOE_TOPK": ""},
+            clear=False,
+        ):
+            self.assertEqual(rp._parse_moe_topk_config(fake_cfg, "mtp.layers.0.mlp"), (8, 0, 0))
+            self.assertEqual(rp._parse_moe_topk_config(fake_cfg, "model.layers.10.mlp"), (8, 8, 0))
+
+        # 4. Verify runtime_patches hooks DFlashQwen3Model.__init__ & load_weights cleanly
+        rp_src = (
+            Path(__file__).resolve().parents[1]
+            / "runtime-source" / "vllm_gguf_plugin" / "qwen4" / "runtime_patches.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_kaillm_dflash_prune_patched", rp_src)
+        self.assertIn("_kaillm_dflash_kept_layers", rp_src)
+        self.assertIn("KAILLM_DFLASH_MAX_LAYERS", rp_src)
+
 
 if __name__ == "__main__":
     unittest.main()

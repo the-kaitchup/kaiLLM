@@ -4356,6 +4356,85 @@ def _wrap_hc_aux_tap(hc_mod: torch.nn.Module | None, model_ref: torch.nn.Module,
     hc_mod._kaillm_aux_tap_wrapped = True
 
 
+_DFLASH_LAYER_WEIGHT_RE = re.compile(r"^(model\.)?layers\.(\d+)\.(.*)$")
+
+
+def _resolve_dflash_kept_layers(total_layers: int) -> tuple[int, ...] | None:
+    """Resolve speculator-only kept layer indices for DFlash / DFlash2 (`#493` Breakthrough B).
+
+    100% speculator-only (NEVER touches target model layers). Controlled by:
+      - `KAILLM_DFLASH_KEEP_LAYERS` / `KAILLM_QWEN4_DFLASH_KEEP_LAYERS`: explicit comma-separated
+        0-based layer indices to keep (e.g. `"0,1,4"` or `"0,2,4"`).
+      - `KAILLM_DFLASH_MAX_LAYERS` / `KAILLM_QWEN4_DFLASH_MAX_LAYERS`: keep `N` layers
+        (`1 <= N < total_layers`), selected via `KAILLM_DFLASH_LAYER_SELECT`:
+          - `"edges"` (default): `[0, ..., N-2, total_layers-1]` (preserves input + output layers)
+          - `"prefix"`: `[0, ..., N-1]`
+          - `"even"` / `"strided"`: evenly spaced indices including `0` and `total_layers-1`
+    Returns `None` when all layers are kept.
+    """
+    n_tot = int(total_layers)
+    if n_tot <= 1:
+        return None
+    raw_keep = (
+        os.environ.get("KAILLM_DFLASH_KEEP_LAYERS", "").strip()
+        or os.environ.get("KAILLM_QWEN4_DFLASH_KEEP_LAYERS", "").strip()
+    )
+    if raw_keep:
+        kept_list = sorted(
+            {
+                int(tok.strip())
+                for tok in raw_keep.split(",")
+                if tok.strip() and 0 <= int(tok.strip()) < n_tot
+            }
+        )
+        if not kept_list or len(kept_list) >= n_tot:
+            return None
+        return tuple(kept_list)
+
+    raw_max = (
+        os.environ.get("KAILLM_DFLASH_MAX_LAYERS", "").strip()
+        or os.environ.get("KAILLM_QWEN4_DFLASH_MAX_LAYERS", "").strip()
+    )
+    if not raw_max:
+        return None
+    max_n = int(raw_max)
+    if max_n <= 0 or max_n >= n_tot:
+        return None
+    select_mode = (
+        os.environ.get("KAILLM_DFLASH_LAYER_SELECT", "").strip()
+        or os.environ.get("KAILLM_QWEN4_DFLASH_LAYER_SELECT", "edges").strip()
+    ).lower()
+    if max_n == 1:
+        return (0,) if select_mode == "prefix" else (n_tot - 1,)
+    if select_mode == "prefix":
+        return tuple(range(max_n))
+    if select_mode in ("even", "strided"):
+        idxs = [round(i * (n_tot - 1) / (max_n - 1)) for i in range(max_n)]
+        kept_even = sorted(set(idxs))
+        # Ensure exact cardinality max_n even on rounding collisions
+        for cand in range(n_tot):
+            if len(kept_even) >= max_n:
+                break
+            if cand not in kept_even:
+                kept_even.append(cand)
+        return tuple(sorted(kept_even[:max_n]))
+    # Default "edges": keep [0 .. max_n-2] + [n_tot-1] (input-ingesting + norm/head-aligned final layer)
+    return tuple(list(range(max_n - 1)) + [n_tot - 1])
+
+
+def _remap_dflash_pruned_layer_weights(weights, orig_to_new: dict[int, int]):
+    """Filter pruned DFlash decoder-layer weights and remap kept layer indices to `0..len-1`."""
+    for name, tensor in weights:
+        m = _DFLASH_LAYER_WEIGHT_RE.match(name)
+        if m is not None:
+            orig_idx = int(m.group(2))
+            if orig_idx not in orig_to_new:
+                continue
+            prefix_part = m.group(1) or ""
+            name = f"{prefix_part}layers.{orig_to_new[orig_idx]}.{m.group(3)}"
+        yield name, tensor
+
+
 def _patch_qwen4_dflash2() -> None:
     """Enable DFlash / DFlash2 speculative decoding on Qwen4Exp targets.
 
@@ -4572,6 +4651,110 @@ def _patch_qwen4_dflash2() -> None:
         cs_cls.sample = _cs_sample_with_trust_greedy
         cs_cls._kaillm_trust_greedy_patched = True
 
+    # 3b. DFlash / DFlash2 speculator-only layer pruning (`KAILLM_DFLASH_MAX_LAYERS` / `KEEP_LAYERS`):
+    # trims draft decoder layers BEFORE KV cache registration so pruned layers allocate zero KV
+    # cache and zero context-KV projection work, and remaps kept checkpoint layer weights cleanly.
+    try:
+        from vllm.model_executor.models import qwen3_dflash as q3_df_mod
+    except ImportError:
+        q3_df_mod = None
+    if q3_df_mod is not None and not getattr(q3_df_mod, "_kaillm_dflash_prune_patched", False):
+        df_model_cls = getattr(q3_df_mod, "DFlashQwen3Model", None)
+        df_causal_cls = getattr(q3_df_mod, "DFlashQwen3ForCausalLM", None)
+        if df_model_cls is not None and df_causal_cls is not None:
+            orig_df_model_init = df_model_cls.__init__
+            orig_df_load_weights = df_causal_cls.load_weights
+            orig_df_fc_size = getattr(q3_df_mod, "_get_dflash_fc_input_size", None)
+
+            @wraps(orig_df_model_init)
+            def _df_model_init_with_prune(self, *, vllm_config, start_layer_id=0, prefix=""):
+                spec_cfg = getattr(vllm_config, "speculative_config", None)
+                draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
+                hf_cfg = getattr(draft_mc, "hf_config", None) if draft_mc is not None else None
+                orig_num_layers = int(getattr(hf_cfg, "num_hidden_layers", 0) or 0) if hf_cfg is not None else 0
+                kept = _resolve_dflash_kept_layers(orig_num_layers) if orig_num_layers > 1 else None
+                if kept is None or hf_cfg is None:
+                    return orig_df_model_init(
+                        self,
+                        vllm_config=vllm_config,
+                        start_layer_id=start_layer_id,
+                        prefix=prefix,
+                    )
+                orig_layer_types = getattr(hf_cfg, "layer_types", None)
+                hf_cfg.num_hidden_layers = len(kept)
+                if orig_layer_types is not None and len(orig_layer_types) == orig_num_layers:
+                    hf_cfg.layer_types = [orig_layer_types[i] for i in kept]
+
+                def _fc_size_orig(vc):
+                    sc = vc.speculative_config
+                    assert sc is not None
+                    cfg = sc.draft_model_config.hf_config
+                    aux = q3_df_mod.get_eagle3_aux_layers_from_config(sc)
+                    n_feat = len(aux) if aux else orig_num_layers
+                    th = getattr(cfg, "target_hidden_size", None) or cfg.hidden_size
+                    return int(th) * int(n_feat)
+
+                if orig_df_fc_size is not None:
+                    q3_df_mod._get_dflash_fc_input_size = _fc_size_orig
+                orig_to_new = {orig_i: new_i for new_i, orig_i in enumerate(kept)}
+                # Propagate any layer-indexed exclusion/ignore patterns from orig_idx -> new_idx
+                # BEFORE `map_draft_quant_config` offsets them by `start_layer_id`.
+                try:
+                    draft_qc = q3_df_mod.get_draft_quant_config(vllm_config)
+                    if draft_qc is not None:
+                        for attr in ("ignore", "exclude_modules", "modules_to_not_convert"):
+                            lst = getattr(draft_qc, attr, None)
+                            if not isinstance(lst, list):
+                                continue
+                            for item in tuple(lst):
+                                if not isinstance(item, str):
+                                    continue
+                                mapped = re.sub(
+                                    r"(?<![A-Za-z0-9_.])layers\.(\d+)",
+                                    lambda m: (
+                                        f"layers.{orig_to_new[int(m.group(1))]}"
+                                        if int(m.group(1)) in orig_to_new
+                                        else m.group(0)
+                                    ),
+                                    item,
+                                )
+                                if mapped != item and mapped not in lst:
+                                    lst.append(mapped)
+                except Exception:
+                    pass
+                try:
+                    orig_df_model_init(
+                        self,
+                        vllm_config=vllm_config,
+                        start_layer_id=start_layer_id,
+                        prefix=prefix,
+                    )
+                finally:
+                    hf_cfg.num_hidden_layers = orig_num_layers
+                    if orig_layer_types is not None:
+                        hf_cfg.layer_types = orig_layer_types
+                    if orig_df_fc_size is not None:
+                        q3_df_mod._get_dflash_fc_input_size = orig_df_fc_size
+                self._kaillm_dflash_kept_layers = kept
+                logger.info(
+                    "kaiLLM DFlash2 speculator layer pruning: %d -> %d layers (kept=%s)",
+                    orig_num_layers,
+                    len(kept),
+                    list(kept),
+                )
+
+            @wraps(orig_df_load_weights)
+            def _df_load_weights_with_prune(self, weights):
+                kept = getattr(getattr(self, "model", None), "_kaillm_dflash_kept_layers", None)
+                if kept is None:
+                    return orig_df_load_weights(self, weights)
+                orig_to_new = {orig_i: new_i for new_i, orig_i in enumerate(kept)}
+                return orig_df_load_weights(self, _remap_dflash_pruned_layer_weights(weights, orig_to_new))
+
+            df_model_cls.__init__ = _df_model_init_with_prune
+            df_causal_cls.load_weights = _df_load_weights_with_prune
+            q3_df_mod._kaillm_dflash_prune_patched = True
+
     # 4. DFlashSpeculator.load_draft_model: quant isolation, residual_perm bridge, optional draft shortlist.
     try:
         from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec_mod
@@ -4749,6 +4932,9 @@ def _patch_qwen4_dflash2() -> None:
                         if sl_ids.device != hs.device:
                             sl_ids = sl_ids.to(hs.device)
                         sbias = getattr(dflash_model.lm_head, "_kaillm_shortlist_bias", None)
+                        if sbias is not None and sbias.device != hs.device:
+                            sbias = sbias.to(hs.device)
+                            dflash_model.lm_head._kaillm_shortlist_bias = sbias
                         local_ids, vals = dflash_model.candidate_logits_processor.get_top_k_tokens(
                             dflash_model.lm_head,
                             hs,
@@ -4763,6 +4949,9 @@ def _patch_qwen4_dflash2() -> None:
                     if bias is None:
                         bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
                     if bias is not None:
+                        if bias.device != hs.device:
+                            bias = bias.to(hs.device)
+                            dflash_model._kaillm_dflash_draft_bias = bias
                         return dflash_model.candidate_logits_processor.get_top_k_tokens(
                             dflash_model.lm_head,
                             hs,
@@ -4786,6 +4975,9 @@ def _patch_qwen4_dflash2() -> None:
                         if sl_ids.device != hs.device:
                             sl_ids = sl_ids.to(hs.device)
                         sbias = getattr(dflash_model.lm_head, "_kaillm_shortlist_bias", None)
+                        if sbias is not None and sbias.device != hs.device:
+                            sbias = sbias.to(hs.device)
+                            dflash_model.lm_head._kaillm_shortlist_bias = sbias
                         logits_short = dflash_model.lm_head.quant_method.apply(
                             dflash_model.lm_head, hs, bias=sbias
                         )
@@ -4809,6 +5001,9 @@ def _patch_qwen4_dflash2() -> None:
                     if bias is None:
                         bias = getattr(getattr(dflash_model, "lm_head", None), "_kaillm_output_bias", None)
                     if bias is not None and getattr(dflash_model, "logits_processor", None) is not None:
+                        if bias.device != hs.device:
+                            bias = bias.to(hs.device)
+                            dflash_model._kaillm_dflash_draft_bias = bias
                         return dflash_model.logits_processor(
                             dflash_model.lm_head, hs, embedding_bias=bias
                         )
