@@ -2646,7 +2646,10 @@ async def _execute_sub_stream(
             index, role, res, time.monotonic() - t_start, is_chat=is_chat,
         )
         err = None if cand is not None else res
-    if cand is not None and think_budget_tok > 0 and orig_request is not None:
+    if cand is not None and orig_request is not None and (
+        think_budget_tok > 0
+        or os.environ.get("KAILLM_CONSENSUS_CONCLUDE_ON_TRUNC", "0").strip().lower() in ("1", "true", "yes", "on")
+    ):
         if cand.finish_reason == "length" and not (cand.has_code and cand.ast_ok):
             cand = await _graceful_conclude_candidate(
                 serving_self, original_fn, orig_request, orig_raw_request, cand, is_chat=is_chat,
