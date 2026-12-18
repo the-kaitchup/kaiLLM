@@ -78,6 +78,7 @@ class ConsensusConfig:
     cascade_stage1_effort: str = ""
     cascade_rescue_effort: str = ""
     cascade_stream_max_tok: int = 0
+    think_budget_tok: int = 0
     code_self_judge: bool = False
 
     @classmethod
@@ -141,6 +142,10 @@ class ConsensusConfig:
             cascade_stream_max_tok = max(0, int(os.environ.get("KAILLM_CONSENSUS_CASCADE_STREAM_MAX_TOK", "0")))
         except ValueError:
             cascade_stream_max_tok = 0
+        try:
+            think_budget_tok = max(0, int(os.environ.get("KAILLM_CONSENSUS_THINK_BUDGET", "0")))
+        except ValueError:
+            think_budget_tok = 0
         code_self_judge = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
@@ -162,6 +167,7 @@ class ConsensusConfig:
             cascade_stage1_effort=cascade_stage1_effort,
             cascade_rescue_effort=cascade_rescue_effort,
             cascade_stream_max_tok=cascade_stream_max_tok,
+            think_budget_tok=think_budget_tok,
             code_self_judge=code_self_judge,
         )
 
@@ -2002,6 +2008,7 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
         cascade_stage1_effort=base.cascade_stage1_effort,
         cascade_rescue_effort=base.cascade_rescue_effort,
         cascade_stream_max_tok=base.cascade_stream_max_tok,
+        think_budget_tok=base.think_budget_tok,
         code_self_judge=base.code_self_judge,
     )
 
@@ -2483,6 +2490,94 @@ async def _consume_sse_stream_to_candidate(
     return cand, None
 
 
+async def _graceful_conclude_candidate(
+    serving_self: Any,
+    original_fn: Any,
+    orig_request: Any,
+    raw_request: Any,
+    cand: ConsensusCandidate,
+    *,
+    is_chat: bool,
+) -> ConsensusCandidate:
+    """When a stream hits think_budget_tok mid-reasoning, conclude cleanly into a final solution."""
+    if not is_chat or cand.finish_reason != "length" or _has_final_output(cand):
+        return cand
+    orig_msgs = list(getattr(orig_request, "messages", None) or ())
+    if not orig_msgs:
+        return cand
+    draft_trace = (cand.reasoning or cand.content or "").strip()
+    if len(draft_trace) > 28000:
+        draft_trace = draft_trace[:8000] + "\n...\n" + draft_trace[-20000:]
+    conclude_msgs = list(orig_msgs) + [
+        {"role": "assistant", "content": draft_trace or "I have analyzed the problem."},
+        {
+            "role": "user",
+            "content": (
+                "Conclude your analysis now and output ONLY the final complete, clean solution "
+                "(e.g., a single ```python``` code block if this is a coding problem, or the final answer)."
+            ),
+        },
+    ]
+    try:
+        c_txt, c_reas, c_tok = await _run_artifact_judge_call(
+            serving_self,
+            original_fn,
+            orig_request,
+            raw_request,
+            conclude_msgs,
+            tag=f"conclude-c{cand.index}",
+            max_tokens=4096,
+            reasoning_effort="low",
+            timeout_s=240.0,
+        )
+    except Exception:
+        return cand
+    final_txt = (c_txt or "").strip()
+    if not final_txt:
+        return cand
+    # Stitch final answer onto the original response preserving exact original prompt_tokens
+    orig_resp = cand.response
+    orig_u = getattr(orig_resp, "usage", None)
+    orig_pt = int(getattr(orig_u, "prompt_tokens", 0) or 0) if orig_u is not None else 0
+    orig_ct = _candidate_comp_tokens(cand)
+    total_ct = orig_ct + int(c_tok or max(1, len(final_txt) // 4))
+    merged_reas = cand.reasoning or ""
+    if c_reas:
+        merged_reas = (merged_reas + "\n" + c_reas).strip() if merged_reas else c_reas
+    try:
+        new_resp = copy.deepcopy(orig_resp)
+        ch0 = new_resp.choices[0]
+        ch0.message.content = final_txt
+        if hasattr(ch0.message, "reasoning"):
+            ch0.message.reasoning = merged_reas or None
+        if hasattr(ch0.message, "reasoning_content"):
+            ch0.message.reasoning_content = merged_reas or None
+        ch0.finish_reason = "stop"
+        if getattr(new_resp, "usage", None) is not None:
+            new_resp.usage.prompt_tokens = orig_pt
+            new_resp.usage.completion_tokens = total_ct
+            new_resp.usage.total_tokens = orig_pt + total_ct
+    except Exception:
+        new_resp = orig_resp
+    has_code, ast_ok = check_python_code(final_txt)
+    answer, kind = extract_structured_answer(final_txt, merged_reas, None)
+    return ConsensusCandidate(
+        index=cand.index,
+        role=cand.role,
+        response=new_resp,
+        content=final_txt,
+        reasoning=merged_reas,
+        finish_reason="stop",
+        conf=cand.conf,
+        answer=answer,
+        answer_kind=kind,
+        looping=False,
+        has_code=has_code,
+        ast_ok=ast_ok,
+        elapsed_s=cand.elapsed_s,
+    )
+
+
 async def _execute_sub_stream(
     serving_self: Any,
     original_fn: Any,
@@ -2496,10 +2591,13 @@ async def _execute_sub_stream(
     t_start: float,
     is_chat: bool,
     live_loop_abort: bool,
+    think_budget_tok: int = 0,
+    orig_request: Any = None,
+    orig_raw_request: Any = None,
 ) -> tuple[ConsensusCandidate | None, Any]:
     res = await original_fn(serving_self, sub_req, sub_raw)
     if hasattr(res, "__aiter__"):
-        return await _consume_sse_stream_to_candidate(
+        cand, err = await _consume_sse_stream_to_candidate(
             res,
             index=index,
             role=role,
@@ -2509,12 +2607,17 @@ async def _execute_sub_stream(
             is_chat=is_chat,
             live_loop_abort=live_loop_abort,
         )
-    cand = _build_candidate_from_response(
-        index, role, res, time.monotonic() - t_start, is_chat=is_chat,
-    )
-    if cand is None:
-        return None, res
-    return cand, None
+    else:
+        cand = _build_candidate_from_response(
+            index, role, res, time.monotonic() - t_start, is_chat=is_chat,
+        )
+        err = None if cand is not None else res
+    if cand is not None and think_budget_tok > 0 and orig_request is not None:
+        if cand.finish_reason == "length" and not _has_final_output(cand):
+            cand = await _graceful_conclude_candidate(
+                serving_self, original_fn, orig_request, orig_raw_request, cand, is_chat=is_chat,
+            )
+    return cand, err
 
 
 def _candidate_comp_tokens(cand: ConsensusCandidate) -> int:
@@ -2742,8 +2845,11 @@ async def _run_consensus_batch(
             stream_internal=use_stream_internal,
         )
         eff_effort = cfg.cascade_rescue_effort if is_rescue else cfg.cascade_stage1_effort
-        if eff_effort or cfg.cascade_stream_max_tok > 0:
-            sub_req = _apply_stream_budget(sub_req, eff_effort, cfg.cascade_stream_max_tok)
+        eff_cap = cfg.think_budget_tok if cfg.think_budget_tok > 0 else cfg.cascade_stream_max_tok
+        if cfg.think_budget_tok > 0 and cfg.cascade_stream_max_tok > 0:
+            eff_cap = min(cfg.think_budget_tok, cfg.cascade_stream_max_tok)
+        if eff_effort or eff_cap > 0:
+            sub_req = _apply_stream_budget(sub_req, eff_effort, eff_cap)
         sub_raw = _SubStreamRawRequest(raw_request, f"-c{idx}") if raw_request is not None else None
         return asyncio.create_task(
             _execute_sub_stream(
@@ -2758,6 +2864,9 @@ async def _run_consensus_batch(
                 t_start=t_start,
                 is_chat=is_chat,
                 live_loop_abort=cfg.live_loop_abort,
+                think_budget_tok=cfg.think_budget_tok,
+                orig_request=request,
+                orig_raw_request=raw_request,
             )
         )
 
@@ -3187,9 +3296,9 @@ def install_consensus_hook() -> None:
         logger.warning("Could not install completion consensus hook: %s", exc)
     logger.info(
         "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s "
-        "cascade=%s(s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
+        "cascade=%s(s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d,think_budget=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
         cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop,
         cfg.confidence_cascade, cfg.cascade_stage1_effort or "inherit", cfg.cascade_max_tok,
         cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit", cfg.cascade_stream_max_tok,
-        cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
+        cfg.think_budget_tok, cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
     )

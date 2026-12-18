@@ -163,6 +163,46 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertAlmostEqual(eff.code_ast_quorum, 0.75)
         self.assertTrue(eff.code_self_judge)
 
+    def test_think_budget_graceful_conclude_preserves_prompt_tokens(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Solve hard DP in Python."}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=0.95,
+            max_tokens=96000,
+            stream=False,
+            request_id="req-tb",
+            tools=None,
+            chat_template_kwargs={"reasoning_effort": "xhigh"},
+        )
+
+        async def fake_orig(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-conclude-" in rid:
+                return _fake_resp("```python\ndef solve(x):\n    return x + 1\n```", req_id=rid, comp_tokens=120)
+            # Simulate stream hitting think_budget mid-reasoning (content empty, finish_reason=length)
+            choice = SimpleNamespace(
+                index=0,
+                message=SimpleNamespace(content="", reasoning="Let me derive the DP recurrence...", reasoning_content="Let me derive the DP recurrence...", tool_calls=None),
+                finish_reason="length",
+                stop_reason=None,
+                logprobs=None,
+            )
+            usage = SimpleNamespace(prompt_tokens=321, completion_tokens=28000, total_tokens=28321)
+            return SimpleNamespace(id=rid, created=0, model="kaillm", choices=[choice], usage=usage)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="auto", confidence_cascade=True, cascade_max_tok=14000,
+            think_budget_tok=28000, top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_orig, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(resp.usage.prompt_tokens, 321)
+        self.assertGreater(resp.usage.completion_tokens, 28000)
+        self.assertEqual(resp.choices[0].finish_reason, "stop")
+        self.assertIn("def solve(x):", resp.choices[0].message.content)
+
 
 if __name__ == "__main__":
     unittest.main()
