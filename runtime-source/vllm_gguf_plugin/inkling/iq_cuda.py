@@ -49,11 +49,27 @@ SOURCE = _KERN_DIR / "gguf_iq_core_moe.cu"
 SOURCE_NEW = _KERN_DIR / "gguf_new_moe.cu"
 SOURCE_IQ_EXT = _KERN_DIR / "gguf_iq_ext_moe.cu"
 SOURCE_KQUANT = _KERN_DIR / "gguf_kquant_moe.cu"
+SOURCE_MMA = _KERN_DIR / "gguf_mma_moe.cu"
 
 BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
 BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
 BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
 BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
+BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v1"
+
+_MMA_SIMPLE_NAMES = {
+    2: "q4_0",
+    8: "q8_0",
+    10: "q2_k",
+    11: "q3_k",
+    12: "q4_k",
+    13: "q5_k",
+    14: "q6_k",
+    20: "iq4_nl",
+    39: "mxfp4",
+    40: "nvfp4",
+}
+_MMA_SUPPORTED_TYPES = frozenset(_MMA_SIMPLE_NAMES) | frozenset((18, 19, 22))
 
 NEW_TYPES = frozenset((30, 39, 40, 41, 42))
 IQ_CORE_TYPES = frozenset((18, 19, 20, 22))
@@ -359,8 +375,26 @@ def library_iq_ext(device):
     return _load_cdll(device, SOURCE_IQ_EXT, BUILD_CONTRACT_IQ_EXT, "gguf_iq_ext_moe", _bind_iq_ext)
 
 
+def _bind_mma(lib):
+    p, i = ctypes.c_void_p, ctypes.c_int
+    for nm in _MMA_SIMPLE_NAMES.values():
+        fn = getattr(lib, f"{nm}_moe_mma")
+        fn.argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
+        fn.restype = i
+    lib.iq3_xxs_moe_mma.argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
+    lib.iq3_xxs_moe_mma.restype = i
+    for nm in ("iq2_s", "iq1_s"):
+        fn = getattr(lib, f"{nm}_moe_mma")
+        fn.argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
+        fn.restype = i
+
+
 def library_kquant(device):
     return _load_cdll(device, SOURCE_KQUANT, BUILD_CONTRACT_KQUANT, "gguf_kquant_moe", _bind_kquant)
+
+
+def library_mma(device):
+    return _load_cdll(device, SOURCE_MMA, BUILD_CONTRACT_MMA, "gguf_mma_moe", _bind_mma)
 
 
 def _get_raw_workspace(device: torch.device, nbytes: int) -> torch.Tensor:
@@ -755,6 +789,51 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         y = out if out is not None else torch.empty((R, rows), dtype=torch.float32, device=dev)
         act_div = k if shared else 1
+
+        # Model-agnostic fused SMEM-dequant -> BF16 Tensor Core MMA grouped MoE (sm_80+, BM=16, BK=256)
+        if (
+            os.environ.get("KAILLM_GGUF_MMA_MOE", "0") == "1"
+            and xin.dtype == torch.bfloat16
+            and qt in _MMA_SUPPORTED_TYPES
+            and (cols & 255) == 0
+            and E <= 256
+            and R >= int(os.environ.get("KAILLM_GGUF_MMA_MIN_R", "256"))
+            and torch.cuda.get_device_capability(dev) >= (8, 0)
+        ):
+            perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, 16)
+            max_tiles = int(te.shape[0])
+            mlib = library_mma(dev)
+            if qt in _MMA_SIMPLE_NAMES:
+                fn_mma = getattr(mlib, f"{_MMA_SIMPLE_NAMES[qt]}_moe_mma")
+                rc = fn_mma(
+                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                )
+            elif qt == 18:
+                tables = get_iq_table_tensors(dev)
+                rc = mlib.iq3_xxs_moe_mma(
+                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), tables["iq3xxs_grid"].data_ptr(),
+                    tables["ksigns_iq2xs"].data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                )
+            elif qt == 22:
+                tables = get_iq_table_tensors(dev)
+                rc = mlib.iq2_s_moe_mma(
+                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), tables["iq2s_grid"].data_ptr(),
+                    y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                )
+            else:
+                tables = get_iq_table_tensors(dev)
+                rc = mlib.iq1_s_moe_mma(
+                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), tables["iq1s_grid"].data_ptr(),
+                    y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                )
+            if rc != 0:
+                raise RuntimeError(f"gguf_moe_mma({qt}) failed: cuda error {rc}")
+            return y
+
         grouped_min_r = _default_grouped_min_r(qt, dev)
         if bte > 0:
             grouped_min_r = min(grouped_min_r, 16) if grouped_min_r > 0 else 16
