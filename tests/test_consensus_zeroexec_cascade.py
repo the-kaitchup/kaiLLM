@@ -246,6 +246,51 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(caps["req-inv-c1"], 16000)
         self.assertIn("sum(a)", resp_s.choices[0].message.content)
 
+    def test_audit_gated_fast_passes_clean_and_escalates_flagged(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Check geometric sequence in Python."}],
+            model="kaillm",
+            temperature=0.8,
+            top_p=0.95,
+            max_tokens=120000,
+            stream=False,
+            request_id="req-aud",
+            tools=None,
+        )
+        # 1) Clean audit (NO_BUGS in 30 tok) -> single stream fast-pass!
+        calls_clean = []
+        async def fake_clean(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            calls_clean.append(rid)
+            if "-judge-audit-" in rid:
+                return _fake_resp("NO_BUGS", req_id=rid, comp_tokens=30)
+            return _fake_resp("```python\ndef ok(a):\n    return a[1]*a[1] == a[0]*a[2]\n```", req_id=rid, comp_tokens=500)
+
+        cfg = cs.ConsensusConfig(
+            streams=5, strategy="auto", confidence_cascade=True, cascade_mode="audit_gated",
+            cascade_max_tok=32000, code_self_judge=True, top_logprobs=0, stream_internal=False,
+        )
+        _, st_c = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_clean, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(st_c["streams_launched"], 1)
+        self.assertEqual(st_c["early_stop"], "static_audit_pass")
+
+        # 2) Long (>32k) solution with definite bug fixed by auditor -> returns fixed code with exact prompt_tokens!
+        async def fake_long_fix(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-audit-" in rid:
+                return _fake_resp("Bug: swapped indices.\n```python\ndef ok(a):\n    return a[1]*a[1] == a[0]*a[2]\n```", req_id=rid, comp_tokens=400)
+            return _fake_resp("```python\ndef ok(a):\n    return a[0]*a[1] == a[1]*a[2]\n```", req_id=rid, comp_tokens=45000)
+
+        resp_f, st_f = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_long_fix, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(st_f["streams_launched"], 1)
+        self.assertEqual(st_f["early_stop"], "static_audit_long_fix")
+        self.assertEqual(resp_f.usage.prompt_tokens, 100)
+        self.assertIn("a[1]*a[1]", resp_f.choices[0].message.content)
+
 
 if __name__ == "__main__":
     unittest.main()
