@@ -1986,6 +1986,12 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
         stream_internal=base.stream_internal,
         straggler_mult=base.straggler_mult,
         live_loop_abort=base.live_loop_abort,
+        code_ast_quorum=base.code_ast_quorum,
+        confidence_cascade=base.confidence_cascade,
+        cascade_max_tok=base.cascade_max_tok,
+        cascade_min_conf=base.cascade_min_conf,
+        cascade_rescue_effort=base.cascade_rescue_effort,
+        code_self_judge=base.code_self_judge,
     )
 
 
@@ -2501,13 +2507,22 @@ async def _execute_sub_stream(
 
 
 def _candidate_comp_tokens(cand: ConsensusCandidate) -> int:
+    best = 0
     try:
         u = getattr(cand.response, "usage", None)
         ct = getattr(u, "completion_tokens", None) if u is not None else None
-        if ct is not None and int(ct) > 0:
-            return int(ct)
+        if ct is not None and int(ct) > best:
+            best = int(ct)
     except Exception:
         pass
+    try:
+        nt = int((getattr(cand, "conf", None) or {}).get("num_tokens", 0) or 0)
+        if nt > best:
+            best = nt
+    except Exception:
+        pass
+    if best > 0:
+        return best
     full = f"{cand.reasoning}\n{cand.content}" if cand.reasoning else (cand.content or "")
     return max(1, len(full) // 4)
 
@@ -3117,6 +3132,9 @@ def install_consensus_hook() -> None:
     except Exception as exc:
         logger.warning("Could not install completion consensus hook: %s", exc)
     logger.info(
-        "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s top_logprobs=%d spec=%s",
-        cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop, cfg.top_logprobs, cfg.spec_active,
+        "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s "
+        "cascade=%s(max_tok=%d,min_conf=%.2f,rescue=%s) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
+        cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop,
+        cfg.confidence_cascade, cfg.cascade_max_tok, cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit",
+        cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
     )

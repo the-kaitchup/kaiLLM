@@ -140,6 +140,25 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(efforts["req-cesc-c1"], "high")
         self.assertIn("sum(a)", resp.choices[0].message.content)
 
+    def test_request_override_preserves_cascade_and_judge_fields(self):
+        base = cs.ConsensusConfig(
+            streams=3,
+            code_ast_quorum=0.75,
+            confidence_cascade=True,
+            cascade_max_tok=25000,
+            cascade_min_conf=11.5,
+            cascade_rescue_effort="high",
+            code_self_judge=True,
+        )
+        req = SimpleNamespace(vllm_xargs=None)
+        eff = cs._request_override_config(req, None, base)
+        self.assertTrue(eff.confidence_cascade)
+        self.assertEqual(eff.cascade_max_tok, 25000)
+        self.assertAlmostEqual(eff.cascade_min_conf, 11.5)
+        self.assertEqual(eff.cascade_rescue_effort, "high")
+        self.assertAlmostEqual(eff.code_ast_quorum, 0.75)
+        self.assertTrue(eff.code_self_judge)
+
 
 if __name__ == "__main__":
     unittest.main()
