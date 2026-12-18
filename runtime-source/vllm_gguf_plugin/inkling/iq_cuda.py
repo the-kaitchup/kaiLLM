@@ -55,7 +55,7 @@ BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
 BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
 BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
 BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
-BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v1"
+BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v2"
 
 _MMA_SIMPLE_NAMES = {
     2: "q4_0",
@@ -756,6 +756,8 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         # Keep consolidated decode batches (up to B=8, K=31, top_k=8 -> R=2048) on the grouped
         # empty-expert-skipping GEMV path instead of dequantizing all 256 experts!
         decode_max_r = max(decode_max_r, 2048)
+    if os.environ.get("KAILLM_GGUF_MMA_MOE", "0") == "1" and qt in _MMA_SUPPORTED_TYPES and (cols & 255) == 0:
+        decode_max_r = max(decode_max_r, int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "4096")))
 
     if R <= decode_max_r:
         if x.dtype in (torch.bfloat16, torch.float16):
