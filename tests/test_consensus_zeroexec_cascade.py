@@ -203,6 +203,49 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(resp.choices[0].finish_reason, "stop")
         self.assertIn("def solve(x):", resp.choices[0].message.content)
 
+    def test_inverted_band_escalates_short_and_fast_passes_clean_long(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Solve in Python."}],
+            model="kaillm",
+            temperature=0.8,
+            top_p=0.95,
+            max_tokens=120000,
+            stream=False,
+            request_id="req-inv",
+            tools=None,
+        )
+        # 1) Clean long (>32k) -> single stream (no 3x monster bloat!)
+        calls_long = []
+        async def fake_long(_self, sub_req, _raw):
+            calls_long.append(sub_req.request_id)
+            return _fake_resp("```python\ndef solve(a):\n    return sum(a)\n```", req_id=sub_req.request_id, comp_tokens=65000)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="auto", confidence_cascade=True, cascade_mode="inverted_band",
+            cascade_max_tok=32000, top_logprobs=0, stream_internal=False,
+        )
+        _, stats_l = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_long, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(len(calls_long), 1)
+        self.assertEqual(stats_l["early_stop"], "inverted_band_long_pass")
+
+        # 2) Clean short (<=32k) -> escalates to 3 streams with adaptive cap!
+        caps = {}
+        async def fake_short(_self, sub_req, _raw):
+            caps[sub_req.request_id] = sub_req.max_tokens
+            if sub_req.request_id.endswith("-c0"):
+                return _fake_resp("```python\ndef solve(a):\n    return 0\n```", req_id=sub_req.request_id, comp_tokens=3000)
+            return _fake_resp("```python\ndef solve(a):\n    return sum(a)\n```", req_id=sub_req.request_id, comp_tokens=3200)
+
+        resp_s, stats_s = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_short, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(stats_s["streams_launched"], 3)
+        self.assertEqual(caps["req-inv-c0"], 120000)
+        self.assertEqual(caps["req-inv-c1"], 16000)
+        self.assertIn("sum(a)", resp_s.choices[0].message.content)
+
 
 if __name__ == "__main__":
     unittest.main()

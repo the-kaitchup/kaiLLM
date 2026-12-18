@@ -73,6 +73,7 @@ class ConsensusConfig:
     live_loop_abort: bool = True
     code_ast_quorum: float = 0.72
     confidence_cascade: bool = False
+    cascade_mode: str = "long"
     cascade_max_tok: int = 22000
     cascade_min_conf: float = 0.0
     cascade_stage1_effort: str = ""
@@ -128,6 +129,7 @@ class ConsensusConfig:
         confidence_cascade = os.environ.get("KAILLM_CONSENSUS_CASCADE", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        cascade_mode = os.environ.get("KAILLM_CONSENSUS_CASCADE_MODE", "long").strip().lower() or "long"
         try:
             cascade_max_tok = max(1024, int(os.environ.get("KAILLM_CONSENSUS_CASCADE_MAX_TOK", "22000")))
         except ValueError:
@@ -162,6 +164,7 @@ class ConsensusConfig:
             live_loop_abort=live_loop_abort,
             code_ast_quorum=code_ast_quorum,
             confidence_cascade=confidence_cascade,
+            cascade_mode=cascade_mode,
             cascade_max_tok=cascade_max_tok,
             cascade_min_conf=cascade_min_conf,
             cascade_stage1_effort=cascade_stage1_effort,
@@ -2003,6 +2006,7 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
         live_loop_abort=base.live_loop_abort,
         code_ast_quorum=base.code_ast_quorum,
         confidence_cascade=base.confidence_cascade,
+        cascade_mode=base.cascade_mode,
         cascade_max_tok=base.cascade_max_tok,
         cascade_min_conf=base.cascade_min_conf,
         cascade_stage1_effort=base.cascade_stage1_effort,
@@ -2500,7 +2504,11 @@ async def _graceful_conclude_candidate(
     is_chat: bool,
 ) -> ConsensusCandidate:
     """When a stream hits think_budget_tok mid-reasoning, conclude cleanly into a final solution."""
-    if not is_chat or cand.finish_reason != "length" or _has_final_output(cand):
+    if not is_chat or cand.finish_reason != "length":
+        return cand
+    if cand.has_code and cand.ast_ok:
+        return cand
+    if not cand.has_code and _has_final_output(cand) and len(cand.content) < 4000 and "</think>" not in (cand.content or ""):
         return cand
     orig_msgs = list(getattr(orig_request, "messages", None) or ())
     if not orig_msgs:
@@ -2613,7 +2621,7 @@ async def _execute_sub_stream(
         )
         err = None if cand is not None else res
     if cand is not None and think_budget_tok > 0 and orig_request is not None:
-        if cand.finish_reason == "length" and not _has_final_output(cand):
+        if cand.finish_reason == "length" and not (cand.has_code and cand.ast_ok):
             cand = await _graceful_conclude_candidate(
                 serving_self, original_fn, orig_request, orig_raw_request, cand, is_chat=is_chat,
             )
@@ -2833,7 +2841,7 @@ async def _run_consensus_batch(
     default_model = str(getattr(request, "model", None) or "kaillm")
     id_prefix = "chatcmpl" if is_chat else "cmpl"
 
-    def _spawn_stream(idx: int, scfg: dict[str, Any], *, is_rescue: bool = False) -> asyncio.Task:
+    def _spawn_stream(idx: int, scfg: dict[str, Any], *, is_rescue: bool = False, cap_override: int = 0) -> asyncio.Task:
         sub_req = _clone_stream_request(
             request,
             scfg,
@@ -2845,8 +2853,8 @@ async def _run_consensus_batch(
             stream_internal=use_stream_internal,
         )
         eff_effort = cfg.cascade_rescue_effort if is_rescue else cfg.cascade_stage1_effort
-        eff_cap = cfg.think_budget_tok if cfg.think_budget_tok > 0 else cfg.cascade_stream_max_tok
-        if cfg.think_budget_tok > 0 and cfg.cascade_stream_max_tok > 0:
+        eff_cap = cap_override if cap_override > 0 else (cfg.think_budget_tok if cfg.think_budget_tok > 0 else cfg.cascade_stream_max_tok)
+        if cap_override <= 0 and cfg.think_budget_tok > 0 and cfg.cascade_stream_max_tok > 0:
             eff_cap = min(cfg.think_budget_tok, cfg.cascade_stream_max_tok)
         if eff_effort or eff_cap > 0:
             sub_req = _apply_stream_budget(sub_req, eff_effort, eff_cap)
@@ -2880,14 +2888,33 @@ async def _run_consensus_batch(
     streams_launched = 0
 
     if cfg.confidence_cascade and cfg.streams >= 2:
-        # 100% zero-execution, model-internal confidence & hygiene cascade:
-        # Run 1 clean anchor stream first; only escalate to +(K-1) parallel streams
-        # when Stage 1 is long/uncertain/looping/truncated/syntax-broken.
+        # 100% zero-execution, model-internal confidence & band-gated cascade:
+        # - mode="long": fast-pass short confident Stage-1 (<= cascade_max_tok), escalate long/uncertain.
+        # - mode="inverted_band": run full untruncated Stage-1; escalate cheap/high-ROI [0..cascade_max_tok]
+        #   band (and ANY failed-hygiene stream) to +(K-1) parallel streams while keeping clean >cascade_max_tok
+        #   monster derivations as 1 untruncated stream (eliminates 3x tail bloat while boosting Pass@1!).
         streams_launched = 1
         cand0, err0 = await _spawn_stream(0, portfolio[0], is_rescue=False)
         if cand0 is not None:
             candidates.append(cand0)
-            if _is_confident_cascade_fast_pass(cand0, cfg):
+            tok0_est = _candidate_comp_tokens(cand0)
+            s1_clean = (
+                _is_clean_candidate(cand0)
+                and cand0.finish_reason == "stop"
+                and not cand0.looping
+                and _has_final_output(cand0)
+                and (not cand0.has_code or _is_clean_code_candidate(cand0))
+            )
+            if cfg.cascade_mode == "inverted_band":
+                if s1_clean and tok0_est > cfg.cascade_max_tok:
+                    early_stop_reason = "inverted_band_long_pass"
+                else:
+                    # Adaptive rescue cap for short clean problems prevents runaway 120k rescue stragglers
+                    r_cap = min(48000, max(16000, 3 * tok0_est)) if (s1_clean and tok0_est <= cfg.cascade_max_tok) else 0
+                    for i in range(1, len(portfolio)):
+                        pending.add(_spawn_stream(i, portfolio[i], is_rescue=True, cap_override=r_cap))
+                        streams_launched += 1
+            elif _is_confident_cascade_fast_pass(cand0, cfg):
                 early_stop_reason = "confidence_cascade_fast_pass"
             else:
                 for i in range(1, len(portfolio)):
@@ -3296,9 +3323,9 @@ def install_consensus_hook() -> None:
         logger.warning("Could not install completion consensus hook: %s", exc)
     logger.info(
         "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s "
-        "cascade=%s(s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d,think_budget=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
+        "cascade=%s(mode=%s,s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d,think_budget=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
         cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop,
-        cfg.confidence_cascade, cfg.cascade_stage1_effort or "inherit", cfg.cascade_max_tok,
+        cfg.confidence_cascade, cfg.cascade_mode, cfg.cascade_stage1_effort or "inherit", cfg.cascade_max_tok,
         cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit", cfg.cascade_stream_max_tok,
         cfg.think_budget_tok, cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
     )
