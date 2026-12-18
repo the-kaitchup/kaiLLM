@@ -291,6 +291,91 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(resp_f.usage.prompt_tokens, 100)
         self.assertIn("a[1]*a[1]", resp_f.choices[0].message.content)
 
+    def test_dryrun_critique_judge_includes_unified_diff_and_high_effort(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Check if a is a geometric progression of length N."}],
+            model="kaillm",
+            temperature=0.8,
+            top_p=0.95,
+            max_tokens=120000,
+            stream=False,
+            request_id="req-dryrun",
+            tools=None,
+            chat_template_kwargs={"reasoning_effort": "xhigh"},
+        )
+        seen_judge_reqs = []
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-code" in rid:
+                seen_judge_reqs.append(sub_req)
+                return _fake_resp("Mental dry-run on [1,2,4]: Candidate 1 fails, Candidate 2 passes. \\boxed{2}", req_id=rid, comp_tokens=600)
+            if rid.endswith("-c0") or rid.endswith("-c1"):
+                return _fake_resp("```python\ndef ok(a):\n    return all(a[i]*a[0] == a[i]*a[1] for i in range(len(a)-1))\n```", req_id=rid, comp_tokens=2000)
+            return _fake_resp("```python\ndef ok(a):\n    return all(a[i+1]*a[0] == a[i]*a[1] for i in range(len(a)-1))\n```", req_id=rid, comp_tokens=2100)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="auto", confidence_cascade=True, cascade_mode="inverted_band",
+            cascade_max_tok=32000, code_self_judge=True, code_judge_mode="dryrun_critique",
+            code_judge_effort="high", code_judge_max_tok=8192, code_ast_quorum=0.999,
+            top_logprobs=0, stream_internal=False,
+        )
+        eff = cs._request_override_config(req, None, cfg)
+        self.assertEqual(eff.code_judge_mode, "dryrun_critique")
+        self.assertEqual(eff.code_judge_effort, "high")
+        self.assertEqual(eff.code_judge_max_tok, 8192)
+
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, eff, is_chat=True)
+        )
+        self.assertEqual(len(seen_judge_reqs), 1)
+        jreq = seen_judge_reqs[0]
+        self.assertEqual(jreq.max_tokens, 8192)
+        self.assertEqual(jreq.chat_template_kwargs.get("reasoning_effort"), "high")
+        jprompt = jreq.messages[0]["content"]
+        self.assertIn("Mental Dry-Run", jprompt)
+        self.assertIn("Exact Code Differences", jprompt)
+        self.assertIn("```diff", jprompt)
+        self.assertIn("a[i+1]*a[0]", resp.choices[0].message.content)
+
+    def test_inverted_band_long_audit_flags_and_rescues(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Solve hard ARC problem in Python."}],
+            model="kaillm",
+            temperature=0.8,
+            top_p=0.95,
+            max_tokens=120000,
+            stream=False,
+            request_id="req-longaud",
+            tools=None,
+        )
+        calls = []
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            calls.append(rid)
+            if "-judge-audit-" in rid:
+                # Hesitated past clean_max_tok -> flagged -> should spawn +1 rescue stream!
+                return _fake_resp("NO_BUGS", req_id=rid, comp_tokens=1200)
+            if "-judge-code" in rid:
+                return _fake_resp("Candidate 2 passes dry-run. \\boxed{2}", req_id=rid, comp_tokens=500)
+            if rid.endswith("-c0"):
+                return _fake_resp("```python\ndef solve(n):\n    return n - 1\n```", req_id=rid, comp_tokens=45000)
+            return _fake_resp("```python\ndef solve(n):\n    return n + 1\n```", req_id=rid, comp_tokens=30000)
+
+        cfg = cs.ConsensusConfig(
+            streams=5, strategy="auto", confidence_cascade=True, cascade_mode="inverted_band",
+            cascade_max_tok=32000, long_band_audit=True, audit_mode="dryrun", audit_effort="medium",
+            audit_clean_max_tok=800, code_self_judge=True, code_judge_mode="dryrun_critique",
+            code_judge_effort="high", top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        # Only +1 rescue stream launched (not +4!) on >32k long flagged problem
+        self.assertEqual(stats["streams_launched"], 2)
+        self.assertIn("return n + 1", resp.choices[0].message.content)
+
 
 if __name__ == "__main__":
     unittest.main()

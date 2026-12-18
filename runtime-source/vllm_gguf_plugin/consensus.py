@@ -24,7 +24,8 @@ import ast
 import asyncio
 from collections import Counter, defaultdict, deque
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import difflib
 from functools import wraps
 import json
 import logging
@@ -81,6 +82,14 @@ class ConsensusConfig:
     cascade_stream_max_tok: int = 0
     think_budget_tok: int = 0
     code_self_judge: bool = False
+    code_judge_mode: str = "standard"
+    code_judge_effort: str = "low"
+    code_judge_max_tok: int = 4096
+    audit_mode: str = "standard"
+    audit_effort: str = "low"
+    audit_max_tok: int = 3072
+    audit_clean_max_tok: int = 800
+    long_band_audit: bool = False
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -151,6 +160,25 @@ class ConsensusConfig:
         code_self_judge = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        code_judge_mode = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE_MODE", "standard").strip().lower() or "standard"
+        code_judge_effort = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE_EFFORT", "low").strip().lower() or "low"
+        try:
+            code_judge_max_tok = max(512, int(os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE_MAX_TOK", "4096")))
+        except ValueError:
+            code_judge_max_tok = 4096
+        audit_mode = os.environ.get("KAILLM_CONSENSUS_AUDIT_MODE", "standard").strip().lower() or "standard"
+        audit_effort = os.environ.get("KAILLM_CONSENSUS_AUDIT_EFFORT", "low").strip().lower() or "low"
+        try:
+            audit_max_tok = max(512, int(os.environ.get("KAILLM_CONSENSUS_AUDIT_MAX_TOK", "3072")))
+        except ValueError:
+            audit_max_tok = 3072
+        try:
+            audit_clean_max_tok = max(128, int(os.environ.get("KAILLM_CONSENSUS_AUDIT_CLEAN_MAX_TOK", "800")))
+        except ValueError:
+            audit_clean_max_tok = 800
+        long_band_audit = os.environ.get("KAILLM_CONSENSUS_LONG_AUDIT", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         return cls(
             streams=k,
             strategy=strategy,
@@ -172,6 +200,14 @@ class ConsensusConfig:
             cascade_stream_max_tok=cascade_stream_max_tok,
             think_budget_tok=think_budget_tok,
             code_self_judge=code_self_judge,
+            code_judge_mode=code_judge_mode,
+            code_judge_effort=code_judge_effort,
+            code_judge_max_tok=code_judge_max_tok,
+            audit_mode=audit_mode,
+            audit_effort=audit_effort,
+            audit_max_tok=audit_max_tok,
+            audit_clean_max_tok=audit_clean_max_tok,
+            long_band_audit=long_band_audit,
         )
 
 
@@ -1993,27 +2029,12 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
                 k = max(2, int(hdrs["x-kaillm-consensus-streams"]))
             except ValueError:
                 pass
-    return ConsensusConfig(
+    return replace(
+        base,
         streams=k,
         strategy=strategy,
         portfolio=portfolio,
-        anchor_temp=base.anchor_temp,
         early_stop=early_stop,
-        top_logprobs=base.top_logprobs,
-        spec_active=base.spec_active,
-        stream_internal=base.stream_internal,
-        straggler_mult=base.straggler_mult,
-        live_loop_abort=base.live_loop_abort,
-        code_ast_quorum=base.code_ast_quorum,
-        confidence_cascade=base.confidence_cascade,
-        cascade_mode=base.cascade_mode,
-        cascade_max_tok=base.cascade_max_tok,
-        cascade_min_conf=base.cascade_min_conf,
-        cascade_stage1_effort=base.cascade_stage1_effort,
-        cascade_rescue_effort=base.cascade_rescue_effort,
-        cascade_stream_max_tok=base.cascade_stream_max_tok,
-        think_budget_tok=base.think_budget_tok,
-        code_self_judge=base.code_self_judge,
     )
 
 
@@ -2711,12 +2732,49 @@ def _apply_stream_budget(sub_req: Any, effort: str, max_tok_cap: int = 0) -> Any
         return sub_req
 
 
+def _build_candidate_diff_summary(codes: list[str], max_diff_chars: int = 2400) -> str:
+    """Build compact unified diffs between Candidate 1 and rival candidates (100% static)."""
+    if len(codes) < 2:
+        return ""
+    base_lines = codes[0].splitlines()
+    parts: list[str] = []
+    used = 0
+    for idx in range(1, len(codes)):
+        rival_lines = codes[idx].splitlines()
+        diff_lines = list(
+            difflib.unified_diff(
+                base_lines,
+                rival_lines,
+                fromfile="Candidate_1",
+                tofile=f"Candidate_{idx + 1}",
+                lineterm="",
+                n=2,
+            )
+        )
+        if not diff_lines:
+            continue
+        if len(diff_lines) > 48:
+            parts.append(
+                f"### Diff Candidate 1 vs Candidate {idx + 1}\n"
+                "(Substantially different algorithmic structure — compare full code above.)"
+            )
+            continue
+        block = f"### Diff Candidate 1 vs Candidate {idx + 1}\n```diff\n" + "\n".join(diff_lines) + "\n```"
+        if used + len(block) > max_diff_chars:
+            break
+        parts.append(block)
+        used += len(block)
+    return "\n\n".join(parts)
+
+
 async def _select_code_self_judge(
     serving_self: Any,
     original_fn: Any,
     request: Any,
     raw_request: Any,
     candidates: list[ConsensusCandidate],
+    *,
+    cfg: ConsensusConfig | None = None,
 ) -> int | None:
     """100% zero-execution cluster-aware pure-model static code reviewer."""
     if len(candidates) < 2:
@@ -2751,18 +2809,47 @@ async def _select_code_self_judge(
     # Cap reviewer prompt to top 4 distinct clusters for crisp static comparison
     reps = reps[:4]
     sizes = sizes[:4]
+    codes: list[str] = []
     blocks: list[str] = []
     for k_idx, (rep_i, cl_sz) in enumerate(zip(reps, sizes), 1):
         code = (infos[rep_i].get("code") or candidates[rep_i].content or "").strip()[:4500]
+        codes.append(code)
         blocks.append(f"### Candidate {k_idx} (exact-AST streams agreeing: {cl_sz}/{len(candidates)})\n```python\n{code}\n```")
-    prompt = (
-        "You are a rigorous algorithm reviewer. Inspect the candidate solutions strictly by static reasoning (no execution).\n"
-        "Pay special attention to subtle differences between candidates: swapped variables/indices, missing edge-case branches, "
-        "IndexError/dimension typos, off-by-one/modulo/overflow bugs, wrong input parsing, and worst-case time complexity.\n\n"
-        f"## Problem\n{user_spec}\n\n"
-        + "\n\n".join(blocks)
-        + f"\n\nBriefly compare the concrete differences and bugs in each candidate, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
-    )
+
+    judge_mode = (cfg.code_judge_mode if cfg is not None else "standard").strip().lower()
+    judge_effort = (cfg.code_judge_effort if cfg is not None else "low").strip().lower()
+    judge_max_tok = int(cfg.code_judge_max_tok if cfg is not None else 4096)
+
+    if judge_mode == "dryrun_critique":
+        diff_section = _build_candidate_diff_summary(codes)
+        diff_block = f"\n\n## Exact Code Differences\n{diff_section}" if diff_section else ""
+        prompt = (
+            "You are a world-class competitive programming algorithm reviewer. "
+            "Select the single most correct candidate STRICTLY by pure static reasoning (NO code execution).\n\n"
+            "Follow this exact verification protocol:\n"
+            "1. Pinpoint the exact behavioral and algorithmic differences between the candidates (ignore cosmetic naming).\n"
+            "2. Mental Dry-Run: Take a small concrete example from the problem statement AND construct 1-2 tricky small edge inputs "
+            "(such as N=1, N=2, equal elements, zero/negative values, modulo/overflow, or boundary conditions) where the candidates disagree. "
+            "Hand-trace each differing candidate step-by-step on those inputs and check its output against the specification.\n"
+            "3. Cross-Critique: Check each candidate for mathematical proof flaws, off-by-one/indexing errors, wrong input parsing, "
+            "missed edge branches, and worst-case time/memory complexity against the stated constraints.\n"
+            "4. Do NOT blindly trust vote count if you find a concrete counterexample or bug in a majority candidate.\n\n"
+            f"## Problem\n{user_spec}\n\n"
+            + "\n\n".join(blocks)
+            + diff_block
+            + f"\n\nGive a concise verdict naming any bugs/counterexamples found, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
+        )
+        timeout_s = 360.0 if judge_effort in ("high", "xhigh") else 240.0
+    else:
+        prompt = (
+            "You are a rigorous algorithm reviewer. Inspect the candidate solutions strictly by static reasoning (no execution).\n"
+            "Pay special attention to subtle differences between candidates: swapped variables/indices, missing edge-case branches, "
+            "IndexError/dimension typos, off-by-one/modulo/overflow bugs, wrong input parsing, and worst-case time complexity.\n\n"
+            f"## Problem\n{user_spec}\n\n"
+            + "\n\n".join(blocks)
+            + f"\n\nBriefly compare the concrete differences and bugs in each candidate, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
+        )
+        timeout_s = 240.0
     try:
         j_txt, _j_reas, _j_tok = await _run_artifact_judge_call(
             serving_self,
@@ -2771,9 +2858,9 @@ async def _select_code_self_judge(
             raw_request,
             [{"role": "user", "content": prompt}],
             tag="code",
-            max_tokens=4096,
-            reasoning_effort="low",
-            timeout_s=240.0,
+            max_tokens=judge_max_tok,
+            reasoning_effort=judge_effort,
+            timeout_s=timeout_s,
         )
         pick_cl = _extract_judge_choice(j_txt or _j_reas, len(reps))
         if pick_cl is not None and 0 <= pick_cl < len(reps):
@@ -2792,13 +2879,16 @@ async def _run_static_code_audit(
     *,
     is_chat: bool,
     max_tokens: int = 3072,
+    mode: str = "standard",
+    effort: str = "low",
+    clean_max_tok: int = 800,
 ) -> tuple[str, ConsensusCandidate | None, int]:
     """100% zero-execution, zero-verifier pure-model static code audit.
 
     Returns (status, fixed_candidate_or_None, audit_tokens):
-      - "clean": auditor confirmed NO_BUGS concisely (< 800 tokens) -> high-precision fast-pass.
+      - "clean": auditor confirmed NO_BUGS concisely (< clean_max_tok tokens) -> high-precision fast-pass.
       - "fixed": auditor found a definite bug and emitted AST-valid corrected code.
-      - "flagged": auditor hesitated/found issues (>= 800 tokens or cap) without clean fix -> escalate!
+      - "flagged": auditor hesitated/found issues (>= clean_max_tok tokens or cap) without clean fix -> escalate!
     """
     if not is_chat or not _is_clean_code_candidate(cand):
         return "flagged", None, 0
@@ -2810,15 +2900,27 @@ async def _run_static_code_audit(
     orig_norm = (info.get("norm_code") or "").strip()
     if not orig_code:
         return "flagged", None, 0
-    prompt = (
-        "You are a strict static Python code auditor. Inspect the solution below strictly by static reasoning (no execution).\n"
-        "Check ONLY for definite, concrete bugs: IndexError/KeyError/NameError, wrong list dimensions, swapped variables/conditions, "
-        "missing case branches, off-by-one/modulo errors, or wrong input parsing.\n"
-        "Do NOT rewrite correct code for style. Only edit if you are 100% sure there is a concrete bug.\n"
-        "If you find a definite concrete bug, explain it in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
-        "If the code has NO definite bug, reply with ONLY: NO_BUGS\n\n"
-        f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:4500]}\n```"
-    )
+    if mode == "dryrun":
+        prompt = (
+            "You are a strict competitive-programming static Python auditor. Inspect the solution STRICTLY by pure static reasoning (NO execution).\n"
+            "Mentally hand-trace the code on 1 small concrete example from the problem and 1 tricky edge case (e.g. N=1, boundary, overflow/modulo, constraints).\n"
+            "Check for definite concrete bugs: algorithmic/math errors, wrong DP/greedy logic, IndexError/KeyError/NameError, swapped variables/conditions, "
+            "missing case branches, off-by-one/modulo errors, TLE complexity, or wrong input parsing.\n"
+            "Do NOT rewrite correct code for style. Only edit if you find a concrete counterexample or definite bug.\n"
+            "If you find a definite bug, state the bug/counterexample in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
+            "If the code passes your mental dry-run and edge-case check with NO definite bug, reply with ONLY: NO_BUGS\n\n"
+            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:4500]}\n```"
+        )
+    else:
+        prompt = (
+            "You are a strict static Python code auditor. Inspect the solution below strictly by static reasoning (no execution).\n"
+            "Check ONLY for definite, concrete bugs: IndexError/KeyError/NameError, wrong list dimensions, swapped variables/conditions, "
+            "missing case branches, off-by-one/modulo errors, or wrong input parsing.\n"
+            "Do NOT rewrite correct code for style. Only edit if you are 100% sure there is a concrete bug.\n"
+            "If you find a definite concrete bug, explain it in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
+            "If the code has NO definite bug, reply with ONLY: NO_BUGS\n\n"
+            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:4500]}\n```"
+        )
     try:
         a_txt, _a_reas, a_tok = await _run_artifact_judge_call(
             serving_self,
@@ -2828,15 +2930,15 @@ async def _run_static_code_audit(
             [{"role": "user", "content": prompt}],
             tag=f"audit-c{cand.index}",
             max_tokens=max_tokens,
-            reasoning_effort="low",
-            timeout_s=180.0,
+            reasoning_effort=effort,
+            timeout_s=240.0 if effort in ("medium", "high", "xhigh") else 180.0,
         )
     except Exception:
         return "clean", None, 0
     a_tok = int(a_tok or 0)
     a_clean = (a_txt or "").strip()
     if "NO_BUGS" in a_clean and "```" not in a_clean:
-        return ("clean" if a_tok < 800 else "flagged"), None, a_tok
+        return ("clean" if a_tok < clean_max_tok else "flagged"), None, a_tok
     fix_info = analyze_python_code(a_clean)
     if fix_info.get("has_code") and fix_info.get("ast_ok") and not fix_info.get("has_stub"):
         fix_norm = (fix_info.get("norm_code") or "").strip()
@@ -2875,7 +2977,7 @@ async def _run_static_code_audit(
                 elapsed_s=cand.elapsed_s,
             )
             return "fixed", fixed_cand, a_tok
-        return ("clean" if a_tok < 800 else "flagged"), None, a_tok
+        return ("clean" if a_tok < clean_max_tok else "flagged"), None, a_tok
     return "flagged", None, a_tok
 
 
@@ -3013,7 +3115,12 @@ async def _run_consensus_batch(
                         streams_launched += 1
                 elif cand0.has_code:
                     audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
-                        serving_self, original_fn, request, raw_request, cand0, is_chat=is_chat,
+                        serving_self, original_fn, request, raw_request, cand0,
+                        is_chat=is_chat,
+                        max_tokens=cfg.audit_max_tok,
+                        mode=cfg.audit_mode,
+                        effort=cfg.audit_effort,
+                        clean_max_tok=cfg.audit_clean_max_tok,
                     )
                     if fixed_cand is not None:
                         candidates.append(fixed_cand)
@@ -3040,7 +3147,27 @@ async def _run_consensus_batch(
                         streams_launched += 1
             elif cfg.cascade_mode == "inverted_band":
                 if s1_clean and tok0_est > cfg.cascade_max_tok:
-                    early_stop_reason = "inverted_band_long_pass"
+                    if cfg.long_band_audit and cand0.has_code:
+                        audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
+                            serving_self, original_fn, request, raw_request, cand0,
+                            is_chat=is_chat,
+                            max_tokens=cfg.audit_max_tok,
+                            mode=cfg.audit_mode,
+                            effort=cfg.audit_effort,
+                            clean_max_tok=cfg.audit_clean_max_tok,
+                        )
+                        if fixed_cand is not None:
+                            candidates.append(fixed_cand)
+                        if audit_status == "clean":
+                            early_stop_reason = "inverted_band_long_audit_pass"
+                        elif audit_status == "fixed":
+                            early_stop_reason = "static_audit_long_fix"
+                        else:
+                            # Long solution flagged by static audit -> spawn +1 fresh rescue stream
+                            pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
+                            streams_launched += 1
+                    else:
+                        early_stop_reason = "inverted_band_long_pass"
                 else:
                     # Adaptive rescue cap for short clean problems prevents runaway 120k rescue stragglers
                     r_cap = min(48000, max(16000, 3 * tok0_est)) if (s1_clean and tok0_est <= cfg.cascade_max_tok) else 0
@@ -3213,6 +3340,7 @@ async def _run_consensus_batch(
         if len(uniq_norms) >= 2:
             pick = await _select_code_self_judge(
                 serving_self, original_fn, request, raw_request, [candidates[i] for i in clean_code_idxs],
+                cfg=cfg,
             )
             win_pos = clean_code_idxs[pick] if (pick is not None and 0 <= pick < len(clean_code_idxs)) else select_winner(candidates, strategy=cfg.strategy)
         else:
@@ -3463,9 +3591,13 @@ def install_consensus_hook() -> None:
         logger.warning("Could not install completion consensus hook: %s", exc)
     logger.info(
         "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s "
-        "cascade=%s(mode=%s,s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d,think_budget=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
+        "cascade=%s(mode=%s,s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d,think_budget=%d,long_audit=%s) "
+        "ast_quorum=%.2f code_judge=%s(%s/%s/%d) audit=(%s/%s/%d/%d) top_logprobs=%d spec=%s",
         cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop,
         cfg.confidence_cascade, cfg.cascade_mode, cfg.cascade_stage1_effort or "inherit", cfg.cascade_max_tok,
         cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit", cfg.cascade_stream_max_tok,
-        cfg.think_budget_tok, cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
+        cfg.think_budget_tok, cfg.long_band_audit, cfg.code_ast_quorum, cfg.code_self_judge,
+        cfg.code_judge_mode, cfg.code_judge_effort, cfg.code_judge_max_tok,
+        cfg.audit_mode, cfg.audit_effort, cfg.audit_max_tok, cfg.audit_clean_max_tok,
+        cfg.top_logprobs, cfg.spec_active,
     )
