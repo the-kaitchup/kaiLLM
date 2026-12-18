@@ -207,7 +207,7 @@
     "vllm_gguf_plugin/benchmark_graphs.py": "5d724caeb953f7ae4c2100c0846dd9e376216ebc701de3e2ebb587de099ab2e9",
     "vllm_gguf_plugin/benchmark_output_head.py": "239768214893e301c96d4c1aed03af3c3ce2b4b86b64eceb43d428b83248f4dc",
     "vllm_gguf_plugin/config_parser.py": "9c410c3132c4d7349cd89b98852ccd940fd41b0f8b75c7b6347d0721dd4938a0",
-    "vllm_gguf_plugin/consensus.py": "896991e12ac92fe37d94fec71683f992a41ac3f56741e0299d66130154cdeb64",
+    "vllm_gguf_plugin/consensus.py": "182af1c267071276a5054179af2602d9548f804dea2fd2b7fdbffe60fbbfb46f",
     "vllm_gguf_plugin/cpu_fit.py": "756872d9ba9f8dc2bc170d1f99af77559af7416049b2e7ac3efe3d416df55318",
     "vllm_gguf_plugin/csrc/cuda_compat.h": "959bc9e0e73e020d777530b18bf12160d35cc4eb976335955395729700b2f975",
     "vllm_gguf_plugin/csrc/dispatch_utils.h": "7a17e8ac27b25426fbfd2921d2ebcad6410b703736204e55e832037fd9f250cc",

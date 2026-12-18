@@ -32,7 +32,11 @@ import math
 import os
 from pathlib import Path
 import re
+import resource
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -71,6 +75,9 @@ class ConsensusConfig:
     stream_internal: bool = True
     straggler_mult: float = 5.0
     live_loop_abort: bool = True
+    code_verify_cascade: bool = True
+    code_verify_repair: bool = True
+    code_verify_timeout_s: float = 2.0
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -112,6 +119,16 @@ class ConsensusConfig:
         live_loop_abort = os.environ.get("KAILLM_CONSENSUS_LIVE_LOOP_ABORT", "1").strip().lower() not in (
             "0", "false", "no", "off",
         )
+        code_verify_cascade = os.environ.get("KAILLM_CONSENSUS_CODE_CASCADE", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        code_verify_repair = os.environ.get("KAILLM_CONSENSUS_CODE_REPAIR", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        try:
+            code_verify_timeout_s = max(0.5, min(10.0, float(os.environ.get("KAILLM_CONSENSUS_CODE_VERIFY_TIMEOUT_S", "2.0"))))
+        except ValueError:
+            code_verify_timeout_s = 2.0
         return cls(
             streams=k,
             strategy=strategy,
@@ -123,6 +140,9 @@ class ConsensusConfig:
             stream_internal=stream_internal,
             straggler_mult=straggler_mult,
             live_loop_abort=live_loop_abort,
+            code_verify_cascade=code_verify_cascade,
+            code_verify_repair=code_verify_repair,
+            code_verify_timeout_s=code_verify_timeout_s,
         )
 
 
@@ -2469,6 +2489,636 @@ async def _execute_sub_stream(
     return cand, None
 
 
+# ---------------------------------------------------------------------------
+# Adaptive Prompt-Example Code Verification Cascade (100% Generic, Prompt-Only)
+# ---------------------------------------------------------------------------
+
+_STDIO_SAMPLE_RE = re.compile(
+    r"Sample\s+Input(?:\s*\d+)?\s*:?\s*\n+(?:```[^\n]*\n)?(.*?)(?:```)?\n+"
+    r"Sample\s+Output(?:\s*\d+)?\s*:?\s*\n+(?:```[^\n]*\n)?(.*?)"
+    r"(?=\n+(?:Sample\s+Input|Note|Explanation|Constraints|---|\Z)|\Z)",
+    re.S | re.I,
+)
+_STDIO_PLAIN_RE = re.compile(
+    r"(?:^|\n)Input\s*\n+(?:Copy\s*\n+)?(?:```[^\n]*\n)?(.*?)(?:```)?\n+"
+    r"Output\s*\n+(?:Copy\s*\n+)?(?:```[^\n]*\n)?(.*?)"
+    r"(?=\n+(?:Input|Note|Explanation|Example|\Z)|\Z)",
+    re.S | re.I,
+)
+_FUNC_EXAMPLE_RE = re.compile(
+    r"Input\s*:\s*(.*?)\n+Output\s*:\s*(.*?)"
+    r"(?=\n+(?:Explanation|Example|Constraints|Note|\Z)|\Z)",
+    re.S | re.I,
+)
+_DOCTEST_RE = re.compile(r"^\s*>>>\s*(.+?)\n\s*([^\s>].*?)\s*$", re.M)
+_STARTER_METHOD_RE = re.compile(r"class\s+Solution\b.*?def\s+([A-Za-z_]\w*)\s*\(\s*self", re.S)
+_STARTER_DEF_RE = re.compile(r"^\s*def\s+([A-Za-z_]\w*)\s*\(", re.M)
+
+
+def extract_prompt_code_examples(prompt_text: str) -> dict[str, Any] | None:
+    """Extract executable example I/O pairs directly from the user's own prompt text.
+
+    Zero external data or benchmark leakage: parses only examples explicitly present
+    in the incoming prompt (AtCoder/Codeforces Sample Input/Output, LeetCode
+    Input:/Output: function examples, or Python >>> doctests). Returns None if no
+    clean verifiable examples exist (e.g. MCQ, math, prose, open-ended chat).
+    """
+    if not prompt_text or len(prompt_text) < 40:
+        return None
+    has_solution_cls = bool(_STARTER_METHOD_RE.search(prompt_text))
+    method_m = _STARTER_METHOD_RE.search(prompt_text)
+    method_hint = method_m.group(1) if method_m else None
+
+    if has_solution_cls:
+        fcases: list[tuple[str, str]] = []
+        for m in _FUNC_EXAMPLE_RE.finditer(prompt_text):
+            inp = m.group(1).strip()
+            out_lines = [ln.strip() for ln in m.group(2).strip().splitlines() if ln.strip()]
+            out = out_lines[0] if out_lines else ""
+            if inp and out and len(inp) <= 4000 and len(out) <= 4000:
+                fcases.append((inp, out))
+        if fcases:
+            return {"kind": "func", "cases": fcases[:4], "method_hint": method_hint}
+
+    scases: list[tuple[str, str]] = []
+    for m in _STDIO_SAMPLE_RE.finditer(prompt_text):
+        inp = m.group(1).strip().strip("`").strip()
+        out_raw = m.group(2).strip()
+        if "```" in out_raw:
+            out_raw = out_raw.split("```", 1)[0]
+        out = out_raw.split("\n\n", 1)[0].strip().strip("`").strip()
+        if inp and out and len(inp) <= 8000 and len(out) <= 8000:
+            scases.append((inp, out))
+    if not scases:
+        for m in _STDIO_PLAIN_RE.finditer(prompt_text):
+            inp = m.group(1).strip().strip("`").strip()
+            out_raw = m.group(2).strip()
+            if "```" in out_raw:
+                out_raw = out_raw.split("```", 1)[0]
+            out = out_raw.split("\n\n", 1)[0].strip().strip("`").strip()
+            if inp and out and len(inp) <= 4000 and len(out) <= 4000:
+                scases.append((inp, out))
+    if scases:
+        return {"kind": "stdio", "cases": scases[:4], "method_hint": None}
+
+    fcases2: list[tuple[str, str]] = []
+    if _STARTER_DEF_RE.search(prompt_text) or "def " in prompt_text:
+        for m in _FUNC_EXAMPLE_RE.finditer(prompt_text):
+            inp = m.group(1).strip()
+            out_lines = [ln.strip() for ln in m.group(2).strip().splitlines() if ln.strip()]
+            out = out_lines[0] if out_lines else ""
+            if inp and out and len(inp) <= 4000 and len(out) <= 4000:
+                fcases2.append((inp, out))
+        if fcases2:
+            dm = _STARTER_DEF_RE.search(prompt_text)
+            return {"kind": "func", "cases": fcases2[:4], "method_hint": dm.group(1) if dm else None}
+
+    dcases: list[tuple[str, str]] = []
+    if "def " in prompt_text:
+        for m in _DOCTEST_RE.finditer(prompt_text):
+            expr, exp = m.group(1).strip(), m.group(2).strip()
+            if expr and exp and len(expr) <= 1000:
+                dcases.append((expr, exp))
+        if dcases:
+            return {"kind": "doctest", "cases": dcases[:4], "method_hint": None}
+
+    return None
+
+
+def _outputs_match_stdio(got: str, want: str) -> bool:
+    g_lines = [ln.rstrip() for ln in got.strip().splitlines()]
+    w_lines = [ln.rstrip() for ln in want.strip().splitlines()]
+    if g_lines == w_lines:
+        return True
+    g_toks = got.split()
+    w_toks = want.split()
+    if g_toks == w_toks:
+        return True
+    if len(g_toks) == len(w_toks) and len(g_toks) > 0:
+        for gt, wt in zip(g_toks, w_toks):
+            if gt == wt:
+                continue
+            try:
+                gf, wf = float(gt), float(wt)
+                if not (math.isfinite(gf) and math.isfinite(wf)):
+                    return False
+                if abs(gf - wf) > 1e-6 * max(1.0, abs(wf)):
+                    return False
+            except ValueError:
+                return False
+        return True
+    return False
+
+
+def _sandbox_preexec(timeout_s: float) -> Any:
+    cpu_lim = max(1, int(math.ceil(timeout_s)) + 1)
+    mem_lim = 1536 * 1024 * 1024  # 1.5 GiB virtual limit
+
+    def _apply() -> None:
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+        except Exception:
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (mem_lim, mem_lim))
+        except Exception:
+            pass
+
+    return _apply
+
+
+def verify_python_candidate(
+    code: str,
+    spec: dict[str, Any],
+    *,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Execute candidate Python code against prompt-extracted examples in an isolated subprocess."""
+    cases = spec.get("cases") or []
+    kind = str(spec.get("kind") or "stdio")
+    if not code or not cases:
+        return {"passed": 0, "verifiable": 0, "total": len(cases), "detail": "no_code_or_cases"}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return {"passed": 0, "verifiable": len(cases), "total": len(cases), "detail": f"SyntaxError: {exc}"}
+
+    min_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONIOENCODING": "utf-8"}
+
+    if kind == "stdio":
+        passed = 0
+        fail_detail = ""
+        with tempfile.TemporaryDirectory(prefix="kaillm_cv_") as td:
+            script_p = os.path.join(td, "sol.py")
+            with open(script_p, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            for idx, (inp, exp) in enumerate(cases, 1):
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-I", script_p],
+                        input=inp + "\n",
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        cwd=td,
+                        env=min_env,
+                        preexec_fn=_sandbox_preexec(timeout_s),
+                    )
+                except subprocess.TimeoutExpired:
+                    if not fail_detail:
+                        fail_detail = f"Sample #{idx} timed out after {timeout_s:.1f}s."
+                    continue
+                except Exception as exc:
+                    if not fail_detail:
+                        fail_detail = f"Sample #{idx} execution error: {exc}"
+                    continue
+                if proc.returncode != 0:
+                    err = (proc.stderr or "").strip().splitlines()
+                    tail = err[-1] if err else f"exit code {proc.returncode}"
+                    if not fail_detail:
+                        fail_detail = f"Sample #{idx} runtime error: {tail[:300]}"
+                    continue
+                if _outputs_match_stdio(proc.stdout, exp):
+                    passed += 1
+                elif not fail_detail:
+                    fail_detail = (
+                        f"Sample #{idx} wrong output.\n"
+                        f"Input:\n{inp[:400]}\n"
+                        f"Expected:\n{exp[:300]}\n"
+                        f"Got:\n{proc.stdout.strip()[:300]}"
+                    )
+        return {"passed": passed, "verifiable": len(cases), "total": len(cases), "detail": fail_detail}
+
+    if kind == "func":
+        method_hint = spec.get("method_hint")
+        cls_method = None
+        top_fn = None
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "Solution":
+                methods = [s.name for s in node.body if isinstance(s, ast.FunctionDef) and not s.name.startswith("_")]
+                if method_hint and method_hint in methods:
+                    cls_method = method_hint
+                elif methods:
+                    cls_method = methods[0]
+            elif isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                if method_hint and node.name == method_hint:
+                    top_fn = node.name
+                elif top_fn is None:
+                    top_fn = node.name
+        if not cls_method and not top_fn:
+            return {"passed": 0, "verifiable": 0, "total": len(cases), "detail": "no_callable_found"}
+
+        call_target = f"Solution().{cls_method}" if cls_method else f"{top_fn}"
+        harness = "\n".join([
+            "import ast, json, math, collections, itertools, heapq, bisect, functools, sys",
+            "from typing import *",
+            "sys.setrecursionlimit(200000)",
+            code,
+            "",
+            "def _parse_val(s):",
+            "    s = s.strip()",
+            "    try:",
+            "        return json.loads(s)",
+            "    except Exception:",
+            "        pass",
+            "    ns = {'true': True, 'false': False, 'null': None, 'True': True, 'False': False, 'None': None}",
+            "    return eval(s, {'__builtins__': {}}, ns)",
+            "",
+            "def _split_top(s):",
+            "    parts, cur, d, in_q, esc = [], [], 0, None, False",
+            "    for ch in s:",
+            "        if esc: cur.append(ch); esc = False; continue",
+            "        if ch == '\\\\' and in_q: cur.append(ch); esc = True; continue",
+            "        if in_q:",
+            "            cur.append(ch)",
+            "            if ch == in_q: in_q = None",
+            "        elif ch in ('\"', \"'\"): in_q = ch; cur.append(ch)",
+            "        elif ch in '([{': d += 1; cur.append(ch)",
+            "        elif ch in ')]}': d -= 1; cur.append(ch)",
+            "        elif ch == ',' and d == 0: parts.append(''.join(cur).strip()); cur = []",
+            "        else: cur.append(ch)",
+            "    if cur: parts.append(''.join(cur).strip())",
+            "    return [p for p in parts if p]",
+            "",
+            "def _eq(a, b):",
+            "    if a == b: return True",
+            "    if isinstance(a, (int, float)) and isinstance(b, (int, float)):",
+            "        return abs(float(a) - float(b)) <= 1e-6 * max(1.0, abs(float(b)))",
+            "    return False",
+            "",
+            f"cases = {cases!r}",
+            "passed = 0; verifiable = 0; detail = ''",
+            "for idx, (inp_s, exp_s) in enumerate(cases, 1):",
+            "    try:",
+            "        args, kwargs = [], {}",
+            "        for part in _split_top(inp_s):",
+            "            if '=' in part:",
+            "                k, v = part.split('=', 1)",
+            "                if k.strip().isidentifier(): kwargs[k.strip()] = _parse_val(v)",
+            "                else: args.append(_parse_val(part))",
+            "            else:",
+            "                args.append(_parse_val(part))",
+            "        exp = _parse_val(exp_s)",
+            "    except Exception:",
+            "        continue",
+            "    verifiable += 1",
+            "    try:",
+            f"        fn = {call_target}",
+            "        try: got = fn(*args, **kwargs)",
+            "        except TypeError: got = fn(*(args + list(kwargs.values())))",
+            "        if _eq(got, exp): passed += 1",
+            "        elif not detail: detail = f'Example #{idx} wrong output: input={inp_s[:250]} expected={exp!r} got={got!r}'",
+            "    except Exception as exc:",
+            "        if not detail: detail = f'Example #{idx} runtime error: {type(exc).__name__}: {exc}'",
+            "print(json.dumps({'passed': passed, 'verifiable': verifiable, 'detail': detail}))",
+        ])
+        with tempfile.TemporaryDirectory(prefix="kaillm_cv_") as td:
+            script_p = os.path.join(td, "harness.py")
+            with open(script_p, "w", encoding="utf-8") as fh:
+                fh.write(harness)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", script_p],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s * max(1, min(3, len(cases))),
+                    cwd=td,
+                    env=min_env,
+                    preexec_fn=_sandbox_preexec(timeout_s * 3.0),
+                )
+            except subprocess.TimeoutExpired:
+                return {"passed": 0, "verifiable": len(cases), "total": len(cases), "detail": f"Timed out after {timeout_s:.1f}s."}
+            except Exception as exc:
+                return {"passed": 0, "verifiable": 0, "total": len(cases), "detail": f"harness_error: {exc}"}
+            out_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            if proc.returncode == 0 and out_lines:
+                try:
+                    res = json.loads(out_lines[-1])
+                    return {
+                        "passed": int(res.get("passed", 0)),
+                        "verifiable": int(res.get("verifiable", 0)),
+                        "total": len(cases),
+                        "detail": str(res.get("detail", "")),
+                    }
+                except Exception:
+                    pass
+            err_lines = (proc.stderr or "").strip().splitlines()
+            tail = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
+            return {"passed": 0, "verifiable": len(cases), "total": len(cases), "detail": f"Runtime error: {tail[:300]}"}
+
+    if kind == "doctest":
+        harness = "\n".join([
+            "import json, math, collections, itertools, heapq, bisect, functools, sys",
+            "from typing import *",
+            code,
+            f"cases = {cases!r}",
+            "passed = 0; verifiable = 0; detail = ''",
+            "for idx, (expr, exp_s) in enumerate(cases, 1):",
+            "    try: exp = eval(exp_s)",
+            "    except Exception: continue",
+            "    verifiable += 1",
+            "    try:",
+            "        got = eval(expr)",
+            "        if got == exp: passed += 1",
+            "        elif not detail: detail = f'Doctest #{idx} failed: {expr} expected={exp!r} got={got!r}'",
+            "    except Exception as exc:",
+            "        if not detail: detail = f'Doctest #{idx} error: {type(exc).__name__}: {exc}'",
+            "print(json.dumps({'passed': passed, 'verifiable': verifiable, 'detail': detail}))",
+        ])
+        with tempfile.TemporaryDirectory(prefix="kaillm_cv_") as td:
+            script_p = os.path.join(td, "doctest_h.py")
+            with open(script_p, "w", encoding="utf-8") as fh:
+                fh.write(harness)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", script_p],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s * 2.0,
+                    cwd=td,
+                    env=min_env,
+                    preexec_fn=_sandbox_preexec(timeout_s * 2.0),
+                )
+            except subprocess.TimeoutExpired:
+                return {"passed": 0, "verifiable": len(cases), "total": len(cases), "detail": "Doctest timed out."}
+            out_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            if proc.returncode == 0 and out_lines:
+                try:
+                    res = json.loads(out_lines[-1])
+                    return {
+                        "passed": int(res.get("passed", 0)),
+                        "verifiable": int(res.get("verifiable", 0)),
+                        "total": len(cases),
+                        "detail": str(res.get("detail", "")),
+                    }
+                except Exception:
+                    pass
+    return {"passed": 0, "verifiable": 0, "total": len(cases), "detail": "unverifiable"}
+
+
+def _clone_code_repair_request(
+    orig_request: Any,
+    stream_cfg: dict[str, Any],
+    *,
+    prev_content: str,
+    fail_detail: str,
+    stream_idx: int,
+    base_req_id: str,
+    top_logprobs: int,
+    spec_active: bool,
+    stream_internal: bool,
+) -> Any | None:
+    """Build a compact Stage-2 self-repair chat request using only the prompt's failed example."""
+    msgs = getattr(orig_request, "messages", None)
+    if not msgs or not prev_content or not fail_detail:
+        return None
+    try:
+        base_msgs: list[Any] = []
+        for m in msgs:
+            if isinstance(m, dict):
+                base_msgs.append(dict(m))
+            elif hasattr(m, "model_dump"):
+                base_msgs.append(m.model_dump())
+            else:
+                base_msgs.append(m)
+        repair_msgs = base_msgs + [
+            {"role": "assistant", "content": prev_content[:12000]},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous Python solution failed a sample test case from the problem statement:\n"
+                    f"{fail_detail[:1200]}\n\n"
+                    "Identify the bug carefully and output the complete corrected Python solution inside a single ```python code block."
+                ),
+            },
+        ]
+        cloned = _clone_stream_request(
+            orig_request,
+            stream_cfg,
+            stream_idx=stream_idx,
+            base_req_id=base_req_id,
+            is_chat=True,
+            top_logprobs=top_logprobs,
+            spec_active=spec_active,
+            stream_internal=stream_internal,
+        )
+        if hasattr(cloned, "model_copy"):
+            return cloned.model_copy(update={"messages": repair_msgs})
+        cloned = copy.copy(cloned)
+        setattr(cloned, "messages", repair_msgs)
+        return cloned
+    except Exception:
+        return None
+
+
+async def _run_code_verify_cascade(
+    serving_self: Any,
+    original_fn: Any,
+    request: Any,
+    raw_request: Any,
+    cfg: ConsensusConfig,
+    portfolio: list[dict[str, Any]],
+    code_spec: dict[str, Any],
+    *,
+    base_req_id: str,
+    default_model: str,
+    id_prefix: str,
+    is_chat: bool,
+    req_top_lp: int,
+    spec_active: bool,
+    use_stream_internal: bool,
+    t_start: float,
+) -> tuple[Any, dict[str, Any]]:
+    """Adaptive Verification-Gated Cascade for coding prompts with prompt-contained examples.
+
+    Stage 1: Launch 1 clean anchor stream. Verify extracted Python code against prompt examples.
+             If 100% pass + clean AST + non-stub -> return immediately (1x token cost!).
+    Stage 2: Only on Stage-1 failure, launch (K-1) parallel rescue streams (1 self-repair +
+             fresh diverse retries) and early-cancel remaining streams as soon as the first
+             verified solution passes 100% of prompt examples.
+    """
+    async def _eval_cand(cand: ConsensusCandidate) -> tuple[dict[str, Any], bool]:
+        info = analyze_python_code(cand.content)
+        code = info.get("code") or ""
+        has_stub = bool(info.get("has_stub"))
+        if not code:
+            return {"passed": 0, "verifiable": len(code_spec["cases"]), "total": len(code_spec["cases"]), "detail": "No Python code block found."}, False
+        ver = await asyncio.to_thread(
+            verify_python_candidate,
+            code,
+            code_spec,
+            timeout_s=cfg.code_verify_timeout_s,
+        )
+        full_pass = (
+            ver["verifiable"] >= 1
+            and ver["passed"] == ver["verifiable"]
+            and cand.ast_ok
+            and not has_stub
+            and _is_clean_candidate(cand)
+        )
+        return ver, full_pass
+
+    candidates: list[ConsensusCandidate] = []
+    verifications: dict[int, dict[str, Any]] = {}
+    errors: list[Any] = []
+    streams_launched = 0
+
+    # --- Stage 1: Single Fast Anchor Stream ---
+    scfg0 = portfolio[0]
+    req0 = _clone_stream_request(
+        request, scfg0, stream_idx=0, base_req_id=str(base_req_id),
+        is_chat=is_chat, top_logprobs=req_top_lp,
+        spec_active=spec_active, stream_internal=use_stream_internal,
+    )
+    raw0 = _SubStreamRawRequest(raw_request, "-c0") if raw_request is not None else None
+    streams_launched += 1
+    cand0, err0 = await _execute_sub_stream(
+        serving_self, original_fn, req0, raw0,
+        index=0, role=scfg0["role"],
+        default_id=f"{id_prefix}-{base_req_id}-c0",
+        default_model=default_model, t_start=t_start,
+        is_chat=is_chat, live_loop_abort=cfg.live_loop_abort,
+    )
+    winner: ConsensusCandidate | None = None
+    early_stop_reason = "code_cascade_full"
+
+    if cand0 is not None:
+        candidates.append(cand0)
+        ver0, pass0 = await _eval_cand(cand0)
+        verifications[cand0.index] = ver0
+        if pass0:
+            winner = cand0
+            early_stop_reason = "code_cascade_fast_pass"
+        elif ver0["verifiable"] == 0 and cand0.ast_ok and _is_clean_candidate(cand0):
+            # Prompt examples couldn't be parsed into concrete Python literals (e.g. custom TreeNode):
+            # don't treat as failure; fall back cleanly to returning Stage 1 if high confidence.
+            pass
+    elif err0 is not None:
+        errors.append(err0)
+
+    # --- Stage 2: Parallel Rescue Race (ONLY if Stage 1 failed verification!) ---
+    if winner is None and len(portfolio) > 1:
+        pending: set[asyncio.Task] = set()
+        for i in range(1, len(portfolio)):
+            scfg = portfolio[i]
+            sub_req = None
+            role_label = scfg["role"]
+            if (
+                i == 1
+                and cfg.code_verify_repair
+                and is_chat
+                and cand0 is not None
+                and cand0.content
+                and verifications.get(0, {}).get("detail")
+            ):
+                sub_req = _clone_code_repair_request(
+                    request, scfg,
+                    prev_content=cand0.content,
+                    fail_detail=verifications[0]["detail"],
+                    stream_idx=i, base_req_id=str(base_req_id),
+                    top_logprobs=req_top_lp, spec_active=spec_active,
+                    stream_internal=use_stream_internal,
+                )
+                if sub_req is not None:
+                    role_label = f"{scfg['role']}_repair"
+            if sub_req is None:
+                sub_req = _clone_stream_request(
+                    request, scfg, stream_idx=i, base_req_id=str(base_req_id),
+                    is_chat=is_chat, top_logprobs=req_top_lp,
+                    spec_active=spec_active, stream_internal=use_stream_internal,
+                )
+            sub_raw = _SubStreamRawRequest(raw_request, f"-c{i}") if raw_request is not None else None
+            streams_launched += 1
+            pending.add(asyncio.create_task(
+                _execute_sub_stream(
+                    serving_self, original_fn, sub_req, sub_raw,
+                    index=i, role=role_label,
+                    default_id=f"{id_prefix}-{base_req_id}-c{i}",
+                    default_model=default_model, t_start=t_start,
+                    is_chat=is_chat, live_loop_abort=cfg.live_loop_abort,
+                )
+            ))
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    try:
+                        cand, err = t.result()
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as exc:
+                        errors.append(exc)
+                        continue
+                    if cand is None:
+                        errors.append(err)
+                        continue
+                    candidates.append(cand)
+                    ver, passed_all = await _eval_cand(cand)
+                    verifications[cand.index] = ver
+                    if passed_all and winner is None:
+                        winner = cand
+                        early_stop_reason = "code_cascade_rescue_pass"
+                        break
+                if winner is not None:
+                    break
+        finally:
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    if not candidates:
+        if errors:
+            first = errors[0]
+            if isinstance(first, BaseException):
+                raise first
+            return first, {"error": True}
+        raise RuntimeError("Code cascade produced no candidate outputs")
+
+    if winner is None:
+        def _rank_key(c: ConsensusCandidate) -> tuple:
+            v = verifications.get(c.index, {})
+            ver_n = max(int(v.get("verifiable", 0)), 0)
+            ratio = (int(v.get("passed", 0)) / ver_n) if ver_n > 0 else -1.0
+            info = analyze_python_code(c.content)
+            return (
+                round(ratio, 6),
+                bool(c.ast_ok and not info.get("has_stub")),
+                bool(_is_clean_candidate(c)),
+                _deepconf_v2_score(c),
+            )
+        winner = max(candidates, key=_rank_key)
+
+    resp = _restore_requested_logprobs(winner.response, request, is_chat=is_chat)
+    suffix = f"-c{winner.index}"
+    resp_id = getattr(resp, "id", None)
+    if isinstance(resp_id, str) and resp_id.endswith(suffix):
+        try:
+            resp.id = resp_id[: -len(suffix)]
+        except Exception:
+            pass
+    w_ver = verifications.get(winner.index, {})
+    stats = {
+        "streams_launched": streams_launched,
+        "streams_completed": len(candidates),
+        "winner_index": winner.index,
+        "winner_role": winner.role,
+        "winner_answer": winner.answer,
+        "early_stop": early_stop_reason,
+        "code_verify_passed": w_ver.get("passed", 0),
+        "code_verify_verifiable": w_ver.get("verifiable", 0),
+        "wall_s": round(time.monotonic() - t_start, 3),
+    }
+    logger.info(
+        "Consensus [code_cascade/%s] kind=%s launched=%d/%d done=%d win=#%d(%s) pass=%d/%d early=%s wall=%.2fs",
+        cfg.portfolio, code_spec.get("kind"), streams_launched, cfg.streams,
+        len(candidates), winner.index, winner.role,
+        w_ver.get("passed", 0), w_ver.get("verifiable", 0),
+        early_stop_reason, stats["wall_s"],
+    )
+    return resp, stats
+
+
 async def _run_consensus_batch(
     serving_self: Any,
     original_fn: Any,
@@ -2531,6 +3181,39 @@ async def _run_consensus_batch(
     base_req_id = getattr(request, "request_id", None) or uuid.uuid4().hex[:16]
     default_model = str(getattr(request, "model", None) or "kaillm")
     id_prefix = "chatcmpl" if is_chat else "cmpl"
+
+    # Adaptive Prompt-Example Code Verification Cascade:
+    # When enabled (default) and the user prompt explicitly provides executable
+    # example I/O (zero external data), launch 1 fast anchor stream first and only
+    # escalate to parallel rescue streams (+ online early-stop on 1st pass) when
+    # Stage 1 fails verification. Non-coding / tool / MCQ prompts bypass untouched.
+    if (
+        cfg.code_verify_cascade
+        and cfg.strategy == "auto"
+        and cfg.streams >= 2
+        and not getattr(request, "tools", None)
+    ):
+        user_spec_full = _extract_user_spec_from_request(request, max_chars=32000)
+        code_spec = extract_prompt_code_examples(user_spec_full)
+        if code_spec is not None:
+            return await _run_code_verify_cascade(
+                serving_self,
+                original_fn,
+                request,
+                raw_request,
+                cfg,
+                portfolio,
+                code_spec,
+                base_req_id=str(base_req_id),
+                default_model=default_model,
+                id_prefix=id_prefix,
+                is_chat=is_chat,
+                req_top_lp=req_top_lp,
+                spec_active=spec_active,
+                use_stream_internal=use_stream_internal,
+                t_start=t_start,
+            )
+
     tasks: dict[asyncio.Task, tuple[int, dict[str, Any]]] = {}
     for i, scfg in enumerate(portfolio):
         sub_req = _clone_stream_request(
