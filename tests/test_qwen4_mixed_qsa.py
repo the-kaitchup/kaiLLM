@@ -410,6 +410,26 @@ class TestQwen4MixedQuantIndexerFusionGuard(unittest.TestCase):
             self.assertIsInstance(attn.qkv_proj, _FakeFusedQKVIndexer)
             self.assertFalse(hasattr(attn.indexer, "index_qk_proj"))
 
+    def test_gguf_qkv_with_unquant_indexer_remains_fused(self):
+        qsa_mod, _, _UnquantMethod, _GGUFMethod, _FakeFusedQKVIndexer = self._build_patched_qsa_mod()
+        vcfg = SimpleNamespace(lora_config=None, model_config=SimpleNamespace(dtype=torch.bfloat16))
+
+        class GGUFConfig:
+            def __init__(self):
+                self.qkv_method = _GGUFMethod()
+                self.indexer_method = _UnquantMethod()
+
+            @staticmethod
+            def get_name():
+                return "gguf"
+
+        attn = qsa_mod.Qwen4ExpQSAAttention(
+            vllm_config=vcfg, config=SimpleNamespace(), layer_id=3, quant_config=GGUFConfig(), prefix="layers.3.self_attn"
+        )
+        self.assertTrue(attn.fuse_indexer_projection)
+        self.assertIsInstance(attn.qkv_proj, _FakeFusedQKVIndexer)
+        self.assertFalse(hasattr(attn.indexer, "index_qk_proj"))
+
 
 if __name__ == "__main__":
     unittest.main()

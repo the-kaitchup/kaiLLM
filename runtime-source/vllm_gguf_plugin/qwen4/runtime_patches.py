@@ -1956,10 +1956,13 @@ def _patch_qsa_sm75() -> None:
         # Upstream vLLM 0.34.0 mixed-quant guard: when qkv_proj and
         # indexer.index_qk_proj use different quant_method types (e.g. Humming
         # QKV + ignored BF16 indexer), keep indexer.index_qk_proj unfused.
+        # GGUF handles quantized QKV + unquantized/GGUF indexer inside its own
+        # fused Qwen4ExpQSAQKVIndexerLinear weight loader, so keep GGUF fused.
         guard_mixed_qkv_indexer = (
             orig_qkv_idx_cls is not None
             and vllm_config.lora_config is None
             and quant_config is not None
+            and not _is_gguf_quant_config(quant_config)
         )
 
         def _make_temp_wrapper(cls):
