@@ -75,7 +75,9 @@ class ConsensusConfig:
     confidence_cascade: bool = False
     cascade_max_tok: int = 22000
     cascade_min_conf: float = 0.0
+    cascade_stage1_effort: str = ""
     cascade_rescue_effort: str = ""
+    cascade_stream_max_tok: int = 0
     code_self_judge: bool = False
 
     @classmethod
@@ -133,7 +135,12 @@ class ConsensusConfig:
             cascade_min_conf = float(os.environ.get("KAILLM_CONSENSUS_CASCADE_MIN_CONF", "0.0"))
         except ValueError:
             cascade_min_conf = 0.0
+        cascade_stage1_effort = os.environ.get("KAILLM_CONSENSUS_CASCADE_STAGE1_EFFORT", "").strip().lower()
         cascade_rescue_effort = os.environ.get("KAILLM_CONSENSUS_CASCADE_RESCUE_EFFORT", "").strip().lower()
+        try:
+            cascade_stream_max_tok = max(0, int(os.environ.get("KAILLM_CONSENSUS_CASCADE_STREAM_MAX_TOK", "0")))
+        except ValueError:
+            cascade_stream_max_tok = 0
         code_self_judge = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
@@ -152,7 +159,9 @@ class ConsensusConfig:
             confidence_cascade=confidence_cascade,
             cascade_max_tok=cascade_max_tok,
             cascade_min_conf=cascade_min_conf,
+            cascade_stage1_effort=cascade_stage1_effort,
             cascade_rescue_effort=cascade_rescue_effort,
+            cascade_stream_max_tok=cascade_stream_max_tok,
             code_self_judge=code_self_judge,
         )
 
@@ -1990,7 +1999,9 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
         confidence_cascade=base.confidence_cascade,
         cascade_max_tok=base.cascade_max_tok,
         cascade_min_conf=base.cascade_min_conf,
+        cascade_stage1_effort=base.cascade_stage1_effort,
         cascade_rescue_effort=base.cascade_rescue_effort,
+        cascade_stream_max_tok=base.cascade_stream_max_tok,
         code_self_judge=base.code_self_judge,
     )
 
@@ -2563,17 +2574,27 @@ def _is_confident_cascade_fast_pass(cand: ConsensusCandidate, cfg: ConsensusConf
     return True
 
 
-def _apply_rescue_effort(sub_req: Any, effort: str) -> Any:
-    if not effort or not hasattr(sub_req, "chat_template_kwargs"):
-        return sub_req
-    try:
+def _apply_stream_budget(sub_req: Any, effort: str, max_tok_cap: int = 0) -> Any:
+    updates: dict[str, Any] = {}
+    if effort and hasattr(sub_req, "chat_template_kwargs"):
         orig_ctk = getattr(sub_req, "chat_template_kwargs", None)
         ctk = dict(orig_ctk) if isinstance(orig_ctk, dict) else {}
         ctk["reasoning_effort"] = "low" if effort == "medium" else effort
+        updates["chat_template_kwargs"] = ctk
+    if max_tok_cap > 0:
+        for attr in ("max_tokens", "max_completion_tokens"):
+            if hasattr(sub_req, attr):
+                cur = getattr(sub_req, attr, None)
+                if cur is None or int(cur) > max_tok_cap:
+                    updates[attr] = max_tok_cap
+    if not updates:
+        return sub_req
+    try:
         if hasattr(sub_req, "model_copy"):
-            return sub_req.model_copy(update={"chat_template_kwargs": ctk})
+            return sub_req.model_copy(update=updates)
         cloned = copy.copy(sub_req)
-        setattr(cloned, "chat_template_kwargs", ctk)
+        for k, v in updates.items():
+            setattr(cloned, k, v)
         return cloned
     except Exception:
         return sub_req
@@ -2586,23 +2607,45 @@ async def _select_code_self_judge(
     raw_request: Any,
     candidates: list[ConsensusCandidate],
 ) -> int | None:
-    """100% zero-execution pure-model static code reviewer for structurally disagreeing streams."""
+    """100% zero-execution cluster-aware pure-model static code reviewer."""
     if len(candidates) < 2:
         return None
     user_spec = _extract_user_spec_from_request(request, max_chars=6000)
     if not user_spec:
         return None
+    infos = [analyze_python_code(c.content) for c in candidates]
+    # Cluster structurally near-identical candidates (>= 0.85 AST/text sim) so the reviewer
+    # compares distinct algorithms with full cluster-agreement counts (purely static, zero execution).
+    clusters: list[list[int]] = []
+    for i in range(len(candidates)):
+        placed = False
+        for cl in clusters:
+            rep = cl[0]
+            if infos[i].get("norm_code") and infos[rep].get("norm_code"):
+                if code_similarity(infos[i], infos[rep]) >= 0.85:
+                    cl.append(i)
+                    placed = True
+                    break
+        if not placed:
+            clusters.append([i])
+    if len(clusters) == 1:
+        return max(clusters[0], key=lambda idx: _deepconf_v2_score(candidates[idx]))
+    reps = [max(cl, key=lambda idx: _deepconf_v2_score(candidates[idx])) for cl in clusters]
+    order = sorted(range(len(clusters)), key=lambda ci: (len(clusters[ci]), _deepconf_v2_score(candidates[reps[ci]])), reverse=True)
+    reps = [reps[ci] for ci in order]
+    sizes = [len(clusters[ci]) for ci in order]
+
     blocks: list[str] = []
-    for idx, c in enumerate(candidates, 1):
-        info = analyze_python_code(c.content)
-        code = (info.get("code") or c.content or "").strip()[:4500]
-        blocks.append(f"### Candidate {idx}\n```python\n{code}\n```")
+    for k_idx, (rep_i, cl_sz) in enumerate(zip(reps, sizes), 1):
+        code = (infos[rep_i].get("code") or candidates[rep_i].content or "").strip()[:4500]
+        blocks.append(f"### Candidate {k_idx} (independent streams agreeing: {cl_sz}/{len(candidates)})\n```python\n{code}\n```")
     prompt = (
         "You are a rigorous algorithm reviewer. Inspect the candidate solutions strictly by static reasoning.\n"
-        "Compare them for algorithmic correctness, edge cases, off-by-one/modulo bugs, and complexity.\n\n"
+        "Check each candidate carefully for algorithmic correctness, edge cases, input/output parsing, "
+        "off-by-one/modulo/overflow bugs, and worst-case time complexity.\n\n"
         f"## Problem\n{user_spec}\n\n"
         + "\n\n".join(blocks)
-        + f"\n\nBriefly identify any concrete bugs, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(candidates)})."
+        + f"\n\nBriefly identify any concrete bug in each candidate, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
     )
     try:
         j_txt, _j_reas, _j_tok = await _run_artifact_judge_call(
@@ -2612,11 +2655,14 @@ async def _select_code_self_judge(
             raw_request,
             [{"role": "user", "content": prompt}],
             tag="code",
-            max_tokens=1536,
+            max_tokens=2048,
             reasoning_effort="low",
             timeout_s=180.0,
         )
-        return _extract_judge_choice(j_txt or _j_reas, len(candidates))
+        pick_cl = _extract_judge_choice(j_txt or _j_reas, len(reps))
+        if pick_cl is not None and 0 <= pick_cl < len(reps):
+            return reps[pick_cl]
+        return None
     except Exception:
         return None
 
@@ -2695,8 +2741,9 @@ async def _run_consensus_batch(
             spec_active=spec_active,
             stream_internal=use_stream_internal,
         )
-        if is_rescue and cfg.cascade_rescue_effort:
-            sub_req = _apply_rescue_effort(sub_req, cfg.cascade_rescue_effort)
+        eff_effort = cfg.cascade_rescue_effort if is_rescue else cfg.cascade_stage1_effort
+        if eff_effort or cfg.cascade_stream_max_tok > 0:
+            sub_req = _apply_stream_budget(sub_req, eff_effort, cfg.cascade_stream_max_tok)
         sub_raw = _SubStreamRawRequest(raw_request, f"-c{idx}") if raw_request is not None else None
         return asyncio.create_task(
             _execute_sub_stream(
@@ -2796,8 +2843,9 @@ async def _run_consensus_batch(
                     break
 
             # 1b. Zero-execution structural AST-quorum early-stop on coding prompts:
-            #     when >= 2 clean AST-valid non-stub coding streams agree structurally,
-            #     cancel remaining straggler streams immediately.
+            #     at K<=3, >=2 clean streams matching >= code_ast_quorum stop stragglers;
+            #     at K>=4, require either >=3 clean streams with a strong cluster or an
+            #     unmistakable >=0.85 pair match to avoid stopping too early.
             clean_code = [c for c in clean if _is_clean_code_candidate(c)]
             if (
                 cfg.code_ast_quorum > 0.0
@@ -2805,7 +2853,13 @@ async def _run_consensus_batch(
                 and not any_long_tool
                 and not ans_counts
             ):
-                if _code_ast_max_pair_sim(clean_code) >= cfg.code_ast_quorum:
+                max_sim = _code_ast_max_pair_sim(clean_code)
+                if (cfg.streams <= 3 and max_sim >= cfg.code_ast_quorum) or (
+                    cfg.streams >= 4 and (
+                        max_sim >= max(cfg.code_ast_quorum, 0.85)
+                        or (len(clean_code) >= 3 and max_sim >= cfg.code_ast_quorum)
+                    )
+                ):
                     early_stop_reason = "code_ast_quorum"
                     break
 
@@ -3133,8 +3187,9 @@ def install_consensus_hook() -> None:
         logger.warning("Could not install completion consensus hook: %s", exc)
     logger.info(
         "kaiLLM --consensus mode active: streams=%d strategy=%s portfolio=%s early_stop=%s "
-        "cascade=%s(max_tok=%d,min_conf=%.2f,rescue=%s) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
+        "cascade=%s(s1=%s,max_tok=%d,min_conf=%.2f,rescue=%s,stream_cap=%d) ast_quorum=%.2f code_judge=%s top_logprobs=%d spec=%s",
         cfg.streams, cfg.strategy, cfg.portfolio, cfg.early_stop,
-        cfg.confidence_cascade, cfg.cascade_max_tok, cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit",
+        cfg.confidence_cascade, cfg.cascade_stage1_effort or "inherit", cfg.cascade_max_tok,
+        cfg.cascade_min_conf, cfg.cascade_rescue_effort or "inherit", cfg.cascade_stream_max_tok,
         cfg.code_ast_quorum, cfg.code_self_judge, cfg.top_logprobs, cfg.spec_active,
     )

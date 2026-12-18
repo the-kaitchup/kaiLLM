@@ -142,20 +142,24 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
 
     def test_request_override_preserves_cascade_and_judge_fields(self):
         base = cs.ConsensusConfig(
-            streams=3,
+            streams=5,
             code_ast_quorum=0.75,
             confidence_cascade=True,
-            cascade_max_tok=25000,
-            cascade_min_conf=11.5,
+            cascade_max_tok=10000,
+            cascade_min_conf=8.3,
+            cascade_stage1_effort="high",
             cascade_rescue_effort="high",
+            cascade_stream_max_tok=32768,
             code_self_judge=True,
         )
         req = SimpleNamespace(vllm_xargs=None)
         eff = cs._request_override_config(req, None, base)
         self.assertTrue(eff.confidence_cascade)
-        self.assertEqual(eff.cascade_max_tok, 25000)
-        self.assertAlmostEqual(eff.cascade_min_conf, 11.5)
+        self.assertEqual(eff.cascade_max_tok, 10000)
+        self.assertAlmostEqual(eff.cascade_min_conf, 8.3)
+        self.assertEqual(eff.cascade_stage1_effort, "high")
         self.assertEqual(eff.cascade_rescue_effort, "high")
+        self.assertEqual(eff.cascade_stream_max_tok, 32768)
         self.assertAlmostEqual(eff.code_ast_quorum, 0.75)
         self.assertTrue(eff.code_self_judge)
 
