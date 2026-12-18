@@ -90,6 +90,7 @@ class ConsensusConfig:
     audit_max_tok: int = 3072
     audit_clean_max_tok: int = 800
     long_band_audit: bool = False
+    long_band_audit_fix_only: bool = False
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -179,6 +180,9 @@ class ConsensusConfig:
         long_band_audit = os.environ.get("KAILLM_CONSENSUS_LONG_AUDIT", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        long_band_audit_fix_only = os.environ.get("KAILLM_CONSENSUS_LONG_AUDIT_FIX_ONLY", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         return cls(
             streams=k,
             strategy=strategy,
@@ -208,6 +212,7 @@ class ConsensusConfig:
             audit_max_tok=audit_max_tok,
             audit_clean_max_tok=audit_clean_max_tok,
             long_band_audit=long_band_audit,
+            long_band_audit_fix_only=long_band_audit_fix_only,
         )
 
 
@@ -3174,7 +3179,7 @@ async def _run_consensus_batch(
                         streams_launched += 1
             elif cfg.cascade_mode == "inverted_band":
                 if s1_clean and tok0_est > cfg.cascade_max_tok:
-                    if cfg.long_band_audit and cand0.has_code:
+                    if (cfg.long_band_audit or cfg.long_band_audit_fix_only) and cand0.has_code:
                         audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
                             serving_self, original_fn, request, raw_request, cand0,
                             is_chat=is_chat,
@@ -3185,10 +3190,10 @@ async def _run_consensus_batch(
                         )
                         if fixed_cand is not None:
                             candidates.append(fixed_cand)
-                        if audit_status == "clean":
-                            early_stop_reason = "inverted_band_long_audit_pass"
-                        elif audit_status == "fixed":
+                        if audit_status == "fixed":
                             early_stop_reason = "static_audit_long_fix"
+                        elif audit_status == "clean" or cfg.long_band_audit_fix_only:
+                            early_stop_reason = "inverted_band_long_audit_pass"
                         else:
                             # Long solution flagged by static audit -> spawn +1 fresh rescue stream
                             pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
