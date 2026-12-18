@@ -3110,9 +3110,14 @@ async def _run_consensus_batch(
             )
             if cfg.cascade_mode == "audit_gated":
                 if not s1_clean:
-                    for i in range(1, len(portfolio)):
-                        pending.add(_spawn_stream(i, portfolio[i], is_rescue=True))
+                    if tok0_est > cfg.cascade_max_tok:
+                        # Long (>32k) Stage-1 failure: spawn at most +1 rescue stream (never 5x 120k KV blowup!)
+                        pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
                         streams_launched += 1
+                    else:
+                        for i in range(1, len(portfolio)):
+                            pending.add(_spawn_stream(i, portfolio[i], is_rescue=True))
+                            streams_launched += 1
                 elif cand0.has_code:
                     audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
                         serving_self, original_fn, request, raw_request, cand0,
@@ -3168,6 +3173,11 @@ async def _run_consensus_batch(
                             streams_launched += 1
                     else:
                         early_stop_reason = "inverted_band_long_pass"
+                elif (not s1_clean) and tok0_est > cfg.cascade_max_tok:
+                    # Long (>32k) Stage-1 truncation/loop failure: spawn at most +1 rescue stream
+                    # instead of +4 monster 120k streams (prevents 5x KV saturation / 700 preemptions!).
+                    pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
+                    streams_launched += 1
                 else:
                     # Adaptive rescue cap for short clean problems prevents runaway 120k rescue stragglers
                     r_cap = min(48000, max(16000, 3 * tok0_est)) if (s1_clean and tok0_est <= cfg.cascade_max_tok) else 0
