@@ -93,3 +93,64 @@ These checks ran on RTX PRO 6000 Blackwell Server Edition GPUs (96 GB, driver
     tokens.
   - Needles are retrieved at up to 250,000 tokens.
   - The FP8 KV cache holds 3.60 to 3.72 million tokens per GPU.
+
+## Quantized GGUFs (branch `mistral5-quant`, CPU only so far)
+
+The Dondon (stock GGML types) and Chimachima (`itq-moe`) quantizations of Mistral 5
+Nano are GGUF files with architecture `mistral5`, written by m5-forge. llama.cpp's
+`mistral5` graph reads them directly. Two CPU-tested pieces in
+`vllm_gguf_plugin/mistral5` prepare their serving here:
+
+- **`gguf_weights`** maps a `mistral5` GGUF back to the release checkpoint's names
+  and values:
+  - It splits the packed matrices: `attn_qkv_gate` into `wq`/`wk`/`wv`/`wo_gate`,
+    `ssm_beta_alpha` into `w_decay`/`w_beta`, and `ssm_conv1d` into the q/k/v
+    convolutions.
+  - It inverts the converter's transforms: `A_log = log(-ssm_a)`, and the
+    connection logits from the stored read/write/retain factors. Read factors
+    come back BF16-exact.
+  - It places MoE tensors at the mixer sublayer and dense-FFN tensors at the FFN
+    sublayer, as the checkpoint does.
+  - It decodes routed experts one at a time.
+
+  `GGUFRelease(path).get(name)` is lazy; `release_tensors(path)` iterates over
+  every tensor.
+- **`experts`** builds the non-gated, tanh-clamped squared-ReLU routed experts
+  (`relu(16 tanh(x / 16))^2`, no gate projection) from two kaiLLM expert stages:
+  - `ffn_up_exps` (w1 `[E, F, L]`, read by every slot of a token);
+  - `ffn_down_exps` (w2 `[E, L, F]`, one row per slot).
+
+  A stage is a stock GGML stack (`inkling.moe.ExpertStage`) or an `itq-moe`
+  tensor (`inkling.itq_moe.ITQExpertStage`). `route()` is the release router:
+  sigmoid scores, top-k of score + bias (Nano's `router_bias_space` is `score`),
+  and weights normalized and multiplied by `routed_scale`. On CPU, GGML stacks
+  run a dequantizing loop that doesn't import vLLM.
+
+`tests/test_mistral5_quant_cpu.py` covers the router, the activation, the
+composition over F32, Q8_0 and `itq-moe` stages (including from a GGUF), and
+the adapter's layout, names and inverse transforms. m5-forge's
+`tests/test_kaillm_mistral5.py` runs the same code on files written by its
+converter and exporters:
+
+- The adapter gives back every text tensor.
+- A student built on it reproduces the teacher's logits from a lossless GGUF to
+  1e-5.
+- The experts match the reference expert bank on Chimachima and Dondon exports.
+- llama.cpp's logits on a Dondon GGUF are within a median 2% of the student's,
+  against a 10% quantization gap to the teacher.
+
+**Serving with the fork (not done; needs a GPU).**
+
+1. Load the GGUF in place of `--load-format mistral`: `GGUFRelease` yields the
+   names that the fork's `load_weights` expects.
+2. Replace each `MistralLatentMoE.experts` (a FusedMoE with
+   `CLAMPED_RELU2_NO_MUL`) with `Relu2Experts.forward_routed`, with
+   `round_dtype=torch.bfloat16` to match the fork's activation rounding. Keep
+   the fork's router, latent down/up projections, latent norm and shared
+   expert.
+3. Serve the dense matrices either as plain BF16/F16 linears or through kaiLLM's
+   GGUF linear methods. Several fork linears are MXFP8 + qscale today, so their
+   quant config must be switched off for a GGUF load.
+4. Check the GPU kernels of the stages for Mistral 5's shapes (L = 768,
+   F = 4096, 512 experts, top-10). The Inkling kernels were tuned for other
+   shapes, so some paths fall back to the generic kernels.
