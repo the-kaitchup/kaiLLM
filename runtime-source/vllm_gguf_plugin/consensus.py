@@ -71,6 +71,12 @@ class ConsensusConfig:
     stream_internal: bool = True
     straggler_mult: float = 5.0
     live_loop_abort: bool = True
+    code_ast_quorum: float = 0.72
+    confidence_cascade: bool = False
+    cascade_max_tok: int = 22000
+    cascade_min_conf: float = 0.0
+    cascade_rescue_effort: str = ""
+    code_self_judge: bool = False
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -112,6 +118,25 @@ class ConsensusConfig:
         live_loop_abort = os.environ.get("KAILLM_CONSENSUS_LIVE_LOOP_ABORT", "1").strip().lower() not in (
             "0", "false", "no", "off",
         )
+        try:
+            code_ast_quorum = float(os.environ.get("KAILLM_CONSENSUS_CODE_AST_QUORUM", "0.72"))
+        except ValueError:
+            code_ast_quorum = 0.72
+        confidence_cascade = os.environ.get("KAILLM_CONSENSUS_CASCADE", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        try:
+            cascade_max_tok = max(1024, int(os.environ.get("KAILLM_CONSENSUS_CASCADE_MAX_TOK", "22000")))
+        except ValueError:
+            cascade_max_tok = 22000
+        try:
+            cascade_min_conf = float(os.environ.get("KAILLM_CONSENSUS_CASCADE_MIN_CONF", "0.0"))
+        except ValueError:
+            cascade_min_conf = 0.0
+        cascade_rescue_effort = os.environ.get("KAILLM_CONSENSUS_CASCADE_RESCUE_EFFORT", "").strip().lower()
+        code_self_judge = os.environ.get("KAILLM_CONSENSUS_CODE_JUDGE", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         return cls(
             streams=k,
             strategy=strategy,
@@ -123,6 +148,12 @@ class ConsensusConfig:
             stream_internal=stream_internal,
             straggler_mult=straggler_mult,
             live_loop_abort=live_loop_abort,
+            code_ast_quorum=code_ast_quorum,
+            confidence_cascade=confidence_cascade,
+            cascade_max_tok=cascade_max_tok,
+            cascade_min_conf=cascade_min_conf,
+            cascade_rescue_effort=cascade_rescue_effort,
+            code_self_judge=code_self_judge,
         )
 
 
@@ -1343,11 +1374,11 @@ def select_winner(cands: list[ConsensusCandidate], strategy: str = "auto") -> in
 # ---------------------------------------------------------------------------
 
 def _deepconf_v2_score(cand: ConsensusCandidate) -> float:
-    """DeepConf-v2 score emphasizing bottom10_conf (catches local collapses) + tail_conf."""
+    """DeepConf-v2 score emphasizing bottom10 (catches local collapses) + tail_conf."""
     conf = getattr(cand, "conf", None) or {}
     sc = float(conf.get("self_certainty", conf.get("deepconf_composite", 0.0)))
     tail = float(conf.get("tail_conf", sc))
-    b10 = float(conf.get("bottom10_conf", conf.get("min_win_conf", sc)))
+    b10 = float(conf.get("bottom10", conf.get("bottom10_conf", conf.get("lgc", sc))))
     return 0.45 * b10 + 0.35 * tail + 0.20 * sc
 
 
@@ -2469,6 +2500,112 @@ async def _execute_sub_stream(
     return cand, None
 
 
+def _candidate_comp_tokens(cand: ConsensusCandidate) -> int:
+    try:
+        u = getattr(cand.response, "usage", None)
+        ct = getattr(u, "completion_tokens", None) if u is not None else None
+        if ct is not None and int(ct) > 0:
+            return int(ct)
+    except Exception:
+        pass
+    full = f"{cand.reasoning}\n{cand.content}" if cand.reasoning else (cand.content or "")
+    return max(1, len(full) // 4)
+
+
+def _is_clean_code_candidate(cand: ConsensusCandidate) -> bool:
+    if not _is_clean_candidate(cand) or not cand.has_code or not cand.ast_ok:
+        return False
+    info = analyze_python_code(cand.content)
+    return bool(info.get("ast_ok")) and not bool(info.get("has_stub"))
+
+
+def _code_ast_max_pair_sim(cands: list[ConsensusCandidate]) -> float:
+    if len(cands) < 2:
+        return 0.0
+    infos = [analyze_python_code(c.content) for c in cands]
+    best = 0.0
+    for i in range(len(cands)):
+        for j in range(i + 1, len(cands)):
+            if infos[i].get("norm_code") and infos[j].get("norm_code"):
+                sim = code_similarity(infos[i], infos[j])
+                if sim > best:
+                    best = sim
+    return best
+
+
+def _is_confident_cascade_fast_pass(cand: ConsensusCandidate, cfg: ConsensusConfig) -> bool:
+    """100% zero-execution, model-internal confidence & hygiene gate for Stage-1 fast-pass."""
+    if not _is_clean_candidate(cand):
+        return False
+    if cand.finish_reason != "stop" or cand.looping or not _has_final_output(cand):
+        return False
+    if cand.has_code and not _is_clean_code_candidate(cand):
+        return False
+    if _candidate_comp_tokens(cand) > cfg.cascade_max_tok:
+        return False
+    if cfg.cascade_min_conf > 0.0 and _deepconf_v2_score(cand) < cfg.cascade_min_conf:
+        return False
+    return True
+
+
+def _apply_rescue_effort(sub_req: Any, effort: str) -> Any:
+    if not effort or not hasattr(sub_req, "chat_template_kwargs"):
+        return sub_req
+    try:
+        orig_ctk = getattr(sub_req, "chat_template_kwargs", None)
+        ctk = dict(orig_ctk) if isinstance(orig_ctk, dict) else {}
+        ctk["reasoning_effort"] = "low" if effort == "medium" else effort
+        if hasattr(sub_req, "model_copy"):
+            return sub_req.model_copy(update={"chat_template_kwargs": ctk})
+        cloned = copy.copy(sub_req)
+        setattr(cloned, "chat_template_kwargs", ctk)
+        return cloned
+    except Exception:
+        return sub_req
+
+
+async def _select_code_self_judge(
+    serving_self: Any,
+    original_fn: Any,
+    request: Any,
+    raw_request: Any,
+    candidates: list[ConsensusCandidate],
+) -> int | None:
+    """100% zero-execution pure-model static code reviewer for structurally disagreeing streams."""
+    if len(candidates) < 2:
+        return None
+    user_spec = _extract_user_spec_from_request(request, max_chars=6000)
+    if not user_spec:
+        return None
+    blocks: list[str] = []
+    for idx, c in enumerate(candidates, 1):
+        info = analyze_python_code(c.content)
+        code = (info.get("code") or c.content or "").strip()[:4500]
+        blocks.append(f"### Candidate {idx}\n```python\n{code}\n```")
+    prompt = (
+        "You are a rigorous algorithm reviewer. Inspect the candidate solutions strictly by static reasoning.\n"
+        "Compare them for algorithmic correctness, edge cases, off-by-one/modulo bugs, and complexity.\n\n"
+        f"## Problem\n{user_spec}\n\n"
+        + "\n\n".join(blocks)
+        + f"\n\nBriefly identify any concrete bugs, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(candidates)})."
+    )
+    try:
+        j_txt, _j_reas, _j_tok = await _run_artifact_judge_call(
+            serving_self,
+            original_fn,
+            request,
+            raw_request,
+            [{"role": "user", "content": prompt}],
+            tag="code",
+            max_tokens=1536,
+            reasoning_effort="low",
+            timeout_s=180.0,
+        )
+        return _extract_judge_choice(j_txt or _j_reas, len(candidates))
+    except Exception:
+        return None
+
+
 async def _run_consensus_batch(
     serving_self: Any,
     original_fn: Any,
@@ -2531,43 +2668,70 @@ async def _run_consensus_batch(
     base_req_id = getattr(request, "request_id", None) or uuid.uuid4().hex[:16]
     default_model = str(getattr(request, "model", None) or "kaillm")
     id_prefix = "chatcmpl" if is_chat else "cmpl"
-    tasks: dict[asyncio.Task, tuple[int, dict[str, Any]]] = {}
-    for i, scfg in enumerate(portfolio):
+
+    def _spawn_stream(idx: int, scfg: dict[str, Any], *, is_rescue: bool = False) -> asyncio.Task:
         sub_req = _clone_stream_request(
             request,
             scfg,
-            stream_idx=i,
+            stream_idx=idx,
             base_req_id=str(base_req_id),
             is_chat=is_chat,
             top_logprobs=req_top_lp,
             spec_active=spec_active,
             stream_internal=use_stream_internal,
         )
-        sub_raw = _SubStreamRawRequest(raw_request, f"-c{i}") if raw_request is not None else None
-        task = asyncio.create_task(
+        if is_rescue and cfg.cascade_rescue_effort:
+            sub_req = _apply_rescue_effort(sub_req, cfg.cascade_rescue_effort)
+        sub_raw = _SubStreamRawRequest(raw_request, f"-c{idx}") if raw_request is not None else None
+        return asyncio.create_task(
             _execute_sub_stream(
                 serving_self,
                 original_fn,
                 sub_req,
                 sub_raw,
-                index=i,
+                index=idx,
                 role=scfg["role"],
-                default_id=f"{id_prefix}-{base_req_id}-c{i}",
+                default_id=f"{id_prefix}-{base_req_id}-c{idx}",
                 default_model=default_model,
                 t_start=t_start,
                 is_chat=is_chat,
                 live_loop_abort=cfg.live_loop_abort,
             )
         )
-        tasks[task] = (i, scfg)
 
-    pending: set[asyncio.Task] = set(tasks.keys())
+    pending: set[asyncio.Task] = set()
     candidates: list[ConsensusCandidate] = []
     errors: list[Any] = []
     quorum = (cfg.streams // 2) + 1
     straggler_min = max(2, math.ceil(cfg.streams / 2))
     early_stop_reason = "full_batch"
     straggler_deadline: float | None = None
+    streams_launched = 0
+
+    if cfg.confidence_cascade and cfg.streams >= 2:
+        # 100% zero-execution, model-internal confidence & hygiene cascade:
+        # Run 1 clean anchor stream first; only escalate to +(K-1) parallel streams
+        # when Stage 1 is long/uncertain/looping/truncated/syntax-broken.
+        streams_launched = 1
+        cand0, err0 = await _spawn_stream(0, portfolio[0], is_rescue=False)
+        if cand0 is not None:
+            candidates.append(cand0)
+            if _is_confident_cascade_fast_pass(cand0, cfg):
+                early_stop_reason = "confidence_cascade_fast_pass"
+            else:
+                for i in range(1, len(portfolio)):
+                    pending.add(_spawn_stream(i, portfolio[i], is_rescue=True))
+                    streams_launched += 1
+        else:
+            if err0 is not None:
+                errors.append(err0)
+            for i in range(1, len(portfolio)):
+                pending.add(_spawn_stream(i, portfolio[i], is_rescue=True))
+                streams_launched += 1
+    else:
+        for i, scfg in enumerate(portfolio):
+            pending.add(_spawn_stream(i, scfg, is_rescue=False))
+            streams_launched += 1
 
     try:
         while pending:
@@ -2616,28 +2780,50 @@ async def _run_consensus_batch(
                     early_stop_reason = "quorum_consensus"
                     break
 
+            # 1b. Zero-execution structural AST-quorum early-stop on coding prompts:
+            #     when >= 2 clean AST-valid non-stub coding streams agree structurally,
+            #     cancel remaining straggler streams immediately.
+            clean_code = [c for c in clean if _is_clean_code_candidate(c)]
+            if (
+                cfg.code_ast_quorum > 0.0
+                and len(clean_code) >= 2
+                and not any_long_tool
+                and not ans_counts
+            ):
+                if _code_ast_max_pair_sim(clean_code) >= cfg.code_ast_quorum:
+                    early_stop_reason = "code_ast_quorum"
+                    break
+
             # 2. Straggler cutoff timer:
             #    - At N=2, never prematurely straggler-kill stream #2 while it is thinking
             #      (_LiveLoopDetector already aborts true runaway repetition loops).
             #    - On structured answers (MCQ/math/short tool): only arm once clean streams
             #      hold a strict majority quorum or an uncatchable lead.
-            #    - On open-ended / coding / long-artifact prompts: wait for >= 75% (min 3)
-            #      clean streams before arming a generous timer.
+            #    - On coding prompts with >= 2 clean AST-valid streams: arm a tight cutoff
+            #      so rambling 90k-token stragglers don't stall batch throughput.
+            #    - On other open-ended / long-artifact prompts: wait for >= 75% (min 3).
             if cfg.streams > 2 and straggler_deadline is None:
                 should_arm = False
+                is_code_strag = False
                 if ans_counts and not any_long_tool:
                     top_two = ans_counts.most_common(2)
                     top_count = top_two[0][1]
                     second_count = top_two[1][1] if len(top_two) > 1 else 0
                     if top_count >= quorum or top_count > second_count + len(pending):
                         should_arm = True
+                elif len(clean_code) >= 2 and not any_long_tool:
+                    should_arm = True
+                    is_code_strag = True
                 elif any_long_tool or not ans_counts:
                     need_clean = max(3, math.ceil(0.75 * cfg.streams))
                     if len(clean) >= need_clean:
                         should_arm = True
                 if should_arm:
                     med_s = statistics.median(c.elapsed_s for c in clean)
-                    if any_long_tool or not ans_counts:
+                    if is_code_strag:
+                        extra_s = min(90.0, max(20.0, 0.50 * med_s + 15.0))
+                        straggler_deadline = time.monotonic() + extra_s
+                    elif any_long_tool or not ans_counts:
                         extra_s = min(600.0, max(300.0, 1.0 * med_s + 120.0))
                         straggler_deadline = time.monotonic() + extra_s
                     else:
@@ -2674,6 +2860,18 @@ async def _run_consensus_batch(
             is_chat=is_chat,
             enable_judge=enable_judge,
         )
+    elif (
+        cfg.strategy == "auto"
+        and cfg.code_self_judge
+        and len(candidates) >= 2
+        and sum(1 for c in candidates if _is_clean_code_candidate(c)) >= 2
+        and _code_ast_max_pair_sim([c for c in candidates if _is_clean_code_candidate(c)]) < cfg.code_ast_quorum
+    ):
+        clean_code_idxs = [i for i, c in enumerate(candidates) if _is_clean_code_candidate(c)]
+        pick = await _select_code_self_judge(
+            serving_self, original_fn, request, raw_request, [candidates[i] for i in clean_code_idxs],
+        )
+        win_pos = clean_code_idxs[pick] if (pick is not None and 0 <= pick < len(clean_code_idxs)) else select_winner(candidates, strategy=cfg.strategy)
     else:
         win_pos = select_winner(candidates, strategy=cfg.strategy)
     winner = candidates[win_pos]
@@ -2686,7 +2884,7 @@ async def _run_consensus_batch(
         except Exception:
             pass
     stats = {
-        "streams_launched": cfg.streams,
+        "streams_launched": streams_launched,
         "streams_completed": len(candidates),
         "winner_index": winner.index,
         "winner_role": winner.role,
@@ -2694,11 +2892,13 @@ async def _run_consensus_batch(
         "early_stop": early_stop_reason,
         "wall_s": round(time.monotonic() - t_start, 3),
     }
+    tok0 = _candidate_comp_tokens(candidates[0]) if candidates else 0
+    conf0 = _deepconf_v2_score(candidates[0]) if candidates else 0.0
     logger.info(
-        "Consensus [%s/%s] k=%d T=%.2f..%.2f done=%d win=#%d(%s) ans=%r early=%s wall=%.2fs",
+        "Consensus [%s/%s] k=%d T=%.2f..%.2f launched=%d done=%d win=#%d(%s) tok0=%d conf0=%.2f ans=%r early=%s wall=%.2fs",
         cfg.strategy, cfg.portfolio, cfg.streams,
         min(s["temperature"] for s in portfolio), max(s["temperature"] for s in portfolio),
-        len(candidates), winner.index, winner.role, winner.answer, early_stop_reason, stats["wall_s"],
+        streams_launched, len(candidates), winner.index, winner.role, tok0, conf0, winner.answer, early_stop_reason, stats["wall_s"],
     )
     return resp, stats
 

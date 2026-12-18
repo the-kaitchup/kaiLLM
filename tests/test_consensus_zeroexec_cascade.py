@@ -1,0 +1,145 @@
+import asyncio
+from types import SimpleNamespace
+import sys
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME_SRC = ROOT / "runtime-source"
+if str(RUNTIME_SRC) not in sys.path:
+    sys.path.insert(0, str(RUNTIME_SRC))
+
+from vllm_gguf_plugin import consensus as cs
+
+
+def _fake_resp(content: str, *, req_id: str = "chatcmpl-1", comp_tokens: int = 1000, finish_reason: str = "stop"):
+    choice = SimpleNamespace(
+        index=0,
+        message=SimpleNamespace(content=content, reasoning=None, reasoning_content=None, tool_calls=None),
+        finish_reason=finish_reason,
+        stop_reason=None,
+        logprobs=None,
+    )
+    usage = SimpleNamespace(prompt_tokens=100, completion_tokens=comp_tokens, total_tokens=100 + comp_tokens)
+    return SimpleNamespace(id=req_id, created=0, model="kaillm", choices=[choice], usage=usage)
+
+
+class TestZeroExecCodingConsensus(unittest.TestCase):
+    def test_ast_quorum_cancels_slow_straggler(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Solve sum of array in Python."}],
+            model="kaillm",
+            temperature=0.7,
+            top_p=0.95,
+            stream=False,
+            request_id="req-astq",
+            tools=None,
+        )
+        cancelled_slow = False
+
+        async def fake_orig(_self, sub_req, _raw):
+            nonlocal cancelled_slow
+            rid = sub_req.request_id
+            if rid.endswith("-c0"):
+                code0 = (
+                    "```python\n"
+                    "def solve(arr):\n"
+                    "    total = 0\n"
+                    "    for value in arr:\n"
+                    "        if value > 0:\n"
+                    "            total += value\n"
+                    "    return total\n"
+                    "```"
+                )
+                return _fake_resp(code0, req_id=rid, comp_tokens=500)
+            if rid.endswith("-c1"):
+                await asyncio.sleep(0.01)
+                code1 = (
+                    "```python\n"
+                    "def solve(arr):\n"
+                    "    total = 0\n"
+                    "    for val in arr:\n"
+                    "        if val > 0:\n"
+                    "            total += val\n"
+                    "    return total\n"
+                    "```"
+                )
+                return _fake_resp(code1, req_id=rid, comp_tokens=600)
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                cancelled_slow = True
+                raise
+            return _fake_resp("```python\nprint(0)\n```", req_id=rid, comp_tokens=90000)
+
+        cfg = cs.ConsensusConfig(streams=3, strategy="auto", early_stop=True, top_logprobs=0, stream_internal=False)
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_orig, req, None, cfg, is_chat=True)
+        )
+        self.assertTrue(cancelled_slow)
+        self.assertEqual(stats["early_stop"], "code_ast_quorum")
+        self.assertEqual(stats["streams_completed"], 2)
+        self.assertIn("total +=", resp.choices[0].message.content)
+
+    def test_confidence_cascade_fast_pass_runs_one_stream(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Solve sum of array in Python."}],
+            model="kaillm",
+            temperature=0.7,
+            top_p=0.95,
+            stream=False,
+            request_id="req-cfast",
+            tools=None,
+        )
+        calls = []
+
+        async def fake_orig(_self, sub_req, _raw):
+            calls.append(sub_req.request_id)
+            return _fake_resp("```python\ndef solve(a):\n    return sum(a)\n```", req_id=sub_req.request_id, comp_tokens=8000)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="auto", confidence_cascade=True, cascade_max_tok=22000,
+            top_logprobs=0, stream_internal=False,
+        )
+        _, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_orig, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats["streams_launched"], 1)
+        self.assertEqual(stats["early_stop"], "confidence_cascade_fast_pass")
+
+    def test_confidence_cascade_escalates_on_long_stage1(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Hard DP problem in Python."}],
+            model="kaillm",
+            temperature=0.7,
+            top_p=0.95,
+            stream=False,
+            request_id="req-cesc",
+            tools=None,
+            chat_template_kwargs={"reasoning_effort": "xhigh"},
+        )
+        efforts = {}
+
+        async def fake_orig(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            efforts[rid] = (sub_req.chat_template_kwargs or {}).get("reasoning_effort")
+            if rid.endswith("-c0"):
+                return _fake_resp("```python\ndef solve(a):\n    return 1\n```", req_id=rid, comp_tokens=35000)
+            return _fake_resp("```python\ndef solve(a):\n    return sum(a)\n```", req_id=rid, comp_tokens=6000)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="auto", confidence_cascade=True, cascade_max_tok=22000,
+            cascade_rescue_effort="high", top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_orig, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(stats["streams_launched"], 3)
+        self.assertEqual(efforts["req-cesc-c0"], "xhigh")
+        self.assertEqual(efforts["req-cesc-c1"], "high")
+        self.assertIn("sum(a)", resp.choices[0].message.content)
+
+
+if __name__ == "__main__":
+    unittest.main()
