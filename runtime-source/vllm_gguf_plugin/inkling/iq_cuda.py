@@ -756,8 +756,8 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         # Keep consolidated decode batches (up to B=8, K=31, top_k=8 -> R=2048) on the grouped
         # empty-expert-skipping GEMV path instead of dequantizing all 256 experts!
         decode_max_r = max(decode_max_r, 2048)
-    if os.environ.get("KAILLM_GGUF_MMA_MOE", "0") == "1" and qt in _MMA_SUPPORTED_TYPES and (cols & 255) == 0:
-        decode_max_r = max(decode_max_r, int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "4096")))
+    if os.environ.get("KAILLM_GGUF_MMA_MOE", "1") != "0" and qt in _MMA_SUPPORTED_TYPES and (cols & 255) == 0:
+        decode_max_r = max(decode_max_r, int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "8192")))
 
     if R <= decode_max_r:
         if x.dtype in (torch.bfloat16, torch.float16):
@@ -792,14 +792,14 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         y = out if out is not None else torch.empty((R, rows), dtype=torch.float32, device=dev)
         act_div = k if shared else 1
 
-        # Model-agnostic fused SMEM-dequant -> BF16 Tensor Core MMA grouped MoE (sm_80+, BM=16, BK=256)
+        # Model-agnostic fused in-register -> BF16 Tensor Core MMA grouped MoE (sm_80+, BM=16, BN=64, BK=256)
         if (
-            os.environ.get("KAILLM_GGUF_MMA_MOE", "0") == "1"
+            os.environ.get("KAILLM_GGUF_MMA_MOE", "1") != "0"
             and xin.dtype == torch.bfloat16
             and qt in _MMA_SUPPORTED_TYPES
             and (cols & 255) == 0
             and E <= 256
-            and R >= int(os.environ.get("KAILLM_GGUF_MMA_MIN_R", "256"))
+            and R >= int(os.environ.get("KAILLM_GGUF_MMA_MIN_R", "320"))
             and torch.cuda.get_device_capability(dev) >= (8, 0)
         ):
             perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, 16)
