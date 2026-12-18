@@ -2863,6 +2863,28 @@ async def _select_code_self_judge(
             timeout_s=timeout_s,
         )
         pick_cl = _extract_judge_choice(j_txt or _j_reas, len(reps))
+        if pick_cl is None and (_j_reas or j_txt):
+            # Graceful verdict finalizer: if high-effort dry-run exhausted max_tokens inside <think>
+            # before emitting \boxed{k}, recover its final decision in <=128 tokens (zero execution).
+            summary_tail = (_j_reas or j_txt)[-3500:]
+            fin_prompt = (
+                "Below is the end of your static dry-run review of candidate solutions "
+                f"(candidates 1..{len(reps)}).\n\n"
+                f"{summary_tail}\n\n"
+                f"Based strictly on your analysis above, output ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
+            )
+            f_txt, f_reas, _ = await _run_artifact_judge_call(
+                serving_self,
+                original_fn,
+                request,
+                raw_request,
+                [{"role": "user", "content": fin_prompt}],
+                tag="code-fin",
+                max_tokens=256,
+                reasoning_effort="low",
+                timeout_s=60.0,
+            )
+            pick_cl = _extract_judge_choice(f_txt or f_reas, len(reps))
         if pick_cl is not None and 0 <= pick_cl < len(reps):
             return reps[pick_cl]
         return None
