@@ -8,9 +8,11 @@ exactly the GGUF bytes of the tensor (`GGUFWeight.nbytes`).
 
 `gguf_linear(x, w, path)` computes x @ W.T:
 
-  quantized, path "prefill"   kaiLLM's `_fused_mul_mat_gguf` dispatch for a prompt batch: MMQ on q8_1 activations
-                              (standard and K types), else `ggml_dequantize` to the activation dtype and a cuBLAS
-                              GEMM (IQ types, and the new types MXFP4 / NVFP4 / Q1_0 / Q2_0 / F8_E4M3)
+  quantized, path "prefill"   kaiLLM's `_fused_mul_mat_gguf` dispatch for a prompt batch, at any batch size:
+                              `ggml_dequantize` (exact: FP32 arithmetic, bit-exact with libggml) to the activation
+                              dtype and a cuBLAS GEMM, for the IQ types, the new types MXFP4 / NVFP4 / Q1_0 / Q2_0 /
+                              F8_E4M3 and, since (b), the standard and K types (MMQ on q8_1 activations only with
+                              KAILLM_MMQ_DEQUANT=0)
   quantized, path "decode"    MMVQ on q8_1 activations (`ggml_mul_mat_vec_a8`) for the MMVQ types; the other types
                               have no decode kernel and run their prefill path at every batch size.  MMVQ computes
                               each output row of each token on its own, so one call over many tokens equals the
@@ -20,7 +22,10 @@ exactly the GGUF bytes of the tensor (`GGUFWeight.nbytes`).
   F32 / F16 / BF16            a cuBLAS GEMM in the stored dtype (the activations converted to it; FP32 accumulation
                               in cuBLAS's default mode; F32 at "highest" precision, as vLLM workers set it), never a
                               cast of the weight: `_fused_mul_mat_gguf` would cast F32 / F16 weights to BF16
-  path "auto"                 `_fused_mul_mat_gguf` itself (what serving runs: MMVQ up to its `mmvq_safe` rows)
+  path "auto"                 `_fused_mul_mat_gguf` itself, what serving runs: MMVQ up to its `mmvq_safe` rows; for
+                              the standard and K types MMQ on q8_1 above that and the prefill path's dequant + GEMM
+                              from `mmq_dequant_min_m(type, weight rows)` tokens on (the measured crossover, by
+                              type and row group)
 
 `fp32=True` (the router, which the fork computes in FP32, and the head, for FP32 logits) runs the same kernels on
 FP32 activations (their values are the BF16 activations', exactly) and returns FP32: q8_1 activations are the same,
@@ -163,7 +168,7 @@ def _dequant_mm_fp32(x: torch.Tensor, w: GGUFWeight) -> torch.Tensor:
 def gguf_linear(x: torch.Tensor, w: GGUFWeight, path: str = "auto", fp32: bool = False) -> torch.Tensor:
     """x [..., cols] @ W.T -> [..., rows] (see the module docstring)."""
     from .. import ops
-    from ..quantization.linear import _fused_mul_mat_gguf
+    from ..quantization.linear import _fused_mul_mat_gguf, mmq_dequant_min_m
 
     if path not in PATHS:
         raise ValueError(f"path {path!r}")
@@ -195,20 +200,29 @@ def gguf_linear(x: torch.Tensor, w: GGUFWeight, path: str = "auto", fp32: bool =
         mmvq, mmq, _ = _sets()
         M = xin.shape[0]
         safe = mmvq_safe(w.qtype, w.rows)
+        dq_min = mmq_dequant_min_m(w.qtype, w.rows)   # standard / K types: dequant + GEMM from here on; else None
         if path == "decode" and w.qtype in mmvq:
             y = ops.ggml_mul_mat_vec_a8(w.data, xin, w.qtype, w.rows)
-        elif path == "auto" or M > safe or w.qtype not in mmvq:
+        elif path == "auto" or w.qtype not in mmvq or (M > safe and (dq_min is None or M >= dq_min)):
             with _fp32_highest():
                 y = _fused_mul_mat_gguf(xin, w.data, w.qtype)
-        else:                                   # a prompt-path call on fewer rows than the dispatch's MMVQ limit
-            if w.qtype in mmq:
-                y = ops.ggml_mul_mat_a8(w.data, xin, w.qtype, w.rows)
-            else:                               # `_fused_mul_mat_gguf`'s dequant branch (chunked from 32768 rows)
-                y = torch.empty(M, w.rows, dtype=xin.dtype, device=x.device)
-                step = 8192 if w.rows >= 32768 else w.rows
-                with _fp32_highest():
-                    for r0 in range(0, w.rows, step):
-                        r1 = min(w.rows, r0 + step)
-                        Wc = ops.ggml_dequantize(w.data[r0:r1].contiguous(), w.qtype, r1 - r0, w.cols, xin.dtype)
-                        y[:, r0:r1] = xin @ Wc.T
+        elif w.qtype in mmq and dq_min is None:      # MMQ on q8_1 at every batch size (KAILLM_MMQ_DEQUANT=0)
+            y = ops.ggml_mul_mat_a8(w.data, xin, w.qtype, w.rows)
+        else:                                       # the dispatch's dequant branch, on fewer rows than it takes it from
+            y = _dequant_gemm(xin, w)
     return y.to(out_dtype).reshape(*lead, w.rows)
+
+
+def _dequant_gemm(xin: torch.Tensor, w: GGUFWeight) -> torch.Tensor:
+    """`_fused_mul_mat_gguf`'s dequant branch: exact dequantization to xin's dtype and a cuBLAS GEMM (row chunks of
+    8192 from 32768 rows)."""
+    from .. import ops
+
+    y = torch.empty(xin.shape[0], w.rows, dtype=xin.dtype, device=xin.device)
+    step = 8192 if w.rows >= 32768 else w.rows
+    with _fp32_highest():
+        for r0 in range(0, w.rows, step):
+            r1 = min(w.rows, r0 + step)
+            Wc = ops.ggml_dequantize(w.data[r0:r1].contiguous(), w.qtype, r1 - r0, w.cols, xin.dtype)
+            y[:, r0:r1] = xin @ Wc.T
+    return y

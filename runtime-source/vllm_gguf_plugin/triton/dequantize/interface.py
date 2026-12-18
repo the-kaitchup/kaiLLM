@@ -48,6 +48,8 @@ from .standard_quant import (
     ggml_dequantize_q8_0_triton,
     ggml_dequantize_q8_1_triton,
 )
+from .k_quant.blocked import K_TYPES, ggml_dequantize_k_blocked
+from .standard_quant.blocked import STANDARD_TYPES, ggml_dequantize_standard_blocked
 
 
 def ggml_dequantize_triton(
@@ -57,6 +59,12 @@ def ggml_dequantize_triton(
     n: int,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    # the standard and K types by block (one decode of a block's scales per block, near memory speed; the same
+    # arithmetic as the per-value kernels below, bit-exact with libggml)
+    if int(quant_type) in K_TYPES:
+        return ggml_dequantize_k_blocked(W, quant_type, m, n, dtype)
+    if int(quant_type) in STANDARD_TYPES:
+        return ggml_dequantize_standard_blocked(W, quant_type, m, n, dtype)
     kernel = {
         GGML_TYPE_IQ1_M: ggml_dequantize_iq1_m_triton,
         GGML_TYPE_IQ1_S: ggml_dequantize_iq1_s_triton,

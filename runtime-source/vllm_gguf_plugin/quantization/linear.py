@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import gguf
 import torch
 from gguf import GGMLQuantizationType as WeightType
@@ -38,6 +40,42 @@ logger = init_logger("vllm.gguf.linear")
 
 
 from ..inkling.ggml_types import NEW_TYPES as _NEW_TYPES  # noqa: E402  (MXFP4 / NVFP4 / Q1_0 / Q2_0: dequant path)
+
+# MMQ types: dequantize + GEMM from a batch size on (mistral5-quant, (b): user choice for Mistral 5 Chimachima,
+# 2026-12-18).  The MMQ kernels (vLLM's DP4A port of llama.cpp's, q8_1 activations) reach 6-21 TFLOP/s on GH200:
+# 30-105x a BF16 GEMM at 4096 rows.  From MMQ_DEQUANT_MIN_M[type] rows on, the standard (Q4_0 .. Q8_0) and K (Q2_K ..
+# Q6_K) types take the dequant branch instead, as the IQ types do: an exact dequantization (`ops.ggml_dequantize`:
+# FP32 arithmetic, bit-exact with libggml) to the activation dtype, then a cuBLAS GEMM.  Below it, MMVQ / MMQ run as
+# before.  The thresholds are the measured crossovers of the two paths on GH200 (quant-mistral5
+# work/serve/mmq/probe_time3*: kaiLLM's own dispatch with and without the switch, CUDA graphs, every Mistral 5 Nano
+# non-expert shape, head included), split by rows like mmvq_safe: per type and row group, the smallest batch size from
+# which the switch lowers the model-weighted time (sum over the shapes of count x time) at every larger measured size.
+# Up to 5120 rows the dequant branch wins right after MMVQ (MMQ no longer runs there); the big matrices (the head,
+# attn_qkv_gate's 18432 rows, ffn_up's 12288) amortize their dequantization later.  KAILLM_MMQ_DEQUANT=0 restores MMQ
+# at every batch size.
+MMQ_DEQUANT = os.environ.get("KAILLM_MMQ_DEQUANT", "1") == "1"
+MMQ_DEQUANT_MIN_M = {            # GGML type -> (rows <= 5120, rows > 5120)
+    int(WeightType.Q4_0): (7, 24),
+    int(WeightType.Q4_1): (7, 24),
+    int(WeightType.Q5_0): (7, 16),
+    int(WeightType.Q5_1): (7, 16),
+    int(WeightType.Q8_0): (7, 10),
+    int(WeightType.Q2_K): (7, 16),
+    int(WeightType.Q3_K): (7, 5),
+    int(WeightType.Q4_K): (7, 16),
+    int(WeightType.Q5_K): (7, 10),
+    int(WeightType.Q6_K): (7, 10),
+}
+
+
+def mmq_dequant_min_m(qweight_type: int, rows: int) -> int | None:
+    """The batch size from which an MMQ type with `rows` output rows runs dequant + GEMM instead of MMQ; None: MMQ
+    at every size (not an MMQ type, or KAILLM_MMQ_DEQUANT=0)."""
+    if not MMQ_DEQUANT:
+        return None
+    thr = MMQ_DEQUANT_MIN_M.get(int(qweight_type))
+    return None if thr is None else thr[int(rows) > 5120]
+
 
 _SCALAR_QTYPE_TO_DTYPE = {
     int(WeightType.F32): torch.float32,
@@ -99,7 +137,9 @@ def _fused_mul_mat_gguf(
                 # On Turing sm_75, dequant + cuBLAS HMMA (1.2-1.6ms @ 19.4 TF on RTX 2060) beats mmq (17-19.6ms)
                 # by 11-15x; on non-TC TU116, dequant(fp32) + SGEMM beats mmq at M>=32 while staying exact!
                 skip_mmq_turing = x.shape[0] >= (16 if blackwell.has_tensor_cores(x.device) else 32)
-        if qweight_type in MMQ_QUANT_TYPES and not skip_mmq_turing:
+        dq_min = mmq_dequant_min_m(qweight_type, qweight.shape[0]) if qweight_type in MMQ_QUANT_TYPES else None
+        skip_mmq = skip_mmq_turing or (dq_min is not None and x.shape[0] >= dq_min)
+        if qweight_type in MMQ_QUANT_TYPES and not skip_mmq:
             y = ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
         elif qweight_type in DEQUANT_TYPES or qweight_type in _NEW_TYPES:
             block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]

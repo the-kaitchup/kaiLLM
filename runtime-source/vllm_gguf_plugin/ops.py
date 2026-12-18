@@ -88,6 +88,15 @@ _CUDA_GEMM_QUANT_TYPES = frozenset(
         GGML_TYPE_Q6_K,
     }
 )
+# Exact GPU dequantization (mistral5-quant).  csrc/gguf decodes the standard and K types in half arithmetic
+# (dfloat = half), up to 2^-9 of a row's max off libggml's FP32 `to_float`; the Triton kernels compute in FP32 and are
+# bit-exact with libggml (tests/gpu/test_mistral5_linear.py).  The MMQ types' dequant + GEMM path
+# (`quantization.linear.mmq_dequant_min_m`) runs on them.  KAILLM_EXACT_DEQUANT=0: csrc/gguf for these types again.
+_EXACT_DEQUANT = os.environ.get("KAILLM_EXACT_DEQUANT", "1") == "1"
+_HALF_DEQUANT_TYPES = frozenset(int(t) for t in _CUDA_GEMM_QUANT_TYPES)
+# MXFP4 / NVFP4 / Q1_0 / Q2_0 / F8_E4M3 on CUDA: one Triton kernel per type (triton/dequantize/new_types.py), bit-exact
+# with the torch decoder (inkling/ggml_types.py) and libggml.  KAILLM_NEW_TYPES_TORCH_DEQUANT=1: the torch decoder.
+_NEW_TYPES_TRITON = os.environ.get("KAILLM_NEW_TYPES_TORCH_DEQUANT", "0") != "1"
 
 
 def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
@@ -182,9 +191,14 @@ def ggml_dequantize(
     W: torch.Tensor, quant_type: int, m: int, n: int, dtype: torch.dtype | None
 ) -> torch.Tensor:
     from .inkling.ggml_types import NEW_TYPES, dequantize as dequantize_new_type
-    if quant_type in NEW_TYPES:      # MXFP4 / NVFP4 / Q1_0 / Q2_0 / F8_E4M3 (llama.cpp master): torch, exact
+    if quant_type in NEW_TYPES:      # MXFP4 / NVFP4 / Q1_0 / Q2_0 / F8_E4M3 (llama.cpp master): exact
+        if W.is_cuda and _NEW_TYPES_TRITON:
+            from .triton.dequantize.new_types import ggml_dequantize_new_type_triton
+            return ggml_dequantize_new_type_triton(W, quant_type, m, n, dtype)
         # flat block order (callers pass (rows, cols) or, for embeddings, (cols, rows) of a contiguous buffer)
         return dequantize_new_type(W.reshape(-1), quant_type).reshape(m, n).to(dtype or torch.float16)
+    if _EXACT_DEQUANT and W.is_cuda and int(quant_type) in _HALF_DEQUANT_TYPES:
+        return ggml_dequantize_triton(W, quant_type, m, n, dtype)
     if _cuda_kernel_available("ggml_dequantize", quant_type):
         return torch.ops._C_gguf.ggml_dequantize(W, quant_type, m, n, dtype)
     return ggml_dequantize_triton(W, quant_type, m, n, dtype)

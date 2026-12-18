@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """New GGML block types (MXFP4, NVFP4, Q1_0, Q2_0, F8_E4M3): kaiLLM's torch dequantization vs ggml's own C
 `to_float` (libggml-base from a llama.cpp master build, through ctypes) on random bytes, bit-exact (NaN patterns
-excluded: random F8 bytes include NaN encodings, compared as NaN == NaN).
+excluded: random F8 bytes include NaN encodings, compared as NaN == NaN).  With --cuda, also the Triton kernels
+(`triton/dequantize/new_types.py`, what `ops.ggml_dequantize` runs on CUDA): FP32 bit-exact vs libggml, and FP16 /
+BF16 equal to libggml's values rounded to nearest even (torch's `.to`).
 
     python tests/test_inkling_ggml_types.py "$GGML_BASE_LIB" [--cuda]
 """
@@ -40,6 +42,32 @@ def ggml_to_float(lib, t: int, raw: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
+def _same(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    bits = {4: np.uint32, 2: np.uint16}[a.dtype.itemsize]
+    return (a.view(bits) == b.view(bits)) | (np.isnan(a) & np.isnan(b))
+
+
+def triton_check(name: str, t: int, raw: np.ndarray, nb: int, qk: int, ref: np.ndarray) -> bool:
+    from vllm_gguf_plugin.triton.dequantize.new_types import ggml_dequantize_new_type_triton
+
+    w = torch.from_numpy(raw.copy()).cuda()
+    ok = True
+    for dt in (torch.float32, torch.bfloat16, torch.float16):
+        got = ggml_dequantize_new_type_triton(w, t, nb, qk, dt).reshape(-1).cpu()
+        want = torch.from_numpy(ref).to(dt)
+        if dt == torch.bfloat16:                       # numpy has no bfloat16: compare the 16-bit patterns
+            same = (got.view(torch.int16) == want.view(torch.int16)) | (got.isnan() & want.isnan())
+            same = same.numpy()
+        else:
+            same = _same(got.numpy(), want.numpy())
+        tag = str(dt).replace("torch.", "")
+        bad = np.nonzero(~same)[0]
+        print(f"  triton {name:8s} {tag:8s}: " + ("bit-exact" if same.all() else
+                                                  f"{bad.size} differ (first {bad[:3].tolist()})"))
+        ok &= bool(same.all())
+    return ok
+
+
 def main():
     lib = ctypes.CDLL(sys.argv[1])
     dev = "cuda" if "--cuda" in sys.argv else "cpu"
@@ -60,6 +88,8 @@ def main():
               f"  (first diff {np.nonzero(~same)[0][:3].tolist()})" if not same.all() else
               f"{name:8s} {nb * qk:8d} values: bit-exact")
         ok &= bool(same.all())
+        if dev == "cuda":
+            ok &= triton_check(name, t, raw, nb, qk, ref)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

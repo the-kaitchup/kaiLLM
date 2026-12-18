@@ -3,16 +3,19 @@
 reference, `LIB_GGML`), for every type kaiLLM runs as a linear: the 19 `_C_gguf` types and the new types MXFP4,
 NVFP4, Q1_0, Q2_0, F8_E4M3.  Rows are quantized by libggml (`ggml_quantize_chunk`, a random imatrix).
 
-  1. dequant: `ops.ggml_dequantize` to FP32 == libggml `to_float`, bit for bit, for the IQ and new types.  The
-     standard and K types (`HALF_DEQUANT`) are not: csrc/gguf decodes them in half arithmetic (`__hmul2` for Q4_0 ..
-     Q8_0; `d1 = dall * sc`, `d1 * q - m1` in half for the K types) where libggml multiplies in FP32.  Their error
-     is bounded (2^-9 of the row's max; measured 1.3e-3 for Q4_K / Q5_K) and no linear path reads it: they always
-     run MMQ / MMVQ on sm_90 / sm_120;
-  2. kernels: gguf_linear "prefill" on 64 tokens == `_fused_mul_mat_gguf` (the same kernels), "auto" ==
-     `_fused_mul_mat_gguf` on 1 and 64 tokens, "decode" on 64 tokens == 64 one-token MMVQ calls, bit for bit;
+  1. dequant: `ops.ggml_dequantize` to FP32 == libggml `to_float`, bit for bit, for every type: the IQ types
+     through csrc/gguf, the new types and the standard / K types through Triton (csrc/gguf decodes the standard / K
+     types in half arithmetic; since (b) `ops` no longer reads it for them);
+  2. kernels: gguf_linear "prefill" == `_dequant_gemm` (the dispatch's dequant branch) for every quantized type on
+     64 tokens, and == `_fused_mul_mat_gguf` wherever the dispatch takes that branch; "auto" ==
+     `_fused_mul_mat_gguf` on 1 and 64 tokens; "decode" on 64 tokens == 64 one-token MMVQ calls, bit for bit.
+     (b): the standard / K types switch from MMQ to dequant + GEMM at `mmq_dequant_min_m(type, rows)` tokens, for
+     512-row and 6144-row weights (the two row groups): the dispatch equals MMQ one token below it (where MMQ runs)
+     and `_dequant_gemm` at it, "prefill" is `_dequant_gemm` below it too, and MMQ's results are as accurate as
+     MMVQ's (same q8_1 activations); with KAILLM_MMQ_DEQUANT off, "prefill" is MMQ again;
   3. accuracy: every path on BF16 integer activations with a +-127 in each 32-block (q8_1 keeps them exactly) vs
-     float64 products of libggml's weights (rounded to BF16 on the dequant path): max error / max |reference|
-     under 2^-7 (BF16 results);
+     float64 products of libggml's weights (rounded to BF16 on the dequant path, every prefill since (b)): max
+     error / max |reference| under 2^-7 (BF16 results); fp32=True prefill (FP32 dequant, FP32 GEMM) within 1e-5;
   4. stored types are kept: F32 / F16 / BF16 weights run in their dtype (F32: FP32 GEMM, error 1e-5; F16: F16
      inputs; nothing cast to BF16), fp32=True gives FP32 results; scaled types apply the FP32 row scale after an
      FP32-result GEMM; `nbytes` is the GGUF bytes (+ 4 per row of scale).
@@ -38,7 +41,7 @@ TYPES = {"Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8, "Q2_K": 10, "Q3_
          "Q6_K": 14, "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20, "IQ3_S": 21,
          "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "MXFP4": 39, "NVFP4": 40, "Q1_0": 41, "Q2_0": 42, "F8_E4M3": 43}
 ROWS, COLS, T = 512, 3072, 64
-HALF_DEQUANT = frozenset({2, 3, 6, 7, 8, 10, 11, 12, 13, 14})     # Q4_0 .. Q8_0, Q2_K .. Q6_K
+BIG_ROWS = 6144                             # > 5120: the big-row group of mmvq_safe and the MMQ thresholds
 Q8_SUM_TYPES = frozenset({3, 7})            # Q4_1 / Q5_1: their offset uses q8_1's block sum, stored in half
 
 
@@ -57,9 +60,9 @@ def load_kaillm():
     sys.modules["vllm_gguf_plugin._C_gguf"] = mod
     from vllm_gguf_plugin import ops
     from vllm_gguf_plugin.mistral5 import linear
-    from vllm_gguf_plugin.quantization.linear import _fused_mul_mat_gguf
+    from vllm_gguf_plugin.quantization import linear as qlin
     assert ops._CUDA_ENABLED, "the _C_gguf build was not picked up"
-    return ops, linear, _fused_mul_mat_gguf
+    return ops, linear, qlin
 
 
 class LibGGML:
@@ -105,7 +108,8 @@ def rel(got: torch.Tensor, want: torch.Tensor) -> float:
 
 
 def main() -> int:
-    ops, L, fused = load_kaillm()
+    ops, L, qlin = load_kaillm()
+    fused = qlin._fused_mul_mat_gguf
     gg = LibGGML(os.environ["LIB_GGML"])
     gen = torch.Generator().manual_seed(0)
     rng = np.random.default_rng(0)
@@ -121,13 +125,7 @@ def main() -> int:
         # 1. dequant
         got = ops.ggml_dequantize(torch.from_numpy(raw).to(dev), t, ROWS, COLS, torch.float32).cpu().numpy()
         nd = int((got.view(np.uint32) != ref.view(np.uint32)).sum())
-        if t in HALF_DEQUANT:
-            ed = float((np.abs(got.astype(np.float64) - ref) / np.abs(ref).max(axis=1, keepdims=True)).max())
-            if not ed < 2 ** -9:
-                fails.append(f"{name}: half-arithmetic dequant error {ed:.2e}")
-            if t not in mmq:
-                fails.append(f"{name}: inexact dequant on a type without MMQ")
-        elif nd:
+        if nd:
             fails.append(f"{name}: dequant differs from libggml in {nd} of {ref.size} values")
         scale = torch.from_numpy(rng.uniform(0.5, 2.0, ROWS).astype(np.float32)) if t in L.SCALED else None
         gw = L.GGUFWeight.from_numpy(raw, t, ROWS, COLS, scale=scale, device=dev)
@@ -136,12 +134,56 @@ def main() -> int:
         # 2. kernels
         pre = L.gguf_linear(x, gw, "prefill")
         dec = L.gguf_linear(x, gw, "decode")
+        dq_min = qlin.mmq_dequant_min_m(t, ROWS)
         if t not in L.SCALED:
-            if not torch.equal(pre, fused(x, gw.data, t)):
-                fails.append(f"{name}: prefill != _fused_mul_mat_gguf")
+            if not torch.equal(pre, L._dequant_gemm(x, gw)):
+                fails.append(f"{name}: prefill != the dispatch's dequant branch")
+            takes_dequant = t not in mmq or (dq_min is not None and T >= dq_min)
+            if takes_dequant and T > L.mmvq_safe(t, ROWS) and not torch.equal(pre, fused(x, gw.data, t)):
+                fails.append(f"{name}: prefill != _fused_mul_mat_gguf on {T} tokens")
             for n in (1, T):
                 if not torch.equal(L.gguf_linear(x[:n], gw, "auto"), fused(x[:n], gw.data, t)):
                     fails.append(f"{name}: auto != _fused_mul_mat_gguf on {n} tokens")
+        if t in mmq:
+            for rows_g in (ROWS, BIG_ROWS):              # the two row groups of the thresholds
+                if rows_g == ROWS:
+                    gwg, refg = gw, ref
+                else:
+                    rawg = gg.quantize(t, (rng.standard_normal((rows_g, COLS)) * 0.02).astype(np.float32),
+                                       rng.uniform(0.5, 2.0, COLS))
+                    refg = gg.to_float(t, rawg, rows_g, COLS)
+                    gwg = L.GGUFWeight.from_numpy(rawg, t, rows_g, COLS, device=dev)
+                thr = qlin.mmq_dequant_min_m(t, rows_g)
+                if thr is None:
+                    fails.append(f"{name}: no dequant threshold for an MMQ type ({rows_g} rows)")
+                    continue
+                safe = L.mmvq_safe(t, rows_g)
+                n1 = max(thr, safe + 1)
+                xm = exact_q8_inputs(n1, COLS, gen).to(dev)
+                if not torch.equal(fused(xm, gwg.data, t), L._dequant_gemm(xm, gwg)):
+                    fails.append(f"{name}: the dispatch on {n1} tokens x {rows_g} rows is not dequant + GEMM")
+                if n1 - 1 > safe:                       # MMQ's range: the dispatch, "auto"; "prefill" stays dequant
+                    xs = xm[:n1 - 1]
+                    mq = ops.ggml_mul_mat_a8(gwg.data, xs, t, rows_g)
+                    if not torch.equal(fused(xs, gwg.data, t), mq) or not torch.equal(L.gguf_linear(xs, gwg), mq):
+                        fails.append(f"{name}: the dispatch on {n1 - 1} tokens x {rows_g} rows is not MMQ")
+                    if not torch.equal(L.gguf_linear(xs, gwg, "prefill"), L._dequant_gemm(xs, gwg)):
+                        fails.append(f"{name}: prefill on {n1 - 1} tokens x {rows_g} rows is not dequant + GEMM")
+                    want_m = xs.double().cpu() @ torch.from_numpy(refg).double().T
+                    vq = ops.ggml_mul_mat_vec_a8(gwg.data, xs, t, rows_g)
+                    em, ev = rel(mq, want_m), rel(vq, want_m)
+                    if not em < 2 ** -7:
+                        fails.append(f"{name}: MMQ on {n1 - 1} tokens x {rows_g} rows: rel error {em:.2e}")
+                    print(f"{name:8s} {rows_g} rows: MMQ below {n1} tokens, rel error MMQ {em:.1e} MMVQ {ev:.1e} "
+                          f"MMQ vs MMVQ {rel(mq, vq.double().cpu()):.1e}")
+                else:
+                    print(f"{name:8s} {rows_g} rows: MMVQ up to {safe} tokens, then dequant + GEMM (no MMQ)")
+            qlin.MMQ_DEQUANT = False                    # KAILLM_MMQ_DEQUANT=0: MMQ on every batch size
+            try:
+                if not torch.equal(L.gguf_linear(x, gw, "prefill"), ops.ggml_mul_mat_a8(gw.data, x, t, ROWS)):
+                    fails.append(f"{name}: MMQ dequant off, prefill is not MMQ")
+            finally:
+                qlin.MMQ_DEQUANT = True
         if t in mmvq:
             one = torch.cat([ops.ggml_mul_mat_vec_a8(gw.data, x[i:i + 1], t, ROWS) for i in range(T)])
             if not torch.equal(dec, one):
@@ -153,7 +195,7 @@ def main() -> int:
         s64 = 1.0 if scale is None else scale.double()
         want_q8 = (x64 @ W64.T) * s64
         want_dq = (x64 @ torch.from_numpy(ref).bfloat16().double().T) * s64
-        pre_want = want_q8 if t in mmq else want_dq
+        pre_want = want_dq                              # every prefill is dequant + GEMM since (b)
         for lbl, got_y, want in (("prefill", pre, pre_want), ("decode", dec, want_q8 if t in mmvq else want_dq)):
             e = rel(got_y, want)
             if not e < 2 ** -7:
@@ -165,9 +207,13 @@ def main() -> int:
         e32 = rel(y32, want_q8 if t in mmvq else (x64 @ W64.T) * s64)
         if not e32 < (1e-3 if t in Q8_SUM_TYPES else 1e-5):
             fails.append(f"{name} fp32: rel error {e32:.2e}")
+        p32 = L.gguf_linear(x, gw, "prefill", fp32=True)        # FP32 dequant + FP32 GEMM: exact products
+        ep32 = rel(p32, (x64 @ W64.T) * s64)
+        if p32.dtype != torch.float32 or not ep32 < 1e-5:
+            fails.append(f"{name} fp32 prefill: {p32.dtype} rel error {ep32:.2e}")
         print(f"{name:8s} dequant diff {nd}  prefill {rel(pre, pre_want):.1e}  decode "
-              f"{rel(dec, want_q8 if t in mmvq else want_dq):.1e}  fp32 {e32:.1e}  "
-              f"{'mmvq+' if t in mmvq else ''}{'mmq' if t in mmq else 'dequant'}")
+              f"{rel(dec, want_q8 if t in mmvq else want_dq):.1e}  fp32 {e32:.1e}  fp32 prefill {ep32:.1e}  "
+              f"{'mmvq+' if t in mmvq else ''}{f'mmq<{dq_min}' if t in mmq else 'dequant'}")
     # 4. float types keep their dtype
     w = torch.randn(ROWS, COLS, generator=gen) * 0.02
     xf = torch.randn(T, COLS, generator=gen).bfloat16().to(dev)
