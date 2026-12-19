@@ -2614,7 +2614,9 @@ async def _graceful_conclude_candidate(
     req_cap = int(getattr(orig_request, "max_completion_tokens", None) or getattr(orig_request, "max_tokens", None) or 0)
     if req_cap > 0:
         total_ct = min(total_ct, req_cap)
-    total_ct = min(total_ct, max(orig_ct, 128000 - orig_pt))
+    mc = getattr(serving_self, "model_config", None)
+    ctx_cap = int(getattr(mc, "max_model_len", None) or 262144)
+    total_ct = min(total_ct, max(orig_ct, ctx_cap - orig_pt))
     merged_reas = cand.reasoning or ""
     if c_reas:
         merged_reas = (merged_reas + "\n" + c_reas).strip() if merged_reas else c_reas
@@ -3168,7 +3170,9 @@ async def _run_static_code_audit(
             req_cap = int(getattr(orig_request, "max_completion_tokens", None) or getattr(orig_request, "max_tokens", None) or 0)
             if req_cap > 0:
                 total_ct = min(total_ct, req_cap)
-            total_ct = min(total_ct, max(orig_ct, 128000 - orig_pt))
+            mc = getattr(serving_self, "model_config", None)
+            ctx_cap = int(getattr(mc, "max_model_len", None) or 262144)
+            total_ct = min(total_ct, max(orig_ct, ctx_cap - orig_pt))
             fixed_content = f"```python\n{fix_info['code']}\n```"
             try:
                 new_resp = copy.deepcopy(orig_resp)
