@@ -96,6 +96,8 @@ class ConsensusConfig:
     code_straggler: bool = True
     rescue_cap_tok: int = -1
     no_majority: bool = False
+    cascade_tier1_tok: int = 24000
+    cascade_tier3_tok: int = 72000
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -201,6 +203,14 @@ class ConsensusConfig:
                 "1", "true", "yes", "on",
             )
         )
+        try:
+            cascade_tier1_tok = max(2048, int(os.environ.get("KAILLM_CONSENSUS_TIER1_TOK", "24000")))
+        except ValueError:
+            cascade_tier1_tok = 24000
+        try:
+            cascade_tier3_tok = max(0, int(os.environ.get("KAILLM_CONSENSUS_TIER3_TOK", "72000")))
+        except ValueError:
+            cascade_tier3_tok = 72000
         return cls(
             streams=k,
             strategy=strategy,
@@ -234,6 +244,8 @@ class ConsensusConfig:
             code_straggler=code_straggler,
             rescue_cap_tok=rescue_cap_tok,
             no_majority=no_majority,
+            cascade_tier1_tok=cascade_tier1_tok,
+            cascade_tier3_tok=cascade_tier3_tok,
         )
 
 
@@ -2999,11 +3011,11 @@ async def _select_reasoning_self_judge(
         ans_tag = f"Proposed final answer: {c.answer}" if c.answer is not None else "Proposed final answer: (see response)"
         body = (c.content or "").strip()
         reas = (c.reasoning or "").strip()
-        if len(body) < 1200 and reas:
-            # Include concise reasoning tail so reviewer can audit actual derivation steps, not just a bare letter.
-            excerpt = f"Key derivation excerpt:\n{reas[-3200:]}\n\nFinal response:\n{body[:1500]}"
+        if len(body) < 1800 and reas:
+            # Include rich reasoning tail so reviewer can audit actual derivation steps on long chains.
+            excerpt = f"Key derivation excerpt:\n{reas[-6000:]}\n\nFinal response:\n{body[:2000]}"
         else:
-            excerpt = body[:4500]
+            excerpt = body[:6000]
         blocks.append(f"### Candidate {k_idx}\n{ans_tag}\n\n{excerpt}")
 
     judge_effort = (cfg.code_judge_effort if cfg is not None else "high").strip().lower() or "high"
@@ -3374,6 +3386,57 @@ async def _run_consensus_batch(
                     for i in range(1, len(portfolio)):
                         pending.add(_spawn_stream(i, portfolio[i], is_rescue=True))
                         streams_launched += 1
+            elif cfg.cascade_mode == "tiered_inverted_band":
+                # Tiered width (full untruncated 262k Stage-1; bounded Stage-2 rescue prevents 250k KV bombs!):
+                #   - Clean tok0 <= tier1 (24k):  full K streams (e.g. c=5) -> high ROI on 70% cheap problems
+                #   - Clean tier1 < tok0 <= max_tok (48k): c=3 streams
+                #   - Clean max_tok < tok0 <= tier3 (72k): c=2 streams (+1 fresh stream + dryrun_critique judge!)
+                #   - Clean tok0 > tier3 (72k):  c=1 (+ optional counterexample-gated static audit fix)
+                #   - Unclean Stage-1: +1 rescue if >max_tok, else c=3
+                tier3_lim = max(cfg.cascade_max_tok, cfg.cascade_tier3_tok)
+                if s1_clean and tok0_est > tier3_lim:
+                    if (cfg.long_band_audit or cfg.long_band_audit_fix_only) and cand0.has_code:
+                        audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
+                            serving_self, original_fn, request, raw_request, cand0,
+                            is_chat=is_chat,
+                            max_tokens=cfg.audit_max_tok,
+                            mode=cfg.audit_mode,
+                            effort=cfg.audit_effort,
+                            clean_max_tok=cfg.audit_clean_max_tok,
+                        )
+                        if fixed_cand is not None:
+                            candidates.append(fixed_cand)
+                        if audit_status == "fixed":
+                            early_stop_reason = "static_audit_long_fix"
+                        elif audit_status == "clean" or cfg.long_band_audit_fix_only:
+                            early_stop_reason = "inverted_band_long_audit_pass"
+                        else:
+                            pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
+                            streams_launched += 1
+                    else:
+                        early_stop_reason = "inverted_band_long_pass"
+                elif s1_clean and tok0_est > cfg.cascade_max_tok:
+                    # Mid-long band (48k..72k): spawn +1 bounded independent stream for dryrun_critique comparison
+                    r_cap = min(131072, max(65536, int(1.75 * tok0_est)))
+                    pending.add(_spawn_stream(1, portfolio[1], is_rescue=True, cap_override=r_cap))
+                    streams_launched += 1
+                elif (not s1_clean) and tok0_est > cfg.cascade_max_tok:
+                    pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
+                    streams_launched += 1
+                else:
+                    if s1_clean and tok0_est <= cfg.cascade_tier1_tok:
+                        target_k = len(portfolio)
+                    else:
+                        target_k = min(3, len(portfolio))
+                    if cfg.rescue_cap_tok == 0:
+                        r_cap = 0
+                    elif cfg.rescue_cap_tok > 0:
+                        r_cap = cfg.rescue_cap_tok
+                    else:
+                        r_cap = min(98304, max(24576, 3 * tok0_est)) if s1_clean else 98304
+                    for i in range(1, target_k):
+                        pending.add(_spawn_stream(i, portfolio[i], is_rescue=True, cap_override=r_cap))
+                        streams_launched += 1
             elif cfg.cascade_mode == "inverted_band":
                 if s1_clean and tok0_est > cfg.cascade_max_tok:
                     if (cfg.long_band_audit or cfg.long_band_audit_fix_only) and cand0.has_code:
@@ -3529,7 +3592,7 @@ async def _run_consensus_batch(
                 if should_arm:
                     med_s = statistics.median(c.elapsed_s for c in clean)
                     if is_code_strag:
-                        extra_s = min(90.0, max(20.0, 0.50 * med_s + 15.0))
+                        extra_s = min(240.0, max(90.0, 2.5 * med_s))
                         straggler_deadline = time.monotonic() + extra_s
                     elif any_long_tool or not ans_counts:
                         extra_s = min(600.0, max(300.0, 1.0 * med_s + 120.0))
