@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// v3 Model-Agnostic Zero-SMEM-Weight In-Register Dequant -> BF16 Tensor Core MMA
+// v4 Model-Agnostic Zero-SMEM-Weight In-Register Dequant -> BF16 Tensor Core MMA
 // kernels for BOTH Grouped MoE (BM=16, BN=64) AND Dense Projections (BM=32/64, BN=64)
-// across 13 GGML quant formats on Ampere/Ada/Hopper/Blackwell (sm_80+).
+// across ALL 18 GGML quant formats on Ampere/Ada/Hopper/Blackwell (sm_80+).
 //
 // Architecture (closes the Humming <> GGUF decode/verify speed gap with ZERO weight mod):
 //   - Zero `sm_B` weight staging in shared memory (eliminates 67% of SMEM traffic & 1 barrier):
@@ -9,13 +9,13 @@
 //     elements (b0, b1) directly into registers and immediately issues mma.sync.m16n8k16!
 //   - Unified templated `Runner::run_sb(emit)` feeds both:
 //       * Grouped MoE (`gguf_moe_mma_m16n64_kernel`): BM=16, BN=64, 9.6 KB SMEM, skips hi-8
-//         loads when cnt<=8, optional fused `topk_weights` atomicAdd reduction into [T, H].
-//       * Dense GGUF Linear (`gguf_dense_mma_m32n64_kernel` / `m64n64`): BM=32 (2x weight reuse)
-//         or BM=64 (4x weight reuse), BN=64, direct strided BF16/F32 write into merged output
-//         (zero activation quantization, zero scratch workspace, zero global weight dequant).
+//         loads when cnt<=8.
+//       * Dense GGUF Linear (`gguf_dense_mma_kernel`): BM=32 (2x weight reuse) or BM=64
+//         (4x weight reuse), BN=64, direct strided BF16/F32 write into merged output.
 //   - Permanent __shared__ LUT caching for IQ3_XXS (grid 1 KB + ksigns 128 B).
-//   - 100% model-agnostic & bit-exact: works for any (E, rows, K % 256 == 0, top_k) across:
-//     IQ3_XXS (18), IQ2_S (22), IQ1_S (19), IQ4_NL (20),
+//   - 100% model-agnostic & bit-exact across ALL 18 GGML quant formats:
+//     IQ1_S (19), IQ1_M (29), IQ2_XXS (16), IQ2_XS (17), IQ2_S (22),
+//     IQ3_XXS (18), IQ3_S (21), IQ4_NL (20), IQ4_XS (23),
 //     Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14),
 //     Q4_0 (2), Q8_0 (8), MXFP4 (39), NVFP4 (40).
 
@@ -216,6 +216,198 @@ struct RunnerIQ1S {
         const float w3 = (float(int(int8_t(p1 >> 8)) * 8) + delta) * scale;
         emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
       }
+    }
+  }
+};
+
+struct RunnerIQ3S {
+  static constexpr int SB_BYTES = 110;
+  static constexpr bool USES_SMEM_LUT = false;
+  const uint8_t* grid;
+  const uint8_t* ksigns;
+
+  template <typename Emit>
+  __device__ __forceinline__ void run_sb(
+      const uint8_t* bp, int tid_g,
+      const uint32_t*, const uint8_t*,
+      Emit&& emit) const {
+    const float d = load_f16_unaligned(bp);
+    const int half_sel = tid_g >> 1;      // 0 -> idx1 (first 4 of 8), 1 -> idx2 (second 4 of 8)
+    const int pair_sh = (tid_g & 1) * 16; // 0 or 16
+    const int sbit0 = 2 * tid_g;
+    const int sbit1 = 2 * tid_g + 1;
+    const uint32_t* grid32 = reinterpret_cast<const uint32_t*>(grid);
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const int qh = int(bp[66 + ib]);
+      const uint8_t scb = bp[106 + (ib >> 1)];
+      const float scale = d * float(1 + 2 * int((scb >> (4 * (ib & 1))) & 0xfu));
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int il0 = 2 * h;
+        const int il1 = il0 + 1;
+        const int l0 = 4 * ib + il0;
+        const int l1 = 4 * ib + il1;
+        const int idx0 = int(bp[2 + 2 * l0 + half_sel]) | ((qh << (8 - 2 * il0 - half_sel)) & 0x100);
+        const int idx1 = int(bp[2 + 2 * l1 + half_sel]) | ((qh << (8 - 2 * il1 - half_sel)) & 0x100);
+        const uint8_t sg0 = bp[74 + l0];
+        const uint8_t sg1 = bp[74 + l1];
+        const uint32_t g0 = __ldg(grid32 + idx0);
+        const uint32_t g1 = __ldg(grid32 + idx1);
+        const float w0 = float((g0 >> pair_sh) & 0xffu) * ((sg0 & (1u << sbit0)) ? -scale : scale);
+        const float w1 = float((g0 >> (pair_sh + 8)) & 0xffu) * ((sg0 & (1u << sbit1)) ? -scale : scale);
+        const float w2 = float((g1 >> pair_sh) & 0xffu) * ((sg1 & (1u << sbit0)) ? -scale : scale);
+        const float w3 = float((g1 >> (pair_sh + 8)) & 0xffu) * ((sg1 & (1u << sbit1)) ? -scale : scale);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
+      }
+    }
+  }
+};
+
+struct RunnerIQ2XXS {
+  static constexpr int SB_BYTES = 66;
+  static constexpr bool USES_SMEM_LUT = false;
+  const uint8_t* grid;
+  const uint8_t* ksigns;
+
+  template <typename Emit>
+  __device__ __forceinline__ void run_sb(
+      const uint8_t* bp, int tid_g,
+      const uint32_t*, const uint8_t*,
+      Emit&& emit) const {
+    const float d = load_f16_unaligned(bp);
+    const int sbit0 = 2 * tid_g;
+    const int sbit1 = 2 * tid_g + 1;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint8_t* q2 = bp + 2 + 8 * ib;
+      const uint32_t aux32 = load_u32_unaligned(q2 + 4);
+      const float scale = d * (float(aux32 >> 28) + 0.5f) * 0.25f;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int il0 = 2 * h;
+        const int il1 = il0 + 1;
+        const int idx0 = int(q2[il0]);
+        const int idx1 = int(q2[il1]);
+        const uint8_t sg0 = __ldg(ksigns + ((aux32 >> (7 * il0)) & 127u));
+        const uint8_t sg1 = __ldg(ksigns + ((aux32 >> (7 * il1)) & 127u));
+        const uint16_t p0 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx0 * 8 + 2 * tid_g));
+        const uint16_t p1 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx1 * 8 + 2 * tid_g));
+        const float w0 = float(p0 & 0xffu) * ((sg0 & (1u << sbit0)) ? -scale : scale);
+        const float w1 = float(p0 >> 8) * ((sg0 & (1u << sbit1)) ? -scale : scale);
+        const float w2 = float(p1 & 0xffu) * ((sg1 & (1u << sbit0)) ? -scale : scale);
+        const float w3 = float(p1 >> 8) * ((sg1 & (1u << sbit1)) ? -scale : scale);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
+      }
+    }
+  }
+};
+
+struct RunnerIQ2XS {
+  static constexpr int SB_BYTES = 74;
+  static constexpr bool USES_SMEM_LUT = false;
+  const uint8_t* grid;
+  const uint8_t* ksigns;
+
+  template <typename Emit>
+  __device__ __forceinline__ void run_sb(
+      const uint8_t* bp, int tid_g,
+      const uint32_t*, const uint8_t*,
+      Emit&& emit) const {
+    const float d = load_f16_unaligned(bp);
+    const int sbit0 = 2 * tid_g;
+    const int sbit1 = 2 * tid_g + 1;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint8_t scb = bp[66 + ib];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float scale = d * (float((scb >> (4 * h)) & 0xfu) + 0.5f) * 0.25f;
+        const int l0 = 4 * ib + 2 * h;
+        const int l1 = l0 + 1;
+        const uint16_t q0 = load_u16_unaligned(bp + 2 + 2 * l0);
+        const uint16_t q1 = load_u16_unaligned(bp + 2 + 2 * l1);
+        const int idx0 = int(q0 & 0x1ffu);
+        const int idx1 = int(q1 & 0x1ffu);
+        const uint8_t sg0 = __ldg(ksigns + (q0 >> 9));
+        const uint8_t sg1 = __ldg(ksigns + (q1 >> 9));
+        const uint16_t p0 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx0 * 8 + 2 * tid_g));
+        const uint16_t p1 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx1 * 8 + 2 * tid_g));
+        const float w0 = float(p0 & 0xffu) * ((sg0 & (1u << sbit0)) ? -scale : scale);
+        const float w1 = float(p0 >> 8) * ((sg0 & (1u << sbit1)) ? -scale : scale);
+        const float w2 = float(p1 & 0xffu) * ((sg1 & (1u << sbit0)) ? -scale : scale);
+        const float w3 = float(p1 >> 8) * ((sg1 & (1u << sbit1)) ? -scale : scale);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
+      }
+    }
+  }
+};
+
+struct RunnerIQ1M {
+  static constexpr int SB_BYTES = 56;
+  static constexpr bool USES_SMEM_LUT = false;
+  const uint8_t* grid;
+  const uint8_t* ksigns;
+
+  template <typename Emit>
+  __device__ __forceinline__ void run_sb(
+      const uint8_t* bp, int tid_g,
+      const uint32_t*, const uint8_t*,
+      Emit&& emit) const {
+    const uint16_t sc0 = load_u16_unaligned(bp + 48);
+    const uint16_t sc1 = load_u16_unaligned(bp + 50);
+    const uint16_t sc2 = load_u16_unaligned(bp + 52);
+    const uint16_t sc3 = load_u16_unaligned(bp + 54);
+    const uint16_t base_bits = uint16_t((sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+    const __half dh = *reinterpret_cast<const __half*>(&base_bits);
+    const float d = __half2float(dh);
+#pragma unroll
+    for (int ib16 = 0; ib16 < 16; ++ib16) {
+      const uint16_t sc_sel = (ib16 < 4) ? sc0 : (ib16 < 8) ? sc1 : (ib16 < 12) ? sc2 : sc3;
+      const float scale = d * (2.f * float((sc_sel >> (3 * (ib16 & 3))) & 7u) + 1.f) * 0.125f;
+      const uint8_t qh = bp[32 + ib16];
+      const uint32_t nib0 = qh & 0xfu;
+      const uint32_t nib1 = (qh >> 4) & 0xfu;
+      const int idx0 = int(bp[2 * ib16]) | (int(nib0 & 7u) << 8);
+      const int idx1 = int(bp[2 * ib16 + 1]) | (int(nib1 & 7u) << 8);
+      const float delta0 = (nib0 & 8u) ? -9.f : -7.f;
+      const float delta1 = (nib1 & 8u) ? -9.f : -7.f;
+      const uint16_t p0 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx0 * 8 + 2 * tid_g));
+      const uint16_t p1 = __ldg(reinterpret_cast<const uint16_t*>(grid + idx1 * 8 + 2 * tid_g));
+      const float w0 = (float(int(int8_t(p0 & 0xffu)) * 8) + delta0) * scale;
+      const float w1 = (float(int(int8_t(p0 >> 8)) * 8) + delta0) * scale;
+      const float w2 = (float(int(int8_t(p1 & 0xffu)) * 8) + delta1) * scale;
+      const float w3 = (float(int(int8_t(p1 >> 8)) * 8) + delta1) * scale;
+      emit(ib16, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
+    }
+  }
+};
+
+struct RunnerIQ4XS {
+  static constexpr int SB_BYTES = 136;
+  static constexpr bool USES_SMEM_LUT = false;
+
+  template <typename Emit>
+  __device__ __forceinline__ void run_sb(
+      const uint8_t* bp, int tid_g,
+      const uint32_t*, const uint8_t*,
+      Emit&& emit) const {
+    const Iq4nlLut lut{};
+    const float d = load_f16_unaligned(bp);
+    const uint16_t scales_h = load_u16_unaligned(bp + 2);
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint8_t sc_l = bp[4 + (ib >> 1)];
+      const int ls = int((sc_l >> (4 * (ib & 1))) & 0xfu) | (int((scales_h >> (2 * ib)) & 3u) << 4);
+      const float sc = d * float(ls - 32);
+      const uint16_t qlo = load_u16_unaligned(bp + 8 + 16 * ib + 2 * tid_g);
+      const uint16_t qhi = load_u16_unaligned(bp + 8 + 16 * ib + 8 + 2 * tid_g);
+      emit(2 * ib,
+           pack_bf16x2(lut[qlo & 15u] * sc, lut[(qlo >> 8) & 15u] * sc),
+           pack_bf16x2(lut[qhi & 15u] * sc, lut[(qhi >> 8) & 15u] * sc));
+      emit(2 * ib + 1,
+           pack_bf16x2(lut[(qlo >> 4) & 15u] * sc, lut[qlo >> 12] * sc),
+           pack_bf16x2(lut[(qhi >> 4) & 15u] * sc, lut[qhi >> 12] * sc));
     }
   }
 };
@@ -946,6 +1138,44 @@ extern "C" int iq1_s_moe_mma(
                     RunnerIQ1S{reinterpret_cast<const uint8_t*>(grid), nullptr});
 }
 
+extern "C" int iq3_s_moe_mma(
+    const void* x, const void* w, const void* perm,
+    const void* t0, const void* t1, const void* te,
+    const void* grid, void* y,
+    int max_tiles, int act_div, int rows, int K, void* stream) {
+  return launch_mma(x, w, perm, t0, t1, te, y, max_tiles, act_div, rows, K, stream,
+                    RunnerIQ3S{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+extern "C" int iq1_m_moe_mma(
+    const void* x, const void* w, const void* perm,
+    const void* t0, const void* t1, const void* te,
+    const void* grid, void* y,
+    int max_tiles, int act_div, int rows, int K, void* stream) {
+  return launch_mma(x, w, perm, t0, t1, te, y, max_tiles, act_div, rows, K, stream,
+                    RunnerIQ1M{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+extern "C" int iq2_xxs_moe_mma(
+    const void* x, const void* w, const void* perm,
+    const void* t0, const void* t1, const void* te,
+    const void* grid, const void* ksigns, void* y,
+    int max_tiles, int act_div, int rows, int K, void* stream) {
+  return launch_mma(x, w, perm, t0, t1, te, y, max_tiles, act_div, rows, K, stream,
+                    RunnerIQ2XXS{reinterpret_cast<const uint8_t*>(grid),
+                                 reinterpret_cast<const uint8_t*>(ksigns)});
+}
+
+extern "C" int iq2_xs_moe_mma(
+    const void* x, const void* w, const void* perm,
+    const void* t0, const void* t1, const void* te,
+    const void* grid, const void* ksigns, void* y,
+    int max_tiles, int act_div, int rows, int K, void* stream) {
+  return launch_mma(x, w, perm, t0, t1, te, y, max_tiles, act_div, rows, K, stream,
+                    RunnerIQ2XS{reinterpret_cast<const uint8_t*>(grid),
+                                reinterpret_cast<const uint8_t*>(ksigns)});
+}
+
 #define DEFINE_SIMPLE_MMA(NAME, RUN_TYPE)                                                  \
   extern "C" int NAME##_moe_mma(                                                           \
       const void* x, const void* w, const void* perm,                                      \
@@ -961,13 +1191,14 @@ DEFINE_SIMPLE_MMA(q4_k, RunnerQ4K)
 DEFINE_SIMPLE_MMA(q5_k, RunnerQ5K)
 DEFINE_SIMPLE_MMA(q6_k, RunnerQ6K)
 DEFINE_SIMPLE_MMA(iq4_nl, RunnerIQ4NL)
+DEFINE_SIMPLE_MMA(iq4_xs, RunnerIQ4XS)
 DEFINE_SIMPLE_MMA(q4_0, RunnerQ4_0)
 DEFINE_SIMPLE_MMA(q8_0, RunnerQ8_0)
 DEFINE_SIMPLE_MMA(mxfp4, RunnerMXFP4)
 DEFINE_SIMPLE_MMA(nvfp4, RunnerNVFP4)
 
 // ============================================================================
-// C Exports: Dense GGUF Linear MMA (13 GGML formats)
+// C Exports: Dense GGUF Linear MMA (ALL 18 GGML formats)
 // ============================================================================
 extern "C" int iq3_xxs_dense_mma(
     const void* x, const void* w, const void* grid, const void* ksigns, void* out,
@@ -975,6 +1206,22 @@ extern "C" int iq3_xxs_dense_mma(
   return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
                           RunnerIQ3XXS{reinterpret_cast<const uint8_t*>(grid),
                                        reinterpret_cast<const uint8_t*>(ksigns)});
+}
+
+extern "C" int iq2_xxs_dense_mma(
+    const void* x, const void* w, const void* grid, const void* ksigns, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ2XXS{reinterpret_cast<const uint8_t*>(grid),
+                                       reinterpret_cast<const uint8_t*>(ksigns)});
+}
+
+extern "C" int iq2_xs_dense_mma(
+    const void* x, const void* w, const void* grid, const void* ksigns, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ2XS{reinterpret_cast<const uint8_t*>(grid),
+                                      reinterpret_cast<const uint8_t*>(ksigns)});
 }
 
 extern "C" int iq2_s_dense_mma(
@@ -989,6 +1236,20 @@ extern "C" int iq1_s_dense_mma(
     int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
   return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
                           RunnerIQ1S{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+extern "C" int iq3_s_dense_mma(
+    const void* x, const void* w, const void* grid, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ3S{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+extern "C" int iq1_m_dense_mma(
+    const void* x, const void* w, const void* grid, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ1M{reinterpret_cast<const uint8_t*>(grid), nullptr});
 }
 
 #define DEFINE_SIMPLE_DENSE_MMA(NAME, RUN_TYPE)                                            \
@@ -1006,6 +1267,7 @@ DEFINE_SIMPLE_DENSE_MMA(q4_k, RunnerQ4K)
 DEFINE_SIMPLE_DENSE_MMA(q5_k, RunnerQ5K)
 DEFINE_SIMPLE_DENSE_MMA(q6_k, RunnerQ6K)
 DEFINE_SIMPLE_DENSE_MMA(iq4_nl, RunnerIQ4NL)
+DEFINE_SIMPLE_DENSE_MMA(iq4_xs, RunnerIQ4XS)
 DEFINE_SIMPLE_DENSE_MMA(q4_0, RunnerQ4_0)
 DEFINE_SIMPLE_DENSE_MMA(q8_0, RunnerQ8_0)
 DEFINE_SIMPLE_DENSE_MMA(mxfp4, RunnerMXFP4)

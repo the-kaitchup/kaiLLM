@@ -55,7 +55,7 @@ BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
 BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
 BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
 BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
-BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v2"
+BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v4"
 
 _MMA_SIMPLE_NAMES = {
     2: "q4_0",
@@ -66,10 +66,26 @@ _MMA_SIMPLE_NAMES = {
     13: "q5_k",
     14: "q6_k",
     20: "iq4_nl",
+    23: "iq4_xs",
     39: "mxfp4",
     40: "nvfp4",
 }
-_MMA_SUPPORTED_TYPES = frozenset(_MMA_SIMPLE_NAMES) | frozenset((18, 19, 22))
+_MMA_IQ_GRID_SIGN_NAMES = {
+    16: ("iq2_xxs", "iq2xxs_grid"),
+    17: ("iq2_xs", "iq2xs_grid"),
+    18: ("iq3_xxs", "iq3xxs_grid"),
+}
+_MMA_IQ_GRID_ONLY_NAMES = {
+    19: ("iq1_s", "iq1s_grid"),
+    21: ("iq3_s", "iq3s_grid"),
+    22: ("iq2_s", "iq2s_grid"),
+    29: ("iq1_m", "iq1s_grid"),
+}
+_MMA_SUPPORTED_TYPES = (
+    frozenset(_MMA_SIMPLE_NAMES)
+    | frozenset(_MMA_IQ_GRID_SIGN_NAMES)
+    | frozenset(_MMA_IQ_GRID_ONLY_NAMES)
+)
 
 NEW_TYPES = frozenset((30, 39, 40, 41, 42))
 IQ_CORE_TYPES = frozenset((18, 19, 20, 22))
@@ -384,11 +400,14 @@ def _bind_mma(lib):
         dfn = getattr(lib, f"{nm}_dense_mma")
         dfn.argtypes = [p, p, p, i, i, i, i, i, i, i, p]
         dfn.restype = i
-    lib.iq3_xxs_moe_mma.argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
-    lib.iq3_xxs_moe_mma.restype = i
-    lib.iq3_xxs_dense_mma.argtypes = [p, p, p, p, p, i, i, i, i, i, i, i, p]
-    lib.iq3_xxs_dense_mma.restype = i
-    for nm in ("iq2_s", "iq1_s"):
+    for nm, _ in _MMA_IQ_GRID_SIGN_NAMES.values():
+        fn = getattr(lib, f"{nm}_moe_mma")
+        fn.argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
+        fn.restype = i
+        dfn = getattr(lib, f"{nm}_dense_mma")
+        dfn.argtypes = [p, p, p, p, p, i, i, i, i, i, i, i, p]
+        dfn.restype = i
+    for nm, _ in _MMA_IQ_GRID_ONLY_NAMES.values():
         fn = getattr(lib, f"{nm}_moe_mma")
         fn.argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
         fn.restype = i
@@ -435,23 +454,21 @@ def gguf_dense_mma(
             xin.data_ptr(), w.data_ptr(), out.data_ptr(),
             M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
         )
-    elif qt == 18:
+    elif qt in _MMA_IQ_GRID_SIGN_NAMES:
+        nm, gkey = _MMA_IQ_GRID_SIGN_NAMES[qt]
         tables = get_iq_table_tensors(dev)
-        rc = mlib.iq3_xxs_dense_mma(
-            xin.data_ptr(), w.data_ptr(), tables["iq3xxs_grid"].data_ptr(),
+        dfn = getattr(mlib, f"{nm}_dense_mma")
+        rc = dfn(
+            xin.data_ptr(), w.data_ptr(), tables[gkey].data_ptr(),
             tables["ksigns_iq2xs"].data_ptr(), out.data_ptr(),
             M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
         )
-    elif qt == 22:
-        tables = get_iq_table_tensors(dev)
-        rc = mlib.iq2_s_dense_mma(
-            xin.data_ptr(), w.data_ptr(), tables["iq2s_grid"].data_ptr(), out.data_ptr(),
-            M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
-        )
     else:
+        nm, gkey = _MMA_IQ_GRID_ONLY_NAMES[qt]
         tables = get_iq_table_tensors(dev)
-        rc = mlib.iq1_s_dense_mma(
-            xin.data_ptr(), w.data_ptr(), tables["iq1s_grid"].data_ptr(), out.data_ptr(),
+        dfn = getattr(mlib, f"{nm}_dense_mma")
+        rc = dfn(
+            xin.data_ptr(), w.data_ptr(), tables[gkey].data_ptr(), out.data_ptr(),
             M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
         )
     if rc != 0:
@@ -881,25 +898,22 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                     xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
                     t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
                 )
-            elif qt == 18:
+            elif qt in _MMA_IQ_GRID_SIGN_NAMES:
+                nm, gkey = _MMA_IQ_GRID_SIGN_NAMES[qt]
                 tables = get_iq_table_tensors(dev)
-                rc = mlib.iq3_xxs_moe_mma(
+                fn_mma = getattr(mlib, f"{nm}_moe_mma")
+                rc = fn_mma(
                     xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), tables["iq3xxs_grid"].data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
                     tables["ksigns_iq2xs"].data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
                 )
-            elif qt == 22:
-                tables = get_iq_table_tensors(dev)
-                rc = mlib.iq2_s_moe_mma(
-                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), tables["iq2s_grid"].data_ptr(),
-                    y.data_ptr(), max_tiles, act_div, rows, cols, stream,
-                )
             else:
+                nm, gkey = _MMA_IQ_GRID_ONLY_NAMES[qt]
                 tables = get_iq_table_tensors(dev)
-                rc = mlib.iq1_s_moe_mma(
+                fn_mma = getattr(mlib, f"{nm}_moe_mma")
+                rc = fn_mma(
                     xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), tables["iq1s_grid"].data_ptr(),
+                    t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
                     y.data_ptr(), max_tiles, act_div, rows, cols, stream,
                 )
             if rc != 0:

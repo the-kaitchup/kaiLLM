@@ -505,6 +505,23 @@ class PackedGGUFLinear(torch.nn.Module):
             ).reshape(*x.shape[:-1], self.shape[0])
             return output if bias is None else output + bias
         if self.role != "vocabulary" and output_dtype in (torch.float32, torch.bfloat16):
+            if (
+                inputs.dtype == torch.bfloat16
+                and 9 <= rows <= 512
+                and self.native_wire_padding.get("extra_resident_quant_bytes", 0) == 0
+            ):
+                from ..inkling import iq_cuda as _iq_cuda
+
+                if _iq_cuda.can_run_gguf_dense_mma(self.weight_type, self.shape[1], x.device):
+                    output = _iq_cuda.gguf_dense_mma(
+                        inputs,
+                        self.weight,
+                        self.weight_type,
+                        self.shape[0],
+                        self.shape[1],
+                        out_is_f32=(output_dtype == torch.float32),
+                    ).reshape(*x.shape[:-1], self.shape[0])
+                    return output if bias is None else output + bias
             fused = getattr(self, "_kai_fused", None)
             if fused is None:
                 from .native_fused import prepare as prepare_fused
