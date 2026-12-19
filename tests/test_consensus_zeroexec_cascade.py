@@ -376,6 +376,89 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(stats["streams_launched"], 2)
         self.assertIn("return n + 1", resp.choices[0].message.content)
 
+    def test_critique_no_majority_picks_verified_minority_without_vote_counts(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Which option is correct? (A) 1 (B) 2 (C) 3 (D) 4"}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=1.0,
+            max_tokens=16384,
+            stream=False,
+            request_id="req-gpqa-nomaj",
+            tools=None,
+        )
+        seen_prompts = []
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-critique" in rid:
+                seen_prompts.append(sub_req.messages[0]["content"])
+                # Candidate 1 is B (unique), Candidate 2 is A (deduped from 2 streams, ZERO vote count shown!)
+                # Verify first-principles judge can choose minority answer B!
+                prompt_txt = sub_req.messages[0]["content"]
+                pick_idx = "1" if "### Candidate 1\nProposed final answer: B" in prompt_txt else "2"
+                return _fake_resp(f"Derivation for B is exact; A has a sign error. \\boxed{{{pick_idx}}}", req_id=rid, comp_tokens=300)
+            if rid.endswith("-c0"):
+                return _fake_resp("Wrong sign derivation -> Answer: (A)", req_id=rid, comp_tokens=400)
+            if rid.endswith("-c1"):
+                return _fake_resp("Same wrong shortcut -> Answer: (A)", req_id=rid, comp_tokens=420)
+            return _fake_resp("Exact derivation -> Answer: (B)", req_id=rid, comp_tokens=450)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="critique", portfolio="canonical", early_stop=True,
+            no_majority=True, code_judge_effort="high", code_judge_max_tok=8192,
+            top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        # Never early-stopped on majority quorum; all 3 completed; judge saw ZERO vote counts and picked minority (B)!
+        self.assertEqual(stats["streams_completed"], 3)
+        self.assertNotEqual(stats["early_stop"], "quorum_consensus")
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertNotIn("agreeing", seen_prompts[0])
+        self.assertNotIn("2/3", seen_prompts[0])
+        self.assertIn("(B)", resp.choices[0].message.content)
+
+    def test_long_audit_finalizer_recovers_fix_after_think_cap(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Return N+1 in Python."}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=1.0,
+            max_tokens=120000,
+            stream=False,
+            request_id="req-audfin",
+            tools=None,
+        )
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-audit-fin-" in rid:
+                return _fake_resp("```python\ndef solve(n):\n    return n + 1\n```", req_id=rid, comp_tokens=90)
+            if "-judge-audit-" in rid:
+                choice = SimpleNamespace(
+                    index=0,
+                    message=SimpleNamespace(content="", reasoning="Counterexample n=2 gives 1 instead of 3; must return n+1.", reasoning_content="Counterexample n=2 gives 1 instead of 3; must return n+1.", tool_calls=None),
+                    finish_reason="length",
+                    stop_reason=None,
+                    logprobs=None,
+                )
+                usage = SimpleNamespace(prompt_tokens=100, completion_tokens=16384, total_tokens=16484)
+                return SimpleNamespace(id=rid, created=0, model="kaillm", choices=[choice], usage=usage)
+            return _fake_resp("```python\ndef solve(n):\n    return n - 1\n```", req_id=rid, comp_tokens=60000)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="critique", confidence_cascade=True, cascade_mode="inverted_band",
+            cascade_max_tok=48000, long_band_audit_fix_only=True, audit_mode="dryrun",
+            audit_effort="high", audit_max_tok=16384, top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(stats["early_stop"], "static_audit_long_fix")
+        self.assertIn("return n + 1", resp.choices[0].message.content)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,7 @@ VALID_STRATEGIES = (
     "majority",
     "logprob",
     "bon",
+    "critique",
 )
 VALID_PORTFOLIOS = (
     "diverse",
@@ -94,6 +95,7 @@ class ConsensusConfig:
     long_band_audit_fix_only: bool = False
     code_straggler: bool = True
     rescue_cap_tok: int = -1
+    no_majority: bool = False
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -193,6 +195,12 @@ class ConsensusConfig:
             rescue_cap_tok = int(os.environ.get("KAILLM_CONSENSUS_RESCUE_CAP", "-1"))
         except ValueError:
             rescue_cap_tok = -1
+        no_majority = (
+            strategy == "critique"
+            or os.environ.get("KAILLM_CONSENSUS_NO_MAJORITY", "0").strip().lower() in (
+                "1", "true", "yes", "on",
+            )
+        )
         return cls(
             streams=k,
             strategy=strategy,
@@ -225,6 +233,7 @@ class ConsensusConfig:
             long_band_audit_fix_only=long_band_audit_fix_only,
             code_straggler=code_straggler,
             rescue_cap_tok=rescue_cap_tok,
+            no_majority=no_majority,
         )
 
 
@@ -1406,14 +1415,15 @@ def select_winner(cands: list[ConsensusCandidate], strategy: str = "auto") -> in
         for r0, idx in enumerate(order):
             bw[idx] = float(r0 + 1) * clean_m[idx]
         return _weighted_vote(cands, bw, sc_vals)
-    if strategy == "bon":
+    if strategy in ("bon", "critique"):
+        # Pure single-stream Best-of-N by DeepConf-v2 (strictly ZERO vote counting / majority).
         return max(
             range(n),
             key=lambda i: (
                 cands[i].finish_reason in ("stop", "tool_calls"),
                 _has_final_output(cands[i]),
                 not cands[i].looping,
-                dc_vals[i],
+                _deepconf_v2_score(cands[i]) if strategy == "critique" else dc_vals[i],
             ),
         )
     if strategy == "mbr":
@@ -2063,6 +2073,7 @@ def _request_override_config(request: Any, raw_request: Any, base: ConsensusConf
         strategy=strategy,
         portfolio=portfolio,
         early_stop=early_stop,
+        no_majority=(base.no_majority or strategy == "critique"),
     )
 
 
@@ -2810,6 +2821,7 @@ async def _select_code_self_judge(
     candidates: list[ConsensusCandidate],
     *,
     cfg: ConsensusConfig | None = None,
+    hide_votes: bool = False,
 ) -> int | None:
     """100% zero-execution cluster-aware pure-model static code reviewer."""
     if len(candidates) < 2:
@@ -2837,7 +2849,10 @@ async def _select_code_self_judge(
     if len(clusters) == 1:
         return max(clusters[0], key=lambda idx: _deepconf_v2_score(candidates[idx]))
     reps = [max(cl, key=lambda idx: _deepconf_v2_score(candidates[idx])) for cl in clusters]
-    order = sorted(range(len(clusters)), key=lambda ci: (len(clusters[ci]), _deepconf_v2_score(candidates[reps[ci]])), reverse=True)
+    if hide_votes:
+        order = sorted(range(len(clusters)), key=lambda ci: _deepconf_v2_score(candidates[reps[ci]]), reverse=True)
+    else:
+        order = sorted(range(len(clusters)), key=lambda ci: (len(clusters[ci]), _deepconf_v2_score(candidates[reps[ci]])), reverse=True)
     reps = [reps[ci] for ci in order]
     sizes = [len(clusters[ci]) for ci in order]
 
@@ -2849,7 +2864,8 @@ async def _select_code_self_judge(
     for k_idx, (rep_i, cl_sz) in enumerate(zip(reps, sizes), 1):
         code = (infos[rep_i].get("code") or candidates[rep_i].content or "").strip()[:4500]
         codes.append(code)
-        blocks.append(f"### Candidate {k_idx} (exact-AST streams agreeing: {cl_sz}/{len(candidates)})\n```python\n{code}\n```")
+        hdr = f"### Candidate {k_idx}" if hide_votes else f"### Candidate {k_idx} (exact-AST streams agreeing: {cl_sz}/{len(candidates)})"
+        blocks.append(f"{hdr}\n```python\n{code}\n```")
 
     judge_mode = (cfg.code_judge_mode if cfg is not None else "standard").strip().lower()
     judge_effort = (cfg.code_judge_effort if cfg is not None else "low").strip().lower()
@@ -2927,6 +2943,110 @@ async def _select_code_self_judge(
         return None
 
 
+async def _select_reasoning_self_judge(
+    serving_self: Any,
+    original_fn: Any,
+    request: Any,
+    raw_request: Any,
+    candidates: list[ConsensusCandidate],
+    *,
+    cfg: ConsensusConfig | None = None,
+) -> int | None:
+    """100% vote-free, zero-execution static cross-critique reviewer for MCQ/math/reasoning.
+
+    Strictly forbids majority voting: deduplicates identical final answers by keeping only
+    the single highest DeepConf-v2 trace per distinct answer, orders purely by single-trace
+    DeepConf-v2 (never by stream count), reveals ZERO stream counts/frequencies, and verifies
+    competing derivations from first principles.
+    """
+    if len(candidates) < 2:
+        return None
+    user_spec = _extract_user_spec_from_request(request, max_chars=7000)
+    if not user_spec:
+        return None
+
+    # Deduplicate by normalized final answer (if structured), keeping single best-confidence trace per distinct answer.
+    by_ans: dict[str, list[int]] = defaultdict(list)
+    for i, c in enumerate(candidates):
+        key = str(c.answer) if c.answer is not None else f"__free_{i}"
+        by_ans[key].append(i)
+    if len(by_ans) <= 1:
+        # All streams reached the same unique answer — return highest single-stream DeepConf-v2 trace (no vote needed).
+        return max(range(len(candidates)), key=lambda i: _deepconf_v2_score(candidates[i]))
+
+    reps = [max(idxs, key=lambda idx: _deepconf_v2_score(candidates[idx])) for idxs in by_ans.values()]
+    # Order strictly by single-trace confidence (NEVER by answer frequency / vote count).
+    reps.sort(key=lambda idx: _deepconf_v2_score(candidates[idx]), reverse=True)
+    reps = reps[:4]
+
+    blocks: list[str] = []
+    for k_idx, rep_i in enumerate(reps, 1):
+        c = candidates[rep_i]
+        ans_tag = f"Proposed final answer: {c.answer}" if c.answer is not None else "Proposed final answer: (see response)"
+        body = (c.content or "").strip()
+        reas = (c.reasoning or "").strip()
+        if len(body) < 1200 and reas:
+            # Include concise reasoning tail so reviewer can audit actual derivation steps, not just a bare letter.
+            excerpt = f"Key derivation excerpt:\n{reas[-3200:]}\n\nFinal response:\n{body[:1500]}"
+        else:
+            excerpt = body[:4500]
+        blocks.append(f"### Candidate {k_idx}\n{ans_tag}\n\n{excerpt}")
+
+    judge_effort = (cfg.code_judge_effort if cfg is not None else "high").strip().lower() or "high"
+    judge_max_tok = int(cfg.code_judge_max_tok if cfg is not None else 16384)
+    prompt = (
+        "You are an expert PhD-level scientific and mathematical reviewer. "
+        "Multiple independent candidate solutions reached DIFFERENT answers to the problem below. "
+        "Select the single most rigorously correct candidate STRICTLY by independent first-principles verification.\n\n"
+        "Follow this exact verification protocol:\n"
+        "1. Pinpoint the exact step, assumption, equation, sign, unit conversion, or reading of the problem where the candidates diverge.\n"
+        "2. Independently re-derive and check the critical calculation, physical law, chemical mechanism, or mathematical proof from scratch.\n"
+        "3. Identify concrete errors in the incorrect candidate(s) and verify the winning candidate satisfies every constraint of the question.\n\n"
+        f"## Problem\n{user_spec}\n\n"
+        + "\n\n".join(blocks)
+        + f"\n\nBriefly explain the decisive error or proof separating the candidates, then end with ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
+    )
+    timeout_s = 360.0 if judge_effort in ("high", "xhigh") else 240.0
+    try:
+        j_txt, j_reas, _ = await _run_artifact_judge_call(
+            serving_self,
+            original_fn,
+            request,
+            raw_request,
+            [{"role": "user", "content": prompt}],
+            tag="critique",
+            max_tokens=judge_max_tok,
+            reasoning_effort=judge_effort,
+            timeout_s=timeout_s,
+        )
+        pick_cl = _extract_judge_choice(j_txt or j_reas, len(reps))
+        if pick_cl is None and (j_reas or j_txt):
+            summary_tail = (j_reas or j_txt)[-3500:]
+            fin_prompt = (
+                "Below is the end of your first-principles review of candidate solutions "
+                f"(candidates 1..{len(reps)}).\n\n"
+                f"{summary_tail}\n\n"
+                f"Based strictly on your analysis above, output ONLY the single best candidate index as \\boxed{{k}} (1..{len(reps)})."
+            )
+            f_txt, f_reas, _ = await _run_artifact_judge_call(
+                serving_self,
+                original_fn,
+                request,
+                raw_request,
+                [{"role": "user", "content": fin_prompt}],
+                tag="critique-fin",
+                max_tokens=128,
+                reasoning_effort="none",
+                timeout_s=60.0,
+            )
+            pick_cl = _extract_judge_choice(f_txt or f_reas, len(reps))
+        if pick_cl is not None and 0 <= pick_cl < len(reps):
+            return reps[pick_cl]
+        return None
+    except Exception:
+        return None
+
+
 async def _run_static_code_audit(
     serving_self: Any,
     original_fn: Any,
@@ -2960,13 +3080,14 @@ async def _run_static_code_audit(
     if mode == "dryrun":
         prompt = (
             "You are a strict competitive-programming static Python auditor. Inspect the solution STRICTLY by pure static reasoning (NO execution).\n"
-            "Mentally hand-trace the code on 1 small concrete example from the problem and 1 tricky edge case (e.g. N=1, boundary, overflow/modulo, constraints).\n"
-            "Check for definite concrete bugs: algorithmic/math errors, wrong DP/greedy logic, IndexError/KeyError/NameError, swapped variables/conditions, "
+            "1. Mentally hand-trace the code on 1 small concrete example from the problem and 1-2 tricky edge cases (e.g. N=1, N=2, equal elements, boundary values, modulo/overflow, worst-case constraints).\n"
+            "2. Check for definite concrete bugs: algorithmic/math errors, wrong DP/greedy logic, IndexError/KeyError/NameError, swapped variables/conditions, "
             "missing case branches, off-by-one/modulo errors, TLE complexity, or wrong input parsing.\n"
-            "Do NOT rewrite correct code for style. Only edit if you find a concrete counterexample or definite bug.\n"
-            "If you find a definite bug, state the bug/counterexample in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
-            "If the code passes your mental dry-run and edge-case check with NO definite bug, reply with ONLY: NO_BUGS\n\n"
-            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:4500]}\n```"
+            "3. STRICT PRECISION RULE: Do NOT rewrite working code for style or speculative doubts. "
+            "You may ONLY edit the code if you identify a SPECIFIC concrete counterexample input (or proven runtime/TLE crash) where the Proposed Solution produces the wrong output.\n"
+            "If you prove a definite bug/counterexample, state the failing input and bug in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
+            "If you cannot prove a concrete bug, reply with ONLY: NO_BUGS\n\n"
+            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:6000]}\n```"
         )
     else:
         prompt = (
@@ -2976,7 +3097,7 @@ async def _run_static_code_audit(
             "Do NOT rewrite correct code for style. Only edit if you are 100% sure there is a concrete bug.\n"
             "If you find a definite concrete bug, explain it in 1-2 lines and output the FULL corrected Python code in a single ```python``` block.\n"
             "If the code has NO definite bug, reply with ONLY: NO_BUGS\n\n"
-            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:4500]}\n```"
+            f"## Problem\n{user_spec}\n\n## Proposed Solution\n```python\n{orig_code[:6000]}\n```"
         )
     try:
         a_txt, _a_reas, a_tok = await _run_artifact_judge_call(
@@ -2988,12 +3109,38 @@ async def _run_static_code_audit(
             tag=f"audit-c{cand.index}",
             max_tokens=max_tokens,
             reasoning_effort=effort,
-            timeout_s=240.0 if effort in ("medium", "high", "xhigh") else 180.0,
+            timeout_s=360.0 if effort in ("high", "xhigh") else (240.0 if effort == "medium" else 180.0),
         )
     except Exception:
         return "clean", None, 0
     a_tok = int(a_tok or 0)
     a_clean = (a_txt or "").strip()
+    if not a_clean and _a_reas:
+        # Graceful verdict finalizer (enable_thinking=False): if deep mental dry-run hit max_tokens
+        # inside <think>, recover its final NO_BUGS verdict or corrected ```python``` block cleanly.
+        fin_prompt = (
+            "Below is the end of your static dry-run audit of the proposed Python solution.\n\n"
+            f"## Proposed Solution\n```python\n{orig_code[:4500]}\n```\n\n"
+            f"## Your Audit Notes\n{_a_reas[-4000:]}\n\n"
+            "Based strictly on your audit notes above: if you proved a concrete bug/counterexample, output ONLY the FULL corrected Python code in a single ```python``` block; "
+            "otherwise output ONLY: NO_BUGS"
+        )
+        try:
+            f_txt, _f_reas, f_tok = await _run_artifact_judge_call(
+                serving_self,
+                original_fn,
+                orig_request,
+                raw_request,
+                [{"role": "user", "content": fin_prompt}],
+                tag=f"audit-fin-c{cand.index}",
+                max_tokens=2048,
+                reasoning_effort="none",
+                timeout_s=90.0,
+            )
+            a_tok += int(f_tok or 0)
+            a_clean = (f_txt or "").strip()
+        except Exception:
+            pass
     if "NO_BUGS" in a_clean and "```" not in a_clean:
         return ("clean" if a_tok < clean_max_tok else "flagged"), None, a_tok
     fix_info = analyze_python_code(a_clean)
@@ -3305,9 +3452,10 @@ async def _run_consensus_batch(
                 for a in (_extract_tool_artifact(c) for c in clean)
             )
             ans_counts = Counter(c.answer for c in clean if c.answer is not None)
+            no_majority = bool(cfg.no_majority or cfg.strategy == "critique")
             # 1. Unanimous-or-supermajority quorum early-stop on structured answers
-            #    (skip for long generative file-write tool calls whose hashes rarely match).
-            if len(clean) >= quorum and ans_counts and not any_long_tool:
+            #    (disabled completely under no_majority / critique mode; also skip long tool calls).
+            if not no_majority and len(clean) >= quorum and ans_counts and not any_long_tool:
                 top_ans, top_count = ans_counts.most_common(1)[0]
                 dissent = sum(cnt for a, cnt in ans_counts.items() if a != top_ans)
                 super_quorum = min(cfg.streams, quorum + 1)
@@ -3348,7 +3496,7 @@ async def _run_consensus_batch(
             if cfg.streams > 2 and straggler_deadline is None:
                 should_arm = False
                 is_code_strag = False
-                if ans_counts and not any_long_tool:
+                if not no_majority and ans_counts and not any_long_tool:
                     top_two = ans_counts.most_common(2)
                     top_count = top_two[0][1]
                     second_count = top_two[1][1] if len(top_two) > 1 else 0
@@ -3358,7 +3506,7 @@ async def _run_consensus_batch(
                     if cfg.code_straggler:
                         should_arm = True
                         is_code_strag = True
-                elif any_long_tool or not ans_counts:
+                elif any_long_tool or not ans_counts or no_majority:
                     need_clean = max(3, math.ceil(0.75 * cfg.streams))
                     if len(clean) >= need_clean:
                         should_arm = True
@@ -3391,7 +3539,9 @@ async def _run_consensus_batch(
     # Sort deterministically by original stream index before selection
     candidates.sort(key=lambda c: c.index)
     selector_meta: dict[str, Any] = {}
-    if cfg.strategy == "auto" and _is_long_generative_tool_batch(candidates):
+    no_majority_sel = bool(cfg.no_majority or cfg.strategy == "critique")
+    eff_fallback_strategy = "critique" if no_majority_sel else cfg.strategy
+    if cfg.strategy in ("auto", "critique") and _is_long_generative_tool_batch(candidates):
         enable_judge = os.environ.get("KAILLM_CONSENSUS_ARTIFACT_JUDGE", "1").strip().lower() not in (
             "0", "false", "no", "off",
         )
@@ -3408,7 +3558,7 @@ async def _run_consensus_batch(
         # Audited fix is appended at index >= 100
         win_pos = len(candidates) - 1
     elif (
-        cfg.strategy == "auto"
+        cfg.strategy in ("auto", "critique")
         and cfg.code_self_judge
         and len(candidates) >= 2
         and sum(1 for c in candidates if _is_clean_code_candidate(c)) >= 2
@@ -3419,12 +3569,26 @@ async def _run_consensus_batch(
             pick = await _select_code_self_judge(
                 serving_self, original_fn, request, raw_request, [candidates[i] for i in clean_code_idxs],
                 cfg=cfg,
+                hide_votes=no_majority_sel,
             )
-            win_pos = clean_code_idxs[pick] if (pick is not None and 0 <= pick < len(clean_code_idxs)) else select_winner(candidates, strategy=cfg.strategy)
+            win_pos = clean_code_idxs[pick] if (pick is not None and 0 <= pick < len(clean_code_idxs)) else select_winner(candidates, strategy=eff_fallback_strategy)
         else:
-            win_pos = select_winner(candidates, strategy=cfg.strategy)
+            win_pos = select_winner(candidates, strategy=eff_fallback_strategy)
+    elif no_majority_sel and is_chat and len(candidates) >= 2:
+        # Strictly vote-free cross-critique reasoning judge for MCQ/math/general prompts (ZERO majority voting).
+        clean_idxs = [i for i, c in enumerate(candidates) if _is_clean_candidate(c)]
+        pool_idxs = clean_idxs if len(clean_idxs) >= 2 else list(range(len(candidates)))
+        pool_cands = [candidates[i] for i in pool_idxs]
+        uniq_ans = {str(c.answer) if c.answer is not None else f"__free_{k}" for k, c in enumerate(pool_cands)}
+        if len(uniq_ans) >= 2:
+            pick = await _select_reasoning_self_judge(
+                serving_self, original_fn, request, raw_request, pool_cands, cfg=cfg,
+            )
+            win_pos = pool_idxs[pick] if (pick is not None and 0 <= pick < len(pool_idxs)) else select_winner(candidates, strategy="critique")
+        else:
+            win_pos = select_winner(candidates, strategy="critique")
     else:
-        win_pos = select_winner(candidates, strategy=cfg.strategy)
+        win_pos = select_winner(candidates, strategy=eff_fallback_strategy)
     winner = candidates[win_pos]
     resp = _restore_requested_logprobs(winner.response, request, is_chat=is_chat)
     suffix = f"-c{winner.index}"

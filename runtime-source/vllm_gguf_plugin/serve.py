@@ -153,9 +153,9 @@ def parser():
     )
     result.add_argument(
         "--consensus-strategy",
-        choices=("auto", "deepconf", "self_certainty", "borda", "mbr", "majority", "logprob", "bon"),
+        choices=("auto", "deepconf", "self_certainty", "borda", "mbr", "majority", "logprob", "bon", "critique"),
         default="auto",
-        help="Consensus aggregation strategy across parallel streams (default: auto — DeepConf/CISC vote for structured outputs, confidence-weighted MBR + AST guard for open-ended/code outputs)",
+        help="Consensus aggregation strategy across parallel streams (default: auto; use 'critique' for strictly vote-free static cross-critique + single-stream DeepConf-v2 BoN)",
     )
     result.add_argument(
         "--consensus-portfolio",
