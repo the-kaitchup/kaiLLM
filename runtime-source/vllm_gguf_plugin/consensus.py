@@ -1417,10 +1417,12 @@ def select_winner(cands: list[ConsensusCandidate], strategy: str = "auto") -> in
         return _weighted_vote(cands, bw, sc_vals)
     if strategy in ("bon", "critique"):
         # Pure single-stream Best-of-N by DeepConf-v2 (strictly ZERO vote counting / majority).
+        # Naturally-finished streams strictly outrank truncated-then-concluded fallback guesses.
         return max(
             range(n),
             key=lambda i: (
                 cands[i].finish_reason in ("stop", "tool_calls"),
+                not str(getattr(cands[i], "role", "")).endswith("_concluded"),
                 _has_final_output(cands[i]),
                 not cands[i].looping,
                 _deepconf_v2_score(cands[i]) if strategy == "critique" else dc_vals[i],
@@ -2635,7 +2637,7 @@ async def _graceful_conclude_candidate(
     answer, kind = extract_structured_answer(final_txt, merged_reas, None)
     return ConsensusCandidate(
         index=cand.index,
-        role=cand.role,
+        role=f"{cand.role}_concluded" if not str(cand.role).endswith("_concluded") else cand.role,
         response=new_resp,
         content=final_txt,
         reasoning=merged_reas,
@@ -2965,18 +2967,28 @@ async def _select_reasoning_self_judge(
     if not user_spec:
         return None
 
+    # Prefer naturally-finished streams over truncated-then-concluded guesses when deduplicating.
+    def _single_rank(idx: int) -> tuple[bool, float]:
+        c = candidates[idx]
+        natural = not str(getattr(c, "role", "")).endswith("_concluded")
+        return (natural, _deepconf_v2_score(c))
+
+    nat_cands = [i for i, c in enumerate(candidates) if not str(getattr(c, "role", "")).endswith("_concluded")]
+    active_idxs = nat_cands if nat_cands else list(range(len(candidates)))
+
     # Deduplicate by normalized final answer (if structured), keeping single best-confidence trace per distinct answer.
     by_ans: dict[str, list[int]] = defaultdict(list)
-    for i, c in enumerate(candidates):
+    for i in active_idxs:
+        c = candidates[i]
         key = str(c.answer) if c.answer is not None else f"__free_{i}"
         by_ans[key].append(i)
     if len(by_ans) <= 1:
-        # All streams reached the same unique answer — return highest single-stream DeepConf-v2 trace (no vote needed).
-        return max(range(len(candidates)), key=lambda i: _deepconf_v2_score(candidates[i]))
+        # All natural streams reached the same unique answer — return highest single-stream DeepConf-v2 trace (no vote needed).
+        return max(active_idxs, key=_single_rank)
 
-    reps = [max(idxs, key=lambda idx: _deepconf_v2_score(candidates[idx])) for idxs in by_ans.values()]
+    reps = [max(idxs, key=_single_rank) for idxs in by_ans.values()]
     # Order strictly by single-trace confidence (NEVER by answer frequency / vote count).
-    reps.sort(key=lambda idx: _deepconf_v2_score(candidates[idx]), reverse=True)
+    reps.sort(key=_single_rank, reverse=True)
     reps = reps[:4]
 
     blocks: list[str] = []
