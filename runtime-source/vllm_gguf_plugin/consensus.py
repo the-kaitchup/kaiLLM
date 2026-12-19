@@ -57,6 +57,7 @@ VALID_PORTFOLIOS = (
     "diverse_greedy_anchor",
     "identical_t06",
     "temp_only",
+    "canonical",
 )
 
 
@@ -91,6 +92,8 @@ class ConsensusConfig:
     audit_clean_max_tok: int = 800
     long_band_audit: bool = False
     long_band_audit_fix_only: bool = False
+    code_straggler: bool = True
+    rescue_cap_tok: int = -1
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -183,6 +186,13 @@ class ConsensusConfig:
         long_band_audit_fix_only = os.environ.get("KAILLM_CONSENSUS_LONG_AUDIT_FIX_ONLY", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        code_straggler = os.environ.get("KAILLM_CONSENSUS_CODE_STRAGGLER", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        try:
+            rescue_cap_tok = int(os.environ.get("KAILLM_CONSENSUS_RESCUE_CAP", "-1"))
+        except ValueError:
+            rescue_cap_tok = -1
         return cls(
             streams=k,
             strategy=strategy,
@@ -213,6 +223,8 @@ class ConsensusConfig:
             audit_clean_max_tok=audit_clean_max_tok,
             long_band_audit=long_band_audit,
             long_band_audit_fix_only=long_band_audit_fix_only,
+            code_straggler=code_straggler,
+            rescue_cap_tok=rescue_cap_tok,
         )
 
 
@@ -254,6 +266,13 @@ def build_portfolio(
                 item["seed"] = int(base_seed) + idx
             out.append(item)
         return out
+
+    if mode == "canonical":
+        t_can = round(center_t, 3)
+        return _finalize([
+            {"role": f"can_{i}", "temperature": t_can, "top_p": center_p, "top_k": 0, "presence_penalty": 0.0, "min_p": 0.0}
+            for i in range(k)
+        ])
 
     if mode == "identical_t06":
         return _finalize([
@@ -1722,7 +1741,11 @@ def _build_judge_request(
     if hasattr(orig_request, "chat_template_kwargs"):
         orig_ctk = getattr(orig_request, "chat_template_kwargs", None)
         ctk = dict(orig_ctk) if isinstance(orig_ctk, dict) else {}
-        ctk["reasoning_effort"] = "low" if reasoning_effort == "medium" else reasoning_effort
+        if str(reasoning_effort).strip().lower() in ("none", "off", "disabled"):
+            ctk.pop("reasoning_effort", None)
+            ctk["enable_thinking"] = False
+        else:
+            ctk["reasoning_effort"] = "low" if reasoning_effort == "medium" else reasoning_effort
         ctk["preserve_thinking"] = False
         updates["chat_template_kwargs"] = ctk
     if hasattr(orig_request, "model_copy"):
@@ -2560,9 +2583,9 @@ async def _graceful_conclude_candidate(
             raw_request,
             conclude_msgs,
             tag=f"conclude-c{cand.index}",
-            max_tokens=4096,
-            reasoning_effort="low",
-            timeout_s=240.0,
+            max_tokens=2048,
+            reasoning_effort="none",
+            timeout_s=180.0,
         )
     except Exception:
         return cand
@@ -2892,8 +2915,8 @@ async def _select_code_self_judge(
                 raw_request,
                 [{"role": "user", "content": fin_prompt}],
                 tag="code-fin",
-                max_tokens=256,
-                reasoning_effort="low",
+                max_tokens=128,
+                reasoning_effort="none",
                 timeout_s=60.0,
             )
             pick_cl = _extract_judge_choice(f_txt or f_reas, len(reps))
@@ -3217,8 +3240,14 @@ async def _run_consensus_batch(
                     pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
                     streams_launched += 1
                 else:
-                    # Adaptive rescue cap for short clean problems prevents runaway 120k rescue stragglers
-                    r_cap = min(48000, max(16000, 3 * tok0_est)) if (s1_clean and tok0_est <= cfg.cascade_max_tok) else 0
+                    # Rescue token cap: cfg.rescue_cap_tok == 0 disables premature truncation;
+                    # <0 uses legacy adaptive 3*tok0_est cap; >0 uses explicit fixed cap.
+                    if cfg.rescue_cap_tok == 0:
+                        r_cap = 0
+                    elif cfg.rescue_cap_tok > 0:
+                        r_cap = cfg.rescue_cap_tok
+                    else:
+                        r_cap = min(48000, max(16000, 3 * tok0_est)) if (s1_clean and tok0_est <= cfg.cascade_max_tok) else 0
                     for i in range(1, len(portfolio)):
                         pending.add(_spawn_stream(i, portfolio[i], is_rescue=True, cap_override=r_cap))
                         streams_launched += 1
@@ -3326,8 +3355,9 @@ async def _run_consensus_batch(
                     if top_count >= quorum or top_count > second_count + len(pending):
                         should_arm = True
                 elif len(clean_code) >= 2 and not any_long_tool:
-                    should_arm = True
-                    is_code_strag = True
+                    if cfg.code_straggler:
+                        should_arm = True
+                        is_code_strag = True
                 elif any_long_tool or not ans_counts:
                     need_clean = max(3, math.ceil(0.75 * cfg.streams))
                     if len(clean) >= need_clean:

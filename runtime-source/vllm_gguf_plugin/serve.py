@@ -159,7 +159,7 @@ def parser():
     )
     result.add_argument(
         "--consensus-portfolio",
-        choices=("diverse", "diverse_greedy_anchor", "identical_t06", "temp_only"),
+        choices=("diverse", "diverse_greedy_anchor", "identical_t06", "temp_only", "canonical"),
         default="diverse",
         help="Per-stream sampling parameter portfolio for --consensus (default: diverse)",
     )
