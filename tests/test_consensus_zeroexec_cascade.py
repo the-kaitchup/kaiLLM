@@ -459,6 +459,120 @@ class TestZeroExecCodingConsensus(unittest.TestCase):
         self.assertEqual(stats["early_stop"], "static_audit_long_fix")
         self.assertIn("return n + 1", resp.choices[0].message.content)
 
+    def test_static_ast_linter_catches_nameerror_and_heapq_arity_with_zero_fp(self):
+        bad_undef = "```python\ndef solve(arr):\n    return bisect_right(arr, 5)\n```"
+        info1 = cs.analyze_python_code(bad_undef)
+        self.assertTrue(info1["ast_ok"])
+        self.assertTrue(any("bisect_right" in e for e in info1["static_errors"]))
+
+        bad_arity = "```python\nimport heapq as hq\ndef solve():\n    q = []\n    hq.heappush((1, 2))\n```"
+        info2 = cs.analyze_python_code(bad_arity)
+        self.assertTrue(any("heappush" in e for e in info2["static_errors"]))
+
+        good_code = (
+            "```python\nfrom typing import List\nimport heapq\n"
+            "def solve(nums: List[int]) -> int:\n"
+            "    q = []\n    for x in nums:\n        heapq.heappush(q, x)\n"
+            "    return sum(v for v in q if v > 0)\n```"
+        )
+        info3 = cs.analyze_python_code(good_code)
+        self.assertEqual(info3["static_errors"], [])
+
+    def test_code_judge_zeroexec_repair_fallback_when_all_candidates_buggy(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Return N+1 in Python."}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=1.0,
+            max_tokens=262144,
+            stream=False,
+            request_id="req-repair",
+            tools=None,
+        )
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-code" in rid:
+                return _fake_resp(
+                    "Both candidates have off-by-one bugs. Repaired:\n```python\ndef solve(n):\n    return n + 1\n```",
+                    req_id=rid, comp_tokens=250,
+                )
+            if rid.endswith("-c0"):
+                return _fake_resp("```python\ndef solve(n):\n    return n - 1\n```", req_id=rid, comp_tokens=500)
+            return _fake_resp("```python\ndef solve(n):\n    return n + 2\n```", req_id=rid, comp_tokens=600)
+
+        cfg = cs.ConsensusConfig(
+            streams=2, strategy="auto", code_self_judge=True, code_judge_mode="dryrun_critique",
+            code_judge_effort="high", code_judge_max_tok=8192, top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        self.assertEqual(stats["early_stop"], "code_judge_repair")
+        self.assertIn("return n + 1", resp.choices[0].message.content)
+
+    def test_tiered_band_long_reasoning_audit_vote_free_avoids_5x_monster(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Hard physics MCQ? (A) 1 (B) 2 (C) 3 (D) 4"}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=1.0,
+            max_tokens=262144,
+            stream=False,
+            request_id="req-gpqa-long",
+            tools=None,
+        )
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-reas-audit-" in rid:
+                return _fake_resp("Proven sign error in factor of 2. Final Answer: \\boxed{B}", req_id=rid, comp_tokens=900)
+            return _fake_resp("Very long derivation... Answer: (C)", req_id=rid, comp_tokens=120000)
+
+        cfg = cs.ConsensusConfig(
+            streams=5, strategy="critique", no_majority=True, confidence_cascade=True,
+            cascade_mode="tiered_inverted_band", cascade_tier1_tok=24000, cascade_max_tok=48000,
+            cascade_tier3_tok=48000, long_band_audit_fix_only=True, audit_effort="high",
+            audit_max_tok=16384, top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        # Launched ONLY 1 monster stream (NOT 5x120k!), audited vote-free, fixed C -> B!
+        self.assertEqual(stats["streams_launched"], 1)
+        self.assertEqual(stats["early_stop"], "static_audit_long_fix")
+        self.assertEqual(stats["winner_answer"], "B")
+        self.assertIn("\\boxed{B}", resp.choices[0].message.content)
+
+    def test_critique_lowconf_single_answer_audit_vote_free(self):
+        req = SimpleNamespace(
+            messages=[{"role": "user", "content": "Tricky chemistry MCQ? (A) X (B) Y (C) Z (D) W"}],
+            model="kaillm",
+            temperature=1.0,
+            top_p=1.0,
+            max_tokens=262144,
+            stream=False,
+            request_id="req-gpqa-lowconf",
+            tools=None,
+        )
+
+        async def fake_fn(_self, sub_req, _raw):
+            rid = sub_req.request_id
+            if "-judge-reas-audit-" in rid:
+                return _fake_resp("Complementary color trap proven. Final Answer: \\boxed{D}", req_id=rid, comp_tokens=600)
+            return _fake_resp("Short uncertain shortcut -> Answer: (C)", req_id=rid, comp_tokens=900)
+
+        cfg = cs.ConsensusConfig(
+            streams=3, strategy="critique", no_majority=True, reasoning_audit_conf_thresh=6.2,
+            audit_effort="high", audit_max_tok=8192, top_logprobs=0, stream_internal=False,
+        )
+        resp, stats = asyncio.run(
+            cs._run_consensus_batch(SimpleNamespace(model_config=None), fake_fn, req, None, cfg, is_chat=True)
+        )
+        # Single-trace DeepConf is 0.0 (< 6.2) -> vote-free skeptical audit triggered & fixed C -> D!
+        self.assertEqual(stats["early_stop"], "reasoning_lowconf_audit_fix")
+        self.assertEqual(stats["winner_answer"], "D")
+
 
 if __name__ == "__main__":
     unittest.main()
