@@ -75,14 +75,22 @@ def _qwen4_itq_gemv(
 
     if grouped_tiles is not None:
         bm_g, perm32, t0, t1, te = grouped_tiles
-        fn_g = flib.itq_moe_gemv_grouped_bm8 if bm_g == 8 else flib.itq_moe_gemv_grouped
+        if bm_g == 16:
+            fn_g = flib.itq_moe_gemv_grouped_mma
+            fn_nm = "gemv_grouped_mma"
+        elif bm_g == 8:
+            fn_g = flib.itq_moe_gemv_grouped_bm8
+            fn_nm = "gemv_grouped_bm8"
+        else:
+            fn_g = flib.itq_moe_gemv_grouped
+            fn_nm = "gemv_grouped"
         _check(
             fn_g(
                 st.words.data_ptr(), st.woff.data_ptr(), st.fmt.data_ptr(), st.wscale.data_ptr(),
                 perm32.data_ptr(), t0.data_ptr(), t1.data_ptr(), te.data_ptr(), int(te.shape[0]), act_div,
                 t4p, t2p, xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), st.m, st.n, stream,
             ),
-            "gemv_grouped_bm8" if bm_g == 8 else "gemv_grouped",
+            fn_nm,
         )
         return y
 
@@ -371,14 +379,26 @@ def run_fused_qwen4_itq_pair(
         decode_cap = max(DECODE_ROWS, 2048) if batch_top_e > 0 else DECODE_ROWS
     if R <= decode_cap:
         grouped_tiles = None
-        if _should_use_grouped_tiles(R, batch_top_e, gu.E):
+        use_itq_mma = (
+            os.environ.get("KAILLM_ITQ_MMA_MOE", "1") != "0"
+            and torch.cuda.get_device_capability(dev) >= (8, 0)
+            and gu.E <= 256
+            and R >= int(os.environ.get("KAILLM_ITQ_MMA_MIN_R", "1024"))
+        )
+        if use_itq_mma:
+            perm32, t0, t1, te = build_grouped_tiles_small(
+                ids32, R, gu.E, 16,
+                max_active_experts=(batch_top_e if batch_top_e > 0 else None),
+            )
+            grouped_tiles = (16, perm32, t0, t1, te)
+        elif _should_use_grouped_tiles(R, batch_top_e, gu.E):
             bm_g = 8 if (R >= batch_top_e * 3 or R >= 64) else 4
             perm32, t0, t1, te = build_grouped_tiles_small(
                 ids32, R, gu.E, bm_g, max_active_experts=batch_top_e
             )
             grouped_tiles = (bm_g, perm32, t0, t1, te)
         else:
-            grouped_min_r = int(os.environ.get("KAILLM_ITQ_GROUPED_MIN_R", "384") or "384")
+            grouped_min_r = int(os.environ.get("KAILLM_ITQ_GROUPED_MIN_R", "128") or "128")
             if grouped_min_r > 0 and R >= grouped_min_r and gu.E <= 256:
                 perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, gu.E, 8)
                 grouped_tiles = (8, perm32, t0, t1, te)

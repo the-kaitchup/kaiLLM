@@ -939,6 +939,193 @@ itq_moe_gemv_grouped_kernel(const uint32_t* __restrict__ words, const long long*
 }
 
 // ============================================================================
+// 3b. Model-Agnostic INT8 Tensor Core MMA Grouped ITQ MoE (BM=16, BN=16, BK=32)
+//     Uses mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80..sm_120):
+//     - Zero global weight dequant, zero 256-expert workspace, ZERO sm_A, ZERO __syncthreads() in loop!
+//     - Exact INT32 dot product over each 32-elem activation scale group -> 100% bit-exact with dp4a!
+// ============================================================================
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int& d0, int& d1, int& d2, int& d3,
+    int a0, int a1, int a2, int a3,
+    int b0, int b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(0), "r"(0), "r"(0), "r"(0));
+#else
+  d0 = d1 = d2 = d3 = 0;
+#endif
+}
+
+template <int BPS, int TB>
+__device__ __forceinline__ void mma_grouped_tile_i8(
+    const uint32_t* __restrict__ ebase, int rb, int ct,
+    const int* __restrict__ table, int* __restrict__ sw_warp,
+    const int* __restrict__ xq, const float* __restrict__ xs,
+    int nb, int b0, int b1, bool has_lo, bool has_hi, int lane,
+    float& c_lo0, float& c_lo1, float& c_lo2, float& c_lo3,
+    float& c_hi0, float& c_hi1, float& c_hi2, float& c_hi3) {
+  constexpr int TW = fmt_words(BPS);
+  const int r = lane & 15, half = lane >> 4, lane_base = lane & 16;
+  const int gid = lane >> 2, tid_g = lane & 3;
+  const int pairs = ct >> 1;
+  const uint32_t* rowtiles = ebase + size_t(rb) * ct * TW;
+  int* sw_half = sw_warp + half * (16 * 9);
+
+  c_lo0 = c_lo1 = c_lo2 = c_lo3 = 0.f;
+  c_hi0 = c_hi1 = c_hi2 = c_hi3 = 0.f;
+
+  for (int q = 0; q < pairs; q += 2) {
+    const int p = q + half;
+    const bool valid = (p < pairs);
+    const int pidx = valid ? p : 0;
+    const TileWords<BPS> tw0 = load_tile_words<BPS>(rowtiles + size_t(2 * pidx + 0) * TW, r, valid);
+    const TileWords<BPS> tw1 = load_tile_words<BPS>(rowtiles + size_t(2 * pidx + 1) * TW, r, valid);
+    int w0[4], w1[4];
+    decode_row_words<BPS, TB>(tw0, r, lane_base, table, w0);
+    decode_row_words<BPS, TB>(tw1, r, lane_base, table, w1);
+    int* dst = sw_half + r * 9;
+    dst[0] = w0[0]; dst[1] = w0[1]; dst[2] = w0[2]; dst[3] = w0[3];
+    dst[4] = w1[0]; dst[5] = w1[1]; dst[6] = w1[2]; dst[7] = w1[3];
+    __syncwarp();
+
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int p_cur = q + s;
+      if (p_cur >= pairs) break;
+      const int* sw = sw_warp + s * (16 * 9);
+      const size_t p_nb = size_t(p_cur) * nb;
+      const int a0 = has_lo ? __ldg(xq + (p_nb + b0) * 8 + tid_g) : 0;
+      const int a2 = has_lo ? __ldg(xq + (p_nb + b0) * 8 + 4 + tid_g) : 0;
+      const int a1 = has_hi ? __ldg(xq + (p_nb + b1) * 8 + tid_g) : 0;
+      const int a3 = has_hi ? __ldg(xq + (p_nb + b1) * 8 + 4 + tid_g) : 0;
+      const float xs0 = has_lo ? __ldg(xs + p_nb + b0) : 0.f;
+      const float xs1 = has_hi ? __ldg(xs + p_nb + b1) : 0.f;
+
+      int d0, d1, d2, d3;
+      mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3,
+                      sw[gid * 9 + tid_g], sw[gid * 9 + 4 + tid_g]);
+      c_lo0 = fmaf(float(d0), xs0, c_lo0);
+      c_lo1 = fmaf(float(d1), xs0, c_lo1);
+      c_lo2 = fmaf(float(d2), xs1, c_lo2);
+      c_lo3 = fmaf(float(d3), xs1, c_lo3);
+
+      int e0, e1, e2, e3;
+      mma_m16n8k32_s8(e0, e1, e2, e3, a0, a1, a2, a3,
+                      sw[(gid + 8) * 9 + tid_g], sw[(gid + 8) * 9 + 4 + tid_g]);
+      c_hi0 = fmaf(float(e0), xs0, c_hi0);
+      c_hi1 = fmaf(float(e1), xs0, c_hi1);
+      c_hi2 = fmaf(float(e2), xs1, c_hi2);
+      c_hi3 = fmaf(float(e3), xs1, c_hi3);
+    }
+    __syncwarp();
+  }
+}
+
+__device__ __noinline__ void mma_grouped_rare_i8(
+    int f, const uint32_t* __restrict__ ebase, int rb, int ct,
+    const int* __restrict__ t4, const int* __restrict__ t2, int* __restrict__ sw_warp,
+    const int* __restrict__ xq, const float* __restrict__ xs,
+    int nb, int b0, int b1, bool has_lo, bool has_hi, int lane,
+    float& c_lo0, float& c_lo1, float& c_lo2, float& c_lo3,
+    float& c_hi0, float& c_hi1, float& c_hi2, float& c_hi3) {
+  switch (f) {
+    case 10: mma_grouped_tile_i8<10, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+    case 12: mma_grouped_tile_i8<12, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+    case 35: mma_grouped_tile_i8<35, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+    case 36: mma_grouped_tile_i8<36, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+    default:
+      c_lo0 = c_lo1 = c_lo2 = c_lo3 = 0.f;
+      c_hi0 = c_hi1 = c_hi2 = c_hi3 = 0.f;
+      break;
+  }
+}
+
+__global__ void __launch_bounds__(128)
+itq_moe_gemv_grouped_mma_kernel(
+    const uint32_t* __restrict__ words, const long long* __restrict__ woff,
+    const int* __restrict__ fmt, const float* __restrict__ wscale,
+    const int* __restrict__ perm, const int* __restrict__ tile_row0,
+    const int* __restrict__ tile_row_end, const int* __restrict__ tile_expert,
+    int max_tiles, int act_div,
+    const int* __restrict__ table4_g, const int* __restrict__ table2_g,
+    const int* __restrict__ xq, const float* __restrict__ xs, int nb,
+    float* __restrict__ y, int m, int n) {
+  extern __shared__ int smem_raw[];
+  int* t4 = smem_raw;
+  int* t2 = t4 + (table4_g ? 4096 : 0);
+  int* sm_w = t2 + (table2_g ? 1024 : 0);
+
+  if (table4_g) for (int i = threadIdx.x; i < 4096; i += 128) t4[i] = table4_g[i];
+  if (table2_g) for (int i = threadIdx.x; i < 1024; i += 128) t2[i] = table2_g[i];
+  __syncthreads();
+  pdl_wait();
+
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int gid = lane >> 2, tid_g = lane & 3;
+  const int rt = m >> 4, ct = n >> 4;
+  const int items = max_tiles * rt;
+  int* sw_warp = sm_w + warp * (2 * 16 * 9);
+
+  for (int item = blockIdx.x * 4 + warp; item < items; item += gridDim.x * 4) {
+    const int tile = item / rt;
+    const int rb = item - tile * rt;
+    const int e = __ldg(tile_expert + tile);
+    if (e < 0) continue;
+    const int f = __ldg(fmt + e);
+    if (f == 0) continue;
+    const int r0 = __ldg(tile_row0 + tile);
+    const int r1 = __ldg(tile_row_end + tile);
+    const int cnt = r1 - r0;
+    if (cnt <= 0) continue;
+
+    const bool has_lo = (gid < cnt);
+    const bool has_hi = (gid + 8 < cnt);
+    const int ridx0 = has_lo ? __ldg(perm + r0 + gid) : 0;
+    const int ridx1 = has_hi ? __ldg(perm + r0 + gid + 8) : 0;
+    const int b0 = has_lo ? (ridx0 / act_div) : 0;
+    const int b1 = has_hi ? (ridx1 / act_div) : 0;
+
+    const uint32_t* ebase = words + __ldg(woff + e);
+    float c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3;
+    switch (f) {
+      case 4:  mma_grouped_tile_i8<4, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 5:  mma_grouped_tile_i8<5, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 6:  mma_grouped_tile_i8<6, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 7:  mma_grouped_tile_i8<7, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 8:  mma_grouped_tile_i8<8, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 9:  mma_grouped_tile_i8<9, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 11: mma_grouped_tile_i8<11, 12>(ebase, rb, ct, t4, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 37: mma_grouped_tile_i8<37, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 38: mma_grouped_tile_i8<38, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 39: mma_grouped_tile_i8<39, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      case 40: mma_grouped_tile_i8<40, 10>(ebase, rb, ct, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+      default: mma_grouped_rare_i8(f, ebase, rb, ct, t4, t2, sw_warp, xq, xs, nb, b0, b1, has_lo, has_hi, lane, c_lo0, c_lo1, c_lo2, c_lo3, c_hi0, c_hi1, c_hi2, c_hi3); break;
+    }
+
+    const float ws = __ldg(wscale + e);
+    const int col_lo = rb * 16 + 2 * tid_g;
+    if (has_lo) {
+      float* y0 = y + size_t(ridx0) * m + col_lo;
+      y0[0] = c_lo0 * ws;
+      y0[1] = c_lo1 * ws;
+      y0[8] = c_hi0 * ws;
+      y0[9] = c_hi1 * ws;
+    }
+    if (has_hi) {
+      float* y1 = y + size_t(ridx1) * m + col_lo;
+      y1[0] = c_lo2 * ws;
+      y1[1] = c_lo3 * ws;
+      y1[8] = c_hi2 * ws;
+      y1[9] = c_hi3 * ws;
+    }
+  }
+}
+
+// ============================================================================
 // 4. Hybrid ITQ + NVFP4 (itq-moe v2) Fused Epilogue Kernels (Bit-Exact!)
 //    - itq_moe_hybrid_post_situ_prep:
 //      Reads unified y_gu [R, 2304] (ITQ rotated + NVFP4 unrotated in-place!),
@@ -1634,6 +1821,30 @@ extern "C" int itq_moe_gemv_grouped_bm8(const void* words, const void* woff, con
   const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0));
   const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
   return launch_k(itq_moe_gemv_grouped_kernel<8>, dim3(blocks), dim3(128), smem, stream,
+                  reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
+                  reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
+                  reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
+                  reinterpret_cast<const int*>(tile_row_end), reinterpret_cast<const int*>(tile_expert),
+                  max_tiles, act_div,
+                  reinterpret_cast<const int*>(table4), reinterpret_cast<const int*>(table2),
+                  reinterpret_cast<const int*>(xq), reinterpret_cast<const float*>(xs), nb,
+                  reinterpret_cast<float*>(y), m, n);
+}
+
+extern "C" int itq_moe_gemv_grouped_mma(
+    const void* words, const void* woff, const void* fmt, const void* wscale,
+    const void* perm, const void* tile_row0, const void* tile_row_end, const void* tile_expert,
+    int max_tiles, int act_div,
+    const void* table4, const void* table2,
+    const void* xq, const void* xs, int nb,
+    void* y, int m, int n, void* stream_pointer) {
+  auto stream = reinterpret_cast<cudaStream_t>(stream_pointer);
+  if (m % 16 || n % 32 || max_tiles < 1 || act_div < 1 || nb < 1 || (!table4 && !table2))
+    return int(cudaErrorInvalidValue);
+  const int items = max_tiles * (m >> 4);
+  const size_t smem = sizeof(int) * ((table4 ? 4096 : 0) + (table2 ? 1024 : 0) + 4 * 2 * 16 * 9);
+  const int blocks = std::max(1, std::min(sm_count() * 4, (items + 3) / 4));
+  return launch_k(itq_moe_gemv_grouped_mma_kernel, dim3(blocks), dim3(128), smem, stream,
                   reinterpret_cast<const uint32_t*>(words), reinterpret_cast<const long long*>(woff),
                   reinterpret_cast<const int*>(fmt), reinterpret_cast<const float*>(wscale),
                   reinterpret_cast<const int*>(perm), reinterpret_cast<const int*>(tile_row0),
