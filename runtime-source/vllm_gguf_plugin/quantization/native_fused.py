@@ -232,8 +232,23 @@ _MMQ_GROUPS = {}
 
 
 def _mmq_run(x, weights, types, rows_out, out_f32):
-    lib = library()
     m, k = x.shape
+    total = sum(rows_out)
+    max_dense_m = int(os.getenv("KAILLM_GGUF_DENSE_MMA_MAX_M", "512"))
+    min_dense_m = int(os.getenv("KAILLM_GGUF_DENSE_MMA_MIN_M", "9"))
+    if x.dtype == torch.bfloat16 and min_dense_m <= m <= max_dense_m:
+        from ..inkling import iq_cuda
+        if all(iq_cuda.can_run_gguf_dense_mma(t, k, x.device) for t in types):
+            out = torch.empty((m, total), dtype=torch.float32 if out_f32 else torch.bfloat16, device=x.device)
+            offset = 0
+            for weight, qtype, n in zip(weights, types, rows_out):
+                iq_cuda.gguf_dense_mma(
+                    x, weight, qtype, n, k,
+                    out=out, out_col_off=offset, out_is_f32=bool(out_f32),
+                )
+                offset += n
+            return out
+    lib = library()
     key = (tuple(w.data_ptr() for w in weights), tuple(types), tuple(rows_out))
     group = _MMQ_GROUPS.get(key)
     if group is None:
@@ -246,7 +261,6 @@ def _mmq_run(x, weights, types, rows_out, out_f32):
     size = lib.kai_fused_mmq_workspace(device, ctypes_types, ctypes_rows, len(weights), k, m, int(out_f32))
     if not size:
         raise RuntimeError(lib.current_direct_error().decode())
-    total = sum(rows_out)
     out = torch.empty((m, total), dtype=torch.float32 if out_f32 else torch.bfloat16, device=x.device)
     scratch = torch.empty(size, dtype=torch.uint8, device=x.device)
     stream = torch.cuda.current_stream(x.device).cuda_stream

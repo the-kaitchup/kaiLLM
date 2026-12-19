@@ -381,12 +381,82 @@ def _bind_mma(lib):
         fn = getattr(lib, f"{nm}_moe_mma")
         fn.argtypes = [p, p, p, p, p, p, p, i, i, i, i, p]
         fn.restype = i
+        dfn = getattr(lib, f"{nm}_dense_mma")
+        dfn.argtypes = [p, p, p, i, i, i, i, i, i, i, p]
+        dfn.restype = i
     lib.iq3_xxs_moe_mma.argtypes = [p, p, p, p, p, p, p, p, p, i, i, i, i, p]
     lib.iq3_xxs_moe_mma.restype = i
+    lib.iq3_xxs_dense_mma.argtypes = [p, p, p, p, p, i, i, i, i, i, i, i, p]
+    lib.iq3_xxs_dense_mma.restype = i
     for nm in ("iq2_s", "iq1_s"):
         fn = getattr(lib, f"{nm}_moe_mma")
         fn.argtypes = [p, p, p, p, p, p, p, p, i, i, i, i, p]
         fn.restype = i
+        dfn = getattr(lib, f"{nm}_dense_mma")
+        dfn.argtypes = [p, p, p, p, i, i, i, i, i, i, i, p]
+        dfn.restype = i
+
+
+def can_run_gguf_dense_mma(quant_type: int, cols: int, device: torch.device) -> bool:
+    if os.environ.get("KAILLM_GGUF_DENSE_MMA", "1") == "0":
+        return False
+    if int(quant_type) not in _MMA_SUPPORTED_TYPES or (cols & 255) != 0 or cols <= 0:
+        return False
+    if not device.type == "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) >= (8, 0)
+
+
+def gguf_dense_mma(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    quant_type: int,
+    rows: int,
+    cols: int,
+    *,
+    out: torch.Tensor | None = None,
+    out_col_off: int = 0,
+    out_is_f32: bool = False,
+) -> torch.Tensor:
+    """Fused zero-sm_B in-register BF16 Tensor Core MMA dense GGUF linear projection."""
+    dev = x.device
+    xin = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+    M = int(xin.shape[0])
+    if out is None:
+        out = torch.empty((M, rows), dtype=torch.float32 if out_is_f32 else torch.bfloat16, device=dev)
+    out_stride = int(out.stride(0))
+    x_stride = int(xin.stride(0))
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    qt = int(quant_type)
+    mlib = library_mma(dev)
+    if qt in _MMA_SIMPLE_NAMES:
+        dfn = getattr(mlib, f"{_MMA_SIMPLE_NAMES[qt]}_dense_mma")
+        rc = dfn(
+            xin.data_ptr(), w.data_ptr(), out.data_ptr(),
+            M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
+        )
+    elif qt == 18:
+        tables = get_iq_table_tensors(dev)
+        rc = mlib.iq3_xxs_dense_mma(
+            xin.data_ptr(), w.data_ptr(), tables["iq3xxs_grid"].data_ptr(),
+            tables["ksigns_iq2xs"].data_ptr(), out.data_ptr(),
+            M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
+        )
+    elif qt == 22:
+        tables = get_iq_table_tensors(dev)
+        rc = mlib.iq2_s_dense_mma(
+            xin.data_ptr(), w.data_ptr(), tables["iq2s_grid"].data_ptr(), out.data_ptr(),
+            M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
+        )
+    else:
+        tables = get_iq_table_tensors(dev)
+        rc = mlib.iq1_s_dense_mma(
+            xin.data_ptr(), w.data_ptr(), tables["iq1s_grid"].data_ptr(), out.data_ptr(),
+            M, rows, cols, x_stride, out_stride, int(out_col_off), int(bool(out_is_f32)), stream,
+        )
+    if rc != 0:
+        raise RuntimeError(f"gguf_dense_mma({qt}) failed: cuda error {rc}")
+    return out
 
 
 def library_kquant(device):

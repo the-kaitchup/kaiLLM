@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// v2 Model-Agnostic Zero-SMEM-Weight In-Register Dequant -> BF16 Tensor Core MMA
-// grouped MoE kernels for 13 GGML quant formats on Ampere/Ada/Hopper/Blackwell (sm_80+).
+// v3 Model-Agnostic Zero-SMEM-Weight In-Register Dequant -> BF16 Tensor Core MMA
+// kernels for BOTH Grouped MoE (BM=16, BN=64) AND Dense Projections (BM=32/64, BN=64)
+// across 13 GGML quant formats on Ampere/Ada/Hopper/Blackwell (sm_80+).
 //
 // Architecture (closes the Humming <> GGUF decode/verify speed gap with ZERO weight mod):
 //   - Zero `sm_B` weight staging in shared memory (eliminates 67% of SMEM traffic & 1 barrier):
 //     each lane (gid = lane>>2, tid_g = lane&3) decodes ONLY its own 4 BF16 MMA fragment
 //     elements (b0, b1) directly into registers and immediately issues mma.sync.m16n8k16!
-//   - BN = 64 output rows per CTA (8 warps = 256 threads) -> 64x activation reuse of sm_A[16][256]
-//     with only ~9.6 KB shared memory total (max SM occupancy on sm_86 and sm_120!).
+//   - Unified templated `Runner::run_sb(emit)` feeds both:
+//       * Grouped MoE (`gguf_moe_mma_m16n64_kernel`): BM=16, BN=64, 9.6 KB SMEM, skips hi-8
+//         loads when cnt<=8, optional fused `topk_weights` atomicAdd reduction into [T, H].
+//       * Dense GGUF Linear (`gguf_dense_mma_m32n64_kernel` / `m64n64`): BM=32 (2x weight reuse)
+//         or BM=64 (4x weight reuse), BN=64, direct strided BF16/F32 write into merged output
+//         (zero activation quantization, zero scratch workspace, zero global weight dequant).
 //   - Permanent __shared__ LUT caching for IQ3_XXS (grid 1 KB + ksigns 128 B).
 //   - 100% model-agnostic & bit-exact: works for any (E, rows, K % 256 == 0, top_k) across:
 //     IQ3_XXS (18), IQ2_S (22), IQ1_S (19), IQ4_NL (20),
@@ -96,24 +101,9 @@ __device__ __forceinline__ float e8m0_half(uint32_t e) {
   return __uint_as_float(bits);
 }
 
-// Helper: execute 1 mma step using pre-loaded sm_A and in-register (b0, b1)
-__device__ __forceinline__ void mma_step_from_smA(
-    const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
-    int kk, int gid, int tid_g,
-    uint32_t b0, uint32_t b1,
-    float& c0, float& c1, float& c2, float& c3) {
-  const int base_u32 = kk * 8;
-  const uint32_t a0 = sm_A[gid][base_u32 + tid_g];
-  const uint32_t a1 = sm_A[gid + 8][base_u32 + tid_g];
-  const uint32_t a2 = sm_A[gid][base_u32 + tid_g + 4];
-  const uint32_t a3 = sm_A[gid + 8][base_u32 + tid_g + 4];
-  mma_m16n8k16_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
-}
-
 // ============================================================================
 // In-Register 256-Superblock MMA Runners (ZERO sm_B!)
-// Each thread owns weight row `r_glob = r_base + warp*8 + gid` and column pair `tid_g` (0..3).
-// For each k16 step kk=0..15, decodes ONLY its own 4 BF16 weights into (b0, b1) and runs MMA!
+// Generic `emit(kk, b0, b1)` feeds MoE (BM=16) and Dense (BM=32 / BM=64) identically!
 // ============================================================================
 
 struct RunnerIQ3XXS {
@@ -122,11 +112,11 @@ struct RunnerIQ3XXS {
   const uint8_t* grid;
   const uint8_t* ksigns;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t* sm_grid, const uint8_t* sm_ksigns,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d = load_f16_unaligned(bp);
     const int half_sel = tid_g >> 1;      // 0 (first 4 of 8 -> idx1) or 1 (second 4 of 8 -> idx2)
     const int pair_sh = (tid_g & 1) * 16; // bit shift in uint32 grid word: 0 or 16
@@ -148,7 +138,7 @@ struct RunnerIQ3XXS {
         const float w1 = float((g0 >> (pair_sh + 8)) & 0xffu) * ((sg0 & (1u << sbit1)) ? -scale : scale);
         const float w2 = float((g1 >> pair_sh) & 0xffu) * ((sg1 & (1u << sbit0)) ? -scale : scale);
         const float w3 = float((g1 >> (pair_sh + 8)) & 0xffu) * ((sg1 & (1u << sbit1)) ? -scale : scale);
-        mma_step_from_smA(sm_A, ib * 2 + h, gid, tid_g, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3), c0, c1, c2, c3);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
       }
     }
   }
@@ -160,11 +150,11 @@ struct RunnerIQ2S {
   const uint8_t* grid;
   const uint8_t* ksigns;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d = load_f16_unaligned(bp);
     const int sbit0 = 2 * tid_g;
     const int sbit1 = 2 * tid_g + 1;
@@ -189,7 +179,7 @@ struct RunnerIQ2S {
         const float w1 = float(p0 >> 8) * ((sg0 & (1u << sbit1)) ? -scale : scale);
         const float w2 = float(p1 & 0xffu) * ((sg1 & (1u << sbit0)) ? -scale : scale);
         const float w3 = float(p1 >> 8) * ((sg1 & (1u << sbit1)) ? -scale : scale);
-        mma_step_from_smA(sm_A, ib * 2 + h, gid, tid_g, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3), c0, c1, c2, c3);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
       }
     }
   }
@@ -201,11 +191,11 @@ struct RunnerIQ1S {
   const uint8_t* grid;
   const uint8_t* ksigns;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d = load_f16_unaligned(bp);
 #pragma unroll
     for (int ib = 0; ib < 8; ++ib) {
@@ -224,7 +214,7 @@ struct RunnerIQ1S {
         const float w1 = (float(int(int8_t(p0 >> 8)) * 8) + delta) * scale;
         const float w2 = (float(int(int8_t(p1 & 0xffu)) * 8) + delta) * scale;
         const float w3 = (float(int(int8_t(p1 >> 8)) * 8) + delta) * scale;
-        mma_step_from_smA(sm_A, ib * 2 + h, gid, tid_g, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3), c0, c1, c2, c3);
+        emit(ib * 2 + h, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
       }
     }
   }
@@ -234,17 +224,16 @@ struct RunnerQ2K {
   static constexpr int SB_BYTES = 84;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d = load_f16_unaligned(bp + 80);
     const float dmin = load_f16_unaligned(bp + 82);
 #pragma unroll
     for (int group = 0; group < 2; ++group) {
       const uint8_t* qg = bp + 16 + 32 * group;
-      // Load all 4 bytes needed by this tid_g across the 2 halves ONCE for all 4 parts!
       const uint16_t h0_lo = load_u16_unaligned(qg + 2 * tid_g);
       const uint16_t h0_hi = load_u16_unaligned(qg + 2 * tid_g + 8);
       const uint16_t h1_lo = load_u16_unaligned(qg + 16 + 2 * tid_g);
@@ -261,7 +250,7 @@ struct RunnerQ2K {
         const uint32_t b1_0 = pack_bf16x2(
             fmaf(float(((h0_hi & 0xffu) >> sh) & 3u), sc0, -mn0),
             fmaf(float(((h0_hi >> 8) >> sh) & 3u), sc0, -mn0));
-        mma_step_from_smA(sm_A, group * 8 + part * 2, gid, tid_g, b0_0, b1_0, c0, c1, c2, c3);
+        emit(group * 8 + part * 2, b0_0, b1_0);
 
         const uint8_t scb1 = bp[8 * group + 2 * part + 1];
         const float sc1 = float(scb1 & 0xfu) * d;
@@ -272,7 +261,7 @@ struct RunnerQ2K {
         const uint32_t b1_1 = pack_bf16x2(
             fmaf(float(((h1_hi & 0xffu) >> sh) & 3u), sc1, -mn1),
             fmaf(float(((h1_hi >> 8) >> sh) & 3u), sc1, -mn1));
-        mma_step_from_smA(sm_A, group * 8 + part * 2 + 1, gid, tid_g, b0_1, b1_1, c0, c1, c2, c3);
+        emit(group * 8 + part * 2 + 1, b0_1, b1_1);
       }
     }
   }
@@ -282,11 +271,11 @@ struct RunnerQ3K {
   static constexpr int SB_BYTES = 110;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d_all = load_f16_unaligned(bp + 108);
     const uint8_t* sc = bp + 96;
     const uint16_t hm0_lo = load_u16_unaligned(bp + 2 * tid_g);
@@ -321,7 +310,7 @@ struct RunnerQ3K {
           const float w1 = float(int(((qlo >> 8) >> sh) & 3u) - (((hlo >> 8) & hm_mask) ? 0 : 4)) * dq;
           const float w2 = float(int(((qhi & 0xffu) >> sh) & 3u) - (((hhi & 0xffu) & hm_mask) ? 0 : 4)) * dq;
           const float w3 = float(int(((qhi >> 8) >> sh) & 3u) - (((hhi >> 8) & hm_mask) ? 0 : 4)) * dq;
-          mma_step_from_smA(sm_A, is_idx, gid, tid_g, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3), c0, c1, c2, c3);
+          emit(is_idx, pack_bf16x2(w0, w1), pack_bf16x2(w2, w3));
         }
       }
     }
@@ -332,18 +321,17 @@ struct RunnerQ4K {
   static constexpr int SB_BYTES = 144;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float dall = load_f16_unaligned(bp);
     const float dmin = load_f16_unaligned(bp + 2);
     const uint8_t* sc = bp + 4;
 #pragma unroll
     for (int group = 0; group < 4; ++group) {
       const uint8_t* qg = bp + 16 + 32 * group;
-      // Load both 16-byte halves ONCE, reuse for part=0 (low nibbles) and part=1 (high nibbles)!
       const uint16_t h0_lo = load_u16_unaligned(qg + 2 * tid_g);
       const uint16_t h0_hi = load_u16_unaligned(qg + 2 * tid_g + 8);
       const uint16_t h1_lo = load_u16_unaligned(qg + 16 + 2 * tid_g);
@@ -369,7 +357,7 @@ struct RunnerQ4K {
         const uint32_t b1_0 = pack_bf16x2(
             fmaf(float(((h0_hi & 0xffu) >> sh) & 15u), d, -m),
             fmaf(float(((h0_hi >> 8) >> sh) & 15u), d, -m));
-        mma_step_from_smA(sm_A, j * 2, gid, tid_g, b0_0, b1_0, c0, c1, c2, c3);
+        emit(j * 2, b0_0, b1_0);
 
         const uint32_t b0_1 = pack_bf16x2(
             fmaf(float(((h1_lo & 0xffu) >> sh) & 15u), d, -m),
@@ -377,7 +365,7 @@ struct RunnerQ4K {
         const uint32_t b1_1 = pack_bf16x2(
             fmaf(float(((h1_hi & 0xffu) >> sh) & 15u), d, -m),
             fmaf(float(((h1_hi >> 8) >> sh) & 15u), d, -m));
-        mma_step_from_smA(sm_A, j * 2 + 1, gid, tid_g, b0_1, b1_1, c0, c1, c2, c3);
+        emit(j * 2 + 1, b0_1, b1_1);
       }
     }
   }
@@ -387,11 +375,11 @@ struct RunnerQ5K {
   static constexpr int SB_BYTES = 176;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float dall = load_f16_unaligned(bp);
     const float dmin = load_f16_unaligned(bp + 2);
     const uint8_t* sc = bp + 4;
@@ -428,7 +416,7 @@ struct RunnerQ5K {
         const uint32_t b1_0 = pack_bf16x2(
             fmaf(float(int(((h0_hi & 0xffu) >> sh) & 15u) + (((qh0_hi & 0xffu) & hm) ? 16 : 0)), d, -m),
             fmaf(float(int(((h0_hi >> 8) >> sh) & 15u) + (((qh0_hi >> 8) & hm) ? 16 : 0)), d, -m));
-        mma_step_from_smA(sm_A, j * 2, gid, tid_g, b0_0, b1_0, c0, c1, c2, c3);
+        emit(j * 2, b0_0, b1_0);
 
         const uint32_t b0_1 = pack_bf16x2(
             fmaf(float(int(((h1_lo & 0xffu) >> sh) & 15u) + (((qh1_lo & 0xffu) & hm) ? 16 : 0)), d, -m),
@@ -436,7 +424,7 @@ struct RunnerQ5K {
         const uint32_t b1_1 = pack_bf16x2(
             fmaf(float(int(((h1_hi & 0xffu) >> sh) & 15u) + (((qh1_hi & 0xffu) & hm) ? 16 : 0)), d, -m),
             fmaf(float(int(((h1_hi >> 8) >> sh) & 15u) + (((qh1_hi >> 8) & hm) ? 16 : 0)), d, -m));
-        mma_step_from_smA(sm_A, j * 2 + 1, gid, tid_g, b0_1, b1_1, c0, c1, c2, c3);
+        emit(j * 2 + 1, b0_1, b1_1);
       }
     }
   }
@@ -446,11 +434,11 @@ struct RunnerQ6K {
   static constexpr int SB_BYTES = 210;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const float d = load_f16_unaligned(bp + 208);
 #pragma unroll
     for (int half_blk = 0; half_blk < 2; ++half_blk) {
@@ -479,7 +467,7 @@ struct RunnerQ6K {
           const uint32_t b1_0 = pack_bf16x2(
               float(int((((ql0_hi & 0xffu) >> lo_sh) & 15u) | ((((qh0_hi & 0xffu) >> hi_sh) & 3u) << 4)) - 32) * sc0,
               float(int((((ql0_hi >> 8) >> lo_sh) & 15u) | ((((qh0_hi >> 8) >> hi_sh) & 3u) << 4)) - 32) * sc0);
-          mma_step_from_smA(sm_A, kk0, gid, tid_g, b0_0, b1_0, c0, c1, c2, c3);
+          emit(kk0, b0_0, b1_0);
 
           const float sc1 = float(int8_t(bp[192 + kk0 + 1])) * d;
           const uint32_t b0_1 = pack_bf16x2(
@@ -488,7 +476,7 @@ struct RunnerQ6K {
           const uint32_t b1_1 = pack_bf16x2(
               float(int((((ql1_hi & 0xffu) >> lo_sh) & 15u) | ((((qh1_hi & 0xffu) >> hi_sh) & 3u) << 4)) - 32) * sc1,
               float(int((((ql1_hi >> 8) >> lo_sh) & 15u) | ((((qh1_hi >> 8) >> hi_sh) & 3u) << 4)) - 32) * sc1);
-          mma_step_from_smA(sm_A, kk0 + 1, gid, tid_g, b0_1, b1_1, c0, c1, c2, c3);
+          emit(kk0 + 1, b0_1, b1_1);
         }
       }
     }
@@ -496,14 +484,14 @@ struct RunnerQ6K {
 };
 
 struct RunnerIQ4NL {
-  static constexpr int SB_BYTES = 144;  // 8 * 18
+  static constexpr int SB_BYTES = 144;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp256, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp256, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const Iq4nlLut lut{};
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
@@ -511,18 +499,12 @@ struct RunnerIQ4NL {
       const float d = load_f16_unaligned(bp);
       const uint16_t qlo = load_u16_unaligned(bp + 2 + 2 * tid_g);
       const uint16_t qhi = load_u16_unaligned(bp + 2 + 2 * tid_g + 8);
-      // Low nibbles -> elems [0..15] (step 2*b)
-      mma_step_from_smA(
-          sm_A, 2 * b, gid, tid_g,
-          pack_bf16x2(lut[qlo & 15u] * d, lut[(qlo >> 8) & 15u] * d),
-          pack_bf16x2(lut[qhi & 15u] * d, lut[(qhi >> 8) & 15u] * d),
-          c0, c1, c2, c3);
-      // High nibbles -> elems [16..31] (step 2*b + 1)
-      mma_step_from_smA(
-          sm_A, 2 * b + 1, gid, tid_g,
-          pack_bf16x2(lut[(qlo >> 4) & 15u] * d, lut[qlo >> 12] * d),
-          pack_bf16x2(lut[(qhi >> 4) & 15u] * d, lut[qhi >> 12] * d),
-          c0, c1, c2, c3);
+      emit(2 * b,
+           pack_bf16x2(lut[qlo & 15u] * d, lut[(qlo >> 8) & 15u] * d),
+           pack_bf16x2(lut[qhi & 15u] * d, lut[(qhi >> 8) & 15u] * d));
+      emit(2 * b + 1,
+           pack_bf16x2(lut[(qlo >> 4) & 15u] * d, lut[qlo >> 12] * d),
+           pack_bf16x2(lut[(qhi >> 4) & 15u] * d, lut[qhi >> 12] * d));
     }
   }
 };
@@ -531,27 +513,23 @@ struct RunnerQ4_0 {
   static constexpr int SB_BYTES = 144;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp256, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp256, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
       const uint8_t* bp = bp256 + b * 18;
       const float d = load_f16_unaligned(bp);
       const uint16_t qlo = load_u16_unaligned(bp + 2 + 2 * tid_g);
       const uint16_t qhi = load_u16_unaligned(bp + 2 + 2 * tid_g + 8);
-      mma_step_from_smA(
-          sm_A, 2 * b, gid, tid_g,
-          pack_bf16x2(float(int(qlo & 15u) - 8) * d, float(int((qlo >> 8) & 15u) - 8) * d),
-          pack_bf16x2(float(int(qhi & 15u) - 8) * d, float(int((qhi >> 8) & 15u) - 8) * d),
-          c0, c1, c2, c3);
-      mma_step_from_smA(
-          sm_A, 2 * b + 1, gid, tid_g,
-          pack_bf16x2(float(int((qlo >> 4) & 15u) - 8) * d, float(int(qlo >> 12) - 8) * d),
-          pack_bf16x2(float(int((qhi >> 4) & 15u) - 8) * d, float(int(qhi >> 12) - 8) * d),
-          c0, c1, c2, c3);
+      emit(2 * b,
+           pack_bf16x2(float(int(qlo & 15u) - 8) * d, float(int((qlo >> 8) & 15u) - 8) * d),
+           pack_bf16x2(float(int(qhi & 15u) - 8) * d, float(int((qhi >> 8) & 15u) - 8) * d));
+      emit(2 * b + 1,
+           pack_bf16x2(float(int((qlo >> 4) & 15u) - 8) * d, float(int(qlo >> 12) - 8) * d),
+           pack_bf16x2(float(int((qhi >> 4) & 15u) - 8) * d, float(int(qhi >> 12) - 8) * d));
     }
   }
 };
@@ -560,29 +538,25 @@ struct RunnerQ8_0 {
   static constexpr int SB_BYTES = 272;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp256, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp256, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
       const uint8_t* bp = bp256 + b * 34;
       const float d = load_f16_unaligned(bp);
       const uint16_t a0 = load_u16_unaligned(bp + 2 + 2 * tid_g);
       const uint16_t a1 = load_u16_unaligned(bp + 2 + 2 * tid_g + 8);
-      mma_step_from_smA(
-          sm_A, 2 * b, gid, tid_g,
-          pack_bf16x2(float(int8_t(a0 & 0xffu)) * d, float(int8_t(a0 >> 8)) * d),
-          pack_bf16x2(float(int8_t(a1 & 0xffu)) * d, float(int8_t(a1 >> 8)) * d),
-          c0, c1, c2, c3);
+      emit(2 * b,
+           pack_bf16x2(float(int8_t(a0 & 0xffu)) * d, float(int8_t(a0 >> 8)) * d),
+           pack_bf16x2(float(int8_t(a1 & 0xffu)) * d, float(int8_t(a1 >> 8)) * d));
       const uint16_t b0 = load_u16_unaligned(bp + 18 + 2 * tid_g);
       const uint16_t b1 = load_u16_unaligned(bp + 18 + 2 * tid_g + 8);
-      mma_step_from_smA(
-          sm_A, 2 * b + 1, gid, tid_g,
-          pack_bf16x2(float(int8_t(b0 & 0xffu)) * d, float(int8_t(b0 >> 8)) * d),
-          pack_bf16x2(float(int8_t(b1 & 0xffu)) * d, float(int8_t(b1 >> 8)) * d),
-          c0, c1, c2, c3);
+      emit(2 * b + 1,
+           pack_bf16x2(float(int8_t(b0 & 0xffu)) * d, float(int8_t(b0 >> 8)) * d),
+           pack_bf16x2(float(int8_t(b1 & 0xffu)) * d, float(int8_t(b1 >> 8)) * d));
     }
   }
 };
@@ -591,11 +565,11 @@ struct RunnerMXFP4 {
   static constexpr int SB_BYTES = 136;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp256, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp256, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const Fp4Lut lut{};
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
@@ -603,16 +577,12 @@ struct RunnerMXFP4 {
       const float sc = e8m0_half(__ldg(bp));
       const uint16_t qlo = load_u16_unaligned(bp + 1 + 2 * tid_g);
       const uint16_t qhi = load_u16_unaligned(bp + 1 + 2 * tid_g + 8);
-      mma_step_from_smA(
-          sm_A, 2 * b, gid, tid_g,
-          pack_bf16x2(lut[qlo & 15u] * sc, lut[(qlo >> 8) & 15u] * sc),
-          pack_bf16x2(lut[qhi & 15u] * sc, lut[(qhi >> 8) & 15u] * sc),
-          c0, c1, c2, c3);
-      mma_step_from_smA(
-          sm_A, 2 * b + 1, gid, tid_g,
-          pack_bf16x2(lut[(qlo >> 4) & 15u] * sc, lut[qlo >> 12] * sc),
-          pack_bf16x2(lut[(qhi >> 4) & 15u] * sc, lut[qhi >> 12] * sc),
-          c0, c1, c2, c3);
+      emit(2 * b,
+           pack_bf16x2(lut[qlo & 15u] * sc, lut[(qlo >> 8) & 15u] * sc),
+           pack_bf16x2(lut[qhi & 15u] * sc, lut[(qhi >> 8) & 15u] * sc));
+      emit(2 * b + 1,
+           pack_bf16x2(lut[(qlo >> 4) & 15u] * sc, lut[qlo >> 12] * sc),
+           pack_bf16x2(lut[(qhi >> 4) & 15u] * sc, lut[qhi >> 12] * sc));
     }
   }
 };
@@ -621,11 +591,11 @@ struct RunnerNVFP4 {
   static constexpr int SB_BYTES = 144;
   static constexpr bool USES_SMEM_LUT = false;
 
+  template <typename Emit>
   __device__ __forceinline__ void run_sb(
-      const uint8_t* bp256, int gid, int tid_g,
-      const uint32_t sm_A[BM_MMA][SM_U32_STRIDE],
+      const uint8_t* bp256, int tid_g,
       const uint32_t*, const uint8_t*,
-      float& c0, float& c1, float& c2, float& c3) const {
+      Emit&& emit) const {
     const Fp4Lut lut{};
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
@@ -636,20 +606,17 @@ struct RunnerNVFP4 {
       for (int sub = 0; sub < 4; ++sub) {
         const float sc = ue4m3_half((sw >> (8 * sub)) & 0xffu);
         const uint16_t q = load_u16_unaligned(qb + 8 * sub + 2 * tid_g);
-        // Low nibbles -> [2*tid_g, 2*tid_g+1] (b0); high nibbles -> [+8, +9] (b1)!
-        mma_step_from_smA(
-            sm_A, b * 4 + sub, gid, tid_g,
-            pack_bf16x2(lut[q & 15u] * sc, lut[(q >> 8) & 15u] * sc),
-            pack_bf16x2(lut[(q >> 4) & 15u] * sc, lut[q >> 12] * sc),
-            c0, c1, c2, c3);
+        emit(b * 4 + sub,
+             pack_bf16x2(lut[q & 15u] * sc, lut[(q >> 8) & 15u] * sc),
+             pack_bf16x2(lut[(q >> 4) & 15u] * sc, lut[q >> 12] * sc));
       }
     }
   }
 };
 
 // ============================================================================
-// Universal Zero-sm_B In-Register Tensor Core MMA Grouped MoE Kernel
-// Grid: (ceil(rows / 64), max_tiles), Block: 256 threads (8 warps), SMEM: ~9.6 KB
+// 1. Universal Zero-sm_B In-Register Tensor Core MMA Grouped MoE Kernel
+//    Grid: (ceil(rows / 64), max_tiles), Block: 256 threads (8 warps), SMEM: ~9.6 KB
 // ============================================================================
 template <typename Runner>
 __global__ void __launch_bounds__(256, 3)
@@ -714,41 +681,187 @@ gguf_moe_mma_m16n64_kernel(
   const bool row_valid = (r_glob < rows);
   const uint8_t* wrow = w + (size_t(e) * rows + (row_valid ? r_glob : 0)) * row_bytes;
 
-  // 256 threads cooperatively load A[16, 256] BF16 = 512 uint4s -> 2 uint4s/thread!
   const int a_col_u4 = tid & 31;   // 0..31
   const int a_row_lo = tid >> 5;   // 0..7
+  const bool has_hi8 = (cnt > 8);
+
+  auto emit = [&](int kk, uint32_t b0, uint32_t b1) __attribute__((always_inline)) {
+    const int base_u32 = kk * 8;
+    const uint32_t a0 = sm_A[gid][base_u32 + tid_g];
+    const uint32_t a1 = has_hi8 ? sm_A[gid + 8][base_u32 + tid_g] : 0u;
+    const uint32_t a2 = sm_A[gid][base_u32 + tid_g + 4];
+    const uint32_t a3 = has_hi8 ? sm_A[gid + 8][base_u32 + tid_g + 4] : 0u;
+    mma_m16n8k16_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+  };
 
   for (int sb = 0; sb < n_sb; ++sb) {
-    // 1. Load sm_A[0..15][0..127] (2 vectorized uint4 loads per thread)
     {
       const __nv_bfloat16* xp0 = sm_xptr[a_row_lo];
       uint4 v0 = (xp0 != nullptr) ? *reinterpret_cast<const uint4*>(xp0 + sb * 256 + a_col_u4 * 8) : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(&sm_A[a_row_lo][a_col_u4 * 4]) = v0;
-
-      const __nv_bfloat16* xp1 = sm_xptr[a_row_lo + 8];
-      uint4 v1 = (xp1 != nullptr) ? *reinterpret_cast<const uint4*>(xp1 + sb * 256 + a_col_u4 * 8) : make_uint4(0u, 0u, 0u, 0u);
-      *reinterpret_cast<uint4*>(&sm_A[a_row_lo + 8][a_col_u4 * 4]) = v1;
+      if (has_hi8) {
+        const __nv_bfloat16* xp1 = sm_xptr[a_row_lo + 8];
+        uint4 v1 = (xp1 != nullptr) ? *reinterpret_cast<const uint4*>(xp1 + sb * 256 + a_col_u4 * 8) : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sm_A[a_row_lo + 8][a_col_u4 * 4]) = v1;
+      }
     }
     __syncthreads();
 
-    // 2. Direct In-Register Dequant -> 16 Tensor Core MMA steps (ZERO sm_B!)
     if (row_valid) {
-      runner.run_sb(wrow + size_t(sb) * Runner::SB_BYTES, gid, tid_g, sm_A, sm_grid, sm_ksigns, c0, c1, c2, c3);
+      runner.run_sb(wrow + size_t(sb) * Runner::SB_BYTES, tid_g, sm_grid, sm_ksigns, emit);
     }
     __syncthreads();
   }
 
-  // 3. Direct coalesced FP32 epilogue
   const int col0 = r_base + warp * 8 + tid_g * 2;
   if (gid < cnt && col0 < rows) {
     const size_t yoff = size_t(sm_ridx[gid]) * rows + col0;
     y[yoff] = c0;
     if (col0 + 1 < rows) y[yoff + 1] = c1;
   }
-  if (gid + 8 < cnt && col0 < rows) {
+  if (has_hi8 && gid + 8 < cnt && col0 < rows) {
     const size_t yoff = size_t(sm_ridx[gid + 8]) * rows + col0;
     y[yoff] = c2;
     if (col0 + 1 < rows) y[yoff + 1] = c3;
+  }
+}
+
+// ============================================================================
+// 2. Universal Zero-sm_B In-Register Tensor Core MMA Dense GGUF Linear Kernel
+//    BM_TILES = 2 (BM=32, 16.9 KB SMEM) or BM_TILES = 4 (BM=64, 33.8 KB SMEM)
+//    BN = 64 (8 warps = 256 threads), BK = 256.
+//    Direct strided BF16 or FP32 write into out[m * out_stride + out_col_off + col]!
+// ============================================================================
+template <typename Runner, int BM_TILES>
+__global__ void __launch_bounds__(256, BM_TILES == 2 ? 3 : 2)
+gguf_dense_mma_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    void* __restrict__ out_raw,
+    int M,
+    int N,
+    int K,
+    int x_stride,
+    int out_stride,
+    int out_col_off,
+    int out_is_f32,
+    Runner runner) {
+  constexpr int BM = BM_TILES * 16;
+  const int m_base = blockIdx.y * BM;
+  if (m_base >= M) return;
+  const int r_base = blockIdx.x * BN_MMA;
+  if (r_base >= N) return;
+
+  const int tid = threadIdx.x;   // 0..255
+  const int warp = tid >> 5;     // 0..7
+  const int lane = tid & 31;     // 0..31
+  const int gid = lane >> 2;     // 0..7
+  const int tid_g = lane & 3;    // 0..3
+
+  __shared__ uint32_t sm_A[BM][SM_U32_STRIDE];
+  __shared__ uint32_t sm_grid[256];
+  __shared__ uint8_t sm_ksigns[128];
+
+  if constexpr (Runner::USES_SMEM_LUT) {
+    sm_grid[tid] = reinterpret_cast<const uint32_t*>(runner.grid)[tid];
+    if (tid < 128) sm_ksigns[tid] = runner.ksigns[tid];
+    __syncthreads();
+  }
+
+  float c0[BM_TILES], c1[BM_TILES], c2[BM_TILES], c3[BM_TILES];
+#pragma unroll
+  for (int t = 0; t < BM_TILES; ++t) {
+    c0[t] = 0.f; c1[t] = 0.f; c2[t] = 0.f; c3[t] = 0.f;
+  }
+
+  const int n_sb = K >> 8;
+  const size_t row_bytes = size_t(n_sb) * Runner::SB_BYTES;
+  const int r_glob = r_base + warp * 8 + gid;
+  const bool row_valid = (r_glob < N);
+  const uint8_t* wrow = w + size_t(row_valid ? r_glob : 0) * row_bytes;
+
+  const int a_col_u4 = tid & 31;   // 0..31 (8 bf16 per uint4 -> 256 bf16)
+  const int a_row_lo = tid >> 5;   // 0..7
+
+  auto emit = [&](int kk, uint32_t b0, uint32_t b1) __attribute__((always_inline)) {
+    const int base_u32 = kk * 8;
+#pragma unroll
+    for (int t = 0; t < BM_TILES; ++t) {
+      const int rb = t * 16;
+      const uint32_t a0 = sm_A[rb + gid][base_u32 + tid_g];
+      const uint32_t a1 = sm_A[rb + gid + 8][base_u32 + tid_g];
+      const uint32_t a2 = sm_A[rb + gid][base_u32 + tid_g + 4];
+      const uint32_t a3 = sm_A[rb + gid + 8][base_u32 + tid_g + 4];
+      mma_m16n8k16_bf16(c0[t], c1[t], c2[t], c3[t], a0, a1, a2, a3, b0, b1);
+    }
+  };
+
+  for (int sb = 0; sb < n_sb; ++sb) {
+#pragma unroll
+    for (int g = 0; g < BM_TILES * 2; ++g) {
+      const int row_sm = g * 8 + a_row_lo;
+      const int row_gm = m_base + row_sm;
+      uint4 v = (row_gm < M)
+          ? *reinterpret_cast<const uint4*>(x + size_t(row_gm) * x_stride + sb * 256 + a_col_u4 * 8)
+          : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sm_A[row_sm][a_col_u4 * 4]) = v;
+    }
+    __syncthreads();
+
+    if (row_valid) {
+      runner.run_sb(wrow + size_t(sb) * Runner::SB_BYTES, tid_g, sm_grid, sm_ksigns, emit);
+    }
+    __syncthreads();
+  }
+
+  const int col0 = r_base + warp * 8 + tid_g * 2;
+  if (col0 >= N) return;
+  const bool has_col1 = (col0 + 1 < N);
+
+  if (out_is_f32) {
+    float* out_f = reinterpret_cast<float*>(out_raw);
+#pragma unroll
+    for (int t = 0; t < BM_TILES; ++t) {
+      const int rm0 = m_base + t * 16 + gid;
+      if (rm0 < M) {
+        const size_t off = size_t(rm0) * out_stride + out_col_off + col0;
+        out_f[off] = c0[t];
+        if (has_col1) out_f[off + 1] = c1[t];
+      }
+      const int rm1 = rm0 + 8;
+      if (rm1 < M) {
+        const size_t off = size_t(rm1) * out_stride + out_col_off + col0;
+        out_f[off] = c2[t];
+        if (has_col1) out_f[off + 1] = c3[t];
+      }
+    }
+  } else {
+    __nv_bfloat16* out_b = reinterpret_cast<__nv_bfloat16*>(out_raw);
+#pragma unroll
+    for (int t = 0; t < BM_TILES; ++t) {
+      const int rm0 = m_base + t * 16 + gid;
+      if (rm0 < M) {
+        const size_t off = size_t(rm0) * out_stride + out_col_off + col0;
+        if (has_col1 && ((off & 1u) == 0u)) {
+          uint32_t pk = pack_bf16x2(c0[t], c1[t]);
+          *reinterpret_cast<uint32_t*>(out_b + off) = pk;
+        } else {
+          out_b[off] = __float2bfloat16_rn(c0[t]);
+          if (has_col1) out_b[off + 1] = __float2bfloat16_rn(c1[t]);
+        }
+      }
+      const int rm1 = rm0 + 8;
+      if (rm1 < M) {
+        const size_t off = size_t(rm1) * out_stride + out_col_off + col0;
+        if (has_col1 && ((off & 1u) == 0u)) {
+          uint32_t pk = pack_bf16x2(c2[t], c3[t]);
+          *reinterpret_cast<uint32_t*>(out_b + off) = pk;
+        } else {
+          out_b[off] = __float2bfloat16_rn(c2[t]);
+          if (has_col1) out_b[off + 1] = __float2bfloat16_rn(c3[t]);
+        }
+      }
+    }
   }
 }
 
@@ -775,8 +888,36 @@ int launch_mma(
   return int(cudaGetLastError());
 }
 
+template <typename Runner>
+int launch_dense_mma(
+    const void* x, const void* w, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32,
+    void* stream_ptr, Runner runner) {
+  if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) {
+    return int(cudaErrorInvalidValue);
+  }
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  if (M >= 48) {
+    dim3 grid_dim((N + BN_MMA - 1) / BN_MMA, (M + 63) / 64);
+    gguf_dense_mma_kernel<Runner, 4><<<grid_dim, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x),
+        reinterpret_cast<const uint8_t*>(w),
+        out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, runner);
+  } else {
+    dim3 grid_dim((N + BN_MMA - 1) / BN_MMA, (M + 31) / 32);
+    gguf_dense_mma_kernel<Runner, 2><<<grid_dim, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x),
+        reinterpret_cast<const uint8_t*>(w),
+        out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, runner);
+  }
+  return int(cudaGetLastError());
+}
+
 }  // namespace
 
+// ============================================================================
+// C Exports: Grouped MoE MMA (13 GGML formats)
+// ============================================================================
 extern "C" int iq3_xxs_moe_mma(
     const void* x, const void* w, const void* perm,
     const void* t0, const void* t1, const void* te,
@@ -824,3 +965,48 @@ DEFINE_SIMPLE_MMA(q4_0, RunnerQ4_0)
 DEFINE_SIMPLE_MMA(q8_0, RunnerQ8_0)
 DEFINE_SIMPLE_MMA(mxfp4, RunnerMXFP4)
 DEFINE_SIMPLE_MMA(nvfp4, RunnerNVFP4)
+
+// ============================================================================
+// C Exports: Dense GGUF Linear MMA (13 GGML formats)
+// ============================================================================
+extern "C" int iq3_xxs_dense_mma(
+    const void* x, const void* w, const void* grid, const void* ksigns, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ3XXS{reinterpret_cast<const uint8_t*>(grid),
+                                       reinterpret_cast<const uint8_t*>(ksigns)});
+}
+
+extern "C" int iq2_s_dense_mma(
+    const void* x, const void* w, const void* grid, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ2S{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+extern "C" int iq1_s_dense_mma(
+    const void* x, const void* w, const void* grid, void* out,
+    int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32, void* stream) {
+  return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, stream,
+                          RunnerIQ1S{reinterpret_cast<const uint8_t*>(grid), nullptr});
+}
+
+#define DEFINE_SIMPLE_DENSE_MMA(NAME, RUN_TYPE)                                            \
+  extern "C" int NAME##_dense_mma(                                                         \
+      const void* x, const void* w, void* out,                                             \
+      int M, int N, int K, int x_stride, int out_stride, int out_col_off, int out_is_f32,  \
+      void* stream) {                                                                      \
+    return launch_dense_mma(x, w, out, M, N, K, x_stride, out_stride, out_col_off,         \
+                            out_is_f32, stream, RUN_TYPE{});                               \
+  }
+
+DEFINE_SIMPLE_DENSE_MMA(q2_k, RunnerQ2K)
+DEFINE_SIMPLE_DENSE_MMA(q3_k, RunnerQ3K)
+DEFINE_SIMPLE_DENSE_MMA(q4_k, RunnerQ4K)
+DEFINE_SIMPLE_DENSE_MMA(q5_k, RunnerQ5K)
+DEFINE_SIMPLE_DENSE_MMA(q6_k, RunnerQ6K)
+DEFINE_SIMPLE_DENSE_MMA(iq4_nl, RunnerIQ4NL)
+DEFINE_SIMPLE_DENSE_MMA(q4_0, RunnerQ4_0)
+DEFINE_SIMPLE_DENSE_MMA(q8_0, RunnerQ8_0)
+DEFINE_SIMPLE_DENSE_MMA(mxfp4, RunnerMXFP4)
+DEFINE_SIMPLE_DENSE_MMA(nvfp4, RunnerNVFP4)

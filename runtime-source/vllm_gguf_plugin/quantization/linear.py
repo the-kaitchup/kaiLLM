@@ -92,6 +92,18 @@ def _fused_mul_mat_gguf(
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
         y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     else:
+        if x.is_cuda and x.ndim == 2 and x.dtype == torch.bfloat16 and qweight_type in gguf.GGML_QUANT_SIZES:
+            import os as _os
+            _min_m = int(_os.getenv("KAILLM_GGUF_DENSE_MMA_MIN_M", "9"))
+            _max_m = int(_os.getenv("KAILLM_GGUF_DENSE_MMA_MAX_M", "512"))
+            if _min_m <= x.shape[0] <= _max_m:
+                _bs, _ts = gguf.GGML_QUANT_SIZES[qweight_type]
+                _k = qweight.shape[1] // _ts * _bs
+                from ..inkling import iq_cuda as _iq_cuda
+                if _iq_cuda.can_run_gguf_dense_mma(qweight_type, _k, x.device):
+                    return _iq_cuda.gguf_dense_mma(
+                        x, qweight, qweight_type, qweight.shape[0], _k, out_is_f32=False
+                    )
         skip_mmq_turing = False
         if x.is_cuda and x.dtype == torch.float16 and qweight_type in MMQ_QUANT_TYPES:
             from ..inkling import blackwell
