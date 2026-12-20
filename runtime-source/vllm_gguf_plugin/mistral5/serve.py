@@ -377,9 +377,9 @@ class M5Loader(BaseModelLoader):
         STATS.clear()
         cfg = model.config
         model_dir = getattr(model_config, "model", None)
-        path = _gguf_path(model_dir)
-        view = gw.open_release(path, max_forget=getattr(cfg, "wide_residual_max_forget", None))
-        _check_params(view, model_dir, path)
+        gguf_file = _gguf_path(model_dir)
+        view = gw.open_release(gguf_file, max_forget=getattr(cfg, "wide_residual_max_forget", None))
+        _check_params(view, model_dir, gguf_file)
         M5Loader.VIEW = view
         M5Loader.CLAMP = float(cfg.activation_tanh_clamp_scale)
         bf16 = _decode_bf16()
@@ -488,7 +488,7 @@ class M5Loader(BaseModelLoader):
             STATS["head_dtype_cleared"] = str(lp.head_dtype)
             lp.head_dtype = None
         STATS.update(placed=placed, float_tensors=len(floats), adopted=adopted, skipped=skipped, gdp_unfused=unfused,
-                     decode_bf16=bf16, gguf=path, gguf_arch=view.ARCH,
+                     decode_bf16=bf16, gguf=gguf_file, gguf_arch=view.ARCH,
                      gguf_parts=len(getattr(view.reader, "parts", [0])), types=_type_counts(view))
         if hasattr(view, "stats"):
             STATS["snap"] = view.stats["snap"]
