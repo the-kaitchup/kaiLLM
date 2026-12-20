@@ -20,6 +20,10 @@ optional FFN, the checkpoint one `layers.N` per pattern symbol.  MoE tensors liv
 tensors at the FFN sublayer.  Matrices come back dequantized to float32 (GGML types) or as their ITQ descriptor
 (yaqa.manifest), routed experts per expert.  The read factor of a release GGUF is BF16-rounded as the fork rounds
 it, so logit(read) gives back exactly the factor the fork applies.
+
+`open_release` opens either layout: a `mistral5` file here, a `nemochonk` file (upstream llama.cpp's architecture,
+the public GGUFs) through `nemochonk_view.NemochonkRelease`, which gives the same release names.  `open_gguf` reads
+a split GGUF (llama.cpp's `gguf-split`, `<name>-00001-of-0000N.gguf`) as one file from any of its parts.
 """
 
 from __future__ import annotations
@@ -204,6 +208,76 @@ def transform(entry: tuple, value: torch.Tensor, lay: Layout) -> list[tuple[str,
 
 
 # ---- reading -----------------------------------------------------------------------------------------------------
+SPLIT_KEYS = ("split.no", "split.count", "split.tensors.count")
+
+
+def check_split(parts_kv: list[dict], parts_names: list[list[str]]) -> None:
+    """The split keys of a GGUF's parts (in file order) against their tensors: part i has split.no i and
+    split.count = the number of parts, split.tensors.count is the total, and no tensor is in two parts."""
+    n, total = len(parts_kv), sum(len(names) for names in parts_names)
+    for i, kv in enumerate(parts_kv):
+        no, count, tensors = (kv.get(k) for k in SPLIT_KEYS)
+        if n == 1 and no is None and count is None:
+            continue
+        if no is None or count is None or int(no) != i or int(count) != n:
+            raise ValueError(f"GGUF part {i + 1} of {n}: split.no {no}, split.count {count}")
+        if tensors is not None and int(tensors) != total:
+            raise ValueError(f"GGUF part {i + 1}: split.tensors.count {tensors}, the parts hold {total} tensors")
+    names = [name for part in parts_names for name in part]
+    if len(set(names)) != len(names):
+        raise ValueError("a tensor is in two parts of the split GGUF")
+
+
+class SplitReader:
+    """The parts of a split GGUF as one reader: ``fields`` of the first part (which holds the key-values; the
+    others hold the split keys only), ``tensors`` of every part in order (each tensor's ``data`` maps its own
+    part)."""
+
+    def __init__(self, paths):
+        from gguf import GGUFReader
+
+        self.paths = [str(p) for p in paths]
+        self.parts = [GGUFReader(p) for p in self.paths]
+        check_split([{k: r.fields[k].contents() for k in SPLIT_KEYS if k in r.fields} for r in self.parts],
+                    [[t.name for t in r.tensors] for r in self.parts])
+        self.fields = self.parts[0].fields
+        self.tensors = [t for r in self.parts for t in r.tensors]
+
+
+def gguf_parts(path) -> list[str]:
+    """The files of a GGUF: the path itself, or every part of a split GGUF given any of them (all must exist)."""
+    from ..qwen35_metadata import resolve_gguf_shards
+
+    return [str(p) for p in resolve_gguf_shards(path)]
+
+
+def open_gguf(path_or_reader):
+    """A reader (``fields``, ``tensors``) of a GGUF file, of a split GGUF given any of its parts (all the parts are
+    read), or an open reader (returned as it is)."""
+    if hasattr(path_or_reader, "tensors"):
+        return path_or_reader
+    from gguf import GGUFReader
+
+    parts = gguf_parts(path_or_reader)
+    return GGUFReader(parts[0]) if len(parts) == 1 else SplitReader(parts)
+
+
+def open_release(path_or_reader, *, max_forget: float | None = None):
+    """The release view of a GGUF by its architecture: ``GGUFRelease`` (mistral5) or
+    ``nemochonk_view.NemochonkRelease`` (nemochonk; ``max_forget``: the wide residual's, which the file does not
+    store, default the release's)."""
+    reader = open_gguf(path_or_reader)
+    field = reader.fields.get("general.architecture")
+    arch = None if field is None else field.contents()
+    if arch == ARCH:
+        return GGUFRelease(reader)
+    from . import nemochonk_view as nv
+
+    if arch == nv.ARCH:
+        return nv.NemochonkRelease(reader, max_forget=RELEASE_MAX_FORGET if max_forget is None else max_forget)
+    raise ValueError(f"not a {ARCH} or {nv.ARCH} GGUF: {arch}")
+
+
 def read_kv(reader) -> dict:
     out = {}
     for k, f in reader.fields.items():
@@ -221,11 +295,20 @@ def manifest(reader) -> dict:
     return {} if f is None else json.loads(f.contents())["tensors"]
 
 
+def ggml_ne(tensor) -> list[int]:
+    """A GGUF tensor's dims (ne, innermost first) without trailing 1s, as ggml counts them: llama.cpp's own writer
+    (llama-quantize, gguf-split) stores every tensor with 4 dims, gguf-py with the array's."""
+    ne = [int(x) for x in tensor.shape]
+    while len(ne) > 1 and ne[-1] == 1:
+        ne.pop()
+    return ne
+
+
 def dequantize(tensor) -> torch.Tensor:
     """A GGUF tensor -> float32 in torch order."""
     from gguf import GGMLQuantizationType, quants
 
-    shape = tuple(int(x) for x in reversed(tensor.shape.tolist()))
+    shape = tuple(reversed(ggml_ne(tensor)))
     typ = GGMLQuantizationType(int(tensor.tensor_type))
     data = np.asarray(tensor.data)
     if typ in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
@@ -233,6 +316,35 @@ def dequantize(tensor) -> torch.Tensor:
     else:
         arr = quants.dequantize(data, typ).astype(np.float32)
     return torch.from_numpy(np.ascontiguousarray(arr.reshape(shape)))
+
+
+def bf16_words(tensor, rows_per_chunk: int = 16384) -> torch.Tensor:
+    """A GGUF matrix of any GGML type as BF16 bit patterns (int16 [rows, cols], torch order): BF16 as stored; F32,
+    F16 and every quantized type through gguf-py's exact dequantization to float32, rounded once to BF16 (round to
+    nearest even), ``rows_per_chunk`` rows at a time."""
+    rows, cols = int(np.prod([int(x) for x in tensor.shape[1:]])), int(tensor.shape[0])
+    return decode_bf16_words(np.asarray(tensor.data), int(tensor.tensor_type), rows, cols, rows_per_chunk)
+
+
+def decode_bf16_words(data: np.ndarray, qtype: int, rows: int, cols: int, rows_per_chunk: int = 16384) -> torch.Tensor:
+    """``bf16_words`` of a GGUF reader's tensor data (uint8 blocks, or F32 / F16 values) of type ``qtype``."""
+    from gguf import GGMLQuantizationType, quants
+
+    typ = GGMLQuantizationType(int(qtype))
+    if typ == GGMLQuantizationType.BF16:
+        return torch.from_numpy(np.ascontiguousarray(np.asarray(data).view(np.int16).reshape(rows, cols)))
+    raw = np.asarray(data).reshape(rows, -1)
+    out = torch.empty(rows, cols, dtype=torch.int16)
+    for r0 in range(0, rows, rows_per_chunk):
+        r1 = min(rows, r0 + rows_per_chunk)
+        part = np.ascontiguousarray(raw[r0:r1])
+        if typ in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
+            v = part.astype(np.float32)
+        else:
+            v = quants.dequantize(part, typ)
+        v = torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32).reshape(r1 - r0, cols))
+        out[r0:r1] = v.to(torch.bfloat16).view(torch.int16)
+    return out
 
 
 def release_names(entry: tuple, n_experts: int) -> list[str]:
@@ -253,31 +365,85 @@ class GGUFRelease:
     """Lazy release-checkpoint view of a mistral5 GGUF: ``names()``, ``get(name)`` (float32, torch order).
 
     One GGUF tensor is decoded at a time (the last one is kept, so a split or a connection costs one decode); a routed
-    expert is decoded alone through its kaiLLM expert stage (GGML bytes or itq-moe components), never the stack."""
+    expert is decoded alone through its kaiLLM expert stage (GGML bytes or itq-moe components), never the stack.
+    Subclasses (``nemochonk_view.NemochonkRelease``) give another layout the same release names through ``ARCH``,
+    ``_layout``, ``_name_map``, ``release_names_of``, ``transform_of``, ``matmul_rows`` and ``row_index``."""
+
+    ARCH = ARCH
 
     def __init__(self, path_or_reader):
-        from gguf import GGUFReader
-
-        self.reader = path_or_reader if hasattr(path_or_reader, "tensors") else GGUFReader(str(path_or_reader))
+        self.reader = open_gguf(path_or_reader)
         self.kv = read_kv(self.reader)
-        if self.kv.get("general.architecture") != ARCH:
-            raise ValueError(f"not a {ARCH} GGUF: {self.kv.get('general.architecture')}")
-        self.layout = layout_from_kv(self.kv)
+        if self.kv.get("general.architecture") != self.ARCH:
+            raise ValueError(f"not a {self.ARCH} GGUF: {self.kv.get('general.architecture')}")
+        self.layout = self._layout()
         gguf_math_check(self.layout)
         self.tensors = {t.name: t for t in self.reader.tensors}
         self.manifest = manifest(self.reader)
         self.entries: dict[str, tuple] = {}
         self.index: dict[str, str] = {}
-        for gname, entry in name_map(self.layout).items():
+        for gname, entry in self._name_map().items():
             if gname not in self.tensors and gname not in self.manifest:
                 if OPTIONAL_PREFIX in gname:
                     continue
                 raise KeyError(f"{gname} missing from the GGUF")
             self.entries[gname] = entry
-            for r in release_names(entry, self.layout.n_experts):
+            for r in self.release_names_of(gname):
                 self.index[r] = gname
         self._last: tuple[str | None, dict] = (None, {})
         self._stages: dict[str, object] = {}
+
+    # ---- layout hooks (overridden by other GGUF layouts) ----
+    def _layout(self) -> Layout:
+        return layout_from_kv(self.kv)
+
+    def _name_map(self) -> dict[str, tuple]:
+        return name_map(self.layout)
+
+    def release_names_of(self, gname: str) -> list[str]:
+        """The release names GGUF tensor ``gname`` becomes, in ``transform_of``'s order."""
+        return release_names(self.entries[gname], self.layout.n_experts)
+
+    def transform_of(self, gname: str, value: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+        """Release (name, value) pairs of GGUF tensor ``gname`` from its float32 value (torch order)."""
+        return transform(self.entries[gname], value, self.layout)
+
+    def matmul_rows(self, gname: str) -> list[int] | None:
+        """Rows of each release matrix GGUF tensor ``gname`` feeds, in ``release_names_of``'s order (consecutive
+        GGUF rows, or the ``row_index`` order), or None if its entry cannot feed linear rows."""
+        entry = self.entries[gname]
+        if entry[0] == "copy":
+            shape = ggml_ne(self.tensors[gname])
+            return [shape[1]] if len(shape) == 2 else None
+        if entry[0] == "split":
+            return [rows for _, rows in entry[1]]
+        return None
+
+    def row_index(self, gname: str) -> np.ndarray | None:
+        """GGUF row of each release row of a matrix (None: the rows in order)."""
+        return None
+
+    def matrix_rows(self, gname: str, g0: int, g1: int) -> tuple[np.ndarray, int, int, np.ndarray | None]:
+        """Release rows g0:g1 of GGUF matrix ``gname`` as stored: (data rows: uint8 blocks or F32 / F16 / BF16
+        values, GGML type, columns, FP32 row scale of a scaled type or None), in ``row_index`` order."""
+        from .linear import SCALED
+
+        t = self.tensors[gname]
+        qtype = int(t.tensor_type)
+        raw = np.asarray(t.data)
+        raw = raw.reshape(int(t.shape[1]), -1) if raw.ndim != 2 else raw
+        index = self.row_index(gname)
+        rows = slice(g0, g1) if index is None else index[g0:g1]
+        scale = None
+        if qtype in SCALED:
+            st = self.tensors.get(gname.rsplit(".", 1)[0] + ".scale")
+            if st is None:
+                raise KeyError(f"{gname}: type {qtype} needs its row scale tensor")
+            scale = np.asarray(st.data, dtype=np.float32).reshape(-1)[rows]
+        return np.ascontiguousarray(raw[rows]), qtype, int(t.shape[0]), scale
+
+    def release_values(self, gname: str) -> list[tuple[str, torch.Tensor]]:
+        return self.transform_of(gname, self.gguf_value(gname))
 
     def names(self) -> list[str]:
         return list(self.index)
@@ -318,21 +484,21 @@ class GGUFRelease:
             e = int(name[len(entry[1]) + 1:].split(".", 1)[0])
             return decode_expert(self.expert_stage(gname), e)
         if self._last[0] != gname:
-            self._last = (gname, dict(transform(entry, self.gguf_value(gname), self.layout)))
+            self._last = (gname, dict(self.release_values(gname)))
         return self._last[1][name]
 
 
 def release_tensors(path_or_reader, *, experts: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
-    """(release name, float32 value) for every text-model tensor of a mistral5 GGUF (experts=False skips the
-    routed experts).  ITQ tensors are reconstructed with kaiLLM's FP32 oracle."""
-    view = GGUFRelease(path_or_reader)
+    """(release name, float32 value) for every text-model tensor of a mistral5 or nemochonk GGUF (experts=False
+    skips the routed experts).  ITQ tensors are reconstructed with kaiLLM's FP32 oracle."""
+    view = open_release(path_or_reader)
     for gname, entry in view.entries.items():
         if entry[0] == "experts":
             if experts:
-                for name in release_names(entry, view.layout.n_experts):
+                for name in view.release_names_of(gname):
                     yield name, view.get(name)
             continue
-        yield from transform(entry, view.gguf_value(gname), view.layout)
+        yield from view.release_values(gname)
 
 
 def gguf_math_check(lay: Layout) -> None:

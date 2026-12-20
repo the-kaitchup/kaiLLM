@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A mistral5 GGUF (m5-forge Dondon / Chimachima) served by Mistral's vLLM fork on kaiLLM's kernels.
+"""A Mistral 5 GGUF served by Mistral's vLLM fork on kaiLLM's kernels: a mistral5 file (m5-forge Dondon /
+Chimachima) or a nemochonk file (upstream llama.cpp's layout: the public GGUFs, m5-forge's nemochonk copies), whole
+or split (`gguf-split` parts, given the first).
 
-    KAILLM_MISTRAL5_GGUF=<gguf> python ...
-    serve.register()
-    LLM(model=<serve dir>, tokenizer_mode="mistral", config_format="mistral", load_format="mistral5_gguf",
-        quantization="mistral5_gguf", ...)
+    make_serve_dir(<release dir>, <serve dir>, gguf=<gguf>)
+    KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 vllm serve <serve dir> --tokenizer-mode mistral \
+        --config-format mistral --load-format mistral5_gguf --quantization mistral5_gguf ...
+
+With KAILLM_MISTRAL5_GGUF set, the plugin's `register()` registers the `mistral5_gguf` quantization config and model
+loader in every vLLM process (the CLI's parser included).  Its value is "1" (serve the GGUF the serve dir names,
+`kaillm-gguf.json`) or a GGUF path (in process: `serve.register()`, then `LLM(model=<serve dir>,
+tokenizer_mode="mistral", config_format="mistral", load_format="mistral5_gguf", quantization="mistral5_gguf")`).
 
 The serve dir holds the release params.json without `quantization` and `converted` (the release's MXFP8 trunk /
 packed-MXFP4 experts recipe, from which the fork infers its own quantization config) and `vision_encoder`
-(text-only `MistralLarge5ForCausalLM`), plus tekken.json (`make_serve_dir`).
+(text-only `MistralLarge5ForCausalLM`), plus tekken.json (`make_serve_dir`).  A nemochonk file's key-values must
+match that params.json (`nemochonk_view.hparam_mismatches`).
 
 Every tensor stays in its GGUF type; nothing is decoded to BF16 at load and no stored type is degraded (parent,
 2026-12-18):
@@ -26,8 +33,9 @@ Every tensor stays in its GGUF type; nothing is decoded to BF16 at load and no s
 * float parameters (norms, the GDP conv, wide-residual logits, router bias, A_log, dt_bias): the fork's own
   parameters, loaded by its ``load_weights`` from the GGUF values (``gguf_weights.transform``); m5-forge only gives
   them types the parameter holds exactly (`sens.applicable`, runtime kaillm);
-* token_embd: its BF16 bytes in pinned host memory, gathered by the GPU (``host_tables.host_alias``), outside the
-  on-GPU bytes.
+* token_embd: a BF16 table in pinned host memory, gathered by the GPU (``host_tables.host_alias``), outside the
+  on-GPU bytes: the stored bytes of a BF16 table, else the exact dequantization of any other type (gguf-py, on the
+  CPU, once at load) rounded to BF16, the fork's embedding dtype.
 ``KAILLM_MISTRAL5_DECODE_BF16=1`` is the "before" arm: every non-expert matmul tensor (router and head included)
 decoded to BF16 at load (kaiLLM's dequantization, times the row scale of the scaled types) and run as a BF16
 ``F.linear``; the routed experts stay on their kaiLLM stages (BF16 experts of the 95B model do not fit one GPU).
@@ -40,7 +48,6 @@ import os
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -50,18 +57,35 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 
 QUANT = "mistral5_gguf"
-ENV_GGUF = "KAILLM_MISTRAL5_GGUF"
+ENV_GGUF = "KAILLM_MISTRAL5_GGUF"     # "1": the serve dir's GGUF (SERVE_RECORD); a path: that GGUF
 ENV_BF16 = "KAILLM_MISTRAL5_DECODE_BF16"
 BF16 = 30
 SERVE_DROP = ("quantization", "converted", "vision_encoder")    # params.json keys a GGUF serve dir leaves out
+SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's GGUF (make_serve_dir(..., gguf=...))
 STATS: dict = {}                      # what the loader placed where, and the CUDA bytes per kind
+_REGISTERED = False
 
 
-def _gguf_path() -> str:
-    p = os.environ.get(ENV_GGUF)
-    if not p:
-        raise ValueError(f"{QUANT}: set {ENV_GGUF} to the mistral5 GGUF")
-    return p
+def _env_gguf() -> str | None:
+    """KAILLM_MISTRAL5_GGUF as a GGUF path; None when it is unset or a plain switch (1 / true / yes / on)."""
+    from . import gguf_serving_enabled
+
+    v = os.environ.get(ENV_GGUF, "").strip()
+    if not gguf_serving_enabled() or v.lower() in ("1", "true", "yes", "on"):
+        return None
+    return v
+
+
+def _gguf_path(model_dir: str | os.PathLike | None = None) -> str:
+    """The GGUF to serve: KAILLM_MISTRAL5_GGUF's path, else the one the serve dir records."""
+    p = _env_gguf()
+    if p:
+        return p
+    record = None if model_dir is None else Path(model_dir) / SERVE_RECORD
+    if record is not None and record.is_file():
+        return str(json.loads(record.read_text())["gguf"])
+    raise ValueError(f"{QUANT}: set {ENV_GGUF} to the GGUF, or serve a dir made by make_serve_dir(..., gguf=...) "
+                     f"with {ENV_GGUF}=1")
 
 
 def _decode_bf16() -> bool:
@@ -78,7 +102,7 @@ class M5GGUFConfig(QuantizationConfig):
 
     def __init__(self, gguf: str | None = None, decode_bf16: bool | None = None):
         super().__init__()
-        self.gguf = gguf or _gguf_path()
+        self.gguf = gguf or _env_gguf()                 # None: the serve dir's GGUF, resolved by the loader
         self.decode_bf16 = _decode_bf16() if decode_bf16 is None else bool(decode_bf16)
 
     def get_name(self):
@@ -114,20 +138,11 @@ class M5GGUFConfig(QuantizationConfig):
 
 
 def _weight(view, gname: str, g0: int, g1: int):
-    """Rows g0:g1 of a GGUF tensor as a CPU ``GGUFWeight`` (its stored bytes, + the row scale of a scaled type)."""
-    from .linear import SCALED, GGUFWeight
-    t = view.tensors[gname]
-    qtype = int(t.tensor_type)
-    cols = int(t.shape[0])
-    raw = np.asarray(t.data)
-    raw = raw.reshape(int(t.shape[1]), -1) if raw.ndim != 2 else raw
-    scale = None
-    if qtype in SCALED:
-        st = view.tensors.get(gname.rsplit(".", 1)[0] + ".scale")
-        if st is None:
-            raise KeyError(f"{gname}: type {qtype} needs its row scale tensor")
-        scale = np.asarray(st.data, dtype=np.float32).reshape(-1)[g0:g1]
-    return GGUFWeight.from_numpy(np.ascontiguousarray(raw[g0:g1]), qtype, g1 - g0, cols, scale, "cpu")
+    """Rows g0:g1 of a GGUF tensor as a CPU ``GGUFWeight`` (its stored bytes, + the row scale of a scaled type), in
+    the view's row order (``view.matrix_rows``: a nemochonk file's update-major rows are read back head-major)."""
+    from .linear import GGUFWeight
+    raw, qtype, cols, scale = view.matrix_rows(gname, g0, g1)
+    return GGUFWeight.from_numpy(raw, qtype, g1 - g0, cols, scale, "cpu")
 
 
 def _decoded_bf16(w) -> torch.Tensor:
@@ -309,9 +324,10 @@ def _cuda_bytes() -> int:
     return int(torch.cuda.memory_allocated())
 
 
-def make_serve_dir(release: str | Path, out: str | Path) -> Path:
+def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None = None) -> Path:
     """A fork model dir for a GGUF: the release params.json without `quantization`, `converted` and
-    `vision_encoder`; tekken.json."""
+    `vision_encoder`; tekken.json.  ``gguf`` (a file, or any part of a split GGUF): recorded in `kaillm-gguf.json`
+    (absolute paths of every part), the GGUF the loader serves under KAILLM_MISTRAL5_GGUF=1."""
     release, out = Path(release), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     p = json.loads((release / "params.json").read_text())
@@ -321,6 +337,10 @@ def make_serve_dir(release: str | Path, out: str | Path) -> Path:
     tok = out / "tekken.json"
     if not tok.exists() and (release / "tekken.json").exists():
         tok.symlink_to(release / "tekken.json")
+    if gguf is not None:
+        from . import gguf_weights as gw
+        parts = gw.gguf_parts(os.path.abspath(gguf))
+        (out / SERVE_RECORD).write_text(json.dumps({"gguf": parts[0], "parts": parts}, indent=1))
     return out
 
 
@@ -355,9 +375,12 @@ class M5Loader(BaseModelLoader):
         from . import gguf_weights as gw
 
         STATS.clear()
-        view = gw.GGUFRelease(_gguf_path())
-        M5Loader.VIEW = view
         cfg = model.config
+        model_dir = getattr(model_config, "model", None)
+        path = _gguf_path(model_dir)
+        view = gw.open_release(path, max_forget=getattr(cfg, "wide_residual_max_forget", None))
+        _check_params(view, model_dir, path)
+        M5Loader.VIEW = view
         M5Loader.CLAMP = float(cfg.activation_tanh_clamp_scale)
         bf16 = _decode_bf16()
         sub = blocks_of_sublayers(cfg.hybrid_layer_pattern)
@@ -395,7 +418,7 @@ class M5Loader(BaseModelLoader):
         for gname, entry in view.entries.items():
             kind = entry[0]
             if kind == "experts":
-                sample = gw.release_names(entry, view.layout.n_experts)[0]
+                sample = view.release_names_of(gname)[0]
                 name = map_ml5_weight_name(sample, sub)
                 if name is None:                                  # not in this model (the MTP drafter's experts)
                     skipped.append(gname)
@@ -412,7 +435,7 @@ class M5Loader(BaseModelLoader):
                 continue
             if gname == "token_embd.weight":
                 continue
-            names = gw.release_names(entry, view.layout.n_experts)
+            names = view.release_names_of(gname)
             tg = [target(n) for n in names]
             if all(t is None for t in tg):                        # not in this model (the MTP drafter)
                 skipped.append(gname)
@@ -426,8 +449,8 @@ class M5Loader(BaseModelLoader):
             if any(mm):
                 if not all(mm):
                     raise RuntimeError(f"{gname}: mixes matmul and parameter targets {[t and t[1] for t in tg]}")
-                rows = [int(view.tensors[gname].shape[1])] if kind == "copy" else [r for _, r in entry[1]]
-                if kind not in ("copy", "split") or len(rows) != len(tg):
+                rows = view.matmul_rows(gname)
+                if rows is None or len(rows) != len(tg):
                     raise RuntimeError(f"{gname}: a {kind} entry cannot feed linear rows")
                 g = 0
                 for (mod, path, _, shard), n in zip(tg, rows):
@@ -439,7 +462,7 @@ class M5Loader(BaseModelLoader):
                     g += n
                 placed["linear"] += 1
                 continue
-            floats += gw.transform(entry, view.gguf_value(gname), view.layout)
+            floats += view.release_values(gname)
             placed["float"] += 1
         unfused = _unfuse_gdp(mods)
 
@@ -465,7 +488,43 @@ class M5Loader(BaseModelLoader):
             STATS["head_dtype_cleared"] = str(lp.head_dtype)
             lp.head_dtype = None
         STATS.update(placed=placed, float_tensors=len(floats), adopted=adopted, skipped=skipped, gdp_unfused=unfused,
-                     decode_bf16=bf16, gguf=_gguf_path())
+                     decode_bf16=bf16, gguf=path, gguf_arch=view.ARCH,
+                     gguf_parts=len(getattr(view.reader, "parts", [0])), types=_type_counts(view))
+        if hasattr(view, "stats"):
+            STATS["snap"] = view.stats["snap"]
+            STATS["skipped"] = skipped + list(getattr(view, "skipped", []))
+        _log_load()
+
+
+def _check_params(view, model_dir, path) -> None:
+    """A nemochonk file's key-values against the serve dir's params.json (the model the fork builds)."""
+    from . import gguf_weights as gw
+    from . import read_params
+    if view.ARCH == gw.ARCH or model_dir is None:
+        return
+    params = read_params(model_dir)
+    if params is None:
+        return
+    from .nemochonk_view import hparam_mismatches
+    bad = hparam_mismatches(view.kv, params)
+    if bad:
+        raise RuntimeError(f"{path} does not match {model_dir}/params.json: " + "; ".join(bad[:6]))
+
+
+def _type_counts(view) -> dict:
+    """GGML types of the served tensors: {type: count}."""
+    out: dict = {}
+    for gname in view.entries:
+        t = view.gguf_type(gname)
+        out[t] = out.get(t, 0) + 1
+    return out
+
+
+def _log_load() -> None:
+    from vllm.logger import init_logger
+    s = {k: STATS.get(k) for k in ("gguf", "gguf_arch", "gguf_parts", "placed", "types", "snap", "embedding_type",
+                                   "cuda_bytes")}
+    init_logger("vllm.kaillm.mistral5").info("kaiLLM mistral5_gguf load: %s", json.dumps(s, default=str))
 
 
 def _shard_offset(mod, shard) -> int:
@@ -480,16 +539,18 @@ def _shard_offset(mod, shard) -> int:
 
 
 def _host_embedding(model: nn.Module, view) -> None:
-    """token_embd's BF16 bytes in pinned host memory, gathered by the GPU (the table is not in the on-GPU bytes)."""
+    """token_embd as a BF16 table in pinned host memory, gathered by the GPU (the table is not in the on-GPU bytes):
+    a BF16 table's bytes, or any other type's exact dequantization rounded once to BF16 (``gguf_weights.bf16_words``,
+    on the CPU)."""
     from ..host_tables import host_alias
+    from . import gguf_weights as gw
     emb = model.model.embed_tokens
     t = view.tensors["token_embd.weight"]
-    if int(t.tensor_type) != BF16:
-        raise RuntimeError(f"token_embd is type {int(t.tensor_type)}, the host table expects BF16")
     vocab, hidden = int(t.shape[1]), int(t.shape[0])
     if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
         raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
-    words = torch.from_numpy(np.ascontiguousarray(np.asarray(t.data).view(np.int16).reshape(vocab, hidden)))
+    words = gw.bf16_words(t)
+    STATS["embedding_type"] = view.gguf_type("token_embd.weight")
     if vocab < emb.weight.shape[0]:
         words = torch.cat([words, torch.zeros(emb.weight.shape[0] - vocab, hidden, dtype=torch.int16)])
     table = host_alias(words).view(torch.bfloat16)
@@ -499,8 +560,12 @@ def _host_embedding(model: nn.Module, view) -> None:
 
 
 def register() -> None:
-    """Register the `mistral5_gguf` quantization config and model loader with vLLM."""
+    """Register the `mistral5_gguf` quantization config and model loader with vLLM (once per process)."""
+    global _REGISTERED
+    if _REGISTERED:
+        return
     from vllm.model_executor.layers.quantization import register_quantization_config
     from vllm.model_executor.model_loader import register_model_loader
     register_quantization_config(QUANT)(M5GGUFConfig)
     register_model_loader(QUANT)(M5Loader)
+    _REGISTERED = True

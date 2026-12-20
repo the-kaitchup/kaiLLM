@@ -45,9 +45,23 @@ REASONING_EFFORTS = ("low", "high", "max")
 DEFAULT_MTP_TOKENS = 3
 
 
+#: Mistral 5 GGUF serving (:mod:`.serve`): ``1`` serves the GGUF a serve dir records
+#: (``serve.make_serve_dir(..., gguf=...)``), a path serves that GGUF. When set
+#: (and not 0/false/no/off), ``vllm_gguf_plugin.register`` takes the Mistral 5
+#: branch and also registers the ``mistral5_gguf`` quantization config and
+#: model loader, in every vLLM process.
+GGUF_ENV = "KAILLM_MISTRAL5_GGUF"
+_OFF = ("", "0", "false", "no", "off")
+
+
 def runtime_enabled(environ: dict[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     return env.get(RUNTIME_FAMILY_ENV, "").strip().lower() == FAMILY
+
+
+def gguf_serving_enabled(environ: dict[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return env.get(GGUF_ENV, "").strip().lower() not in _OFF
 
 
 def read_params(model: str | os.PathLike[str]) -> dict[str, Any] | None:

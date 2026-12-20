@@ -93,14 +93,22 @@ def _register_environment_variables():
 
 
 def register():
+    from .mistral5 import gguf_serving_enabled as _mistral5_gguf
     from .mistral5 import runtime_enabled as _mistral5_runtime
 
-    if _mistral5_runtime():
+    if _mistral5_runtime() or _mistral5_gguf():
         # Mistral 5 runs on Mistral's vLLM fork; the GGUF integrations target
         # kaiLLM's own vLLM core and are not installed in this process.
         from .mistral5.runtime_patches import install as install_mistral5
 
-        return install_mistral5()
+        applied = install_mistral5()
+        if _mistral5_gguf():
+            # Mistral 5 GGUFs: the mistral5_gguf quantization config and model
+            # loader, registered in every process (the CLI parser's included).
+            from .mistral5.serve import register as register_mistral5_gguf
+
+            register_mistral5_gguf()
+        return applied
     _register_environment_variables()
     from .plugin import register as register_plugin
 

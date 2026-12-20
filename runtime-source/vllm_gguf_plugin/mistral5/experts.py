@@ -146,7 +146,10 @@ def ggml_stage(tensor, device="cpu"):
     """A stock GGML expert stack of a GGUFReader tensor -> ``ExpertStage`` (CPU: the dequantizing oracle)."""
     from ..inkling.moe import ExpertStage
 
-    E, rows, cols = (int(x) for x in reversed(tensor.shape.tolist()))
+    ne = [int(x) for x in tensor.shape]
+    while len(ne) > 3 and ne[-1] == 1:                                    # llama.cpp's writer stores 4 dims
+        ne.pop()
+    E, rows, cols = reversed(ne)
     typ = int(tensor.tensor_type)
     arr = np.ascontiguousarray(np.asarray(tensor.data))
     if typ in _FLOAT_DTYPES:
