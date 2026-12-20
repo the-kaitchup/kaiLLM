@@ -101,6 +101,7 @@ class ConsensusConfig:
     cascade_tier1_tok: int = 24000
     cascade_tier3_tok: int = 72000
     reasoning_audit_conf_thresh: float = 0.0
+    long_audit_max_conf: float = 0.0
 
     @classmethod
     def from_env(cls) -> "ConsensusConfig":
@@ -218,6 +219,10 @@ class ConsensusConfig:
             reasoning_audit_conf_thresh = max(0.0, float(os.environ.get("KAILLM_CONSENSUS_REASONING_AUDIT_CONF", "0.0")))
         except ValueError:
             reasoning_audit_conf_thresh = 0.0
+        try:
+            long_audit_max_conf = max(0.0, float(os.environ.get("KAILLM_CONSENSUS_LONG_AUDIT_MAX_CONF", "0.0")))
+        except ValueError:
+            long_audit_max_conf = 0.0
         return cls(
             streams=k,
             strategy=strategy,
@@ -254,6 +259,7 @@ class ConsensusConfig:
             cascade_tier1_tok=cascade_tier1_tok,
             cascade_tier3_tok=cascade_tier3_tok,
             reasoning_audit_conf_thresh=reasoning_audit_conf_thresh,
+            long_audit_max_conf=long_audit_max_conf,
         )
 
 
@@ -3666,7 +3672,15 @@ async def _run_consensus_batch(
                     cand0.has_code and cand0.ast_ok and analyze_python_code(cand0.content).get("static_errors")
                 )
                 if tok0_est > tier3_lim and (s1_clean or s1_concluded or s1_code_static_err):
-                    if (cfg.long_band_audit or cfg.long_band_audit_fix_only or s1_code_static_err) and cand0.has_code and cand0.ast_ok:
+                    want_long_audit = bool(
+                        s1_code_static_err
+                        or s1_concluded
+                        or (
+                            (cfg.long_band_audit or cfg.long_band_audit_fix_only)
+                            and (cfg.long_audit_max_conf <= 0.0 or _deepconf_v2_score(cand0) < cfg.long_audit_max_conf)
+                        )
+                    )
+                    if want_long_audit and cand0.has_code and cand0.ast_ok:
                         audit_status, fixed_cand, _a_tok = await _run_static_code_audit(
                             serving_self, original_fn, request, raw_request, cand0,
                             is_chat=is_chat,
@@ -3684,7 +3698,7 @@ async def _run_consensus_batch(
                         else:
                             pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
                             streams_launched += 1
-                    elif (cfg.long_band_audit or cfg.long_band_audit_fix_only) and (not cand0.has_code) and cand0.answer is not None:
+                    elif want_long_audit and (not cand0.has_code) and cand0.answer is not None:
                         audit_status, fixed_cand, _a_tok = await _run_static_reasoning_audit(
                             serving_self, original_fn, request, raw_request, cand0,
                             is_chat=is_chat,
@@ -3705,7 +3719,7 @@ async def _run_consensus_batch(
                     pending.add(_spawn_stream(1, portfolio[1], is_rescue=True, cap_override=r_cap))
                     streams_launched += 1
                 elif (not s1_clean) and tok0_est > cfg.cascade_max_tok:
-                    pending.add(_spawn_stream(1, portfolio[1], is_rescue=True))
+                    pending.add(_spawn_stream(1, portfolio[1], is_rescue=True, cap_override=65536))
                     streams_launched += 1
                 else:
                     if s1_clean and tok0_est <= cfg.cascade_tier1_tok:
@@ -3717,7 +3731,12 @@ async def _run_consensus_batch(
                     elif cfg.rescue_cap_tok > 0:
                         r_cap = cfg.rescue_cap_tok
                     else:
-                        r_cap = min(98304, max(24576, 3 * tok0_est)) if s1_clean else 98304
+                        if s1_clean and tok0_est <= cfg.cascade_tier1_tok:
+                            r_cap = min(32768, max(8192, int(2.2 * tok0_est)))
+                        elif s1_clean:
+                            r_cap = min(65536, max(16384, int(2.0 * tok0_est)))
+                        else:
+                            r_cap = 65536
                     for i in range(1, target_k):
                         pending.add(_spawn_stream(i, portfolio[i], is_rescue=True, cap_override=r_cap))
                         streams_launched += 1
