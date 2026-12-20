@@ -55,6 +55,13 @@ class FamilyDetectionTest(unittest.TestCase):
         self.assertFalse(mistral5.runtime_enabled({"KAILLM_RUNTIME_FAMILY": "qwen4"}))
         self.assertFalse(mistral5.runtime_enabled({}))
 
+    def test_gguf_switch(self):
+        for value in ("1", "true", " ON ", "/models/x-00001-of-00002.gguf"):
+            self.assertTrue(mistral5.gguf_serving_enabled({"KAILLM_MISTRAL5_GGUF": value}), value)
+        for value in ("", "0", "false", "Off", "no"):
+            self.assertFalse(mistral5.gguf_serving_enabled({"KAILLM_MISTRAL5_GGUF": value}), value)
+        self.assertFalse(mistral5.gguf_serving_enabled({}))
+
     def test_params_detection_and_geometry(self):
         self.assertTrue(mistral5.is_mistral5_params(NANO_PARAMS))
         for missing in ("gdp", "dsa", "moe"):
@@ -281,6 +288,31 @@ class RegisterTest(unittest.TestCase):
                 patch.object(vllm_gguf_plugin, "_register_environment_variables",
                              side_effect=AssertionError("GGUF env registration must not run")):
             self.assertIs(vllm_gguf_plugin.register(), sentinel)
+
+    def test_gguf_switch_registers_the_gguf_loader_in_the_mistral5_branch(self):
+        import os
+
+        import vllm_gguf_plugin
+
+        sentinel = {"routed_experts_sm12x": "x"}
+        fake = types.ModuleType("vllm_gguf_plugin.mistral5.runtime_patches")
+        fake.install = lambda: sentinel
+        calls = []
+        serve = types.ModuleType("vllm_gguf_plugin.mistral5.serve")
+        serve.register = lambda: calls.append("mistral5_gguf")
+        base = {k: v for k, v in os.environ.items() if not k.startswith("KAILLM_")}
+        cases = (({"KAILLM_RUNTIME_FAMILY": "mistral5", "KAILLM_MISTRAL5_GGUF": "1"}, 1),
+                 ({"KAILLM_MISTRAL5_GGUF": "/models/x.gguf"}, 1),       # the GGUF switch implies the family
+                 ({"KAILLM_RUNTIME_FAMILY": "mistral5", "KAILLM_MISTRAL5_GGUF": "0"}, 0))
+        for env, registered in cases:
+            calls.clear()
+            with patch.dict(sys.modules, {"vllm_gguf_plugin.mistral5.runtime_patches": fake,
+                                          "vllm_gguf_plugin.mistral5.serve": serve}), \
+                    patch.dict("os.environ", {**base, **env}, clear=True), \
+                    patch.object(vllm_gguf_plugin, "_register_environment_variables",
+                                 side_effect=AssertionError("GGUF env registration must not run")):
+                self.assertIs(vllm_gguf_plugin.register(), sentinel)
+            self.assertEqual(calls, ["mistral5_gguf"] * registered, env)
 
 
 if __name__ == "__main__":
