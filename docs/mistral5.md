@@ -69,6 +69,9 @@ model card's sampling is temperature 1.0, top_p 1.0 and min_p 0.005.
 `kaillm serve` doesn't launch this family yet. It resolves models through
 `config.json`, and Mistral-format checkpoints don't have one.
 
+To serve a GGUF instead of the release checkpoint, see
+[Serving a GGUF](#serving-a-gguf).
+
 ## Validation
 
 These checks ran on RTX PRO 6000 Blackwell Server Edition GPUs (96 GB, driver
@@ -94,12 +97,84 @@ These checks ran on RTX PRO 6000 Blackwell Server Edition GPUs (96 GB, driver
   - Needles are retrieved at up to 250,000 tokens.
   - The FP8 KV cache holds 3.60 to 3.72 million tokens per GPU.
 
-## Quantized GGUFs (branch `mistral5-quant`, CPU only so far)
+## Quantized GGUFs
 
-The Dondon (stock GGML types) and Chimachima (`itq-moe`) quantizations of Mistral 5
-Nano are GGUF files with architecture `mistral5`, written by m5-forge. llama.cpp's
-`mistral5` graph reads them directly. Two CPU-tested pieces in
-`vllm_gguf_plugin/mistral5` prepare their serving here:
+kaiLLM serves Mistral 5 GGUFs on the fork through a `mistral5_gguf` quantization
+config and model loader (`vllm_gguf_plugin/mistral5/serve.py`). Two GGUF layouts
+load:
+
+- `mistral5`, written by m5-forge: the Dondon (stock GGML types) and Chimachima
+  (`itq-moe`) quantizations;
+- `nemochonk`, upstream llama.cpp's layout: the public GGUFs, and m5-forge's
+  `nemochonk` copies of its own files.
+
+### Serving a GGUF
+
+1. Make a serve dir from the release checkpoint, in the fork's environment
+   (`serve.py` imports vLLM):
+
+   ```python
+   from vllm_gguf_plugin.mistral5.serve import make_serve_dir
+   make_serve_dir("/path/to/NemoChonk-Nano-95B-A7B-Preview", "/path/to/serve-dir",
+                  gguf="/path/to/model.gguf")
+   ```
+
+   The serve dir holds the release `params.json` without `quantization`,
+   `converted` and `vision_encoder`, a link to `tekken.json`, and
+   `kaillm-gguf.json`, which records the GGUF by absolute path. For a split GGUF,
+   pass any part: every part is recorded.
+2. Serve it:
+
+   ```bash
+   export KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 PYTHONPATH=/path/to/kaillm-runtime
+   python -m vllm.entrypoints.cli.main serve /path/to/serve-dir \
+     --served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview \
+     --tokenizer-mode mistral --config-format mistral \
+     --load-format mistral5_gguf --quantization mistral5_gguf \
+     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
+     --max-model-len 262144
+   ```
+
+With `KAILLM_MISTRAL5_GGUF` set, the plugin registers the config and the loader
+in every vLLM process, the CLI's argument parser included. It also installs the
+Mistral 5 patches, even without `KAILLM_RUNTIME_FAMILY`. The value `1` (or
+`true`, `yes`, `on`) serves the GGUF that the serve dir records, and a path
+serves that GGUF. `0`, `false`, `no` and `off` turn GGUF serving off. The
+loader skips MTP drafter tensors, so serve without `--speculative-config`.
+
+The loader keeps every tensor in its GGUF type:
+
+- Every matmul tensor stays in its stored type on the GPU and runs through
+  kaiLLM's GGUF linear dispatch (`linear.gguf_linear`). This covers the linears
+  of the fork's quant config, the fork's unquantized GDP `w_decay_beta` and
+  indexer `wk_weights_proj`, the head (FP32 logits) and the router (an FP32 GEMM
+  on its stored type).
+- The routed experts run on kaiLLM's GPU expert stages (`Relu2Experts`, below)
+  after the fork's own routing.
+- Float parameters (norms, the GDP convolutions, the connection logits, the
+  router bias, `A_log` and `dt_bias`) load through the fork's `load_weights`.
+- `token_embd` is a BF16 table in pinned host memory, outside the on-GPU bytes,
+  that the GPU gathers rows from. A BF16 table keeps its bytes. Any other type
+  is dequantized once at load, on the CPU with gguf-py, and rounded to BF16, the
+  fork's embedding dtype.
+- `KAILLM_MISTRAL5_DECODE_BF16=1` decodes every non-expert matmul tensor to BF16
+  at load, for comparison.
+
+Each load writes one `kaiLLM mistral5_gguf load: {...}` line to the server log:
+the GGUF, its architecture and number of parts, the tensors placed per kind,
+their types, the embedding type and the CUDA bytes per kind, plus the inverse
+transform counts of a `nemochonk` file.
+
+On a mini `mistral5` GGUF at the release's per-layer shapes (m5-forge
+`scripts/gpu/serve_check.py`), the served model matches the m5-forge kaiLLM
+student at every block, within the student's own prefill-versus-decode rounding,
+in eager mode and with CUDA graphs.
+
+### m5-forge GGUFs (`mistral5`)
+
+m5-forge writes its quantizations with architecture `mistral5`. llama.cpp's
+`mistral5` graph reads them directly. Two modules in `vllm_gguf_plugin/mistral5`
+map them to the fork:
 
 - **`gguf_weights`** maps a `mistral5` GGUF back to the release checkpoint's names
   and values:
@@ -113,8 +188,9 @@ Nano are GGUF files with architecture `mistral5`, written by m5-forge. llama.cpp
     sublayer, as the checkpoint does.
   - It decodes routed experts one at a time.
 
-  `GGUFRelease(path).get(name)` is lazy; `release_tensors(path)` iterates over
-  every tensor.
+  `open_release(path)` returns the view for the file's architecture.
+  `GGUFRelease(path).get(name)` is lazy, and `release_tensors(path)` iterates
+  over every tensor of either layout.
 - **`experts`** builds the non-gated, tanh-clamped squared-ReLU routed experts
   (`relu(16 tanh(x / 16))^2`, no gate projection) from two kaiLLM expert stages:
   - `ffn_up_exps` (w1 `[E, F, L]`, read by every slot of a token);
@@ -139,18 +215,81 @@ converter and exporters:
 - llama.cpp's logits on a Dondon GGUF are within a median 2% of the student's,
   against a 10% quantization gap to the teacher.
 
-**Serving with the fork (not done; needs a GPU).**
+### Public GGUFs (`nemochonk`)
 
-1. Load the GGUF in place of `--load-format mistral`: `GGUFRelease` yields the
-   names that the fork's `load_weights` expects.
-2. Replace each `MistralLatentMoE.experts` (a FusedMoE with
-   `CLAMPED_RELU2_NO_MUL`) with `Relu2Experts.forward_routed`, with
-   `round_dtype=torch.bfloat16` to match the fork's activation rounding. Keep
-   the fork's router, latent down/up projections, latent norm and shared
-   expert.
-3. Serve the dense matrices either as plain BF16/F16 linears or through kaiLLM's
-   GGUF linear methods. Several fork linears are MXFP8 + qscale today, so their
-   quant config must be switched off for a GGUF load.
-4. Check the GPU kernels of the stages for Mistral 5's shapes (L = 768,
-   F = 4096, 512 experts, top-10). The Inkling kernels were tuned for other
-   shapes, so some paths fall back to the generic kernels.
+The public Mistral 5 Nano GGUFs come from llama.cpp's converter and
+`llama-quantize`, with architecture `nemochonk`. `open_release` gives them
+`nemochonk_view.NemochonkRelease`, which reads the file in place and gives the
+loader the same release names, row order and values as the `mistral5` view.
+Nothing is converted or re-quantized.
+
+- **Names.** The parts of `attn_qkv_gate` and `ssm_beta_alpha` are separate
+  tensors: `attn_q`, `attn_k`, `attn_v` and `attn_gate`, and `ssm_alpha` and
+  `ssm_beta`. Each one is a part of the fork's fused module in its own GGML
+  type, so a group of mixed types loads as it is. `ssm_out` is `attn_output`,
+  the MoE shortcut norm is `ffn_pre_exp_norm`, and the latent projections are
+  `ffn_latent_down` and `ffn_latent_up`.
+- **Row order.** `attn_k`, `attn_v`, `ssm_beta` and the k and v channels of
+  `ssm_conv1d` are stored update-major (update, then head). The view reads them
+  back head-major: a row gather on the stored bytes for a matrix (with the row
+  scale of a scaled type), and a channel gather for the convolution.
+- **Values.** The converter computes the connection factors in F32: read =
+  σ(x), write = 2σ(x), and retain = 1 − max_forget·σ(−x) on the diagonal of
+  `hc_*_mix`. It stores `ssm_a` = −exp(A_log). The view inverts these in
+  float64. Where the BF16 value of the result gives the stored factor back
+  exactly through the same F32 formula, the view takes it as the checkpoint's
+  own BF16 parameter. Elsewhere, such as a factor stored in a BF16 or F16 mix
+  tensor, the view keeps the float32 inverse. A factor on the edge of its range
+  saturates at |x| = 30, and one more than 0.05 outside its range is refused.
+  The file doesn't store `max_forget`, so it comes from the model config. The
+  `mistral5` view's values are unchanged.
+- **Metadata.** The layout comes from the `nemochonk.*` keys. The loader refuses
+  a file whose keys don't match the serve dir's `params.json`
+  (`hparam_mismatches`).
+- **Shapes.** llama.cpp's writer pads shapes to four dimensions with ones, and
+  one public file mixes two- and four-dimension tensors. `gguf_weights.ggml_ne`
+  and the expert stages drop the padding.
+- **Split files.** A `gguf-split` file opens from any part. `SplitReader` reads
+  every part, checks `split.no`, `split.count` and `split.tensors.count`, and
+  serves the tensors of all the parts.
+
+The 15 public files in the test data use these types:
+
+| Tensors | Types |
+|---|---|
+| Routed experts | IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, Q4_K, MXFP4 |
+| Head | BF16, Q5_K, Q6_K, Q8_0 |
+| `token_embd` | BF16, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 |
+| Router | F32 |
+| Connection factors | BF16, F16, F32 |
+| Other tensors | BF16, F32, IQ1_S, IQ2_XXS, IQ4_XS, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 |
+
+Every routed-expert type runs on kaiLLM's GGML expert kernel (`gguf-moe-cuda`;
+the packed IQ expert kernels take at most 128 experts). Every other matrix type
+runs through the linear dispatch.
+
+`tests/test_mistral5_public_gguf_cpu.py` runs on the CPU:
+
+- m5-forge's `nemochonk.convert` writes a tiny model in both layouts, whole and
+  split. Both views give the same names and part bytes, and equal values after
+  the same BF16 snap.
+- The tensor tables of the 15 public GGUFs
+  (`tests/data/mistral5_public_ggufs.json`: names, types, shapes and key-values,
+  without weights) give a complete load plan with the release checkpoint's names
+  and shapes, and every type routes to a kaiLLM kernel.
+  `KAILLM_M5_NEMOCHONK_HEADERS=<path>[:<path>...]` adds other files, read from a
+  copy of their header.
+- The `token_embd` decode matches gguf-py for Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, BF16,
+  F16 and F32.
+- Other tests cover split files, the hyperparameter check, the inverse
+  transforms and the serve dir record.
+
+Six of the public files, two of them split, were also checked on the CPU from
+the files themselves. Each view opens, inverts its factors to finite values and
+gathers the GDP rows, and a Q3_K `token_embd` decodes as gguf-py does. Most F32
+factors come back BF16-exact, and factors stored in BF16 or F16 keep the
+float32 inverse.
+
+**Not yet run on a GPU:** the `nemochonk` view, split files, a non-BF16
+`token_embd`, mixed-type parts, and the public files' expert and matrix types at
+Mistral 5's shapes (512 experts, L = 768, F = 4096).
