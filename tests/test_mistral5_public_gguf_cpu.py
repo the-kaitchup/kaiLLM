@@ -446,34 +446,90 @@ def test_split_gguf_reads_every_part(tmp_path):
         gw.open_gguf(parts[0])
 
 
-def test_serve_dir_records_the_gguf(tmp_path, monkeypatch):
+@pytest.fixture
+def serve_case(tmp_path, monkeypatch):
+    """(serve module, release dir, the parts of a split GGUF, a single-file GGUF), KAILLM_* cleared."""
     pytest.importorskip("vllm.model_executor.model_loader.base_loader")
     from vllm_gguf_plugin.mistral5 import serve
 
+    for k in (serve.ENV_GGUF, serve.ENV_BF16, "VLLM_DISABLE_COMPILE_CACHE"):
+        monkeypatch.delenv(k, raising=False)
     release = tmp_path / "release"
     release.mkdir()
     (release / "params.json").write_text(json.dumps({"dim": 8, "quantization": {"x": 1}, "converted": {"y": 2},
                                                      "vision_encoder": {"z": 3}}))
     (release / "tekken.json").write_text("{}")
     write_gguf(tmp_path / "g.gguf", {f"t{i}": np.zeros((2, 4), np.float32) for i in range(3)}, split_max_tensors=2)
-    parts = sorted(tmp_path.glob("g-*-of-*.gguf"))
+    write_gguf(tmp_path / "other.gguf", {"t0": np.zeros((2, 4), np.float32)})
+    return serve, release, sorted(tmp_path.glob("g-*-of-*.gguf")), tmp_path / "other.gguf"
+
+
+def test_serve_dir_records_the_gguf(serve_case, tmp_path, monkeypatch):
+    serve, release, parts, _ = serve_case
     out = serve.make_serve_dir(release, tmp_path / "serve", gguf=parts[0])
     assert json.loads((out / "params.json").read_text()) == {"dim": 8}
     assert (out / "tekken.json").resolve() == (release / "tekken.json").resolve()
     record = json.loads((out / serve.SERVE_RECORD).read_text())
-    assert record == {"gguf": str(parts[0]), "parts": [str(p) for p in parts]}
+    files = [[p.stat().st_size, p.stat().st_mtime_ns] for p in parts]
+    assert record == {"gguf": str(parts[0]), "parts": [str(p) for p in parts], "files": files, "decode_bf16": False}
+    assert serve.make_serve_dir(release, out, gguf=parts[1]) == out                # the same GGUF again: unchanged
+    assert json.loads((out / serve.SERVE_RECORD).read_text()) == record
     monkeypatch.setenv(serve.ENV_GGUF, "1")
     assert serve._gguf_path(out) == str(parts[0]) and serve.M5GGUFConfig().gguf is None
     with pytest.raises(ValueError):
         serve._gguf_path(tmp_path)                      # no record there
-    monkeypatch.setenv(serve.ENV_GGUF, str(parts[1]))
-    assert serve._gguf_path(out) == str(parts[1]) == serve.M5GGUFConfig().gguf
+    monkeypatch.setenv(serve.ENV_GGUF, str(parts[1]))   # a path naming the recorded GGUF (any part)
+    assert serve._gguf_path(out) == str(parts[0]) and serve.M5GGUFConfig().gguf == str(parts[1])
     serve.make_serve_dir(release, tmp_path / "plain")
     assert not (tmp_path / "plain" / serve.SERVE_RECORD).exists()
     serve.register()
     serve.register()                                    # once per process
     from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS
     assert QUANTIZATION_METHODS.count(serve.QUANT) == 1
+
+
+def test_a_serve_dir_serves_one_gguf_in_one_decode_mode(serve_case, tmp_path, monkeypatch):
+    """vLLM caches the compiled model per serve dir, with each part's GGML type and shape and the decode mode as
+    constants: a serve dir is bound to its GGUF, unchanged, in its decode mode."""
+    serve, release, parts, other = serve_case
+    out = serve.make_serve_dir(release, tmp_path / "serve", gguf=parts[0])
+    record = (out / serve.SERVE_RECORD).read_text()
+    for path, bf16 in ((other, False), (parts[0], True)):                         # make_serve_dir refuses to rebind
+        with pytest.raises(ValueError, match="one serve dir per GGUF"):
+            serve.make_serve_dir(release, out, gguf=path, decode_bf16=bf16)
+        assert (out / serve.SERVE_RECORD).read_text() == record
+    monkeypatch.setenv(serve.ENV_GGUF, str(other))                                # the loader: another GGUF
+    with pytest.raises(ValueError, match="one serve dir per GGUF"):
+        serve._gguf_path(out, compile_cache=False)
+    monkeypatch.setenv(serve.ENV_GGUF, "1")
+    monkeypatch.setenv(serve.ENV_BF16, "1")                                       # another decode mode
+    with pytest.raises(ValueError, match="one serve dir per decode mode"):
+        serve._gguf_path(out)
+    bf16_dir = serve.make_serve_dir(release, tmp_path / "serve-bf16", gguf=parts[0], decode_bf16=True)
+    assert serve._gguf_path(bf16_dir) == str(parts[0])
+    monkeypatch.delenv(serve.ENV_BF16)
+    with pytest.raises(ValueError, match="one serve dir per decode mode"):
+        serve._gguf_path(bf16_dir)
+    st = parts[1].stat()                                                          # a part rewritten in place
+    os.utime(parts[1], ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    with pytest.raises(ValueError, match="changed"):
+        serve._gguf_path(out)
+    with pytest.raises(ValueError, match="one serve dir per GGUF"):
+        serve.make_serve_dir(release, out, gguf=parts[0])
+    assert serve._gguf_path(serve.make_serve_dir(release, tmp_path / "serve-new", gguf=parts[0])) == str(parts[0])
+
+
+def test_an_unrecorded_gguf_path_needs_the_compile_cache_off(serve_case, tmp_path, monkeypatch):
+    serve, release, parts, other = serve_case
+    plain = serve.make_serve_dir(release, tmp_path / "plain")
+    monkeypatch.setenv(serve.ENV_GGUF, str(other))
+    with pytest.raises(ValueError, match="compiled-model cache"):
+        serve._gguf_path(plain, compile_cache=True)
+    assert serve._gguf_path(plain, compile_cache=False) == str(other)
+    assert serve._compile_cached(SimpleNamespace(enforce_eager=False))            # no vLLM config set: the model's
+    assert not serve._compile_cached(SimpleNamespace(enforce_eager=True))
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
+    assert not serve._compile_cached(SimpleNamespace(enforce_eager=False))
 
 
 # ---- T1: a tiny model in both layouts (m5-forge) ------------------------------------------------------------------

@@ -121,8 +121,9 @@ load:
 
    The serve dir holds the release `params.json` without `quantization`,
    `converted` and `vision_encoder`, a link to `tekken.json`, and
-   `kaillm-gguf.json`, which records the GGUF by absolute path. For a split GGUF,
-   pass any part: every part is recorded.
+   `kaillm-gguf.json`, which records the GGUF: every part by absolute path (for
+   a split GGUF, pass any part), each part's size and modification time, and the
+   decode mode (`decode_bf16=False` by default).
 2. Serve it:
 
    ```bash
@@ -138,9 +139,31 @@ load:
 With `KAILLM_MISTRAL5_GGUF` set, the plugin registers the config and the loader
 in every vLLM process, the CLI's argument parser included. It also installs the
 Mistral 5 patches, even without `KAILLM_RUNTIME_FAMILY`. The value `1` (or
-`true`, `yes`, `on`) serves the GGUF that the serve dir records, and a path
-serves that GGUF. `0`, `false`, `no` and `off` turn GGUF serving off. The
-loader skips MTP drafter tensors, so serve without `--speculative-config`.
+`true`, `yes`, `on`) serves the GGUF that the serve dir records. A path must
+name that GGUF. On a serve dir without a record, a path is served only when vLLM
+can't reuse a compiled model (see below). `0`, `false`, `no` and `off` turn GGUF
+serving off. The loader skips MTP drafter tensors, so serve without
+`--speculative-config`.
+
+**One serve dir per GGUF and decode mode.** vLLM caches the compiled model
+(torch.compile, AOT by default) under a key made of the serve dir's path and its
+own settings. The GGUF is not part of the key. The compiled model holds each
+linear part's GGML type, rows and columns, and the decode mode, as constants,
+and nothing checks them when vLLM loads it again. A second GGUF served from the
+same serve dir would run on the first one's compiled model. So the record binds
+a serve dir to one GGUF:
+
+- `make_serve_dir` refuses to bind a recorded dir to another GGUF, a changed
+  file or another decode mode. Making the same one again changes nothing.
+- The loader refuses a `KAILLM_MISTRAL5_GGUF` path that names another GGUF, a
+  part whose size or modification time changed, and a
+  `KAILLM_MISTRAL5_DECODE_BF16` setting that differs from the record.
+- Without a record, the loader serves a `KAILLM_MISTRAL5_GGUF` path only with
+  `enforce_eager` (or compilation mode none) or `VLLM_DISABLE_COMPILE_CACHE=1`.
+
+The cache outlives the serve dir. Never give a serve dir's path to another GGUF
+while the cache (`VLLM_CACHE_ROOT`) is kept, even after deleting the dir: name
+serve dirs after their GGUF, for example its sha256.
 
 The loader keeps every tensor in its GGUF type:
 
@@ -158,12 +181,14 @@ The loader keeps every tensor in its GGUF type:
   is dequantized once at load, on the CPU with gguf-py, and rounded to BF16, the
   fork's embedding dtype.
 - `KAILLM_MISTRAL5_DECODE_BF16=1` decodes every non-expert matmul tensor to BF16
-  at load, for comparison.
+  at load, for comparison. It needs its own serve dir,
+  `make_serve_dir(..., decode_bf16=True)`.
 
 Each load writes one `kaiLLM mistral5_gguf load: {...}` line to the server log:
-the GGUF, its architecture and number of parts, the tensors placed per kind,
-their types, the embedding type and the CUDA bytes per kind, plus the inverse
-transform counts of a `nemochonk` file.
+the GGUF, its architecture and number of parts, the decode mode, the tensors
+placed per kind, their types, the embedding type and the CUDA bytes per kind.
+For a `nemochonk` file it adds the counts of the inverse transforms (`snap`,
+below).
 
 On a mini `mistral5` GGUF at the release's per-layer shapes (m5-forge
 `scripts/gpu/serve_check.py`), the served model matches the m5-forge kaiLLM

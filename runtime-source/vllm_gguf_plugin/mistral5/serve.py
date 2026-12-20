@@ -8,7 +8,7 @@ or split (`gguf-split` parts, given the first).
         --config-format mistral --load-format mistral5_gguf --quantization mistral5_gguf ...
 
 With KAILLM_MISTRAL5_GGUF set, the plugin's `register()` registers the `mistral5_gguf` quantization config and model
-loader in every vLLM process (the CLI's parser included).  Its value is "1" (serve the GGUF the serve dir names,
+loader in every vLLM process (the CLI's parser included).  Its value is "1" (serve the GGUF the serve dir records,
 `kaillm-gguf.json`) or a GGUF path (in process: `serve.register()`, then `LLM(model=<serve dir>,
 tokenizer_mode="mistral", config_format="mistral", load_format="mistral5_gguf", quantization="mistral5_gguf")`).
 
@@ -16,6 +16,16 @@ The serve dir holds the release params.json without `quantization` and `converte
 packed-MXFP4 experts recipe, from which the fork infers its own quantization config) and `vision_encoder`
 (text-only `MistralLarge5ForCausalLM`), plus tekken.json (`make_serve_dir`).  A nemochonk file's key-values must
 match that params.json (`nemochonk_view.hparam_mismatches`).
+
+One serve dir per GGUF and decode mode.  vLLM keys the compiled model it caches (torch.compile, AOT by default) by
+the serve dir's path and its own settings, not by the GGUF; the compiled model holds each linear part's GGML type,
+rows and columns, and the decode mode, as constants, and nothing checks them when it is loaded again.  So the record
+(`make_serve_dir(..., gguf=)`) binds a serve dir to one GGUF: its parts, their [size, mtime_ns] and the decode mode.
+`make_serve_dir` refuses to bind a recorded dir to anything else, and the loader refuses a GGUF, a changed file or a
+decode mode that differs from the record.  A path in KAILLM_MISTRAL5_GGUF must name the recorded GGUF; on a serve dir
+without a record it is served only when vLLM cannot reuse a compiled model (`enforce_eager` or compilation mode
+none, or VLLM_DISABLE_COMPILE_CACHE=1).  Never give a serve dir's path to another GGUF while the compile cache
+(VLLM_CACHE_ROOT) lives, even after deleting the dir: name serve dirs by their GGUF (e.g. its sha256).
 
 Every tensor stays in its GGUF type; nothing is decoded to BF16 at load and no stored type is degraded (parent,
 2026-12-18):
@@ -61,7 +71,7 @@ ENV_GGUF = "KAILLM_MISTRAL5_GGUF"     # "1": the serve dir's GGUF (SERVE_RECORD)
 ENV_BF16 = "KAILLM_MISTRAL5_DECODE_BF16"
 BF16 = 30
 SERVE_DROP = ("quantization", "converted", "vision_encoder")    # params.json keys a GGUF serve dir leaves out
-SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's GGUF (make_serve_dir(..., gguf=...))
+SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's GGUF (make_serve_dir(..., gguf=...)): `gguf_record`
 STATS: dict = {}                      # what the loader placed where, and the CUDA bytes per kind
 _REGISTERED = False
 
@@ -76,20 +86,82 @@ def _env_gguf() -> str | None:
     return v
 
 
-def _gguf_path(model_dir: str | os.PathLike | None = None) -> str:
-    """The GGUF to serve: KAILLM_MISTRAL5_GGUF's path, else the one the serve dir records."""
-    p = _env_gguf()
-    if p:
-        return p
-    record = None if model_dir is None else Path(model_dir) / SERVE_RECORD
-    if record is not None and record.is_file():
-        return str(json.loads(record.read_text())["gguf"])
-    raise ValueError(f"{QUANT}: set {ENV_GGUF} to the GGUF, or serve a dir made by make_serve_dir(..., gguf=...) "
-                     f"with {ENV_GGUF}=1")
-
-
 def _decode_bf16() -> bool:
     return os.environ.get(ENV_BF16, "0") not in ("", "0")
+
+
+def gguf_record(gguf: str | os.PathLike, decode_bf16: bool = False) -> dict:
+    """The serve dir record of a GGUF (a file, or any part of a split GGUF): every part by absolute path, each part's
+    [size, mtime_ns] (a file rewritten in place shows there) and the decode mode."""
+    from . import gguf_weights as gw
+
+    parts = gw.gguf_parts(os.path.abspath(gguf))
+    files = [[int(st.st_size), int(st.st_mtime_ns)] for st in map(os.stat, parts)]
+    return {"gguf": parts[0], "parts": parts, "files": files, "decode_bf16": bool(decode_bf16)}
+
+
+def read_record(model_dir: str | os.PathLike | None) -> dict | None:
+    """A serve dir's record (`kaillm-gguf.json`), or None."""
+    path = None if model_dir is None else Path(model_dir) / SERVE_RECORD
+    if path is None or not path.is_file():
+        return None
+    record = json.loads(path.read_text())
+    if not isinstance(record, dict) or not isinstance(record.get("parts"), list):
+        raise ValueError(f"{path}: not a {QUANT} serve record")
+    return record
+
+
+def _same_files(a: list, b: list) -> bool:
+    return [os.path.realpath(p) for p in a] == [os.path.realpath(p) for p in b]
+
+
+def _gguf_path(model_dir: str | os.PathLike | None = None, compile_cache: bool = True) -> str:
+    """The GGUF a serve dir serves: the one its record names (KAILLM_MISTRAL5_GGUF=1, or a path naming that GGUF),
+    unchanged since (same [size, mtime_ns]) and in the recorded decode mode; without a record, KAILLM_MISTRAL5_GGUF's
+    path, refused when ``compile_cache`` (vLLM may reuse a model compiled for another GGUF served from this dir)."""
+    from . import gguf_weights as gw
+
+    env, record = _env_gguf(), read_record(model_dir)
+    if record is None:
+        if env is None:
+            raise ValueError(f"{QUANT}: set {ENV_GGUF} to the GGUF, or serve a dir made by "
+                             f"make_serve_dir(..., gguf=...) with {ENV_GGUF}=1")
+        if compile_cache:
+            raise ValueError(f"{QUANT}: {ENV_GGUF}={env} on {model_dir}, a serve dir without {SERVE_RECORD}: vLLM "
+                             f"keys its compiled-model cache by the serve dir, not by the GGUF, and would reuse a "
+                             f"model compiled for another GGUF.  Make a serve dir for this GGUF "
+                             f"(make_serve_dir(<release>, <dir>, gguf=...)) and serve it with {ENV_GGUF}=1, or run "
+                             f"without the compile cache (enforce_eager, or VLLM_DISABLE_COMPILE_CACHE=1)")
+        return env
+    bf16 = bool(record.get("decode_bf16", False))
+    where = f"{model_dir} serves {record['parts']} (decode_bf16={bf16})"
+    if env is not None and not _same_files(gw.gguf_parts(os.path.abspath(env)), record["parts"]):
+        raise ValueError(f"{QUANT}: {ENV_GGUF}={env} is not the GGUF {where}: one serve dir per GGUF")
+    if bf16 != _decode_bf16():
+        raise ValueError(f"{QUANT}: {ENV_BF16}={os.environ.get(ENV_BF16)!r}, and {where}: one serve dir per decode "
+                         f"mode (make_serve_dir(..., decode_bf16=...))")
+    now = gguf_record(record["parts"][0], bf16)
+    if not _same_files(now["parts"], record["parts"]) or now["files"] != record.get("files"):
+        raise ValueError(f"{QUANT}: the GGUF changed since {where} was recorded ([size, mtime_ns] "
+                         f"{record.get('files')} -> {now['files']}): make a serve dir for the new file")
+    return str(record["gguf"])
+
+
+def _compile_cached(model_config=None) -> bool:
+    """Whether vLLM may load this model's compiled form from its cache: a torch.compile mode (not `enforce_eager` /
+    compilation mode none) with the compile cache on (VLLM_DISABLE_COMPILE_CACHE unset)."""
+    from vllm import envs
+
+    if envs.VLLM_DISABLE_COMPILE_CACHE:
+        return False
+    try:
+        from vllm.config import CompilationMode, get_current_vllm_config_or_none
+        cfg = get_current_vllm_config_or_none()
+    except ImportError:                                     # pragma: no cover - other vLLM versions
+        cfg = None
+    if cfg is not None and getattr(cfg, "compilation_config", None) is not None:
+        return cfg.compilation_config.mode != CompilationMode.NONE
+    return not bool(getattr(model_config, "enforce_eager", False))
 
 
 def _count(kind: str, nbytes: int) -> None:
@@ -324,11 +396,22 @@ def _cuda_bytes() -> int:
     return int(torch.cuda.memory_allocated())
 
 
-def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None = None) -> Path:
+def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None = None,
+                   decode_bf16: bool = False) -> Path:
     """A fork model dir for a GGUF: the release params.json without `quantization`, `converted` and
     `vision_encoder`; tekken.json.  ``gguf`` (a file, or any part of a split GGUF): recorded in `kaillm-gguf.json`
-    (absolute paths of every part), the GGUF the loader serves under KAILLM_MISTRAL5_GGUF=1."""
+    (``gguf_record``: every part by absolute path, their [size, mtime_ns], ``decode_bf16``), the GGUF the loader
+    serves under KAILLM_MISTRAL5_GGUF=1, in that decode mode (KAILLM_MISTRAL5_DECODE_BF16).  A dir that records
+    another GGUF, a changed file or another decode mode is refused (one serve dir per GGUF and decode mode: vLLM's
+    compiled-model cache is keyed by the serve dir); making the same one again changes nothing."""
     release, out = Path(release), Path(out)
+    record = None if gguf is None else gguf_record(gguf, decode_bf16)
+    old = read_record(out) if out.is_dir() else None
+    if record is not None and old is not None and not (
+            _same_files(old["parts"], record["parts"]) and old.get("files") == record["files"]
+            and old.get("decode_bf16") == record["decode_bf16"]):
+        raise ValueError(f"{out} records {old}, not {record}: one serve dir per GGUF and decode mode (vLLM keys "
+                         f"its compiled-model cache by the serve dir); make another serve dir")
     out.mkdir(parents=True, exist_ok=True)
     p = json.loads((release / "params.json").read_text())
     for k in SERVE_DROP:
@@ -337,10 +420,8 @@ def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None
     tok = out / "tekken.json"
     if not tok.exists() and (release / "tekken.json").exists():
         tok.symlink_to(release / "tekken.json")
-    if gguf is not None:
-        from . import gguf_weights as gw
-        parts = gw.gguf_parts(os.path.abspath(gguf))
-        (out / SERVE_RECORD).write_text(json.dumps({"gguf": parts[0], "parts": parts}, indent=1))
+    if record is not None and old is None:
+        (out / SERVE_RECORD).write_text(json.dumps(record, indent=1))
     return out
 
 
@@ -377,7 +458,7 @@ class M5Loader(BaseModelLoader):
         STATS.clear()
         cfg = model.config
         model_dir = getattr(model_config, "model", None)
-        gguf_file = _gguf_path(model_dir)
+        gguf_file = _gguf_path(model_dir, compile_cache=_compile_cached(model_config))
         view = gw.open_release(gguf_file, max_forget=getattr(cfg, "wide_residual_max_forget", None))
         _check_params(view, model_dir, gguf_file)
         M5Loader.VIEW = view
@@ -522,8 +603,8 @@ def _type_counts(view) -> dict:
 
 def _log_load() -> None:
     from vllm.logger import init_logger
-    s = {k: STATS.get(k) for k in ("gguf", "gguf_arch", "gguf_parts", "placed", "types", "snap", "embedding_type",
-                                   "cuda_bytes")}
+    s = {k: STATS.get(k) for k in ("gguf", "gguf_arch", "gguf_parts", "decode_bf16", "placed", "types", "snap",
+                                   "embedding_type", "cuda_bytes")}
     init_logger("vllm.kaillm.mistral5").info("kaiLLM mistral5_gguf load: %s", json.dumps(s, default=str))
 
 
