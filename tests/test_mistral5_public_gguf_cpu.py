@@ -153,7 +153,7 @@ def role(view, gname: str) -> str:
         return "head"
     if view.release_names_of(gname)[0].endswith(".gate.weight"):
         return "router"
-    if view.matmul_rows(gname) is not None and len(view.tensors[gname].shape) == 2:
+    if view.matmul_rows(gname) is not None and len(gw.ggml_ne(view.tensors[gname])) == 2:   # 4 dims as stored
         return "linear"
     return "float"
 
@@ -228,6 +228,10 @@ def test_public_files_route_every_type_to_a_kaillm_kernel(routes):
     assert set(seen["experts"]) == {"IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K", "Q4_K",
                                     "MXFP4"}
     assert set(seen["experts"].values()) == {"gguf-moe-cuda"}
+    # every matmul type (check_plan: each tensor on a kaiLLM linear kernel path)
+    assert set(seen["linear"]) == {"BF16", "F32", "IQ1_S", "IQ2_XXS", "IQ4_XS", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}
+    assert set(seen["head"]) == {"BF16", "Q5_K", "Q6_K", "Q8_0"} and set(seen["router"]) == {"F32"}
+    assert set(seen["float"]) == {"BF16", "F16", "F32"}         # norms, conv, factors, biases: no quantized type
     assert set(seen["embedding"]) == {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"}
 
 
@@ -252,6 +256,29 @@ def test_hparam_mismatch_is_reported():
     p = json.loads(json.dumps(FIXTURE["params"]))
     p["gdp"]["num_householder"] = 4                    # upstream hard-codes 3
     assert any("householder" in b for b in nv.hparam_mismatches(FIXTURE["kv"], p))
+
+
+@pytest.mark.parametrize("change, key", [
+    ({"nemochonk.expert_gating_func": 1}, "expert_gating_func"),        # softmax: the fork routes with sigmoid
+    ({"nemochonk.expert_gating_func": None}, "expert_gating_func"),     # llama.cpp requires it
+    ({"nemochonk.expert_weights_norm": False}, "expert_weights_norm"),  # the fork always renormalizes the top k
+    ({"nemochonk.expert_weights_norm": None}, "expert_weights_norm"),
+    ({"nemochonk.ssm.decay_min": -5.0}, "decay_min"),                   # upstream clamps the decay, Nano does not
+])
+def test_routing_and_decay_mismatches_are_reported(change, key):
+    assert FIXTURE["kv"]["nemochonk.expert_gating_func"] == nv.GATING_SIGMOID
+    kv = {k: v for k, v in {**FIXTURE["kv"], **change}.items() if v is not None}
+    bad = nv.hparam_mismatches(kv, FIXTURE["params"])
+    assert len(bad) == 1 and key in bad[0], bad
+
+
+def test_decay_bound_is_compared_with_the_release():
+    p = json.loads(json.dumps(FIXTURE["params"]))
+    p["gdp"]["decay"] = {"activation": "softplus", "lower_bound": -5.0}
+    assert nv.hparam_mismatches({**FIXTURE["kv"], "nemochonk.ssm.decay_min": -5.0}, p) == []
+    assert len(nv.hparam_mismatches(FIXTURE["kv"], p)) == 1                         # the GGUF does not clamp
+    assert len(nv.hparam_mismatches({**FIXTURE["kv"], "nemochonk.ssm.decay_min": -4.0}, p)) == 1
+    assert nv.hparam_mismatches({**FIXTURE["kv"], "nemochonk.ssm.decay_min": 0.0}, FIXTURE["params"]) == []
 
 
 def read_header(path: Path, limit: int = 256 << 20):
@@ -331,12 +358,12 @@ def test_snap_gives_back_the_checkpoint_parameters(kind):
     (name, got), = nv.transform((kind, "p"), upstream_factor(kind, x, 0.1), gw.Layout((), (), (), 0, 1, 1, 1, 1, 0.1),
                                 stats)
     assert got.dtype == torch.float32 and torch.equal(got, x.float())
-    assert stats[kind] == [x.numel(), 0, 0]
+    assert stats[kind] == {"bf16": x.numel(), "f32": 0, "edge": 0, "clamped": 0, "max_delta": 0.0}
 
 
 def test_rounded_factors_keep_the_file_value():
     """A mix stored in BF16 (some public files): no BF16 parameter gives it back, the float32 inverse does; a
-    retention rounded to 1.0 saturates and still gives 1.0; a factor far outside its range is refused."""
+    retention rounded to 1.0 sits on the edge and still gives 1.0; a factor far outside its range is refused."""
     g = torch.Generator().manual_seed(4)
     x = torch.randn(2048, generator=g).to(torch.bfloat16)
     x = torch.cat([x, torch.tensor([4.6, 9.0, 20.0], dtype=torch.bfloat16)])    # 1 - 0.1 sigmoid(-x) -> BF16 1.0
@@ -346,8 +373,9 @@ def test_rounded_factors_keep_the_file_value():
     assert bool(torch.isfinite(got).all()) and float(got.abs().max()) <= nv.LOGIT_BOUND
     back = nv.forward("hc_mix", got, 0.1)
     stored = torch.diagonal(mix)
-    assert float((back - stored).abs().max()) <= 2 ** -23
-    assert bool((back[stored == 1.0] == 1.0).all()) and stats["hc_mix"][2] >= 3
+    assert float((back - stored).abs().max()) <= 2 ** -23 and stats["hc_mix"]["max_delta"] <= 2 ** -23
+    assert bool((back[stored == 1.0] == 1.0).all()) and stats["hc_mix"]["edge"] >= 3
+    assert stats["hc_mix"]["clamped"] == 0 and sum(stats["hc_mix"][k] for k in nv.SNAP_COUNTS) == stored.numel()
     read = torch.sigmoid(x.float()).to(torch.bfloat16).float()                  # m5-forge's rounded read factor
     r = nv.snapped("hc_read", read, 0.1)
     assert torch.equal(torch.sigmoid(r).to(torch.bfloat16).float(), read)       # what the fork applies
@@ -357,6 +385,21 @@ def test_rounded_factors_keep_the_file_value():
         nv.snapped("a_log", torch.tensor([0.0]), 0.1)
     with pytest.raises(ValueError):
         nv.mix_diagonal(torch.tensor([[1.0, 0.1], [0.0, 1.0]]))
+
+
+def test_retention_rounded_past_the_edge_is_clamped_and_counted():
+    """A retention rounded below 1 - max_forget (the BF16 0.8984375 and F16 0.89990234375 mixes of some public
+    files) is served as 1 - max_forget, counted as clamped with its deviation, apart from a mix of 1.0 (on the edge,
+    given back exactly)."""
+    stored = torch.tensor([0.8984375, 0.89990234375, 1.0, 0.95])
+    stats: dict = {}
+    back = nv.forward("hc_mix", nv.snapped("hc_mix", stored, 0.1, stats), 0.1)
+    edge = float(np.float32(0.9))                                # 1 - max_forget, as the F32 formula gives it
+    assert back.tolist() == [edge, edge, 1.0, float(np.float32(0.95))]
+    c = stats["hc_mix"]
+    assert (c["bf16"], c["f32"], c["edge"], c["clamped"]) == (1, 0, 1, 2)
+    assert c["max_delta"] == pytest.approx(edge - 0.8984375, rel=1e-6)          # 1.6e-3 above the BF16 factor
+    assert edge - 0.89990234375 == pytest.approx(9.76e-5, rel=1e-3)              # 9.8e-5 above the F16 one
 
 
 def test_head_major_inverts_the_update_major_order():
@@ -638,7 +681,8 @@ def test_views_agree_on_names_part_bytes_and_values(tiny_pair):
         else:
             assert torch.equal(va, vb), name
     assert snapped > 0
-    assert b.stats["snap"]["hc_write"][1] == 0 and b.stats["snap"]["a_log"][1] == 0
+    assert b.stats["snap"]["hc_write"]["f32"] == 0 and b.stats["snap"]["a_log"]["f32"] == 0
+    assert all(c["clamped"] == 0 for c in b.stats["snap"].values())
 
 
 def _stored_factor(view, name: str, kind: str) -> torch.Tensor:

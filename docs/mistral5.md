@@ -264,13 +264,29 @@ Nothing is converted or re-quantized.
   float64. Where the BF16 value of the result gives the stored factor back
   exactly through the same F32 formula, the view takes it as the checkpoint's
   own BF16 parameter. Elsewhere, such as a factor stored in a BF16 or F16 mix
-  tensor, the view keeps the float32 inverse. A factor on the edge of its range
-  saturates at |x| = 30, and one more than 0.05 outside its range is refused.
-  The file doesn't store `max_forget`, so it comes from the model config. The
-  `mistral5` view's values are unchanged.
+  tensor, the view keeps the float32 inverse. A factor on or past the edge of
+  its range is served at |x| = 30, and one more than 0.05 outside its range is
+  refused. The file doesn't store `max_forget`, so it comes from the model
+  config. The `mistral5` view's values are unchanged.
+- **Factors past the edge.** On the edge, such as a retention of exactly 1.0,
+  |x| = 30 gives the stored factor back exactly. Past it, the fork can't apply
+  the stored factor. Some public files round a retention just above
+  1 − max_forget = 0.9 to below it. Of the six files checked, the one with a
+  BF16 mix stores 16 of its 216 retentions as 0.8984375, and the three with an
+  F16 mix store 3 each as 0.89990234375. The fork applies 0.9 instead: 1.6e-3
+  above the BF16 value, 9.8e-5 above the F16 one. That's closer to the
+  checkpoint's retention, which is always above 0.9, but it isn't what
+  llama.cpp applies for the same file. The load line's `snap` counts, per factor kind, the BF16 and
+  F32 parameters, the factors given back exactly on the edge (`edge`) and those
+  clamped to it (`clamped`), and the largest difference between the factor
+  applied and the factor stored (`max_delta`).
 - **Metadata.** The layout comes from the `nemochonk.*` keys. The loader refuses
   a file whose keys don't match the serve dir's `params.json`
-  (`hparam_mismatches`).
+  (`hparam_mismatches`). The file must also route as the fork does: sigmoid
+  gating (`expert_gating_func` 2) with renormalized top-k weights
+  (`expert_weights_norm` true). Both keys are required, as llama.cpp requires
+  them. A GDP decay clamp (`ssm.decay_min` below 0) must match the
+  `params.json` `gdp.decay.lower_bound`.
 - **Shapes.** llama.cpp's writer pads shapes to four dimensions with ones, and
   one public file mixes two- and four-dimension tensors. `gguf_weights.ggml_ne`
   and the expert stages drop the padding.
@@ -306,14 +322,18 @@ runs through the linear dispatch.
   copy of their header.
 - The `token_embd` decode matches gguf-py for Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, BF16,
   F16 and F32.
-- Other tests cover split files, the hyperparameter check, the inverse
-  transforms and the serve dir record.
+- Other tests cover split files, the hyperparameter check (routing keys and
+  decay clamp included), the inverse transforms (clamped factors counted
+  apart), and the serve dir record and its binding to one GGUF and decode mode.
 
 Six of the public files, two of them split, were also checked on the CPU from
-the files themselves. Each view opens, inverts its factors to finite values and
-gathers the GDP rows, and a Q3_K `token_embd` decodes as gguf-py does. Most F32
-factors come back BF16-exact, and factors stored in BF16 or F16 keep the
-float32 inverse.
+the files themselves. Each view opens and inverts its factors to finite values,
+and a Q3_K `token_embd` decodes as gguf-py does. Most F32 factors come back
+BF16-exact, and factors stored in BF16 or F16 keep the float32 inverse. The
+files store the GDP rows update-major, as the view expects. Against m5-forge's
+`nemochonk` copy of Dondon, the median row cosine in block 0 is about 0.985 for
+`attn_k` and `attn_v` in the stored order, against 0.002 in head-major order.
+For `ssm_beta` it's about 0.99 against 0.09.
 
 **Not yet run on a GPU:** the `nemochonk` view, split files, a non-BF16
 `token_embd`, mixed-type parts, and the public files' expert and matrix types at

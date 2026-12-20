@@ -27,12 +27,19 @@ Values.  Upstream's converter computes, in F32 from the BF16 checkpoint: read = 
 snaps the result to BF16 where that BF16 value gives back the stored factor exactly through the same F32 formula:
 the checkpoint's own parameter.  Elsewhere (a factor the file stores rounded: the BF16 / F16 mix tensors of some
 public files, m5-forge's BF16-rounded read factors) it keeps the float32 inverse, the parameter closest to the
-stored factor, as the mistral5 view does.  A factor rounded onto the edge of its range (a BF16 mix of exactly 1.0)
-saturates at |logit| = 30, which gives it back exactly in F32.  ``stats["snap"]`` counts the three cases.
+stored factor, as the mistral5 view does.  A factor on or past the edge of its range is served at |logit| = 30:
+* on the edge (a mix of exactly 1.0, a read of 1.0 in F32) that gives the stored factor back exactly;
+* past it, the factor rounded out of the range the fork can apply: a retention stored below 1 - max_forget (a BF16
+  mix of 0.8984375 or an F16 mix of 0.89990234 for max_forget 0.1, in some public files) is served as 1 - max_forget,
+  1.6e-3 above the BF16 value (9.8e-5 above the F16 one).  That is closer to the checkpoint's retention (always above
+  1 - max_forget) than the file's rounding, but not what llama.cpp applies for the same file.
+``stats["snap"]`` counts, per kind, the BF16 and F32 parameters, the factors given back exactly on the edge and the
+ones clamped to it, and the largest |factor applied - factor stored|; the loader logs them.
 
 Metadata: the nemochonk.* key-values give the layout (recurrent blocks have head_count_kv 0).  Upstream hard-codes
 three Householder updates, 64-wide value heads and the relu^2 clamp 16, and stores no max_forget: the fork's value
-(params.json) inverts the mix.  `hparam_mismatches` compares the key-values with a release params.json.
+(params.json) inverts the mix.  `hparam_mismatches` compares the key-values with a release params.json and with the
+fork's fixed routing (sigmoid gating, top-k weights renormalized).
 """
 
 from __future__ import annotations
@@ -52,6 +59,10 @@ RELU2_CLAMP = 16.0
 LOGIT_BOUND = 30.0              # |logit| of a factor stored on the edge of its range: sigmoid(30) is 1.0 in F32
 RANGE_SLACK = 0.05              # how far rounding may push a stored factor past its range before the file is refused
 SNAPPED = ("hc_read", "hc_write", "hc_mix", "a_log")
+SNAP_COUNTS = ("bf16", "f32", "edge", "clamped")        # stats["snap"][kind], with "max_delta" (`snapped`)
+GATING_SIGMOID = 2              # llama.cpp LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID (gguf-py ExpertGatingFuncType)
+# the fork's MoE routing, whatever params.json says (nvidia/moe.py): sigmoid scores, top-k weights always renormalized
+FORK_ROUTING = {f"{ARCH}.expert_gating_func": GATING_SIGMOID, f"{ARCH}.expert_weights_norm": True}
 
 # per-block mistral5 tensor -> its nemochonk name, entry unchanged (m5-forge nemochonk.RENAME)
 RENAME = {"ssm_a": "ssm_a.weight", "ssm_out.weight": "attn_output.weight",
@@ -172,17 +183,22 @@ def inverse(kind: str, factor: torch.Tensor, max_forget: float) -> tuple[torch.T
 
 def snapped(kind: str, factor: torch.Tensor, max_forget: float, stats: dict | None = None) -> torch.Tensor:
     """The float32 parameter of stored factors: the BF16 inverse where `forward` gives the factor back exactly,
-    else the float32 inverse.  ``stats[kind]`` counts [bf16, f32, saturated]."""
+    else the float32 inverse; a factor on or past the edge of its range at |logit| = LOGIT_BOUND.  ``stats[kind]``
+    counts them (``SNAP_COUNTS``: bf16, f32, and on the edge: given back exactly, or clamped from past it) and keeps
+    the largest |forward(parameter) - factor| (``max_delta``)."""
     stored = factor.float()
     x, saturated = inverse(kind, stored, max_forget)
     b = x.to(torch.bfloat16).float()
     exact = forward(kind, b, max_forget) == stored
     out = torch.where(exact, b, x.float())
     if stats is not None:
-        c = stats.setdefault(kind, [0, 0, 0])
-        c[0] += int(exact.sum())
-        c[1] += int((~exact).sum())
-        c[2] += int(saturated.sum())
+        delta = (forward(kind, out, max_forget) - stored).abs()
+        c = stats.setdefault(kind, {**dict.fromkeys(SNAP_COUNTS, 0), "max_delta": 0.0})
+        c["bf16"] += int((exact & ~saturated).sum())
+        c["f32"] += int((~exact & ~saturated).sum())
+        c["edge"] += int((saturated & (delta == 0)).sum())
+        c["clamped"] += int((saturated & (delta != 0)).sum())
+        c["max_delta"] = max(c["max_delta"], float(delta.max()) if delta.numel() else 0.0)
     return out
 
 
@@ -332,13 +348,23 @@ def expected_hparams(params: dict) -> dict:
 
 
 def hparam_mismatches(kv: dict, params: dict) -> list[str]:
-    """Keys where a nemochonk file disagrees with a release params.json (floats compared in F32, as stored; a key
-    the file lacks is not compared): a GGUF of another model, or a params.json the fork cannot serve it with."""
+    """Keys where a nemochonk file disagrees with a release params.json, or with the fork's fixed MoE routing
+    (``FORK_ROUTING``, keys the file must have: llama.cpp requires them); floats compared in F32, as stored.  Another
+    key the file lacks is not compared.  ``ssm.decay_min`` (upstream clamps the GDP log decay at it when it is below
+    0) must match ``gdp.decay.lower_bound``.  A mismatch: a GGUF of another model, or a params.json the fork cannot
+    serve it with."""
     fixed = {"fixed.householder_count": HOUSEHOLDER, "fixed.value_head": VALUE_HEAD, "fixed.relu2_clamp": RELU2_CLAMP}
     bad = []
-    for k, want in expected_hparams(params).items():
+    lower = ((params.get("gdp") or {}).get("decay") or {}).get("lower_bound")
+    dmin = kv.get(f"{ARCH}.ssm.decay_min")
+    clamp = None if dmin is None or float(dmin) >= 0 else float(dmin)
+    if (clamp is None) != (lower is None) or (clamp is not None and np.float32(clamp) != np.float32(lower)):
+        bad.append(f"{ARCH}.ssm.decay_min: GGUF {dmin!r}, params.json gdp.decay.lower_bound {lower!r}")
+    for k, want in {**expected_hparams(params), **FORK_ROUTING}.items():
         got = fixed[k] if k in fixed else kv.get(k)
         if got is None:
+            if k in FORK_ROUTING:
+                bad.append(f"{k}: missing from the GGUF, the fork routes with {want!r}")
             continue
         if isinstance(want, list):
             ok = isinstance(got, (list, tuple)) and [int(x) for x in got] == [int(x) for x in want]
@@ -349,5 +375,5 @@ def hparam_mismatches(kv: dict, params: dict) -> list[str]:
         else:
             ok = int(got) == int(want)
         if not ok:
-            bad.append(f"{k}: GGUF {got!r}, params.json {want!r}")
+            bad.append(f"{k}: GGUF {got!r}, {'the fork routes with' if k in FORK_ROUTING else 'params.json'} {want!r}")
     return bad
