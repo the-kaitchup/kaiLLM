@@ -13,20 +13,11 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 21, 2026 · Mistral 5 Nano Preview (`mistral5` / `nemochonk`) on Mistral's vLLM fork.**
-  Added the `mistral5` runtime family (`KAILLM_RUNTIME_FAMILY=mistral5`) and
-  `mistral5_gguf` loader (`KAILLM_MISTRAL5_GGUF=1`) for
-  `mistralai/NemoChonk-Nano-95B-A7B-Preview` across the release MXFP4
-  checkpoint, Dondon / Chimachima `itq-moe` GGUFs, and public single/split
-  `nemochonk` GGUFs—with stored-type GGUF linears, non-gated clamped
-  `relu²` routed experts, exact FP32 Triton dequantization, and the `IQ3_S`
-  `iq3s_grid` fix (GPU-validated on `sm_120` RTX PRO 6000 and `sm_90` GH200).
-  Also added multi-GPU `tp > 1`/`ep > 1` rank-local expert sharding, Ampere
-  (`sm_80`/`sm_86`) BF16/FP32 DSA lightning indexer fallback, and datacenter
-  Blackwell `sm_100`/`sm_103` + DGX Spark `sm_121` (`aarch64`) support
-  (**CPU-tested only so far; not yet GPU-validated**).
-  [Mistral 5 guide](docs/mistral5.md) ·
-  [Serving settings](#mistral-5-nano-preview-mistral-vllm-fork)
+- **December 21, 2026 · Mistral 5 Nano Preview (`mistral5` / `nemochonk`).**
+  Added serving for `mistralai/NemoChonk-Nano-95B-A7B-Preview` on Mistral's vLLM fork across
+  the official checkpoint, Chimachima/Dondon, and public GGUFs (validated on RTX PRO 6000 and
+  GH200), plus experimental multi-GPU (`tp > 1`), Ampere, B200/B300, and DGX Spark support
+  (CPU-tested only). [Mistral 5 guide](docs/mistral5.md) · [Serving settings](#mistral-5-nano-preview-mistral-vllm-fork)
 - **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`).**
   Added TP4 serving for `DeepSeek-V4.1-Flash-1214` across Chimachima `ITQ-MoE`,
   Dondon GGUFs, and Unsloth `UD-IQ1_S`/`UD-IQ1_M` with rank-local expert
@@ -326,11 +317,10 @@ Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
 ### Mistral 5 Nano Preview (Mistral vLLM fork)
 
 Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs on
-Mistral's vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`) via
-`KAILLM_RUNTIME_FAMILY=mistral5` (release MXFP4 checkpoint on `sm_120`, using
-Humming / `Mxfp4MoEMethod` for routed experts) or `KAILLM_MISTRAL5_GGUF=1`
-(`--load-format mistral5_gguf --quantization mistral5_gguf` for `mistral5`
-Dondon/Chimachima and public single/split `nemochonk` GGUFs):
+Mistral's vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`) with
+`KAILLM_RUNTIME_FAMILY=mistral5` for the official checkpoint, or add
+`KAILLM_MISTRAL5_GGUF=1` (`--load-format mistral5_gguf --quantization mistral5_gguf`)
+for Chimachima/Dondon and public single/split `nemochonk` GGUFs:
 
 ```bash
 export KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 PYTHONPATH=/path/to/kaillm-runtime
@@ -342,15 +332,13 @@ python -m vllm.entrypoints.cli.main serve /path/to/serve-dir \
   --max-model-len 262144
 ```
 
-**Validation status:** The release checkpoint on `sm_120` (RTX PRO 6000,
-262k context) and the GGUF linear / dequant / `IQ3_S` kernels (`sm_90` GH200
-and `sm_120`) have been validated on GPU. Datacenter Blackwell (`sm_100`
-B100/B200/GB200, `sm_103` B300), DGX Spark (`sm_121` `aarch64`, 128 GB UMA),
-multi-GPU `--tensor-parallel-size` / `--enable-expert-parallel`, the Ampere
-(`sm_80`/`sm_86`) BF16/FP32 DSA indexer fallback, and full-size public
-`nemochonk` GGUF serving are **CPU-tested only so far and not yet
-GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for full setup,
-`make_serve_dir`, and architecture notes.
+**Validation status:** The official checkpoint on RTX PRO 6000 (`sm_120`, 262k
+context) and GGUF kernels on RTX PRO 6000 and GH200 (`sm_90`) are GPU-validated.
+Multi-GPU (`--tensor-parallel-size` / `--enable-expert-parallel`), Ampere
+(`sm_80`/`sm_86`), datacenter Blackwell (`sm_100`/`sm_103`), DGX Spark
+(`sm_121`), and full-size public `nemochonk` GGUF serving are **CPU-tested only
+and not yet GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for full
+setup, `make_serve_dir`, and architecture notes.
 
 ### Serving plans and dynamic activation quantization (`--plan`, `--act`)
 
