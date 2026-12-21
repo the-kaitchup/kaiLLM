@@ -74,6 +74,11 @@ SERVE_DROP = ("quantization", "converted", "vision_encoder")    # params.json ke
 SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's GGUF (make_serve_dir(..., gguf=...)): `gguf_record`
 STATS: dict = {}                      # what the loader placed where, and the CUDA bytes per kind
 _REGISTERED = False
+_TARGET_DEVICE = "cuda"
+
+
+def _load_device() -> str:
+    return _TARGET_DEVICE
 
 
 def _env_gguf() -> str | None:
@@ -218,12 +223,14 @@ def _weight(view, gname: str, g0: int, g1: int):
 
 
 def _decoded_bf16(w) -> torch.Tensor:
-    """The "before" arm: a GPU ``GGUFWeight`` decoded to a BF16 matrix (kaiLLM's dequantization to FP32, times the
+    """The "before" arm: a ``GGUFWeight`` decoded to a BF16 matrix (exact dequantization to FP32, times the
     row scale of a scaled type, rounded once to BF16)."""
-    from .. import ops
     from .linear import FLOAT_DTYPES
     if w.qtype in FLOAT_DTYPES:
         return w.data.to(torch.bfloat16)
+    if not w.data.is_cuda:
+        return w.dequantize_cpu().to(torch.bfloat16)
+    from .. import ops
     out = torch.empty(w.rows, w.cols, dtype=torch.bfloat16, device=w.data.device)
     for r0 in range(0, w.rows, 8192):
         r1 = min(w.rows, r0 + 8192)
@@ -271,6 +278,19 @@ def _attach(module: nn.Module, i: int, w, bf16: bool) -> tuple:
 
 
 def _run_parts(module: nn.Module, x: torch.Tensor, fp32: bool, bf16: bool) -> torch.Tensor:
+    if not x.is_cuda:
+        from .linear import GGUFWeight, gguf_linear
+        ys = []
+        for i, (q, rows, cols) in enumerate(module.m5_meta):
+            d = getattr(module, f"m5_d{i}")
+            if bf16:
+                ys.append(torch.nn.functional.linear(x.to(torch.bfloat16), d))
+            else:
+                ys.append(gguf_linear(x, GGUFWeight(d, q, rows, cols, getattr(module, f"m5_s{i}")), "auto", fp32=fp32))
+        y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
+        if bf16:
+            y = y.float() if fp32 else y.to(x.dtype)
+        return y
     lin, cat = _ops()
     ys = []
     for i, (q, rows, cols) in enumerate(module.m5_meta):
@@ -296,6 +316,17 @@ class M5LinearMethod(LinearMethodBase):
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size,
                        params_dtype, **extra_weight_attrs):
         layer.m5_rows, layer.m5_cols = int(sum(output_partition_sizes)), int(input_size_per_partition)
+        layer.m5_full_cols = int(input_size)
+        tp_size = int(getattr(layer, "tp_size", 1))
+        tp_rank = int(getattr(layer, "tp_rank", 0))
+        if tp_size > 1 and layer.m5_cols < layer.m5_full_cols:
+            if layer.m5_cols * tp_size != layer.m5_full_cols:
+                raise RuntimeError(f"{self.prefix}: RowParallel input_size {layer.m5_full_cols} != "
+                                   f"tp_size {tp_size} * partition {layer.m5_cols}")
+            layer.m5_col_range = (tp_rank * layer.m5_cols, (tp_rank + 1) * layer.m5_cols)
+        else:
+            layer.m5_col_range = None
+        layer.m5_pad_rows = 0
         layer.m5_src, layer.m5_meta = [], None
 
     @classmethod
@@ -305,6 +336,17 @@ class M5LinearMethod(LinearMethodBase):
         del layer.weight
         m = cls(prefix, fp32=False, bf16=bf16)
         layer.m5_rows, layer.m5_cols = rows, cols
+        full_cols = int(getattr(layer, "input_size", cols))
+        layer.m5_full_cols = full_cols
+        tp_size = int(getattr(layer, "tp_size", 1))
+        tp_rank = int(getattr(layer, "tp_rank", 0))
+        if tp_size > 1 and cols < full_cols:
+            if cols * tp_size != full_cols:
+                raise RuntimeError(f"{prefix}: RowParallel input_size {full_cols} != tp_size {tp_size} * {cols}")
+            layer.m5_col_range = (tp_rank * cols, (tp_rank + 1) * cols)
+        else:
+            layer.m5_col_range = None
+        layer.m5_pad_rows = 0
         layer.m5_src, layer.m5_meta = [], None
         layer.quant_method = m
         return m
@@ -316,29 +358,97 @@ class M5LinearMethod(LinearMethodBase):
         src = sorted(layer.m5_src)
         if not src:
             raise RuntimeError(f"{self.prefix}: no GGUF rows attached by the mistral5_gguf loader")
+        col_range = getattr(layer, "m5_col_range", None)
+        full_cols = int(getattr(layer, "m5_full_cols", layer.m5_cols))
+        device = _load_device()
         r = 0
         meta = []
-        for i, (r0, r1, gname, g0, g1) in enumerate(src):
+        for r0, r1, gname, g0, g1 in src:
             if r0 != r:
                 raise RuntimeError(f"{self.prefix}: output rows {r}..{r0} have no GGUF source")
+            if g1 == g0:
+                continue
             w = _weight(view, gname, g0, g1)
-            if w.cols != layer.m5_cols:
+            if col_range is not None:
+                if w.cols != full_cols:
+                    raise RuntimeError(f"{self.prefix}: {gname} has {w.cols} columns, expected {full_cols}")
+                w, used_fallback = w.slice_cols(col_range[0], col_range[1], fp32_fallback=self.fp32)
+                if used_fallback:
+                    STATS.setdefault("col_slice_dequant_fallback", []).append(f"{self.prefix}({gname})")
+            elif w.cols != layer.m5_cols:
                 raise RuntimeError(f"{self.prefix}: {gname} has {w.cols} columns, the module {layer.m5_cols}")
-            q, rows, cols, nbytes = _attach(layer, i, w.to("cuda"), self.bf16)
+            q, rows, cols, nbytes = _attach(layer, len(meta), w.to(device), self.bf16)
             _count("head" if self.fp32 else "linear", nbytes)
             meta.append((q, rows, cols))
             r = r1
         if r != layer.m5_rows and not (self.fp32 and r < layer.m5_rows):
             # only the head may have rows without a source: its padded vocabulary, sliced off by the LogitsProcessor
             raise RuntimeError(f"{self.prefix}: GGUF rows cover {r} of {layer.m5_rows} output rows")
+        layer.m5_pad_rows = max(0, layer.m5_rows - r)
         layer.m5_meta = meta
         layer.m5_src = []
 
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        y = _run_parts(layer, x, self.fp32, self.bf16)
+        pad_rows = int(getattr(layer, "m5_pad_rows", 0))
+        tp_size = int(getattr(layer, "tp_size", 1))
+        if not layer.m5_meta:
+            if self.fp32 and pad_rows > 0:
+                y = x.new_zeros((*x.shape[:-1], layer.m5_rows), dtype=torch.float32)
+            else:
+                raise RuntimeError(f"{self.prefix}: no loaded weight parts")
+        else:
+            y = _run_parts(layer, x, self.fp32, self.bf16)
+            if self.fp32 and tp_size > 1 and pad_rows > 0:
+                # ParallelLMHead under TP > 1 gathers across ranks, so every rank must return exact m5_rows.
+                y = torch.nn.functional.pad(y, (0, pad_rows))
         if bias is not None:
             y = y + bias
         return y
+
+
+def _resolve_moe_expert_shard(layer, moe_config, num_experts: int, intermediate_size_per_partition: int,
+                              global_num_experts: int, global_intermediate_size: int):
+    """Return ``(expert_indices, expert_offset, global_E, expert_map, expected_E, expected_F)`` for MoE TP/EP.
+
+    Under TP > 1 (ep_size == 1), shards intact experts across TP ranks rather than splitting F: keeps every
+    ITQ block256 rotation and GGML quant block intact while matching vLLM's existing TP all-reduce exactly.
+    Under EP > 1, honors ``layer.expert_map`` (contiguous or arbitrary placement) and optionally sub-shards
+    across TP ranks if both ep_size > 1 and tp_size > 1.
+    """
+    from . import experts as ex
+
+    tp_size = int(getattr(moe_config, "tp_size", 1)) if moe_config is not None else 1
+    tp_rank = int(getattr(moe_config, "tp_rank", 0)) if moe_config is not None else 0
+    ep_size = int(getattr(moe_config, "ep_size", 1)) if moe_config is not None else 1
+    ep_rank = int(getattr(moe_config, "ep_rank", 0)) if moe_config is not None else 0
+
+    if tp_size <= 1 and ep_size <= 1:
+        return None, 0, None, None, num_experts, intermediate_size_per_partition
+
+    if ep_size > 1:
+        emap = getattr(layer, "expert_map", None)
+        if emap is not None:
+            emap_cpu = emap.detach().cpu().to(torch.int32).reshape(-1)
+            local_pairs = sorted((int(loc), g) for g, loc in enumerate(emap_cpu.tolist()) if loc >= 0)
+            ep_indices = [g for _, g in local_pairs]
+        else:
+            e0, e1 = ex.expert_shard_range(global_num_experts, ep_rank, ep_size)
+            ep_indices = list(range(e0, e1))
+        if tp_size > 1:
+            sub0, sub1 = ex.expert_shard_range(len(ep_indices), tp_rank, tp_size)
+            indices = ep_indices[sub0:sub1]
+        else:
+            indices = ep_indices
+    else:
+        e0, e1 = ex.expert_shard_range(global_num_experts, tp_rank, tp_size)
+        indices = list(range(e0, e1))
+
+    if indices and indices == list(range(indices[0], indices[0] + len(indices))):
+        return range(indices[0], indices[0] + len(indices)), indices[0], global_num_experts, None, len(indices), global_intermediate_size
+    local_map = torch.full((global_num_experts,), -1, dtype=torch.int32)
+    for local_i, global_e in enumerate(indices):
+        local_map[global_e] = local_i
+    return indices, 0, global_num_experts, local_map, len(indices), global_intermediate_size
 
 
 class M5ExpertsMethod(FusedMoEMethodBase):
@@ -352,6 +462,13 @@ class M5ExpertsMethod(FusedMoEMethodBase):
                        **extra_weight_attrs):
         layer.m5_block, layer.m5_relu2 = None, None
         layer.m5_shape = (int(num_experts), int(hidden_size), int(intermediate_size_per_partition))
+        moe = self.moe
+        tp_size = int(getattr(moe, "tp_size", 1)) if moe is not None else 1
+        global_E = int(extra_weight_attrs.get("global_num_experts",
+                                              getattr(moe, "num_experts", num_experts) if moe is not None else num_experts))
+        global_F = int(getattr(moe, "intermediate_size", intermediate_size_per_partition * max(tp_size, 1))
+                       if moe is not None else intermediate_size_per_partition)
+        layer.m5_global_shape = (global_E, int(hidden_size), global_F)
 
     def get_fused_moe_quant_config(self, layer):
         return None
@@ -363,12 +480,21 @@ class M5ExpertsMethod(FusedMoEMethodBase):
             raise RuntimeError(f"{self.prefix}: no GGUF expert block attached by the mistral5_gguf loader")
         from . import experts as ex
         view = M5Loader.VIEW
-        before = _cuda_bytes()
-        relu2 = ex.layer_experts(view.reader, layer.m5_block, M5Loader.CLAMP, device="cuda", manifest=view.manifest,
-                                 round_dtype=torch.bfloat16)
+        device = _load_device()
         E, L, F = layer.m5_shape
-        if (relu2.E, relu2.L, relu2.F) != (E, L, F):
-            raise RuntimeError(f"{self.prefix}: GGUF experts {(relu2.E, relu2.L, relu2.F)} != module {(E, L, F)}")
+        global_E, _, global_F = getattr(layer, "m5_global_shape", (E, L, F))
+        expert_indices, expert_offset, glob_E, emap, exp_E, exp_F = _resolve_moe_expert_shard(
+            layer, self.moe, E, F, global_E, global_F
+        )
+        if emap is not None:
+            emap = emap.to(device=device, dtype=torch.int32)
+        before = _cuda_bytes()
+        relu2 = ex.layer_experts(view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
+                                 round_dtype=torch.bfloat16, expert_indices=expert_indices,
+                                 expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap)
+        if (relu2.E, relu2.L, relu2.F) != (exp_E, L, exp_F):
+            raise RuntimeError(f"{self.prefix}: GGUF experts {(relu2.E, relu2.L, relu2.F)} != "
+                               f"expected {(exp_E, L, exp_F)}")
         _count("experts", _cuda_bytes() - before)
         layer.m5_relu2 = relu2
 
@@ -392,6 +518,8 @@ class M5Router(nn.Module):
 
 
 def _cuda_bytes() -> int:
+    if _load_device() != "cuda" or not torch.cuda.is_available():
+        return 0
     torch.cuda.synchronize()
     return int(torch.cuda.memory_allocated())
 
@@ -538,8 +666,8 @@ class M5Loader(BaseModelLoader):
                     if not isinstance(mod.quant_method, M5LinearMethod):
                         M5LinearMethod.adopt(mod, path, bf16)
                         adopted.append(path)
-                    off = _shard_offset(mod, shard)
-                    mod.m5_src.append((off, off + n, gname, g, g + n))
+                    off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, g, n)
+                    mod.m5_src.append((off, off + local_n, gname, src_g0, src_g1))
                     g += n
                 placed["linear"] += 1
                 continue
@@ -555,9 +683,10 @@ class M5Loader(BaseModelLoader):
         _count("float_params", sum(p.numel() * p.element_size() for n, p in model.named_parameters()
                                    if n in want and p.is_cuda))
 
+        device = _load_device()
         for path, gname in routers.items():
             parent, _, leaf = path.rpartition(".")
-            router = M5Router(_weight(view, gname, 0, int(view.tensors[gname].shape[1])).to("cuda"), bf16)
+            router = M5Router(_weight(view, gname, 0, int(view.tensors[gname].shape[1])).to(device), bf16)
             _count("router", router.nbytes)
             setattr(mods[parent], leaf, router)
         _host_embedding(model, view)
@@ -568,8 +697,9 @@ class M5Loader(BaseModelLoader):
         if lp is not None and getattr(lp, "head_dtype", None) is not None:
             STATS["head_dtype_cleared"] = str(lp.head_dtype)
             lp.head_dtype = None
+        tp_size, tp_rank = _tp_info()
         STATS.update(placed=placed, float_tensors=len(floats), adopted=adopted, skipped=skipped, gdp_unfused=unfused,
-                     decode_bf16=bf16, gguf=gguf_file, gguf_arch=view.ARCH,
+                     decode_bf16=bf16, gguf=gguf_file, gguf_arch=view.ARCH, tp_size=tp_size, tp_rank=tp_rank,
                      gguf_parts=len(getattr(view.reader, "parts", [0])), types=_type_counts(view))
         if hasattr(view, "stats"):
             STATS["snap"] = view.stats["snap"]
@@ -601,39 +731,143 @@ def _type_counts(view) -> dict:
     return out
 
 
+def _tp_info() -> tuple[int, int]:
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+            tensor_model_parallel_is_initialized,
+        )
+        if tensor_model_parallel_is_initialized():
+            return int(get_tensor_model_parallel_world_size()), int(get_tensor_model_parallel_rank())
+    except Exception:
+        pass
+    return 1, 0
+
+
 def _log_load() -> None:
     from vllm.logger import init_logger
-    s = {k: STATS.get(k) for k in ("gguf", "gguf_arch", "gguf_parts", "decode_bf16", "placed", "types", "snap",
-                                   "embedding_type", "cuda_bytes")}
+    s = {k: STATS.get(k) for k in ("gguf", "gguf_arch", "gguf_parts", "tp_size", "tp_rank", "decode_bf16",
+                                   "placed", "types", "snap", "embedding_type", "col_slice_dequant_fallback",
+                                   "cuda_bytes")}
     init_logger("vllm.kaillm.mistral5").info("kaiLLM mistral5_gguf load: %s", json.dumps(s, default=str))
 
 
 def _shard_offset(mod, shard) -> int:
     if shard is None:
         return 0
+    if isinstance(shard, str) and hasattr(mod, "_get_shard_offset_mapping"):
+        off = mod._get_shard_offset_mapping(shard)
+        if off is None:
+            raise RuntimeError(f"{type(mod).__name__} has no output offset for shard {shard!r}")
+        return int(off)
     sizes = list(getattr(mod, "output_sizes", None) or [])
     if isinstance(shard, str):
         shard = "qkv".index(shard)
     if not sizes or shard >= len(sizes):
         raise RuntimeError(f"{type(mod).__name__} has no output size for shard {shard}")
-    return int(sum(sizes[:shard]))
+    tp_size = int(getattr(mod, "tp_size", 1))
+    return int(sum(s // tp_size for s in sizes[:shard]))
+
+
+def _plan_linear_shard(mod, shard, g: int, n: int) -> tuple[int, int, int, int]:
+    """Compute ``(local_off, local_n, src_g0, src_g1)`` for a release sub-matrix of ``n`` rows at offset ``g``.
+
+    Supports QKVParallelLinear (including replicated KV heads when total_num_kv_heads < tp_size),
+    MergedColumnParallelLinear (including adopted linears and disable_tp=True), ColumnParallelLinear,
+    ParallelLMHead (via shard_indices), RowParallelLinear (full rows; cols sliced in process_weights_after_loading),
+    and ReplicatedLinear / TP=1.
+    """
+    tp_size = int(getattr(mod, "tp_size", 1))
+    tp_rank = int(getattr(mod, "tp_rank", 0))
+
+    if isinstance(shard, str):
+        # QKVParallelLinear (e.g. DSA qkv_proj with total_num_kv_heads=1 -> Q sharded, K/V replicated)
+        if hasattr(mod, "_get_shard_offset_mapping") and hasattr(mod, "_get_shard_size_mapping"):
+            off = mod._get_shard_offset_mapping(shard)
+            local_n = mod._get_shard_size_mapping(shard)
+            if off is None or local_n is None:
+                raise RuntimeError(f"{type(mod).__name__} has no shard mapping for {shard!r}")
+            off, local_n = int(off), int(local_n)
+            kv_replicas = int(getattr(mod, "num_kv_head_replicas", 1))
+            shard_rank = tp_rank if shard == "q" else tp_rank // kv_replicas
+            src_g0 = g + shard_rank * local_n
+            src_g1 = src_g0 + local_n
+            if src_g1 > g + n:
+                raise RuntimeError(f"{type(mod).__name__} shard {shard!r}: slice [{src_g0 - g}, {src_g1 - g}) "
+                                   f"exceeds GGUF rows {n}")
+            return off, local_n, src_g0, src_g1
+        off = _shard_offset(mod, shard)
+        return off, n, g, g + n
+
+    if shard is not None:
+        # MergedColumnParallelLinear (e.g. GDP wqkv_gate, adopted w_decay_beta / wk_weights_proj)
+        sizes = list(getattr(mod, "output_sizes", None) or [])
+        if not sizes or shard >= len(sizes):
+            raise RuntimeError(f"{type(mod).__name__} has no output size for shard {shard}")
+        if sizes[shard] != n:
+            raise RuntimeError(f"{type(mod).__name__} shard {shard}: expected {sizes[shard]} rows, got {n}")
+        if sizes[shard] % tp_size != 0:
+            raise RuntimeError(f"{type(mod).__name__} shard {shard} ({sizes[shard]} rows) not divisible by "
+                               f"tp_size={tp_size}")
+        local_n = sizes[shard] // tp_size
+        off = int(sum(s // tp_size for s in sizes[:shard]))
+        src_g0 = g + tp_rank * local_n
+        return off, local_n, src_g0, src_g0 + local_n
+
+    # ParallelLMHead (VocabParallelEmbedding subclass)
+    si = getattr(mod, "shard_indices", None)
+    if si is not None:
+        v0, v1 = int(si.org_vocab_start_index), int(si.org_vocab_end_index)
+        if v1 > n:
+            raise RuntimeError(f"{type(mod).__name__}: shard_indices [{v0}, {v1}) exceeds GGUF rows {n}")
+        return 0, v1 - v0, g + v0, g + v1
+
+    # RowParallelLinear: full rows (input columns sliced in process_weights_after_loading)
+    if getattr(mod, "m5_col_range", None) is not None:
+        return 0, n, g, g + n
+
+    # ColumnParallelLinear (non-stacked, e.g. dense FFN w1, shared_experts.w1)
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    if isinstance(mod, ColumnParallelLinear) and tp_size > 1:
+        if n % tp_size != 0:
+            raise RuntimeError(f"{type(mod).__name__}: output rows {n} not divisible by tp_size={tp_size}")
+        local_n = n // tp_size
+        src_g0 = g + tp_rank * local_n
+        return 0, local_n, src_g0, src_g0 + local_n
+
+    return 0, n, g, g + n
 
 
 def _host_embedding(model: nn.Module, view) -> None:
     """token_embd as a BF16 table in pinned host memory, gathered by the GPU (the table is not in the on-GPU bytes):
     a BF16 table's bytes, or any other type's exact dequantization rounded once to BF16 (``gguf_weights.bf16_words``,
-    on the CPU)."""
+    on the CPU). Under TP > 1, each rank decodes and pins only its VocabParallelEmbedding shard."""
     from ..host_tables import host_alias
     from . import gguf_weights as gw
-    emb = model.model.embed_tokens
+    emb = getattr(model.model, "embed_tokens", None)
+    if emb is None or getattr(emb, "weight", None) is None:
+        return
     t = view.tensors["token_embd.weight"]
     vocab, hidden = int(t.shape[1]), int(t.shape[0])
-    if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
-        raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
-    words = gw.bf16_words(t)
+    si = getattr(emb, "shard_indices", None)
+    tp_size = int(getattr(emb, "tp_size", 1))
+    if si is not None and tp_size > 1:
+        v0, v1 = int(si.org_vocab_start_index), int(si.org_vocab_end_index)
+        local_vocab = v1 - v0
+        if hidden != emb.weight.shape[1] or v1 > vocab or local_vocab > emb.weight.shape[0]:
+            raise RuntimeError(f"token_embd shard [{v0}, {v1}) of {(vocab, hidden)} does not fit "
+                               f"embed_tokens {tuple(emb.weight.shape)}")
+        words = gw.bf16_words(t, row_start=v0, row_end=v1)
+        pad_rows = emb.weight.shape[0] - local_vocab
+    else:
+        if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
+            raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
+        words = gw.bf16_words(t)
+        pad_rows = emb.weight.shape[0] - vocab
     STATS["embedding_type"] = view.gguf_type("token_embd.weight")
-    if vocab < emb.weight.shape[0]:
-        words = torch.cat([words, torch.zeros(emb.weight.shape[0] - vocab, hidden, dtype=torch.int16)])
+    if pad_rows > 0:
+        words = torch.cat([words, torch.zeros(pad_rows, hidden, dtype=torch.int16)])
     table = host_alias(words).view(torch.bfloat16)
     del emb.weight
     emb.weight = nn.Parameter(table, requires_grad=False)

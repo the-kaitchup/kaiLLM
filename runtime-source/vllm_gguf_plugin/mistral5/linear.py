@@ -83,6 +83,43 @@ class GGUFWeight:
         return GGUFWeight(self.data.to(device), self.qtype, self.rows, self.cols,
                           None if self.scale is None else self.scale.to(device))
 
+    def dequantize_cpu(self) -> torch.Tensor:
+        """Exact FP32 matrix [rows, cols] on CPU (folding per-row scale for SCALED types)."""
+        val = _dequantize_cpu(self.data, self.qtype, self.rows, self.cols)
+        if self.scale is not None:
+            val = val * self.scale.detach().cpu().float()[:, None]
+        return val
+
+    def slice_cols(self, c0: int, c1: int, *, fp32_fallback: bool = False) -> tuple["GGUFWeight", bool]:
+        """Input-column slice ``[:, c0:c1]`` for RowParallelLinear TP sharding.
+
+        Returns ``(weight, used_dequant_fallback)``. Float weights and block-aligned quantized weights
+        (``c0 % block_size == 0`` and ``(c1 - c0) % block_size == 0``) are sliced byte-exact with zero
+        re-quantization (preserving per-row scales for SCALED types). When a quantized tensor's block size
+        does not divide the TP shard boundaries (e.g. 256-wide K/IQ blocks on GDP ``o_proj`` cols=1536 at
+        TP=4/8), dequantizes exactly on CPU (folding any row scale), slices ``[:, c0:c1]``, and stores the
+        shard as BF16 (or F32 when ``fp32_fallback=True``).
+        """
+        c0, c1 = int(c0), int(c1)
+        if not (0 <= c0 < c1 <= self.cols):
+            raise ValueError(f"column slice [{c0}, {c1}) out of bounds for cols={self.cols}")
+        if c0 == 0 and c1 == self.cols:
+            return self, False
+        new_cols = c1 - c0
+        if self.qtype in FLOAT_DTYPES:
+            return GGUFWeight(self.data[:, c0:c1].contiguous(), self.qtype, self.rows, new_cols, None), False
+        bs, ts = _quant_size(self.qtype)
+        if c0 % bs == 0 and new_cols % bs == 0:
+            b0, b1 = (c0 // bs) * ts, (c1 // bs) * ts
+            scale = None if self.scale is None else self.scale.contiguous()
+            return GGUFWeight(self.data[:, b0:b1].contiguous(), self.qtype, self.rows, new_cols, scale), False
+        sub = self.dequantize_cpu()[:, c0:c1].contiguous()
+        out_qtype = F32 if fp32_fallback else BF16
+        out_data = sub if fp32_fallback else sub.to(torch.bfloat16)
+        if self.data.device.type != "cpu":
+            out_data = out_data.to(self.data.device)
+        return GGUFWeight(out_data, out_qtype, self.rows, new_cols, None), True
+
     @classmethod
     def from_numpy(cls, raw, qtype: int, rows: int, cols: int, scale=None, device="cpu") -> "GGUFWeight":
         """From a GGUF reader's tensor data (numpy: uint8 blocks, or float values) and its optional row scale."""
@@ -102,9 +139,30 @@ class GGUFWeight:
 
 
 def _quant_size(qtype: int) -> tuple[int, int]:
+    from ..inkling.ggml_types import BLOCK
+
+    q = int(qtype)
+    if q in BLOCK:
+        return BLOCK[q]
     import gguf
 
-    return gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(int(qtype))]
+    return gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(q)]
+
+
+def _dequantize_cpu(data: torch.Tensor, qtype: int, rows: int, cols: int) -> torch.Tensor:
+    """Exact CPU dequantization of stored GGUF data (without SCALED row scale) -> FP32 [rows, cols]."""
+    from ..inkling.ggml_types import NEW_TYPES, dequantize as dequantize_new
+
+    q = int(qtype)
+    if q in FLOAT_DTYPES:
+        return data.detach().cpu().float().reshape(rows, cols)
+    if q in NEW_TYPES:
+        return dequantize_new(data.detach().cpu(), q, cols).reshape(rows, cols).float()
+    import gguf
+    from gguf import quants
+
+    arr = quants.dequantize(data.detach().cpu().numpy(), gguf.GGMLQuantizationType(q))
+    return torch.from_numpy(arr.astype("float32", copy=False)).reshape(rows, cols)
 
 
 def _sets():
@@ -185,7 +243,7 @@ def gguf_linear(x: torch.Tensor, w: GGUFWeight, path: str = "auto", fp32: bool =
         if not fp32:
             with _fp32_highest():
                 y = x2.to(wd) @ w.data.T
-        elif wd == torch.bfloat16 and x2.dtype == torch.bfloat16:
+        elif wd == torch.bfloat16 and x2.dtype == torch.bfloat16 and x.is_cuda:
             y = torch.mm(x2, w.data.T, out_dtype=torch.float32)          # exact products, FP32 sums and result
         else:                                                           # FP32 GEMM, row chunks of a large matrix
             y = torch.empty(xin.shape[0], w.rows, dtype=torch.float32, device=x.device)
@@ -194,6 +252,8 @@ def gguf_linear(x: torch.Tensor, w: GGUFWeight, path: str = "auto", fp32: bool =
                 for r0 in range(0, w.rows, step):
                     r1 = min(w.rows, r0 + step)
                     y[:, r0:r1] = xin @ w.data[r0:r1].float().T
+    elif not x.is_cuda:
+        y = xin.float() @ w.dequantize_cpu().T
     elif w.qtype in SCALED:
         y = _dequant_mm_fp32(xin, w)
     else:

@@ -318,25 +318,46 @@ def dequantize(tensor) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(arr.reshape(shape)))
 
 
-def bf16_words(tensor, rows_per_chunk: int = 16384) -> torch.Tensor:
-    """A GGUF matrix of any GGML type as BF16 bit patterns (int16 [rows, cols], torch order): BF16 as stored; F32,
-    F16 and every quantized type through gguf-py's exact dequantization to float32, rounded once to BF16 (round to
-    nearest even), ``rows_per_chunk`` rows at a time."""
+def bf16_words(tensor, rows_per_chunk: int = 16384, row_start: int = 0, row_end: int | None = None) -> torch.Tensor:
+    """A GGUF matrix (or row slice ``[row_start:row_end]``) of any GGML type as BF16 bit patterns
+    (int16 [n_rows, cols], torch order): BF16 as stored; F32, F16 and every quantized type through
+    gguf-py / inkling exact dequantization to float32, rounded once to BF16 (round to nearest even),
+    ``rows_per_chunk`` rows at a time."""
     rows, cols = int(np.prod([int(x) for x in tensor.shape[1:]])), int(tensor.shape[0])
-    return decode_bf16_words(np.asarray(tensor.data), int(tensor.tensor_type), rows, cols, rows_per_chunk)
+    return decode_bf16_words(np.asarray(tensor.data), int(tensor.tensor_type), rows, cols, rows_per_chunk,
+                             row_start=row_start, row_end=row_end)
 
 
-def decode_bf16_words(data: np.ndarray, qtype: int, rows: int, cols: int, rows_per_chunk: int = 16384) -> torch.Tensor:
+def decode_bf16_words(data: np.ndarray, qtype: int, rows: int, cols: int, rows_per_chunk: int = 16384,
+                      row_start: int = 0, row_end: int | None = None) -> torch.Tensor:
     """``bf16_words`` of a GGUF reader's tensor data (uint8 blocks, or F32 / F16 values) of type ``qtype``."""
+    from ..inkling.ggml_types import NEW_TYPES, dequantize as dequantize_new
+
+    q = int(qtype)
+    r_start = int(row_start)
+    r_end = rows if row_end is None else int(row_end)
+    if not (0 <= r_start <= r_end <= rows):
+        raise ValueError(f"row slice [{r_start}, {r_end}) out of bounds for rows={rows}")
+    n_rows = r_end - r_start
+    if n_rows == 0:
+        return torch.empty(0, cols, dtype=torch.int16)
+    if q == 30:                                                     # BF16
+        arr = np.asarray(data).view(np.int16).reshape(rows, cols)
+        return torch.from_numpy(np.ascontiguousarray(arr[r_start:r_end]))
+    raw = np.asarray(data).reshape(rows, -1)[r_start:r_end]
+    out = torch.empty(n_rows, cols, dtype=torch.int16)
+    if q in NEW_TYPES:
+        for r0 in range(0, n_rows, rows_per_chunk):
+            r1 = min(n_rows, r0 + rows_per_chunk)
+            part = torch.from_numpy(np.ascontiguousarray(raw[r0:r1]).view(np.uint8))
+            v = dequantize_new(part, q, cols).reshape(r1 - r0, cols)
+            out[r0:r1] = v.to(torch.bfloat16).view(torch.int16)
+        return out
     from gguf import GGMLQuantizationType, quants
 
-    typ = GGMLQuantizationType(int(qtype))
-    if typ == GGMLQuantizationType.BF16:
-        return torch.from_numpy(np.ascontiguousarray(np.asarray(data).view(np.int16).reshape(rows, cols)))
-    raw = np.asarray(data).reshape(rows, -1)
-    out = torch.empty(rows, cols, dtype=torch.int16)
-    for r0 in range(0, rows, rows_per_chunk):
-        r1 = min(rows, r0 + rows_per_chunk)
+    typ = GGMLQuantizationType(q)
+    for r0 in range(0, n_rows, rows_per_chunk):
+        r1 = min(n_rows, r0 + rows_per_chunk)
         part = np.ascontiguousarray(raw[r0:r1])
         if typ in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
             v = part.astype(np.float32)
