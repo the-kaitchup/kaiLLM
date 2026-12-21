@@ -92,6 +92,43 @@ def _register_environment_variables():
         envs.environment_variables.setdefault(name, partial(os.getenv, name))
 
 
+def _patch_qwen35_text_only_mtp():
+    """Allow text-only Qwen3.5/Qwen3.8 GGUFs with embedded MTP to build decoder layers.
+
+    vLLM's SpeculativeConfig sets `hf_config.model_type = "qwen3_5_mtp"` on flat text-only
+    `qwen3_5_text` / `qwen3_5_moe_text` configs, overwriting `hf_text_config.model_type`
+    and causing `Qwen3_5DecoderLayer.__init__` to raise `Invalid model_type qwen3_5_mtp`.
+    """
+    from vllm.model_executor.models import qwen3_5_mtp
+
+    cls = qwen3_5_mtp.Qwen3_5MultiTokenPredictor
+    if getattr(cls, "_kaillm_text_mtp_patched", False):
+        return
+    orig_init = cls.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        vllm_config = kwargs.get("vllm_config")
+        if vllm_config is None and args:
+            vllm_config = args[0]
+        cfg = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        prev_mt = getattr(cfg, "model_type", None)
+        restored = False
+        if cfg is not None and prev_mt == "qwen3_5_mtp":
+            hf_cfg = getattr(vllm_config.model_config, "hf_config", None)
+            archs = getattr(hf_cfg, "architectures", None) or []
+            is_moe = any("Moe" in str(a) for a in archs) or bool(getattr(cfg, "num_experts", 0))
+            cfg.model_type = "qwen3_5_moe_text" if is_moe else "qwen3_5_text"
+            restored = True
+        try:
+            return orig_init(self, *args, **kwargs)
+        finally:
+            if restored and cfg is not None:
+                cfg.model_type = prev_mt
+
+    cls.__init__ = _patched_init
+    cls._kaillm_text_mtp_patched = True
+
+
 def register():
     import os
 
@@ -102,6 +139,10 @@ def register():
     from .dspine import register_dspine
 
     register_dspine()
+    try:
+        _patch_qwen35_text_only_mtp()
+    except Exception:
+        pass
     if os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "").strip():
         try:
             from .qwen4.runtime_patches import _patch_dense_prefill_tc

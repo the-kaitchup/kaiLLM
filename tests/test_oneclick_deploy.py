@@ -495,6 +495,11 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(alts[0].entry.architecture, "qwen35")
         self.assertEqual(alts[0].entry.tier, "chimachima")
 
+        # Verify vllm_gguf_plugin.__init__ defines the text-only Qwen3.5/Qwen3.8 MTP patch
+        init_src = (PROJECT / "runtime-source/vllm_gguf_plugin/__init__.py").read_text(encoding="utf-8")
+        self.assertIn("def _patch_qwen35_text_only_mtp", init_src)
+        self.assertIn("qwen3_5_mtp", init_src)
+
 
 if __name__ == "__main__":
     unittest.main()
