@@ -81,7 +81,9 @@ _HY4_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 # Hy4 Flash (16 full layers, hkv=4, hd=128): ~44,237 B/tok
 _ARCH_KV_BPT_BF16: dict[str, int] = {
     "qwen4exp": 31_968,
-    "inkling2_loop": 33_178,
+    # Inkling 2 Mini has 16 full-attention visits (hkv=4, hd=128) * 1.35 hybrid pool = 44,237 B/tok
+    # (1.65x = 54,067 B/tok when --dspark is active; matches kaillm/cli.py:_estimate_kv_bytes).
+    "inkling2_loop": 44_237,
     "qwen35": 88_474,
     "nanbeige": 189_235,
     "lfm3": 16_589,
@@ -982,14 +984,7 @@ def evaluate_checkpoint_fit(
     stages = max(1, hw.gpu_count)
     budget_bytes = effective_per_gpu * stages
 
-    if effective_per_gpu <= 10 * _GIB:
-        overhead = int(1.0 * _GIB) * stages
-    elif effective_per_gpu <= 16 * _GIB:
-        overhead = int(1.4 * _GIB) * stages
-    else:
-        overhead = max(int(2.0 * _GIB), int(effective_per_gpu * 0.065)) * stages
-
-    # Check whether automatic CPU-RAM expert offload applies on tight-VRAM GPUs (<= 12 GiB).
+    # Check whether automatic CPU-RAM expert offload applies on tight-VRAM GPUs (<= 10.5 GiB).
     uses_offload = False
     raw_weights = entry.vram_weight_bytes
     if (
@@ -1002,8 +997,6 @@ def evaluate_checkpoint_fit(
         raw_weights = entry.cpu_offload_resident_bytes
         warnings.append("Uses automatic CPU-RAM expert offloading to fit on <=10 GiB GPU.")
 
-    weights_padded = int(raw_weights * 1.04)
-
     # Decide drafter (DFlash2 for Qwen4 when VRAM fits; DSpark for Inkling when VRAM fits).
     use_dflash = False
     use_dspark = False
@@ -1011,14 +1004,40 @@ def evaluate_checkpoint_fit(
     if entry.companion_drafter is not None and not uses_offload:
         if entry.companion_drafter.role == "dflash_repo" and budget_bytes >= int(14 * _GIB):
             cand_df = int(0.65 * _GIB) * stages
-            if budget_bytes - weights_padded - overhead - cand_df >= int(2.2 * _GIB):
+            cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
+            if budget_bytes - int(raw_weights * 1.05) - cand_oh - cand_df >= int(2.0 * _GIB):
                 use_dflash = True
                 drafter_bytes = cand_df
         elif entry.companion_drafter.role == "dspark" and budget_bytes >= int(10 * _GIB):
-            cand_ds = int(0.55 * _GIB) * stages
-            if budget_bytes - weights_padded - overhead - cand_ds >= int(2.0 * _GIB):
+            cand_ds = int(600 * _MIB) * stages
+            cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+            if budget_bytes - int(raw_weights * 1.08) - cand_oh - cand_ds >= int(2.0 * _GIB):
                 use_dspark = True
                 drafter_bytes = cand_ds
+
+    # Match kaillm/cli.py:_auto_kv_cache_bytes overhead and weight padding so every recommended
+    # context length is guaranteed to pass startup KV validation without OOM.
+    if effective_per_gpu <= 10 * _GIB:
+        overhead = int(1.1 * _GIB) * stages
+    elif effective_per_gpu <= 12.5 * _GIB and entry.architecture == "qwen4exp":
+        overhead = int(1.4 * _GIB) * stages
+    elif effective_per_gpu <= 16 * _GIB:
+        overhead = int(1.8 * _GIB) * stages
+    elif entry.architecture == "qwen4exp" and use_dflash:
+        overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
+    else:
+        overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+
+    if entry.architecture == "qwen4exp" and effective_per_gpu <= 12.5 * _GIB:
+        weight_pad = 1.04
+    elif entry.architecture == "qwen4exp" and use_dflash:
+        weight_pad = 1.05
+    else:
+        weight_pad = 1.08
+    weights_padded = int(raw_weights * weight_pad)
+
+    if entry.architecture == "inkling2_loop" and use_dspark:
+        base_bpt *= 1.65 / 1.35
 
     # Account for embedded MTP scratch only when MTP runs (not replaced by DFlash2).
     if entry.has_embedded_mtp and not use_dflash and entry.architecture == "qwen4exp":
@@ -1049,7 +1068,7 @@ def evaluate_checkpoint_fit(
     if entry.architecture == "qwen4exp":
         # Prefer BF16 if plenty of VRAM (>=11 GiB free for 262k+consensus), else k8v4, else tq4.
         kv_candidates = [("auto", 1.0), ("k8v4", _QWEN4_KV_FACTORS["k8v4"]), ("tq4", _QWEN4_KV_FACTORS["tq4"])]
-    elif entry.architecture == "inkling2_loop" or hw.compute_capability in ("8.9", "9.0", "10.0", "12.0"):
+    elif hw.compute_capability in ("8.9", "9.0", "10.0", "12.0"):
         kv_candidates = [("auto", 1.0), ("fp8", 0.54)]
 
     chosen_mode = "auto"
@@ -1162,16 +1181,20 @@ def evaluate_checkpoint_fit(
     )
 
 
-def _variant_rank_key(ev: FitEvaluation) -> tuple[int, int, int, int]:
+def _variant_rank_key(ev: FitEvaluation) -> tuple[int, int, int, int, int]:
     """Rank suitable variants within the SAME tier:
-    1. Reaches target 262k (or model's max native context) first.
-    2. Highest achievable context below 262k if 262k cannot be reached.
-    3. Largest GPU weight footprint (maximizes memory consumption & quality at that context).
-    4. Higher-precision KV cache (bf16 > k8v4 > fp8 > tq4).
+    1. Prefer >=2-bit checkpoints (avoid downgrading to 1-bit Q1_0/IQ1 when a >=2-bit checkpoint fits >=64k).
+    2. Reaches target 262k (or model's max native context) first.
+    3. Highest achievable context below 262k if 262k cannot be reached.
+    4. Largest GPU weight footprint (maximizes memory consumption & quality at that context).
+    5. Higher-precision KV cache (bf16 > k8v4 > fp8 > tq4).
     """
+    low_id = f"{ev.entry.id} {ev.entry.variant_label}".lower()
+    is_1bit = any(tok in low_id for tok in ("q1_0", "iq1_", "iq1-"))
+    prefer_non_1bit = 0 if is_1bit else (1 if ev.target_context >= 65_536 else 0)
     reaches_full = 1 if ev.target_context >= min(TARGET_CONTEXT_TOKENS, ev.entry.native_context_len) else 0
     kv_prec = {"auto": 3, "k8v4": 2, "fp8": 2, "tq4": 1}.get(ev.kv_mode, 0)
-    return (reaches_full, ev.target_context, ev.entry.vram_weight_bytes, kv_prec)
+    return (prefer_non_1bit, reaches_full, ev.target_context, ev.entry.vram_weight_bytes, kv_prec)
 
 
 rank_fit_evaluation = _variant_rank_key

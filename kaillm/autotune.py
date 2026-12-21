@@ -2166,6 +2166,8 @@ def run_autotune(
                 spec_dict["spec_tokens"] = 7
         elif "--dspark" in extra_list or any(a.startswith("--dspark=") for a in extra_list):
             spec_dict["spec_method"] = "dspark"
+            if int(spec_dict.get("spec_tokens") or 0) <= 0:
+                spec_dict["spec_tokens"] = 6 if lvl >= 3 else 5
         entry: dict[str, Any] = {
             "level": lvl,
             "name": spec.name,

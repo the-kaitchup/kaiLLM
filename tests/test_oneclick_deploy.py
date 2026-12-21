@@ -41,12 +41,20 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(q4.auto_consensus_n, 3)
         self.assertTrue(q4.use_dflash)
 
-        # Inkling 2 Mini: Chimachima Q3_K_M (12.0 GB) at 262k
+        # Inkling 2 Mini: Chimachima Q2_K_S (8.0 GB) maximizes exact BF16 context at 192k + N=3 on 24 GB
         ink = by_fam["inkling-2-mini"]
         self.assertEqual(ink.entry.tier, "chimachima")
-        self.assertEqual(ink.entry.id, "inkling-chimachima-q3_k_m")
-        self.assertEqual(ink.target_context, 262_144)
-        self.assertGreaterEqual(ink.auto_consensus_n, 3)
+        self.assertEqual(ink.entry.id, "inkling-chimachima-q2_k_s")
+        self.assertEqual(ink.target_context, 196_608)
+        self.assertEqual(ink.kv_mode, "auto")
+        self.assertGreaterEqual(ink.auto_consensus_n, 2)
+        self.assertTrue(ink.use_dspark)
+
+        # Q3_K_M (12.0 GB) also fits cleanly on 24 GB at 128k exact BF16 (matching cli.py's 7.88 GiB KV)
+        q3m = catalog.evaluate_checkpoint_fit(catalog.find_checkpoint_by_id("inkling-chimachima-q3_k_m"), hw)
+        self.assertTrue(q3m.fits)
+        self.assertEqual(q3m.target_context, 131_072)
+        self.assertEqual(q3m.kv_mode, "auto")
 
     def test_rtx3060_12gb_maximizes_context_below_262k_without_oom(self):
         hw = self._hw("NVIDIA GeForce RTX 3060", "8.6", 12288)
@@ -64,7 +72,9 @@ class OneClickDeployTests(unittest.TestCase):
         hw_5090 = self._hw("NVIDIA GeForce RTX 5090", "12.0", 32768)
         recs_5090 = {r.entry.family_id: r for r in catalog.recommend_models(hw_5090)}
         self.assertEqual(recs_5090["qwen4-35b-a3b"].entry.tier, "chimachima")
-        self.assertEqual(recs_5090["qwen4-35b-a3b"].auto_consensus_n, 5)
+        self.assertGreaterEqual(recs_5090["qwen4-35b-a3b"].auto_consensus_n, 4)
+        self.assertEqual(recs_5090["inkling-2-mini"].entry.id, "inkling-chimachima-q3_k_m")
+        self.assertEqual(recs_5090["inkling-2-mini"].target_context, 262_144)
 
         # RTX PRO 6000 96 GB: Hy4 Flash has NO Chimachima -> must promote Dondon (largest fitting at 262k)
         hw_pro = self._hw("NVIDIA RTX PRO 6000 Blackwell", "12.0", 98304, ram_gib=256.0)

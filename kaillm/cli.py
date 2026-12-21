@@ -641,6 +641,10 @@ def _auto_kv_cache_bytes(
             overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+        if arch in ("inkling2_loop", "inkling2") and tmb_level is not None and int(tmb_level) >= 1:
+            # Reserve extra headroom for Inkling's shared INT8/FP8 prefill MoE workspace (~324 MiB)
+            # and 8192-token batched prefill activations under --trust-me-bro 1..3.
+            overhead += 768 * _MIB * stages
 
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
         spec_method_raw = (_flag_value(forwarded, "--spec-method") or "").strip().lower()
