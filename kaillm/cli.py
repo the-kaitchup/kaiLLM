@@ -537,6 +537,7 @@ def _auto_kv_cache_bytes(
     *,
     trust_me_bro: int | None = None,
     capability: str | None = None,
+    meta_out: dict | None = None,
 ) -> tuple[int, bool]:
     """Automatically size KV cache from available GPU VRAM by default across GGUF and Humming checkpoints.
 
@@ -641,10 +642,6 @@ def _auto_kv_cache_bytes(
             overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
-        if arch in ("inkling2_loop", "inkling2") and tmb_level is not None and int(tmb_level) >= 1:
-            # Reserve extra headroom for Inkling's shared INT8/FP8 prefill MoE workspace (~324 MiB)
-            # and 8192-token batched prefill activations under --trust-me-bro 1..3.
-            overhead += 768 * _MIB * stages
 
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
         spec_method_raw = (_flag_value(forwarded, "--spec-method") or "").strip().lower()
@@ -718,6 +715,29 @@ def _auto_kv_cache_bytes(
         ) + spec_vram
         weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method == "dflash") else 1.08
         available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
+
+        # Model-agnostic workspace budgeting for 8192-token chunked prefill under --trust-me-bro >= 1:
+        # reserve ~1.25 GiB for prefill activations + quantized MoE workspaces whenever KV headroom allows,
+        # so ALL architectures get fast 8k prefill batches without starving activation memory.
+        explicit_mbt = _flag_value(forwarded, "--max-num-batched-tokens")
+        wants_tmb_8k_batch = (
+            tmb_level is not None
+            and int(tmb_level) >= 1
+            and max_model_len >= 8192
+            and budget_bytes >= 20 * _GIB
+            and explicit_mbt is None
+        )
+        prefill_8k_reserve = 1280 * _MIB * stages
+        min_kv_floor = estimate[0] if estimate is not None else 2 * _GIB
+        tmb_8k_ok = False
+        if wants_tmb_8k_batch and available_kv - prefill_8k_reserve >= (2 * _GIB if compressed else min_kv_floor):
+            available_kv = _align_down(available_kv - prefill_8k_reserve, 64 * _MIB)
+            tmb_8k_ok = True
+        elif explicit_mbt is not None and explicit_mbt.isdigit() and int(explicit_mbt) >= 4096:
+            if available_kv - prefill_8k_reserve >= (1 * _GIB if compressed else min_kv_floor):
+                available_kv = _align_down(available_kv - prefill_8k_reserve, 64 * _MIB)
+        if meta_out is not None:
+            meta_out["tmb_8k_batch_ok"] = tmb_8k_ok
 
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
@@ -959,6 +979,7 @@ def prepare_serve(args, forwarded):
         else None
     )
     auto_sized_kv = False
+    kv_meta: dict = {}
     if kv is None:
         base_kv = 2**30 if small_dspine else (2 if capability in ("7.5", "8.6") else 4) * 2**30
         if small_dspine:
@@ -973,6 +994,7 @@ def prepare_serve(args, forwarded):
                 base_kv,
                 trust_me_bro=getattr(args, "trust_me_bro", None),
                 capability=capability,
+                meta_out=kv_meta,
             )
     if auto_sized_kv and not args.dry_run:
         avail_note = ""
@@ -1063,12 +1085,9 @@ def prepare_serve(args, forwarded):
         getattr(args, "trust_me_bro", None) is not None
         and int(args.trust_me_bro) >= 1
         and int(getattr(args, "max_model_len", 0) or 0) >= 8192
-        and (
-            (Path(model).is_file() and _read_gguf_kv_header(Path(model)).get("general.architecture") == "qwen4exp")
-            or Path(model).is_dir()
-        )
         and (gpu is None or gpu["total_memory_MiB"] is None or gpu["total_memory_MiB"] * _MIB * stages >= 20 * _GIB)
         and not any(a == "--max-num-batched-tokens" or a.startswith("--max-num-batched-tokens=") for a in forwarded)
+        and kv_meta.get("tmb_8k_batch_ok", True)
     ):
         command.extend(["--max-num-batched-tokens", "8192"])
     if args.dry_run:
