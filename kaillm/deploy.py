@@ -374,9 +374,69 @@ def discover_hf_gguf_candidates(
     repo_files = files if files is not None else _list_hf_repo_files(repo_id, revision=revision)
     gguf_files = [(path, sz) for path, sz in repo_files if path.lower().endswith(".gguf")]
     if not gguf_files:
-        raise ValueError(f"No .gguf files found in Hugging Face repo '{repo_id}' (revision '{revision}').")
+        # Support Humming safetensors HF repos (root or subdirectories containing config.json + *.safetensors).
+        sf_dirs: dict[str, list[tuple[str, int]]] = {}
+        cfg_dirs: set[str] = set()
+        for rel_path, sz in repo_files:
+            parent = str(Path(rel_path).parent)
+            if parent == ".":
+                parent = ""
+            low = Path(rel_path).name.lower()
+            if low == "config.json":
+                cfg_dirs.add(parent)
+            elif low.endswith(".safetensors"):
+                sf_dirs.setdefault(parent, []).append((rel_path, sz))
+        humming_dirs = sorted(d for d in sf_dirs if d in cfg_dirs)
+        if not humming_dirs:
+            raise ValueError(
+                f"No .gguf or Humming safetensors checkpoints found in Hugging Face repo '{repo_id}' (revision '{revision}')."
+            )
+        repo_short = repo_id.split("/")[-1]
+        h_evals: list[FitEvaluation] = []
+        for sub in humming_dirs:
+            arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, sub or repo_short)
+            total_disk = sum(sz for _, sz in sf_dirs[sub])
+            # Qwen4 Humming checkpoints (e.g. Dokidoki) offload ~11.5 GB Engram to host RAM.
+            host_engram = int(11.5 * _GB) if (arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
+            vram_bytes = max(int(1.0 * _GB), total_disk - host_engram)
+            label = f"{sub} (Humming safetensors)" if sub else f"{repo_short} (Humming safetensors)"
+            comp_df = (
+                CompanionFile(
+                    repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
+                    path="",
+                    size_bytes=int(0.45 * _GB),
+                    role="dflash_repo",
+                )
+                if arch == "qwen4exp" and "35b" in f"{repo_id} {sub}".lower()
+                else None
+            )
+            entry = CheckpointEntry(
+                id=f"custom-{_slugify_custom(repo_id)}-{_slugify_custom(sub or 'root')}",
+                family_id=f"custom-{_slugify_custom(repo_id)}",
+                family_name=repo_short,
+                family_description=f"Custom Hugging Face Humming repo ({repo_id})",
+                variant_label=label,
+                tier=tier,
+                architecture=arch,
+                repo_id=repo_id,
+                primary_file=sub or ".",
+                is_directory=True,
+                vram_weight_bytes=vram_bytes,
+                host_engram_bytes=host_engram,
+                disk_bytes=total_disk,
+                native_context_len=native_ctx,
+                supported_capabilities=caps,
+                optimized_gpus=(),
+                companion_drafter=comp_df,
+            )
+            h_evals.append(evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap))
+        fitting = [e for e in h_evals if e.fits]
+        fitting.sort(key=rank_fit_evaluation, reverse=True)
+        too_large = [e for e in h_evals if not e.fits]
+        too_large.sort(key=lambda e: e.entry.vram_weight_bytes)
+        return fitting + too_large
 
-    # Detect companion dspark drafter in the same repo (prefer Q8_0).
+    # Detect companion dspark drafter or engram PLE file in the same repo.
     dspark_candidates = [
         (path, sz) for path, sz in gguf_files if Path(path).name.lower().startswith("dspark")
     ]
@@ -389,6 +449,22 @@ def discover_hf_gguf_candidates(
             path=dp_path,
             size_bytes=dp_sz or int(0.40 * _GB),
             role="dspark",
+        )
+    engram_candidates = [
+        (path, sz)
+        for path, sz in repo_files
+        if path.lower().endswith((".gguf_file", ".gguf"))
+        and ("engram" in path.lower() or Path(path).name.lower().startswith(("ple-", "ple_")))
+    ]
+    engram_companion: CompanionFile | None = None
+    if engram_candidates:
+        engram_candidates.sort(key=lambda t: t[0].lower())
+        ep_path, ep_sz = engram_candidates[0]
+        engram_companion = CompanionFile(
+            repo_id=repo_id,
+            path=ep_path,
+            size_bytes=ep_sz or int(11.52 * _GB),
+            role="ple",
         )
 
     # Group split GGUF shards (`*-00001-of-0000N.gguf`) into single logical checkpoints.
@@ -406,7 +482,10 @@ def discover_hf_gguf_candidates(
             singles.append((rel_path, sz))
 
     grouped_items: list[tuple[str, tuple[str, ...], list[int], str]] = []
-    for (_, prefix, _total), shard_map in sorted(split_groups.items()):
+    for (_, prefix, total_shards), shard_map in sorted(split_groups.items()):
+        # Skip incomplete split shard sets so downloads never fail mid-flight.
+        if len(shard_map) != total_shards or 1 not in shard_map:
+            continue
         ordered = [shard_map[k] for k in sorted(shard_map.keys())]
         primary = ordered[0][0]
         extras = tuple(x[0] for x in ordered[1:])
@@ -427,9 +506,19 @@ def discover_hf_gguf_candidates(
         arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, primary)
         total_disk = sum(sizes)
         # Qwen4 split GGUFs store the ~11.5 GB Engram table in shard 2 (host RAM, 0 VRAM).
+        ple_comp: CompanionFile | None = None
         if arch == "qwen4exp" and len(sizes) == 2 and 9.5e9 <= sizes[1] <= 13.5e9:
             vram_bytes = sizes[0]
             host_engram = sizes[1]
+        elif arch == "qwen4exp" and len(sizes) == 1:
+            vram_bytes = total_disk
+            ple_comp = engram_companion or CompanionFile(
+                repo_id="unsloth/Qwen4-35B-A3B-GGUF",
+                path="engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+                size_bytes=int(11.52 * _GB),
+                role="ple",
+            )
+            host_engram = ple_comp.size_bytes
         else:
             vram_bytes = total_disk
             host_engram = 0
@@ -458,10 +547,11 @@ def discover_hf_gguf_candidates(
             extra_files=extras,
             vram_weight_bytes=vram_bytes,
             host_engram_bytes=host_engram,
-            disk_bytes=total_disk,
+            disk_bytes=total_disk + (ple_comp.size_bytes if ple_comp is not None else 0),
             native_context_len=native_ctx,
             supported_capabilities=caps,
             optimized_gpus=(),
+            companion_ple=ple_comp,
             companion_drafter=companion,
         )
         evals.append(evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap))
@@ -573,6 +663,21 @@ def download_file_resumable(
                     raise IOError(f"Short read for {name}: got {written} of {total} bytes")
                 part.replace(dest)
                 return dest
+        except urllib.error.HTTPError as exc:
+            sys.stdout.write("\n")
+            if exc.code == 416 and part.is_file():
+                # Remote file changed or stale .part >= remote length; restart cleanly from byte 0.
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                print(f"  [reset] {name}: stale partial download (HTTP 416); restarting from byte 0...", flush=True)
+                continue
+            if attempt >= retries:
+                raise RuntimeError(f"Failed downloading {name} after {retries} attempts: {exc}") from exc
+            wait_s = min(15, 2**attempt)
+            print(f"  [retry {attempt}/{retries}] {name}: {exc} (waiting {wait_s}s)...", flush=True)
+            time.sleep(wait_s)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             sys.stdout.write("\n")
             if attempt >= retries:
@@ -597,7 +702,7 @@ def download_checkpoint_bundle(
         local_model = Path(entry.primary_file)
         local_tokenizer = None
     elif entry.is_directory:
-        local_model = model_dir / entry.primary_file
+        local_model = model_dir if entry.primary_file in ("", ".") else (model_dir / entry.primary_file)
         local_tokenizer = (local_model / entry.tokenizer_subdir) if entry.tokenizer_subdir else None
     else:
         local_model = model_dir / Path(entry.primary_file).name
@@ -625,12 +730,31 @@ def download_checkpoint_bundle(
     if dry_run:
         return result
 
+    # Guard against filling disk halfway through a multi-GB checkpoint download.
+    if entry.repo_id != "__local__" and entry.disk_bytes > 0 and not local_model.exists():
+        try:
+            target_models_dir.mkdir(parents=True, exist_ok=True)
+            free_bytes = shutil.disk_usage(target_models_dir).free
+            needed_bytes = int(entry.disk_bytes) + int(1.5 * _GIB)
+            if free_bytes < needed_bytes:
+                raise RuntimeError(
+                    f"Insufficient disk space in {target_models_dir}: need ~{needed_bytes / _GIB:.1f} GiB "
+                    f"for {entry.variant_label}, only {free_bytes / _GIB:.1f} GiB free. "
+                    "Free space or pass `--models-dir <path-on-larger-drive>`."
+                )
+        except OSError:
+            pass
+
     if entry.repo_id == "__local__":
         print(f"  [local] {local_model}", flush=True)
     else:
         model_dir.mkdir(parents=True, exist_ok=True)
         if entry.is_directory:
-            files = _list_hf_subdir_files(entry.repo_id, entry.primary_file)
+            files = (
+                _list_hf_repo_files(entry.repo_id)
+                if entry.primary_file in ("", ".")
+                else _list_hf_subdir_files(entry.repo_id, entry.primary_file)
+            )
             for rel_path, sz in files:
                 dest = model_dir / rel_path
                 download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, expected_size=sz, label=Path(rel_path).name)
@@ -788,7 +912,8 @@ def write_launch_script(
             f"title kaiLLM - {model_label}",
         ]
         for k, v in sorted(serve_env.items()):
-            lines.append(f'set "{k}={v}"')
+            safe_v = str(v).replace("%", "%%")
+            lines.append(f'set "{k}={safe_v}"')
         quoted_args = " ".join(f'"{a}"' if (" " in a or ";" in a) else a for a in serve_args)
         lines.append(f'"{kaillm_exe}" {quoted_args} %*')
         lines.append("if errorlevel 1 pause")
@@ -1374,13 +1499,101 @@ _RECOVERABLE_STARTUP_MARKERS: tuple[str, ...] = (
     "out of memory",
     "outofmemoryerror",
     "cuda error: out of memory",
+    "cuda error",
+    "illegal memory access",
     "of kv cache, but only",
+    "kv cache is needed",
     "larger than the available kv cache memory",
+    "exceeds the available kv cache",
     "estimated maximum model length is",
     "turboquant kv cache requires",
     "notimplementederror",
     "enginedeaderror",
+    "address already in use",
+    "errno 98",
 )
+
+
+def _pick_next_free_port(host: str, start_port: int, *, max_scan: int = 40) -> int:
+    import socket
+
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    for cand in range(int(start_port), min(65535, int(start_port) + max_scan)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((bind_host, cand))
+                return cand
+        except OSError:
+            continue
+    return int(start_port) + 1
+
+
+def _refine_fit_from_local_checkpoint(
+    fit: FitEvaluation,
+    paths: dict[str, str | None],
+    hw: HardwareProfile,
+    *,
+    max_context_cap: int = TARGET_CONTEXT_TOKENS,
+) -> FitEvaluation:
+    """Inspect real downloaded GGUF/Humming metadata to replace filename-based guesses with exact architecture & context."""
+    model_str = paths.get("model_path")
+    if not model_str:
+        return fit
+    model_path = Path(model_str)
+    if not model_path.exists():
+        return fit
+    if not (fit.entry.id.startswith(("custom-", "local-")) or fit.entry.architecture == "gguf"):
+        return fit
+
+    from . import cli as _cli
+
+    new_arch = fit.entry.architecture
+    new_native_ctx = fit.entry.native_context_len
+    new_vram_bytes = fit.entry.vram_weight_bytes
+    if model_path.is_file():
+        md = _cli._read_gguf_kv_header(model_path)
+        real_arch = md.get("general.architecture")
+        if isinstance(real_arch, str) and real_arch.strip():
+            new_arch = real_arch.strip()
+            ctx_val = _cli._first_int(md, f"{new_arch}.context_length", 0)
+            if ctx_val > 0:
+                new_native_ctx = ctx_val
+            real_vram = _cli._gguf_vram_weight_bytes(model_path, new_arch)
+            if real_vram > 0:
+                new_vram_bytes = real_vram
+    elif model_path.is_dir() and (model_path / "config.json").is_file():
+        try:
+            cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+            tc = cfg.get("text_config") or cfg
+            mtype = str(cfg.get("model_type") or tc.get("model_type") or "").lower()
+            if "qwen4_exp" in mtype:
+                new_arch = "qwen4exp"
+            elif "qwen3_5" in mtype or "qwen35" in mtype:
+                new_arch = "qwen35"
+            ctx_val = int(tc.get("max_position_embeddings", 0) or 0)
+            if ctx_val > 0:
+                new_native_ctx = ctx_val
+            real_vram = _cli._safetensors_vram_weight_bytes(model_path)
+            if real_vram > 0:
+                new_vram_bytes = real_vram
+        except (OSError, ValueError):
+            pass
+
+    if (
+        new_arch == fit.entry.architecture
+        and new_native_ctx == fit.entry.native_context_len
+        and new_vram_bytes == fit.entry.vram_weight_bytes
+    ):
+        return fit
+    refined_entry = _dc_replace(
+        fit.entry,
+        architecture=new_arch,
+        native_context_len=new_native_ctx,
+        vram_weight_bytes=new_vram_bytes,
+    )
+    refined_fit = evaluate_checkpoint_fit(refined_entry, hw, max_context_cap=max_context_cap)
+    return refined_fit if refined_fit.fits else _dc_replace(fit, entry=refined_entry, target_context=min(fit.target_context, new_native_ctx))
 
 _VLLM_EST_MAX_LEN_RE = re.compile(r"estimated maximum model length is (\d+)", re.IGNORECASE)
 
@@ -1736,6 +1949,31 @@ def _launch_server_with_recovery(
 
         err_line = _extract_error_summary(tail_text)
         print(st.yellow(f"\n  Server startup failed ({err_line}). Attempting automatic recovery..."), flush=True)
+
+        # If the port is already bound by another process, cleanly move to the next free port!
+        if "address already in use" in low_tail or "errno 98" in low_tail:
+            new_port = _pick_next_free_port(host, port + 1)
+            print(st.green(f"  Port {port} is already in use; switching to free port {new_port}.\n"), flush=True)
+            port = new_port
+            cur_args, cur_env = build_serve_spec(
+                cur_fit,
+                cur_paths,
+                host=host,
+                port=port,
+                device=device,
+                enable_consensus=enable_consensus,
+                consensus_n=consensus_n,
+                trust_me_bro_level=cur_tmb,
+                hw=hw,
+            )
+            launcher_script = write_launch_script(
+                script_dir,
+                str(kaillm_bin),
+                cur_args,
+                cur_env,
+                model_label=f"{cur_fit.entry.family_name} {cur_fit.entry.variant_label}",
+            )
+            continue
 
         # Pick next safer runtime setting: if vLLM's native profiler reported the exact
         # maximum model length that fits, align cleanly to it; else drop TMB -> step context -> drop drafter.
@@ -2108,6 +2346,11 @@ def main(argv: list[str] | None = None) -> int:
 
     paths = download_checkpoint_bundle(chosen, target_models_dir, dry_run=args.dry_run)
     print()
+
+    # Refine custom/local checkpoint metadata from the real downloaded GGUF/Humming header
+    # before pre-flight validation and auto-tuning (never relies solely on filename heuristics).
+    if not args.dry_run:
+        chosen = _refine_fit_from_local_checkpoint(chosen, paths, hw, max_context_cap=args.context)
 
     # Pre-flight validation against the real downloaded GGUF & live GPU VRAM before auto-tuning or launching.
     py_exe = find_installed_python(kaillm_bin)

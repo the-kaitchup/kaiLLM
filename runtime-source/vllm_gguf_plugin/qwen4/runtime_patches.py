@@ -6127,6 +6127,24 @@ def _patch_dense_prefill_tc() -> None:
     )
 
     logged = {"done": False}
+    cfg_cache: dict[tuple[str, str, int], tuple[str, int, int]] = {}
+
+    def _resolve_cached(device: torch.device) -> tuple[str, int, int]:
+        raw_mode = os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "")
+        if not raw_mode:
+            return "", 256, 2048
+        raw_min = os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M", "256")
+        dev_idx = device.index if device.index is not None else -1
+        key = (raw_mode, raw_min, dev_idx)
+        cached = cfg_cache.get(key)
+        if cached is not None:
+            return cached
+        mode = resolve_dense_prefill_tc_mode(device)
+        min_m = resolve_dense_prefill_tc_min_m() if mode else 256
+        n_chunk = resolve_dense_prefill_tc_n_chunk(mode, device) if mode else 2048
+        val = (mode, min_m, n_chunk)
+        cfg_cache[key] = val
+        return val
 
     def _log_once(mode: str, min_m: int, n_chunk: int) -> None:
         if not logged["done"]:
@@ -6146,28 +6164,22 @@ def _patch_dense_prefill_tc() -> None:
 
             @wraps(orig_mmq_run)
             def _mmq_run_dense_tc(x, weights, types, rows_out, out_f32):
-                if (
-                    not out_f32
-                    and os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "")
-                    and x.ndim == 2
-                ):
-                    mode = resolve_dense_prefill_tc_mode(x.device)
-                    if mode:
-                        min_m = resolve_dense_prefill_tc_min_m()
-                        if int(x.shape[0]) >= min_m:
-                            res = run_dense_prefill_tc_group(
-                                x,
-                                weights,
-                                types,
-                                rows_out,
-                                out_f32=False,
-                                out_dtype=torch.bfloat16,
-                                mode_override=mode,
-                                min_m_override=min_m,
-                            )
-                            if res is not None:
-                                _log_once(mode, min_m, resolve_dense_prefill_tc_n_chunk(mode, x.device))
-                                return res
+                if not out_f32 and x.ndim == 2:
+                    mode, min_m, n_chunk = _resolve_cached(x.device)
+                    if mode and int(x.shape[0]) >= min_m:
+                        res = run_dense_prefill_tc_group(
+                            x,
+                            weights,
+                            types,
+                            rows_out,
+                            out_f32=False,
+                            out_dtype=torch.bfloat16,
+                            mode_override=mode,
+                            min_m_override=min_m,
+                        )
+                        if res is not None:
+                            _log_once(mode, min_m, n_chunk)
+                            return res
                 return orig_mmq_run(x, weights, types, rows_out, out_f32)
 
             nf_mod._mmq_run = _mmq_run_dense_tc
@@ -6187,17 +6199,15 @@ def _patch_dense_prefill_tc() -> None:
                 if (
                     self.is_quantized
                     and self.role != "vocabulary"
-                    and os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "")
                     and (output_dtype is None or output_dtype == self.dtype)
                     and self.dtype in (torch.bfloat16, torch.float16)
                     and x.dtype == self.dtype
                 ):
-                    mode = resolve_dense_prefill_tc_mode(x.device)
-                    if mode:
-                        min_m = resolve_dense_prefill_tc_min_m()
-                        k = int(self.shape[1])
-                        rows = int(x.numel()) // k if k > 0 else 0
-                        if rows >= min_m and int(x.shape[-1]) == k:
+                    k = int(self.shape[1])
+                    rows = int(x.shape[0]) if x.ndim == 2 else (int(x.numel()) // k if k > 0 else 0)
+                    if rows >= 32:
+                        mode, min_m, n_chunk = _resolve_cached(x.device)
+                        if mode and rows >= min_m and int(x.shape[-1]) == k:
                             x2 = x.reshape(-1, k).contiguous()
                             res = run_dense_prefill_tc_group(
                                 x2,
@@ -6209,7 +6219,7 @@ def _patch_dense_prefill_tc() -> None:
                                 min_m_override=min_m,
                             )
                             if res is not None:
-                                _log_once(mode, min_m, resolve_dense_prefill_tc_n_chunk(mode, x.device))
+                                _log_once(mode, min_m, n_chunk)
                                 out = res.reshape(*x.shape[:-1], self.shape[0])
                                 return out if bias is None else out + bias
                 return orig_fwd(self, x, bias, output_dtype=output_dtype)

@@ -82,6 +82,55 @@ def _gguf_shards(path: Path) -> list[Path]:
     return [path.with_name(f"{match['stem']}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
 
 
+def _gguf_has_nextn_tensors(path: Path) -> bool | None:
+    """Return True if any GGUF shard contains `.nextn.` MTP tensors, False if none, None if header has 0 tensors."""
+    saw_any_tensors = False
+    for shard in _gguf_shards(path):
+        if not shard.is_file():
+            continue
+        try:
+            with open(shard, "rb", buffering=1 << 18) as stream:
+                if stream.read(4) != b"GGUF":
+                    continue
+                if struct.unpack("<I", stream.read(4))[0] not in (2, 3):
+                    continue
+                ntensors, nkv = struct.unpack("<QQ", stream.read(16))
+                if ntensors == 0:
+                    continue
+                saw_any_tensors = True
+
+                def read_u64():
+                    return struct.unpack("<Q", stream.read(8))[0]
+
+                for _ in range(nkv):
+                    stream.seek(read_u64(), 1)
+                    kind = struct.unpack("<I", stream.read(4))[0]
+                    if kind == 8:
+                        stream.seek(read_u64(), 1)
+                    elif kind == 9:
+                        item, length = struct.unpack("<IQ", stream.read(12))
+                        if item == 8:
+                            for _ in range(length):
+                                stream.seek(read_u64(), 1)
+                        elif item in _GGUF_SCALARS:
+                            stream.seek(length * struct.calcsize("<" + _GGUF_SCALARS[item]), 1)
+                        else:
+                            return None
+                    elif kind in _GGUF_SCALARS:
+                        stream.seek(struct.calcsize("<" + _GGUF_SCALARS[kind]), 1)
+                    else:
+                        return None
+                for _ in range(ntensors):
+                    name = stream.read(read_u64()).decode("utf-8", "replace")
+                    if ".nextn." in name:
+                        return True
+                    ndims = struct.unpack("<I", stream.read(4))[0]
+                    stream.seek(ndims * 8 + 4 + 8, 1)
+        except (OSError, struct.error, ValueError):
+            continue
+    return False if saw_any_tensors else None
+
+
 def _is_host_engram_only_shard(path: Path) -> bool:
     """Return True if a GGUF shard stores only the zero-VRAM host-mmap PLE table."""
     try:
@@ -564,7 +613,9 @@ def _auto_kv_cache_bytes(
             model_path, arch, hidden_size=hidden_size, language_model_only=lm_only
         )
         if arch:
-            has_mtp = _first_int(md, f"{arch}.nextn_predict_layers", 0) > 0
+            meta_mtp = _first_int(md, f"{arch}.nextn_predict_layers", 0) > 0
+            tensor_mtp = _gguf_has_nextn_tensors(model_path) if meta_mtp else False
+            has_mtp = meta_mtp if tensor_mtp is None else bool(tensor_mtp)
     elif model_path.is_dir() and (model_path / "config.json").is_file():
         estimate, arch = _estimate_humming_kv_bytes(model_path, max_model_len)
         raw_weights = _safetensors_vram_weight_bytes(model_path)

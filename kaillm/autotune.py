@@ -1718,6 +1718,37 @@ def render_csv_table(profile: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
+def _is_port_open(host: str, port: int) -> bool:
+    import socket
+
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    try:
+        with socket.create_connection((bind_host, int(port)), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _pick_free_port(host: str, preferred_port: int, *, max_scan: int = 40) -> int:
+    """Return `preferred_port` if free, otherwise the next unbound TCP port so autotune never talks to a foreign server."""
+    import socket
+
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    for cand in range(int(preferred_port), min(65535, int(preferred_port) + max_scan)):
+        if _is_port_open(bind_host, cand):
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((bind_host, cand))
+                return cand
+        except OSError:
+            continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((bind_host, 0))
+        return int(s.getsockname()[1])
+
+
 def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 720.0) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout_s
     health_url = f"{base_url}/health"
@@ -1951,10 +1982,18 @@ def _builtin_probe_benchmark(
     batches: list[int],
     prompt_tokens: int = 512,
     decode_tokens: int = 128,
+    max_model_len: int | None = None,
     baseline_val: dict[str, Any] | None = None,
+    is_baseline: bool = False,
 ) -> dict[str, Any]:
     """Self-contained zero-dependency OpenAI HTTP speed + paired ΔKL@10 / EAR@10 probe."""
     import concurrent.futures
+
+    if max_model_len is not None and max_model_len > 0:
+        # Clamp probe lengths cleanly for short-context models (e.g. 4k/8k) so requests never HTTP 400.
+        prompt_tokens = min(int(prompt_tokens), max(128, int(max_model_len * 0.55)))
+        decode_tokens = min(int(decode_tokens), max(64, int(max_model_len) - prompt_tokens - 128))
+    val_max_tok = min(160, max(32, (int(max_model_len) // 4) if max_model_len else 160))
 
     prompt_unit = "Explain sparse attention, KV cache compression, and speculative decoding carefully. "
     prompt = prompt_unit * max(1, prompt_tokens // 14)
@@ -2033,7 +2072,7 @@ def _builtin_probe_benchmark(
             body = _post_completion({
                 "model": served_model,
                 "prompt": p_txt,
-                "max_tokens": 160,
+                "max_tokens": val_max_tok,
                 "temperature": 0.0,
             })
             ch = (body.get("choices") or [{}])[0]
@@ -2066,10 +2105,10 @@ def _builtin_probe_benchmark(
 
     kld_short: float | None = None
     ear_short: float | None = None
-    if baseline_val is None:
+    if is_baseline and baseline_val is None:
         kld_short = 0.0
         ear_short = 1.0
-    elif baseline_val.get("tf_positions") and tf_positions:
+    elif baseline_val is not None and baseline_val.get("tf_positions") and tf_positions:
         kld_short, ear_short = _paired_kl_and_ear(baseline_val["tf_positions"], tf_positions)
 
     return {
@@ -2211,206 +2250,245 @@ def run_autotune(
             entries.append(entry)
             continue
 
-        # Launch isolated `kaillm serve` for this candidate level.
+        # Launch isolated `kaillm serve` for this candidate level on a guaranteed-free port.
         # `-P` (Python 3.11+) + `PYTHONSAFEPATH=1` ensure running from a source checkout
         # never shadows the installed `kaillm/_runtime` package.
+        run_port = _pick_free_port(host, port)
+        if run_port != port:
+            print(f"[autotune] port {port} is busy; using free port {run_port} for {_lvl_tag(lvl)}", flush=True)
         py_safe_flags = ["-P"] if sys.version_info >= (3, 11) else []
-        serve_argv = [
-            sys.executable, *py_safe_flags, "-m", "kaillm.cli", "serve", resolved_model,
-            "--trust-me-bro", str(lvl),
-            "--max-model-len", str(max_model_len),
-            "--max-num-seqs", str(max(cand_batches)),
-            "--host", host, "--port", str(port),
-            "--device", device,
-            "--served-model-name", "kaillm",
-        ]
-        if model.architecture in ("qwen4exp", "qwen35") and not any(
-            a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
-        ):
-            serve_argv.append("--no-enable-prefix-caching")
-        if resolved_ple:
-            serve_argv.extend(["--ple", resolved_ple])
-        if tokenizer:
-            serve_argv.extend(["--tokenizer", tokenizer])
-        if extra_serve_args:
-            serve_argv.extend(extra_serve_args)
+
+        def _build_serve_argv(ctx_len: int) -> list[str]:
+            argv = [
+                sys.executable, *py_safe_flags, "-m", "kaillm.cli", "serve", resolved_model,
+                "--trust-me-bro", str(lvl),
+                "--max-model-len", str(ctx_len),
+                "--max-num-seqs", str(max(cand_batches)),
+                "--host", host, "--port", str(run_port),
+                "--device", device,
+                "--served-model-name", "kaillm",
+            ]
+            if model.architecture in ("qwen4exp", "qwen35") and not any(
+                a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
+            ):
+                argv.append("--no-enable-prefix-caching")
+            if resolved_ple:
+                argv.extend(["--ple", resolved_ple])
+            if tokenizer:
+                argv.extend(["--tokenizer", tokenizer])
+            if extra_serve_args:
+                argv.extend(extra_serve_args)
+            return argv
 
         print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): launching server...", flush=True)
         log_dir = Path(out_dir).expanduser() / "logs" if out_dir else default_cache_dir(cache_dir) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{model.slug}_L{lvl}.log"
-        base_url = f"http://{host}:{port}"
+        base_url = f"http://{host}:{run_port}"
 
-        with open(log_path, "w", encoding="utf-8") as logf:
-            child_env = dict(os.environ)
-            child_env["PYTHONSAFEPATH"] = "1"
-            if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
-                child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
-            popen_kwargs: dict[str, Any] = {
-                "stdout": logf,
-                "stderr": subprocess.STDOUT,
-                "env": child_env,
-            }
-            if IS_WINDOWS:
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            else:
-                popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(serve_argv, **popen_kwargs)
-            try:
-                ok, err = _wait_for_health(base_url, proc)
-                if not ok:
-                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                    is_oom = "out of memory" in tail.lower() or "cuda error: out of memory" in tail.lower()
-                    entry["status"] = "oom" if is_oom else "failed"
-                    entry["error"] = err
-                    print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): {entry['status']} ({err})", flush=True)
-                    entries.append(entry)
-                    continue
+        child_env = dict(os.environ)
+        child_env["PYTHONSAFEPATH"] = "1"
+        if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
+            child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
 
-                m_before = _scrape_metrics(base_url)
-                peak_vram = _query_gpu_used_mib(device) or 0.0
+        max_attempts = 2 if lvl == 0 else 1
+        for attempt_idx in range(max_attempts):
+            serve_argv = _build_serve_argv(max_model_len)
+            with open(log_path, "w", encoding="utf-8") as logf:
+                popen_kwargs: dict[str, Any] = {
+                    "stdout": logf,
+                    "stderr": subprocess.STDOUT,
+                    "env": child_env,
+                }
+                if IS_WINDOWS:
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                else:
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(serve_argv, **popen_kwargs)
+                try:
+                    ok, err = _wait_for_health(base_url, proc)
+                    if not ok:
+                        logf.flush()
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-2400:]
+                        low_tail = tail.lower()
+                        is_oom = any(
+                            m in low_tail
+                            for m in (
+                                "out of memory",
+                                "cuda error: out of memory",
+                                "kv cache is needed",
+                                "estimated maximum model length is",
+                                "larger than the available kv cache memory",
+                            )
+                        )
+                        if lvl == 0 and attempt_idx + 1 < max_attempts:
+                            m_est = re.search(r"estimated maximum model length is (\d+)", tail, re.IGNORECASE)
+                            if m_est:
+                                est_max = int(m_est.group(1))
+                                safe_ctx = max(4096, (int(est_max * 0.92) // 4096) * 4096)
+                                if safe_ctx < max_model_len:
+                                    print(
+                                        f"[autotune] Base exceeded KV at {max_model_len}; auto-stepping context -> {safe_ctx} "
+                                        f"(vLLM profiler max {est_max:,}) and retrying...",
+                                        flush=True,
+                                    )
+                                    max_model_len = safe_ctx
+                                    continue
+                        entry["status"] = "oom" if is_oom else "failed"
+                        entry["error"] = err
+                        print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): {entry['status']} ({err})", flush=True)
+                        break
 
-                # Speed matrix measurement
-                if speed_script is not None:
-                    speed_out = log_dir / f"{model.slug}_L{lvl}_speed.json"
-                    sm_cmd = [
-                        sys.executable, str(speed_script),
-                        "--base-url", base_url,
-                        "--model", "kaillm",
-                        "--batches", ",".join(map(str, cand_batches)),
-                        "--prompt-tokens", "8192" if mode == "full" else "2048",
-                        "--decode-tokens", "65536" if mode == "full" else "512",
-                        "--out", str(speed_out),
-                    ]
-                    sm_res = subprocess.run(sm_cmd, capture_output=True, text=True)
-                    if sm_res.returncode == 0 and speed_out.is_file():
-                        sdata = json.loads(speed_out.read_text(encoding="utf-8"))
-                        entry["batch_tok_s"] = sdata.get("batch_tok_s") or {}
-                        entry["batch_per_req_tok_s"] = sdata.get("batch_per_req_tok_s") or {}
-                        entry["pp8k_tok_s"] = sdata.get("pp8k_tok_s")
-                        entry["batch_pp_tok_s"] = sdata.get("batch_pp_tok_s") or {}
-                        entry["b1_4k_tok_s"] = sdata.get("b1_4k_tok_s")
-                        entry["unique_8gram_ratio"] = sdata.get("unique_8gram_ratio")
-                        batches_raw = sdata.get("batches") or {}
-                        entry["batch_preemptions"] = {
-                            str(bk): int(bv["preemptions"] or 0)
-                            for bk, bv in batches_raw.items()
-                            if isinstance(bv, dict) and "preemptions" in bv
-                        }
-                        entry["batch_status"] = {
-                            str(bk): str(bv["status"])
-                            for bk, bv in batches_raw.items()
-                            if isinstance(bv, dict) and bv.get("status")
-                        }
-                        if sdata.get("peak_vram_mib"):
-                            peak_vram = max(peak_vram, float(sdata["peak_vram_mib"]))
+                    m_before = _scrape_metrics(base_url)
+                    peak_vram = _query_gpu_used_mib(device) or 0.0
+
+                    # Speed matrix measurement
+                    if speed_script is not None:
+                        speed_out = log_dir / f"{model.slug}_L{lvl}_speed.json"
+                        sm_prompt = min(8192 if mode == "full" else 2048, max(256, max_model_len // 2))
+                        sm_decode = min(65536 if mode == "full" else 512, max(64, max_model_len - sm_prompt - 256))
+                        sm_cmd = [
+                            sys.executable, str(speed_script),
+                            "--base-url", base_url,
+                            "--model", "kaillm",
+                            "--batches", ",".join(map(str, cand_batches)),
+                            "--prompt-tokens", str(sm_prompt),
+                            "--decode-tokens", str(sm_decode),
+                            "--out", str(speed_out),
+                        ]
+                        sm_res = subprocess.run(sm_cmd, capture_output=True, text=True)
+                        if sm_res.returncode == 0 and speed_out.is_file():
+                            sdata = json.loads(speed_out.read_text(encoding="utf-8"))
+                            entry["batch_tok_s"] = sdata.get("batch_tok_s") or {}
+                            entry["batch_per_req_tok_s"] = sdata.get("batch_per_req_tok_s") or {}
+                            entry["pp8k_tok_s"] = sdata.get("pp8k_tok_s")
+                            entry["batch_pp_tok_s"] = sdata.get("batch_pp_tok_s") or {}
+                            entry["b1_4k_tok_s"] = sdata.get("b1_4k_tok_s")
+                            entry["unique_8gram_ratio"] = sdata.get("unique_8gram_ratio")
+                            batches_raw = sdata.get("batches") or {}
+                            entry["batch_preemptions"] = {
+                                str(bk): int(bv["preemptions"] or 0)
+                                for bk, bv in batches_raw.items()
+                                if isinstance(bv, dict) and "preemptions" in bv
+                            }
+                            entry["batch_status"] = {
+                                str(bk): str(bv["status"])
+                                for bk, bv in batches_raw.items()
+                                if isinstance(bv, dict) and bv.get("status")
+                            }
+                            if sdata.get("peak_vram_mib"):
+                                peak_vram = max(peak_vram, float(sdata["peak_vram_mib"]))
+                        else:
+                            entry["error"] = f"speed matrix failed: {sm_res.stderr[-300:]}"
                     else:
-                        entry["error"] = f"speed matrix failed: {sm_res.stderr[-300:]}"
-                else:
-                    pdata = _builtin_probe_benchmark(
-                        base_url,
-                        served_model="kaillm",
-                        batches=cand_batches,
-                        prompt_tokens=4096 if mode == "full" else 1024,
-                        decode_tokens=512 if mode == "full" else 192,
-                        baseline_val=builtin_base_val,
+                        pdata = _builtin_probe_benchmark(
+                            base_url,
+                            served_model="kaillm",
+                            batches=cand_batches,
+                            prompt_tokens=4096 if mode == "full" else 1024,
+                            decode_tokens=512 if mode == "full" else 192,
+                            max_model_len=max_model_len,
+                            baseline_val=builtin_base_val,
+                            is_baseline=(lvl == 0),
+                        )
+                        entry["batch_tok_s"] = pdata["batch_tok_s"]
+                        entry["batch_per_req_tok_s"] = pdata.get("batch_per_req_tok_s") or {}
+                        entry["pp8k_tok_s"] = pdata["pp8k_tok_s"]
+                        entry["kld_short"] = pdata.get("kld_short")
+                        entry["ear_short"] = pdata.get("ear_short")
+                        entry["val_total_tokens"] = pdata.get("val_total_tokens")
+                        entry["unique_8gram_ratio"] = pdata.get("unique_8gram_ratio")
+                        if lvl == 0 and builtin_base_val is None and pdata.get("val_bundle"):
+                            builtin_base_val = pdata["val_bundle"]
+
+                    vram_after_speed = _query_gpu_used_mib(device) or 0.0
+                    peak_vram = max(peak_vram, vram_after_speed)
+
+                    # Stage 1 + Stage 2 fast validation
+                    if val_script is not None:
+                        val_out = log_dir / f"{model.slug}_L{lvl}_val.json"
+                        l0_val = log_dir / f"{model.slug}_L0_val.json"
+                        fv_cmd = [
+                            sys.executable, str(val_script),
+                            "--base-url", base_url,
+                            "--model", "kaillm",
+                            "--out", str(val_out),
+                        ]
+                        if fast_val_data:
+                            fv_cmd.extend(["--data-dir", fast_val_data])
+                        if lvl > 0 and l0_val.is_file():
+                            fv_cmd.extend(["--baseline-json", str(l0_val)])
+                        fv_res = subprocess.run(fv_cmd, capture_output=True, text=True)
+                        if fv_res.returncode == 0 and val_out.is_file():
+                            vdata = json.loads(val_out.read_text(encoding="utf-8"))
+                            entry["kld_short"] = vdata.get("kld_short")
+                            entry["ear_short"] = vdata.get("ear_short")
+                            entry["kld_long"] = vdata.get("kld_long")
+                            entry["ear_long"] = vdata.get("ear_long")
+                            entry["long_ctx_acc"] = vdata.get("long_ctx_acc")
+                            entry["long_ctx_by_len"] = vdata.get("long_ctx_by_len")
+                            entry["long_ctx_by_family"] = vdata.get("long_ctx_by_family")
+                            entry["val_acc"] = vdata.get("val_acc")
+                            entry["val_total_tokens"] = vdata.get("val_total_tokens")
+                            entry["raw_token_efficiency"] = vdata.get("raw_token_efficiency")
+                            entry["token_efficiency"] = vdata.get("token_efficiency")
+                            entry["token_efficiency_ci95"] = vdata.get("token_efficiency_ci95")
+                            entry["chat_decode_tok_s"] = vdata.get("chat_decode_tok_s")
+                            entry["chat_mtp_accept_rate"] = vdata.get("chat_mtp_accept_rate")
+                            entry["chat_mtp_mean_accept_len"] = vdata.get("chat_mtp_mean_accept_len")
+                            entry["loop_rate"] = vdata.get("loop_rate")
+
+                    m_after = _scrape_metrics(base_url)
+                    preempt_delta = 0
+                    draft_tok_delta = 0.0
+                    acc_tok_delta = 0.0
+                    drafts_delta = 0.0
+                    for k, v in m_after.items():
+                        dv = max(0.0, v - m_before.get(k, 0.0))
+                        if "num_preemptions_total" in k:
+                            preempt_delta += int(round(dv))
+                        elif "spec_decode_num_draft_tokens_total" in k:
+                            draft_tok_delta += dv
+                        elif "spec_decode_num_accepted_tokens_total" in k:
+                            acc_tok_delta += dv
+                        elif "spec_decode_num_drafts_total" in k:
+                            drafts_delta += dv
+
+                    entry["peak_vram_mib"] = round(peak_vram, 1) if peak_vram > 0 else None
+                    entry["preemptions"] = preempt_delta
+                    if draft_tok_delta > 0:
+                        entry["mtp_accept_rate"] = round(acc_tok_delta / draft_tok_delta, 4)
+                    if drafts_delta > 0:
+                        entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
+
+                    # Detect mid-probe EngineCore crashes / CUDA OOM so a crashed batch never passes as status=ok.
+                    logf.flush()
+                    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:].lower()
+                    mid_oom = "out of memory" in log_tail or "outofmemoryerror" in log_tail
+                    mid_dead = proc.poll() is not None or "enginedeaderror" in log_tail
+                    if mid_oom:
+                        entry["status"] = "oom"
+                        entry["error"] = "CUDA out of memory during batched benchmark probe"
+                    elif mid_dead:
+                        entry["status"] = "failed"
+                        entry["error"] = "EngineCore exited during benchmark probe"
+                    elif preempt_delta > 0:
+                        entry["status"] = "preemption"
+                    elif entry["batch_tok_s"].get(str(cand_batches[0])):
+                        entry["status"] = "ok"
+                    else:
+                        entry["status"] = "failed"
+                        entry["error"] = entry.get("error") or "No batch throughput recorded"
+                    print(
+                        f"[autotune] {_lvl_tag(lvl)} ({spec.name}): status={entry['status']} "
+                        f"B1={entry['batch_tok_s'].get('1')} tok/s PP={entry['pp8k_tok_s']} tok/s "
+                        f"KLD={entry['kld_short']} EAR={entry['ear_short']} pre={preempt_delta}",
+                        flush=True,
                     )
-                    entry["batch_tok_s"] = pdata["batch_tok_s"]
-                    entry["batch_per_req_tok_s"] = pdata.get("batch_per_req_tok_s") or {}
-                    entry["pp8k_tok_s"] = pdata["pp8k_tok_s"]
-                    entry["kld_short"] = pdata.get("kld_short")
-                    entry["ear_short"] = pdata.get("ear_short")
-                    entry["val_total_tokens"] = pdata.get("val_total_tokens")
-                    entry["unique_8gram_ratio"] = pdata.get("unique_8gram_ratio")
-                    if builtin_base_val is None and pdata.get("val_bundle"):
-                        builtin_base_val = pdata["val_bundle"]
-
-                vram_after_speed = _query_gpu_used_mib(device) or 0.0
-                peak_vram = max(peak_vram, vram_after_speed)
-
-                # Stage 1 + Stage 2 fast validation
-                if val_script is not None:
-                    val_out = log_dir / f"{model.slug}_L{lvl}_val.json"
-                    l0_val = log_dir / f"{model.slug}_L0_val.json"
-                    fv_cmd = [
-                        sys.executable, str(val_script),
-                        "--base-url", base_url,
-                        "--model", "kaillm",
-                        "--out", str(val_out),
-                    ]
-                    if fast_val_data:
-                        fv_cmd.extend(["--data-dir", fast_val_data])
-                    if lvl > 0 and l0_val.is_file():
-                        fv_cmd.extend(["--baseline-json", str(l0_val)])
-                    fv_res = subprocess.run(fv_cmd, capture_output=True, text=True)
-                    if fv_res.returncode == 0 and val_out.is_file():
-                        vdata = json.loads(val_out.read_text(encoding="utf-8"))
-                        entry["kld_short"] = vdata.get("kld_short")
-                        entry["ear_short"] = vdata.get("ear_short")
-                        entry["kld_long"] = vdata.get("kld_long")
-                        entry["ear_long"] = vdata.get("ear_long")
-                        entry["long_ctx_acc"] = vdata.get("long_ctx_acc")
-                        entry["long_ctx_by_len"] = vdata.get("long_ctx_by_len")
-                        entry["long_ctx_by_family"] = vdata.get("long_ctx_by_family")
-                        entry["val_acc"] = vdata.get("val_acc")
-                        entry["val_total_tokens"] = vdata.get("val_total_tokens")
-                        entry["raw_token_efficiency"] = vdata.get("raw_token_efficiency")
-                        entry["token_efficiency"] = vdata.get("token_efficiency")
-                        entry["token_efficiency_ci95"] = vdata.get("token_efficiency_ci95")
-                        entry["chat_decode_tok_s"] = vdata.get("chat_decode_tok_s")
-                        entry["chat_mtp_accept_rate"] = vdata.get("chat_mtp_accept_rate")
-                        entry["chat_mtp_mean_accept_len"] = vdata.get("chat_mtp_mean_accept_len")
-                        entry["loop_rate"] = vdata.get("loop_rate")
-
-                m_after = _scrape_metrics(base_url)
-                preempt_delta = 0
-                draft_tok_delta = 0.0
-                acc_tok_delta = 0.0
-                drafts_delta = 0.0
-                for k, v in m_after.items():
-                    dv = max(0.0, v - m_before.get(k, 0.0))
-                    if "num_preemptions_total" in k:
-                        preempt_delta += int(round(dv))
-                    elif "spec_decode_num_draft_tokens_total" in k:
-                        draft_tok_delta += dv
-                    elif "spec_decode_num_accepted_tokens_total" in k:
-                        acc_tok_delta += dv
-                    elif "spec_decode_num_drafts_total" in k:
-                        drafts_delta += dv
-
-                entry["peak_vram_mib"] = round(peak_vram, 1) if peak_vram > 0 else None
-                entry["preemptions"] = preempt_delta
-                if draft_tok_delta > 0:
-                    entry["mtp_accept_rate"] = round(acc_tok_delta / draft_tok_delta, 4)
-                if drafts_delta > 0:
-                    entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
-
-                # Detect mid-probe EngineCore crashes / CUDA OOM so a crashed batch never passes as status=ok.
-                logf.flush()
-                log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:].lower()
-                mid_oom = "out of memory" in log_tail or "outofmemoryerror" in log_tail
-                mid_dead = proc.poll() is not None or "enginedeaderror" in log_tail
-                if mid_oom:
-                    entry["status"] = "oom"
-                    entry["error"] = "CUDA out of memory during batched benchmark probe"
-                elif mid_dead:
-                    entry["status"] = "failed"
-                    entry["error"] = "EngineCore exited during benchmark probe"
-                elif preempt_delta > 0:
-                    entry["status"] = "preemption"
-                elif entry["batch_tok_s"]:
-                    entry["status"] = "ok"
-                else:
-                    entry["status"] = "failed"
-                print(
-                    f"[autotune] {_lvl_tag(lvl)} ({spec.name}): status={entry['status']} "
-                    f"B1={entry['batch_tok_s'].get('1')} tok/s PP={entry['pp8k_tok_s']} tok/s "
-                    f"KLD={entry['kld_short']} EAR={entry['ear_short']} pre={preempt_delta}",
-                    flush=True,
-                )
-            finally:
-                _stop_server(proc)
-                _wait_for_vram_clear(device)
+                    break
+                finally:
+                    _stop_server(proc)
+                    _wait_for_vram_clear(device)
         entries.append(entry)
 
     annotate_pareto_and_derived(entries, target_batch=target_batch)

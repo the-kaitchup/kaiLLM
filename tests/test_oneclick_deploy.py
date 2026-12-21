@@ -506,6 +506,87 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertIn("def _patch_qwen35_text_only_mtp", init_src)
         self.assertIn("qwen3_5_mtp", init_src)
 
+    def test_robustness_audit_fixes_port_baseline_refinement_and_humming_repo(self):
+        import socket
+        import struct
+        from kaillm import autotune
+
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+
+        # 1. Port collision guard in autotune picks a free port when preferred port is busy
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            busy_port = srv.getsockname()[1]
+            free_port = autotune._pick_free_port("127.0.0.1", busy_port)
+            self.assertNotEqual(free_port, busy_port)
+            self.assertGreater(free_port, 0)
+
+        # 2. Incomplete split shards are skipped; 1-shard Qwen4 GGUF attaches companion PLE;
+        #    Humming safetensors repos without .gguf files are discovered cleanly.
+        incomplete_files = [
+            ("Model-Q4_K_M-00001-of-00002.gguf", 5_000_000_000),  # missing shard 2!
+            ("Model-Q3_K_S.gguf", 4_000_000_000),
+        ]
+        cands_inc = deploy.discover_hf_gguf_candidates("owner/some-gguf", hw, files=incomplete_files)
+        self.assertEqual([c.entry.primary_file for c in cands_inc], ["Model-Q3_K_S.gguf"])
+
+        q4_single_files = [
+            ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf", 15_500_000_000),
+            ("engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", 11_520_000_000),
+        ]
+        q4_cands = deploy.discover_hf_gguf_candidates("owner/Qwen4-35B-A3B-test", hw, files=q4_single_files)
+        self.assertEqual(len(q4_cands), 1)
+        self.assertIsNotNone(q4_cands[0].entry.companion_ple)
+        self.assertEqual(q4_cands[0].entry.companion_ple.path, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file")
+
+        humming_files = [
+            ("config.json", 4096),
+            ("model-00001-of-00002.safetensors", 16_000_000_000),
+            ("model-00002-of-00002.safetensors", 14_000_000_000),
+        ]
+        hum_cands = deploy.discover_hf_gguf_candidates("kaitchup/Qwen4-35B-A3B-Dokidoki-Humming", hw, files=humming_files)
+        self.assertEqual(len(hum_cands), 1)
+        self.assertTrue(hum_cands[0].entry.is_directory)
+        self.assertEqual(hum_cands[0].entry.architecture, "qwen4exp")
+
+        # 3. Post-download header refinement replaces guessed 'gguf' with real GGUF architecture & context
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mystery_model.gguf"
+            def _s(text: str) -> bytes:
+                b = text.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+            entries = [
+                ("general.architecture", 8, _s("qwen35")),
+                ("qwen35.context_length", 4, struct.pack("<I", 65536)),
+                ("qwen35.block_count", 4, struct.pack("<I", 65)),
+                ("qwen35.nextn_predict_layers", 4, struct.pack("<I", 1)),
+            ]
+            # Also write 1 real non-nextn tensor so _gguf_has_nextn_tensors returns False (stripped MTP!)
+            t_name = _s("blk.0.attn_q.weight") + struct.pack("<I", 1) + struct.pack("<Q", 4) + struct.pack("<IQ", 0, 0)
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 1, len(entries)))
+            for k, kind, payload in entries:
+                buf += _s(k) + struct.pack("<I", kind) + payload
+            buf += t_name
+            p.write_bytes(bytes(buf))
+            self.assertFalse(cli._gguf_has_nextn_tensors(p))
+
+            raw_fit = deploy.build_local_gguf_fit(p, hw)
+            self.assertEqual(raw_fit.entry.architecture, "gguf")
+            refined = deploy._refine_fit_from_local_checkpoint(raw_fit, {"model_path": str(p)}, hw)
+            self.assertEqual(refined.entry.architecture, "qwen35")
+            self.assertEqual(refined.entry.native_context_len, 65536)
+            self.assertLessEqual(refined.target_context, 65536)
+
+        # 4. Windows .bat escapes '%' in environment variables
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = deploy.write_launch_script(
+                Path(tmp), r"C:\kaillm\kaillm.cmd", ["serve", "m.gguf"],
+                {"FOO": "100%FAST"}, model_label="Test", is_windows=True,
+            )
+            self.assertIn('set "FOO=100%%FAST"', bat.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

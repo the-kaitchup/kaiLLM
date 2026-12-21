@@ -61,11 +61,19 @@ def prepare(args, inherited, executable=sys.executable):
     if getattr(args, "dspark", None):
         # The standalone launcher prepares this GGUF before spawning vLLM.
         sys.path.insert(0, str(ROOT / "gguf-reader"))
-    # Qwen3.8 kaiPTQ (ITQ) checkpoints are qualified on the RTX 3060 too; plain Qwen GGUFs only on 12.0.
-    if (family["architecture"] == "qwen35" and architecture != "sm120" and not family.get("itq")
-            and os.environ.get("KAILLM_ALLOW_QWEN35_SM86") != "1"):
-        raise ValueError("Qwen3.5/Qwen3.8 GGUFs are qualified on compute capability 12.0 only in this release "
-                         "(kaiPTQ checkpoints also run on 8.6)")
+    # Qwen3.8 kaiPTQ (ITQ) checkpoints are qualified on sm_86 & sm_120; plain Qwen3.5/3.8 GGUFs
+    # run experimentally on non-sm_120 GPUs unless explicitly disabled via KAILLM_ALLOW_QWEN35_SM86=0.
+    if family["architecture"] == "qwen35" and architecture != "sm120" and not family.get("itq"):
+        allow_q35 = os.environ.get("KAILLM_ALLOW_QWEN35_SM86", "1").strip().lower()
+        if allow_q35 in ("0", "false", "no", "off"):
+            raise ValueError("Qwen3.5/Qwen3.8 GGUFs are qualified on compute capability 12.0 only in this release "
+                             "(kaiPTQ checkpoints also run on 8.6)")
+        if not getattr(args, "dry_run", False):
+            print(
+                f"kaiLLM: note: running non-kaiPTQ Qwen3.5/Qwen3.8 GGUF on {architecture} "
+                "(experimental; Chimachima kaiPTQ is the qualified sm_86 build)",
+                file=sys.stderr,
+            )
     if args.tokenizer is None and family["tokenizer"] is not None:
         args.tokenizer = family["tokenizer"]
     prepared = serve.prepare_command(args, selected, executable, family=family)
