@@ -368,3 +368,28 @@ kernel gate (`inkling/blackwell.py`), and `_C_gguf` build recipe
 - **SBSA / `aarch64` CUDA toolkits:** On GB200 (`sm_100`, `aarch64`) and DGX Spark (`sm_121`, `aarch64`),
   `tests/gpu/build_c_gguf.sh`, `native/platform_compat.py`, and `native/cuda_toolchain.py` automatically
   resolve `lib`, `lib64`, `targets/aarch64-linux/lib`, and `targets/sbsa-linux/lib` under `CUDA_HOME`.
+
+## Multi-GPU (`tp > 1` / `ep > 1`) and Ampere (`sm_80` / `sm_86`) fallback
+
+**CPU-tested only so far (not yet GPU-validated):** `sm_100`, `sm_103`, `sm_121`,
+multi-GPU `tp > 1` / `ep > 1`, and Ampere `sm_80`/`sm_86` serving are covered by
+CPU test suites (`tests/test_blackwell_spark_port_cpu.py`,
+`tests/test_mistral5_tp_ampere_cpu.py`) and have not yet been run on live GPUs.
+
+- **Rank-local expert sharding (`tp > 1` / `ep > 1`):** `Relu2Experts` and
+  `mistral5/serve.py` shard routed experts across ranks by intact experts
+  (contiguous range or `expert_map`), preserving GGML and `itq-moe` block256
+  rotations without re-quantization. Non-local routed slots are masked before
+  summing so vLLM's existing `tensor_model_parallel_all_reduce` reproduces the
+  exact global MoE sum. GGUF linears shard column-parallel and row-parallel
+  partitions per rank.
+- **Ampere (`sm_80` / `sm_86`) DSA lightning indexer fallback:** On GPUs with
+  compute capability `< 8.9`, DeepGEMM (`fp8_fp4_*mqa_logits*`) and Triton FP8
+  E4M3FN kernels are unsupported. `mistral5/runtime_patches.py` installs
+  capability-gated wrappers routing the indexer to
+  `mistral5/ampere_indexer.py` (`AmpereSparseAttnIndexer`), which uses a BF16
+  K-cache and memory-bounded query-chunked / tiled-K FP32 MQA logits + online
+  top-k merge with zero DeepGEMM or FP8 calls, registered as a piecewise CUDA
+  graph splitting op (`vllm::kaillm_ampere_sparse_attn_indexer`). On Ada,
+  Hopper, and Blackwell (`>= sm_89`), the Ampere wrappers skip installation
+  entirely.

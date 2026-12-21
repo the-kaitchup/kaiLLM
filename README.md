@@ -13,6 +13,20 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 21, 2026 · Mistral 5 Nano Preview (`mistral5` / `nemochonk`) on Mistral's vLLM fork.**
+  Added the `mistral5` runtime family (`KAILLM_RUNTIME_FAMILY=mistral5`) and
+  `mistral5_gguf` loader (`KAILLM_MISTRAL5_GGUF=1`) for
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview` across the release MXFP4
+  checkpoint, Dondon / Chimachima `itq-moe` GGUFs, and public single/split
+  `nemochonk` GGUFs—with stored-type GGUF linears, non-gated clamped
+  `relu²` routed experts, exact FP32 Triton dequantization, and the `IQ3_S`
+  `iq3s_grid` fix (GPU-validated on `sm_120` RTX PRO 6000 and `sm_90` GH200).
+  Also added multi-GPU `tp > 1`/`ep > 1` rank-local expert sharding, Ampere
+  (`sm_80`/`sm_86`) BF16/FP32 DSA lightning indexer fallback, and datacenter
+  Blackwell `sm_100`/`sm_103` + DGX Spark `sm_121` (`aarch64`) support
+  (**CPU-tested only so far; not yet GPU-validated**).
+  [Mistral 5 guide](docs/mistral5.md) ·
+  [Serving settings](#mistral-5-nano-preview-mistral-vllm-fork)
 - **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`).**
   Added TP4 serving for `DeepSeek-V4.1-Flash-1214` across Chimachima `ITQ-MoE`,
   Dondon GGUFs, and Unsloth `UD-IQ1_S`/`UD-IQ1_M` with rank-local expert
@@ -68,6 +82,10 @@ inference, and exposes an OpenAI-compatible API.
   [RTX 3090](speed.md#gpu-3090-1-model-qwen4) ·
   [RTX 2060](speed.md#gpu-2060-1-model-qwen4) ·
   [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4)
+
+<details>
+<summary>Older updates (December 3, 2026 and earlier)</summary>
+
 - **December 3, 2026 · RTX 3090 3-track optimizations & Inkling serving UX.**
   Added 82-SM RTX 3090 (`sm_86`) exact BF16 KV kernels (`+45%–54%` B1,
   `+24%–62%` prefill, `<0.1%` 16k PPL), native Ampere INT8 Tensor Core
@@ -78,10 +96,6 @@ inference, and exposes an OpenAI-compatible API.
   opt-in `--enable-prefix-caching` (`5.5–27×` multi-turn TTFT speedup).
   [Release notes](docs/release-notes.md#december-3-2026) ·
   [RTX 3090](speed.md#gpu-3090-1-inkling-dec3)
-
-<details>
-<summary>Older updates (December 3, 2026 and earlier)</summary>
-
 - **December 3, 2026 · Cross-architecture Inkling 2 Mini optimizations (RTX 5090, DGX Spark, RTX 3080, RTX 3050).**
   Added Triton Tensor-Core draft attention (`19.4×` faster on RTX 5090),
   inlined ITQ decode with hybrid NVFP4 side-stream overlap, GB10 batch-64 exact
@@ -308,6 +322,35 @@ kaillm serve /path/to/model-00001-of-00003.gguf \
 
 Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
 `top_k=-1`, `min_p=0.0`.
+
+### Mistral 5 Nano Preview (Mistral vLLM fork)
+
+Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs on
+Mistral's vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`) via
+`KAILLM_RUNTIME_FAMILY=mistral5` (release MXFP4 checkpoint on `sm_120`, using
+Humming / `Mxfp4MoEMethod` for routed experts) or `KAILLM_MISTRAL5_GGUF=1`
+(`--load-format mistral5_gguf --quantization mistral5_gguf` for `mistral5`
+Dondon/Chimachima and public single/split `nemochonk` GGUFs):
+
+```bash
+export KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 PYTHONPATH=/path/to/kaillm-runtime
+python -m vllm.entrypoints.cli.main serve /path/to/serve-dir \
+  --served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --tokenizer-mode mistral --config-format mistral \
+  --load-format mistral5_gguf --quantization mistral5_gguf \
+  --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
+  --max-model-len 262144
+```
+
+**Validation status:** The release checkpoint on `sm_120` (RTX PRO 6000,
+262k context) and the GGUF linear / dequant / `IQ3_S` kernels (`sm_90` GH200
+and `sm_120`) have been validated on GPU. Datacenter Blackwell (`sm_100`
+B100/B200/GB200, `sm_103` B300), DGX Spark (`sm_121` `aarch64`, 128 GB UMA),
+multi-GPU `--tensor-parallel-size` / `--enable-expert-parallel`, the Ampere
+(`sm_80`/`sm_86`) BF16/FP32 DSA indexer fallback, and full-size public
+`nemochonk` GGUF serving are **CPU-tested only so far and not yet
+GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for full setup,
+`make_serve_dir`, and architecture notes.
 
 ### Serving plans and dynamic activation quantization (`--plan`, `--act`)
 
