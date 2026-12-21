@@ -79,6 +79,8 @@ def speculator_display_name(spec_method: str | None, spec_tokens: int | None = N
         return "MTP"
     if m in ("dflash", "dflash2"):
         return "DFlash2"
+    if m == "dspark":
+        return "DSpark"
     if m == "ngram_gpu":
         return "NgramGPU"
     if m == "ngram":
@@ -647,15 +649,18 @@ def resolve_qwen4_level(
 
     # ------------------------------------------------------------------
     # L1..L3: Near-Lossless -> Balanced Pure 3-Axis Tiers (Full 40L, top_k=8)
+    # Use calibrated critical-token-protected NonCrit ConfGate (`crit_gap=0.0` exact
+    # match on every critical token, `exact_period=0`) so BOTH embedded MTP and DFlash2
+    # gain real accepted tokens starting at L1 instead of stalling below Base.
     # ------------------------------------------------------------------
     if lvl == 1:
         return _build(
             name="pure_cg15_k4_k8v4",
-            label="L1 Pure CG1.5 K4",
+            label="L1 Pure NC3.0 K4",
             risk_tier="near_lossless",
             description=(
                 f"Full-40L top_k=8 {act_mode} + GDN1 (FP32) + k8v4 KV + QSA 1024 (exact prefill + freshBF16 + fp8idx) "
-                "+ MTP-Turbo(u4,k8,32k) K=4 Crit(all,0.0) ConfGate(1.5) + strong loop-breaker."
+                "+ MTP-Turbo/DFlash2 K=4 Crit(all,0.0) NonCrit(3.0) + strong loop-breaker."
             ),
             kv_mode="k8v4",
             kv_edge_mode=None,
@@ -669,19 +674,18 @@ def resolve_qwen4_level(
             wait_penalty="2.5",
             verify_env=_confgate_env(
                 crit_mode="all", crit_gap="0.0",
-                conf_thr="0.82", tight_gap="0.20", max_gap="1.5", greedy_gap="0.45", beta="2.0",
-                exact_period="16",
+                accept_noncrit=True, noncrit_gap="3.0", exact_period="0",
             ),
         )
 
     if lvl == 2:
         return _build(
             name="pure_cg25_k6_k4v2",
-            label="L2 Pure CG2.5 K6",
+            label="L2 Pure NC4.0 K6",
             risk_tier="near_lossless",
             description=(
                 f"Full-40L top_k=8 {act_mode} + DenseTC(bf16) + GDN1 (FP32) + PM-KVQ k4v2/k8v4 + QSA 768 (grouped_topk G=4) "
-                "+ MTP-Turbo(u4,k8,32k) K=6 Crit(math_key_stop,0.0) ConfGate(2.5) + strong loop-breaker."
+                "+ MTP-Turbo/DFlash2 K=6 Crit(math_key_stop,0.0) NonCrit(4.0) + strong loop-breaker."
             ),
             kv_mode="k4v2",
             kv_edge_mode="k8v4",
@@ -695,19 +699,18 @@ def resolve_qwen4_level(
             wait_penalty="2.5",
             verify_env=_confgate_env(
                 crit_mode="math_key_stop", crit_gap="0.0",
-                conf_thr="0.75", tight_gap="0.35", max_gap="2.5", greedy_gap="0.85", beta="2.8",
-                exact_period="16",
+                accept_noncrit=True, noncrit_gap="4.0", exact_period="0",
             ),
         )
 
     if lvl == 3:
         return _build(
             name="pure_cg35_k8_mks0",
-            label="L3 Pure CG3.5 K8",
+            label="L3 Pure NC4.5 K8",
             risk_tier="balanced",
             description=(
                 f"Full-40L top_k=8 {act_mode} + DenseTC(auto) + GDN1 (FP32) + PM-KVQ k4v2/k8v4 "
-                "+ QSA 512 (grouped_topk G=8) + MTP-Turbo(u4,k8,32k) K=8 Crit(math_key_stop,0.0) ConfGate(3.5) + strong loop-breaker."
+                "+ QSA 512 (grouped_topk G=8) + MTP-Turbo/DFlash2 K=8 Crit(math_key_stop,0.0) NonCrit(4.5) + strong loop-breaker."
             ),
             kv_mode="k4v2",
             kv_edge_mode="k8v4",
@@ -721,8 +724,7 @@ def resolve_qwen4_level(
             wait_penalty="2.5",
             verify_env=_confgate_env(
                 crit_mode="math_key_stop", crit_gap="0.0",
-                conf_thr="0.70", tight_gap="0.50", max_gap="3.5", greedy_gap="1.20", beta="3.5",
-                exact_period="16",
+                accept_noncrit=True, noncrit_gap="4.5", exact_period="0",
             ),
         )
 

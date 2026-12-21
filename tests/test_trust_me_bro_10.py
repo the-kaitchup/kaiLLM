@@ -119,8 +119,9 @@ class TrustMeBro10Tests(unittest.TestCase):
                 self.assertNotIn("KAILLM_GDN_SINGLE_SLOT", specs[0].environment)
                 self.assertNotIn("KAILLM_QWEN4_QSA_PREFILL_MODE", specs[0].environment)
 
-                # L1..L3: Bounded Critical-Token ConfGate with exact_period=16 & hesitation protection
+                # L1..L3: Bounded Critical-Token NonCrit ConfGate (`crit_gap=0.0` exact on critical tokens)
                 expected_cm_13 = {1: "all", 2: "math_key_stop", 3: "math_key_stop"}
+                expected_nc_13 = {1: "3.0", 2: "4.0", 3: "4.5"}
                 for lvl in (1, 2, 3):
                     env = specs[lvl].environment
                     self.assertEqual(env.get("KAILLM_T2_LOSSY_SPEC"), "1")
@@ -133,8 +134,9 @@ class TrustMeBro10Tests(unittest.TestCase):
                     self.assertEqual(env.get("KAILLM_T2_SPEC_PROTECT_HESITATION"), "1")
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_MODE"), expected_cm_13[lvl])
                     self.assertEqual(env.get("KAILLM_T2_SPEC_CRIT_GAP"), "0.0")
-                    self.assertEqual(env.get("KAILLM_T2_SPEC_EXACT_PERIOD"), "16")
-                    self.assertNotIn("KAILLM_T2_SPEC_ACCEPT_NONCRIT", env)
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_EXACT_PERIOD"), "0")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT"), "1")
+                    self.assertEqual(env.get("KAILLM_T2_SPEC_NONCRIT_GAP"), expected_nc_13[lvl])
 
                 # L4..L10: Bounded math_key_stop -> math_stop -> digits_stop + NonCrit(5.0..11.0)!
                 expected_cm_410 = {

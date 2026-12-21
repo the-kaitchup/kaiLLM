@@ -1494,8 +1494,10 @@ def _run_autotune_step(
     try:
         res = subprocess.run(cmd, env=tune_env, cwd=tune_cwd, check=False)
         if res.returncode != 0:
-            print(st.yellow(f"  Warning: autotune exited with code {res.returncode}; continuing with safe default level 0."))
-            return None, None
+            raise RuntimeError(
+                f"Auto-tune failed (exit code {res.returncode}): none of the candidate serving levels "
+                "could start on this GPU/runtime. Check the error above or re-run with `--no-autotune`."
+            )
     except KeyboardInterrupt:
         print(st.yellow("\n  Auto-tune skipped by user; continuing with default serving."))
         return None, None

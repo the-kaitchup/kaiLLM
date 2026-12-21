@@ -1467,10 +1467,16 @@ def render_markdown_table(profile: dict[str, Any]) -> str:
     base_k = int(base_sp.get("spec_tokens") or 0)
     base_kv = str(base_sp.get("kv_mode") or "bf16")
     base_name = str(base_e.get("name") or "base") if base_e else "base"
+    base_spec_method = (
+        (base_e.get("spec_method") if base_e else None)
+        or base_sp.get("spec_method")
+        or ("mtp" if base_k > 0 else "none")
+    )
+    base_spec_lbl = speculator_display_name(base_spec_method, base_k) if base_k > 0 else ""
     base_spec_desc = (
-        f"Lossless MTP `K={base_k}` + `{base_kv}` KV"
+        f"Lossless {base_spec_lbl} `K={base_k}` + `{base_kv}` KV"
         if base_k > 0
-        else f"`{base_name}` (no MTP) + `{base_kv}` KV"
+        else f"`{base_name}` (no speculator) + `{base_kv}` KV"
     )
 
     def _fmt_eff_dec(e: dict[str, Any], b_key: str) -> str:
@@ -2225,6 +2231,38 @@ def _parse_kv_profile_from_log(log_text: str) -> tuple[float | None, int | None]
     return avail_gib, kv_tokens
 
 
+def _extract_log_root_error(log_text: str) -> str | None:
+    """Pull the most informative root error line from a failed vLLM/kaiLLM server log."""
+    lines = [ln.strip() for ln in (log_text or "").splitlines() if ln.strip()]
+    priority_markers = (
+        "fatal error:",
+        "outofmemoryerror",
+        "cuda error:",
+        "valueerror:",
+        "runtimeerror:",
+        "modulenotfounderror:",
+        "importerror:",
+        "calledprocesserror:",
+        "kaillm:",
+    )
+    for ln in reversed(lines):
+        low = ln.lower()
+        if any(m in low for m in priority_markers):
+            return ln[:240]
+    return None
+
+
+def _extract_cli_opt(argv: list[str], opt: str) -> str | None:
+    """Return the last value for `--opt val` or `--opt=val` in `argv`, or None."""
+    val: str | None = None
+    for idx, tok in enumerate(argv):
+        if tok == opt and idx + 1 < len(argv):
+            val = argv[idx + 1]
+        elif tok.startswith(f"{opt}="):
+            val = tok.split("=", 1)[1]
+    return val
+
+
 def run_autotune(
     model_arg: str,
     *,
@@ -2296,6 +2334,11 @@ def run_autotune(
             spec_dict["spec_method"] = "dspark"
             if int(spec_dict.get("spec_tokens") or 0) <= 0:
                 spec_dict["spec_tokens"] = 6 if lvl >= 3 else 5
+        kv_override = _extract_cli_opt(extra_list, "--kv-cache-dtype")
+        if kv_override and kv_override.strip().lower() not in ("", "auto"):
+            norm_kv = normalize_kv_mode(kv_override, capability=gpu.compute_capability)
+            spec_dict["kv_mode"] = norm_kv
+            spec_dict["vllm_kv_cache_dtype"] = kv_override.strip()
         entry: dict[str, Any] = {
             "level": lvl,
             "name": spec.name,
@@ -2425,8 +2468,10 @@ def run_autotune(
                                     max_model_len = safe_ctx
                                     continue
                         entry["status"] = "oom" if is_oom else "failed"
-                        entry["error"] = err
-                        print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): {entry['status']} ({err})", flush=True)
+                        root_exc = _extract_log_root_error(log_path.read_text(encoding="utf-8", errors="replace")[-8000:])
+                        full_err = f"{err}: {root_exc}" if (root_exc and root_exc not in str(err or "")) else err
+                        entry["error"] = full_err
+                        print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): {entry['status']} ({full_err})", flush=True)
                         break
 
                     m_before = _scrape_metrics(base_url)
@@ -2639,6 +2684,11 @@ def handle_serve_autotune(args: Any, forwarded: list[str]) -> int:
         extra_serve_args=forwarded,
     )
     print(render_markdown_table(profile))
+    if not getattr(args, "dry_run", False):
+        levels_out = list(profile.get("levels") or [])
+        if levels_out and not any(e.get("status") in ("ok", "preemption") for e in levels_out):
+            first_err = next((e.get("error") for e in levels_out if e.get("error")), "all candidate levels failed")
+            raise RuntimeError(f"Auto-tune failed on every candidate level ({first_err}). Check logs under {cpath.parent / 'logs'}.")
     sel = select_best_level(
         profile,
         max_kld=getattr(args, "autotune_budget", None),
@@ -2677,6 +2727,21 @@ def run_autotune_cli(args: Any, forwarded: list[str]) -> int:
         extra_serve_args=forwarded,
     )
     print(render_markdown_table(profile))
+    levels_out = list(profile.get("levels") or [])
+    all_failed = (
+        not getattr(args, "dry_run", False)
+        and not getattr(args, "render_only", False)
+        and bool(levels_out)
+        and not any(e.get("status") in ("ok", "preemption") for e in levels_out)
+    )
+    if all_failed:
+        first_err = next((e.get("error") for e in levels_out if e.get("error")), "all candidate levels failed")
+        print(
+            f"ERROR: Auto-tune failed on all {len(levels_out)} candidate levels ({first_err}).\n"
+            f"Inspect server logs in: {cpath.parent / 'logs'}",
+            file=sys.stderr,
+        )
+        return 1
     sel = select_best_level(
         profile,
         max_kld=getattr(args, "budget", None),

@@ -709,6 +709,40 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(len(seen_cmds), 2)
         self.assertEqual(seen_cmds[1][seen_cmds[1].index("--max-model-len") + 1], "122880")
 
+        # 7. Root error extraction + all-failed autotune fails fast instead of silent "Deployment ready!"
+        bad_log = "compiling driver.c\ndriver.c:9:10: fatal error: Python.h: No such file or directory\n"
+        self.assertIn("Python.h", autotune._extract_log_root_error(bad_log))
+        self.assertEqual(autotune._extract_cli_opt(["--kv-cache-dtype", "fp8", "--dspark", "x"], "--kv-cache-dtype"), "fp8")
+        self.assertEqual(autotune._extract_cli_opt(["--kv-cache-dtype=fp8"], "--kv-cache-dtype"), "fp8")
+
+        fake_all_fail_prof = {
+            "gpu": {"name": "RTX 5070 Ti", "compute_capability": "12.0"},
+            "model": {"name": "Inkling.gguf", "checkpoint_format": "itq", "has_mtp": False},
+            "mode": "quick",
+            "max_model_len": 73728,
+            "levels": [
+                {"level": 0, "name": "exact_baseline", "status": "failed", "error": "fatal error: Python.h",
+                 "spec": {"kv_mode": "fp8", "spec_method": "dspark", "spec_tokens": 5}},
+            ],
+        }
+        md = autotune.render_markdown_table(fake_all_fail_prof)
+        self.assertIn("Lossless DSpark `K=5` + `fp8` KV", md)
+        self.assertIn("| Base | `exact_baseline` | `-` | `fp8` |", md)
+
+        ns_fail = cli.parser().parse_args(["autotune", "dummy.gguf", "--levels", "0"])
+        with mock.patch.object(autotune, "run_autotune", return_value=(fake_all_fail_prof, Path("/tmp/p.json"))):
+            self.assertEqual(autotune.run_autotune_cli(ns_fail, []), 1)
+
+        with mock.patch.object(deploy.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            with self.assertRaises(RuntimeError):
+                deploy._run_autotune_step(
+                    Path("python3"),
+                    {"model_path": "/tmp/m.gguf", "ple_path": None, "tokenizer_path": None, "dflash_path": None, "dspark_path": None},
+                    ink_fit,
+                    device="0", host="127.0.0.1", port=8000, mode="quick",
+                    st=deploy._Style(False), dry_run=False,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
