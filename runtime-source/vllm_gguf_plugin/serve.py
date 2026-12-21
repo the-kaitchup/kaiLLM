@@ -530,7 +530,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         if family.get('eager') or graph_mode == 'FULL_DECODE_ONLY' or os.getenv('KAILLM_PREFILL_GRAPHS', '1') == '0':
             raise ValueError('This model configuration does not provide full prefill and decode CUDA graphs')
         graph_mode = 'FULL'
-    default_pf_graphs = "0" if (getattr(args, "dspark", None) and args.max_num_batched_tokens > 512) else "1"
+    default_pf_graphs = (
+        "0"
+        if (
+            args.max_num_batched_tokens > 2048
+            or (getattr(args, "dspark", None) and args.max_num_batched_tokens > 512)
+        )
+        else "1"
+    )
     prefill_graphs = os.getenv("KAILLM_PREFILL_GRAPHS", default_pf_graphs) != "0" and graph_mode != "FULL_DECODE_ONLY"
     from .inkling import chima_verifier
 
@@ -627,7 +634,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
 
     raw_lb = getattr(args, "loop_breaker", None)
     eff_lb_arg = raw_lb if raw_lb is not None else (
-        tmb_spec.loop_breaker if (is_qwen4_tmb and tmb_spec.loop_breaker != "off") else None
+        tmb_spec.loop_breaker if (tmb_spec is not None and tmb_spec.loop_breaker != "off") else None
     )
     loop_breaker_info = resolve_loop_breaker(
         eff_lb_arg,
@@ -666,7 +673,11 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         # KAILLM_QWEN4_KV_MODE internally on Qwen4ExpQSAAttention without touching BF16 indexers.
         vllm_kv_cache_dtype = "auto"
     else:
-        vllm_kv_cache_dtype = raw_kv_dtype
+        vllm_kv_cache_dtype = (
+            raw_kv_dtype
+            if raw_kv_dtype != "auto"
+            else (tmb_spec.vllm_kv_cache_dtype if tmb_spec is not None else "auto")
+        )
 
     eff_mamba_dtype = getattr(args, "mamba_cache_dtype", None) or (
         tmb_spec.mamba_cache_dtype if is_qwen4_tmb else "auto"

@@ -61,8 +61,20 @@ class AutoKvCacheSizingTest(unittest.TestCase):
         return command
 
     def _prepare(self, argv, gpu):
+        args, forwarded = cli.parser().parse_known_args(argv)
         command = self._prepare_cmd(argv, gpu)
-        return int(command[command.index("--kv-cache-memory-bytes") + 1])
+        if "--kv-cache-memory-bytes" in command:
+            return int(command[command.index("--kv-cache-memory-bytes") + 1])
+        # Discrete GPUs use vLLM native memory profiling (--gpu-memory-utilization) instead of
+        # hardcoding --kv-cache-memory-bytes; return the pre-flight KV estimate for sizing checks.
+        self.assertIn("--gpu-memory-utilization", command)
+        cap = gpu["compute_capability"]
+        base_kv = (2 if cap in ("7.5", "8.6") else 4) * 2**30
+        est, _ = cli._auto_kv_cache_bytes(
+            args.model, args.max_model_len, gpu, 1, forwarded, base_kv,
+            trust_me_bro=getattr(args, "trust_me_bro", None), capability=cap,
+        )
+        return est
 
     def test_default_8k_context_auto_scales_to_available_vram(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,6 +111,13 @@ class AutoKvCacheSizingTest(unittest.TestCase):
             # Explicit --gpu-memory-utilization caps auto-KV budget cleanly
             kv_capped = self._prepare(["serve", str(model), "--gpu-memory-utilization", "0.60"], gpu_idle)
             self.assertLess(kv_capped, 5 * 2**30)
+            # Native profiling passes --gpu-memory-utilization (0.90 idle, auto-capped when busy) without --kv-cache-memory-bytes
+            cmd_idle = self._prepare_cmd(["serve", str(model)], gpu_idle)
+            cmd_busy = self._prepare_cmd(["serve", str(model)], gpu_busy)
+            self.assertNotIn("--kv-cache-memory-bytes", cmd_idle)
+            self.assertEqual(cmd_idle[cmd_idle.index("--gpu-memory-utilization") + 1], "0.90")
+            self.assertNotIn("--kv-cache-memory-bytes", cmd_busy)
+            self.assertLess(float(cmd_busy[cmd_busy.index("--gpu-memory-utilization") + 1]), 0.70)
 
     def test_humming_dokidoki_dir_auto_kv_excludes_engram(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,11 +268,10 @@ class AutoKvCacheSizingTest(unittest.TestCase):
             kv_l0 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "0"], gpu_3090)
             kv_l1 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "1"], gpu_3090)
             kv_spec0 = self._prepare(["serve", str(model), "--max-model-len", "73728", "--spec-tokens", "0"], gpu_3090)
-            # L0 and --spec-tokens 0 match; L1 (MTP active) reserves ~1.31 GiB extra scratch (~5.25 GiB KV vs ~6.56 GiB)
-            self.assertEqual(kv_l0, kv_spec0)
-            self.assertGreaterEqual(kv_l0 - kv_l1, int(1.25 * 2**30))
-            self.assertLessEqual(kv_l1, int(5.5 * 2**30))
-            self.assertGreaterEqual(kv_l1, int(4.8 * 2**30))
+            # L0 (Base lossless MTP) and L1 both reserve 1792 MiB MTP scratch; --spec-tokens 0 reclaims it!
+            self.assertEqual(kv_l0, kv_l1)
+            self.assertGreaterEqual(kv_spec0 - kv_l1, int(1.6 * 2**30))
+            self.assertGreaterEqual(kv_l1, int(4.5 * 2**30))
 
 
 if __name__ == "__main__":

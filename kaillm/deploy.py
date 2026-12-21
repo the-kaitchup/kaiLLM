@@ -703,8 +703,9 @@ def build_serve_spec(
             args.extend(["--spec-tokens", "3"])
     elif paths.get("dspark_path"):
         args.extend(["--dspark", str(paths["dspark_path"])])
-    if entry.architecture == "qwen4exp":
-        # Qwen4 GDN hybrid attention needs prefix caching disabled to avoid Mamba align-mode 1072-token pages.
+    if entry.architecture in ("qwen4exp", "qwen35"):
+        # GDN/Mamba hybrid attention models need prefix caching disabled to avoid Mamba align-mode
+        # 1072-token pages and keep single-slot GDN CUDA graphs active (including under --consensus).
         args.append("--no-enable-prefix-caching")
     if trust_me_bro_level is not None and int(trust_me_bro_level) > 0:
         args.extend(["--trust-me-bro", str(int(trust_me_bro_level))])
@@ -717,6 +718,10 @@ def build_serve_spec(
         "KAILLM_ITQ_MMA_MIN_R": "1024",
         "KAILLM_ITQ_GROUPED_MIN_R": "128",
     }
+
+    if entry.architecture == "qwen35" and entry.tier != "chimachima" and (hw is None or hw.compute_capability != "12.0"):
+        # Plain Qwen3.5/Qwen3.8 GGUFs require explicit opt-in outside sm_120 (Chimachima kaiPTQ is natively qualified on sm_86).
+        env["KAILLM_ALLOW_QWEN35_SM86"] = "1"
 
     if entry.architecture == "qwen4exp":
         env.update({
@@ -1312,6 +1317,8 @@ def _run_autotune_step(
         return None
 
     tune_env = {**os.environ, "PYTHONSAFEPATH": "1"}
+    if fit.entry.architecture == "qwen35" and fit.entry.tier != "chimachima":
+        tune_env["KAILLM_ALLOW_QWEN35_SM86"] = "1"
     tune_cwd = str(Path(paths["model_path"]).parent) if Path(paths["model_path"]).parent.is_dir() else None
     try:
         res = subprocess.run(cmd, env=tune_env, cwd=tune_cwd, check=False)
@@ -1414,7 +1421,7 @@ def find_alternative_checkpoints(
     max_context_cap: int = TARGET_CONTEXT_TOKENS,
     limit: int = 3,
 ) -> list[FitEvaluation]:
-    """Suggest smaller/better-fitting checkpoints (same family first, then other recommended families)."""
+    """Suggest better-fitting checkpoints (same family -> same architecture -> other recommended families)."""
     all_evs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=True)
     same_family = [
         ev for ev in all_evs
@@ -1428,14 +1435,27 @@ def find_alternative_checkpoints(
             tuple(-x for x in rank_fit_evaluation(ev)),
         )
     )
-    other_families = [
+    same_arch = [
+        ev for ev in all_evs
+        if ev.entry.id != failed_fit.entry.id
+        and ev.entry.family_id != failed_fit.entry.family_id
+        and ev.entry.architecture == failed_fit.entry.architecture
+    ]
+    same_arch.sort(
+        key=lambda ev: (
+            TIER_PRIORITY.get(ev.entry.tier, 99),
+            tuple(-x for x in rank_fit_evaluation(ev)),
+        )
+    )
+    promoted_other = [
         ev for ev in recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
         if ev.entry.family_id != failed_fit.entry.family_id
-        and ev.entry.vram_weight_bytes <= failed_fit.entry.vram_weight_bytes
     ]
+    other_smaller = [ev for ev in promoted_other if ev.entry.vram_weight_bytes <= failed_fit.entry.vram_weight_bytes]
+    other_rest = [ev for ev in promoted_other if ev.entry.vram_weight_bytes > failed_fit.entry.vram_weight_bytes]
     seen: set[str] = set()
     out: list[FitEvaluation] = []
-    for ev in (*same_family, *other_families):
+    for ev in (*same_family, *same_arch, *other_smaller, *other_rest):
         if ev.entry.id not in seen:
             seen.add(ev.entry.id)
             out.append(ev)
@@ -2054,6 +2074,13 @@ def main(argv: list[str] | None = None) -> int:
         for w in chosen.warnings:
             print(st.yellow(f"  Note: {w}"))
         print()
+    if chosen.entry.architecture == "qwen35" and chosen.entry.tier != "chimachima" and hw.compute_capability != "12.0":
+        print(
+            st.yellow(
+                f"  Note: Non-kaiPTQ Qwen3.5/Qwen3.8 GGUF on sm_{hw.compute_capability.replace('.', '')} uses "
+                "experimental enablement (KAILLM_ALLOW_QWEN35_SM86=1); Chimachima kaiPTQ is the qualified sm_86 build.\n"
+            )
+        )
 
     autotune_on, autotune_mode, consensus_on = _prompt_options(
         chosen,

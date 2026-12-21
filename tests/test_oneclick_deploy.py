@@ -482,6 +482,19 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(spec_l1.environment.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), "int8")
         self.assertEqual(spec_l1.activation_quant, "i8_row")
 
+        # Non-kaiPTQ Qwen3.8 on sm_86 gets KAILLM_ALLOW_QWEN35_SM86=1 + --no-enable-prefix-caching
+        q38_fit = cands[0]
+        q38_paths = deploy.download_checkpoint_bundle(q38_fit, Path("/tmp/kaillm-test-models"), dry_run=True)
+        q38_args, q38_env = deploy.build_serve_spec(q38_fit, q38_paths, enable_consensus=True, consensus_n="auto", hw=hw)
+        self.assertEqual(q38_env.get("KAILLM_ALLOW_QWEN35_SM86"), "1")
+        self.assertIn("--no-enable-prefix-caching", q38_args)
+
+        # Fallback suggestions for a failing custom qwen35 GGUF prioritize same-architecture Chimachima first!
+        alts = deploy.find_alternative_checkpoints(q38_fit, hw)
+        self.assertTrue(alts)
+        self.assertEqual(alts[0].entry.architecture, "qwen35")
+        self.assertEqual(alts[0].entry.tier, "chimachima")
+
 
 if __name__ == "__main__":
     unittest.main()

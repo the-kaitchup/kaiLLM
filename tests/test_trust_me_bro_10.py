@@ -370,18 +370,30 @@ class TrustMeBro10Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _prep(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "0"])
 
+            def _est_kv(argv, gpu_info=gpu_3090):
+                norm = cli._normalize_cli_argv(argv)
+                args, fwd = cli.parser().parse_known_args(norm)
+                cap = gpu_info["compute_capability"]
+                base_kv = (2 if cap in ("7.5", "8.6") else 4) * 2**30
+                est, _ = cli._auto_kv_cache_bytes(
+                    args.model, args.max_model_len, gpu_info, 1, fwd, base_kv,
+                    trust_me_bro=getattr(args, "trust_me_bro", None), capability=cap,
+                )
+                return est
+
             cmd_l5, _ = _prep(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "5"])
             self.assertIn("--trust-me-bro", cmd_l5)
             self.assertEqual(cmd_l5[cmd_l5.index("--trust-me-bro") + 1], "5")
-            kv_l5 = int(cmd_l5[cmd_l5.index("--kv-cache-memory-bytes") + 1])
+            self.assertNotIn("--kv-cache-memory-bytes", cmd_l5)
+            self.assertEqual(cmd_l5[cmd_l5.index("--gpu-memory-utilization") + 1], "0.90")
+            kv_l5 = _est_kv(["serve", str(model), "--max-model-len", "73728", "--trust-me-bro", "5"])
             self.assertGreaterEqual(kv_l5, 1 * 2**30)
 
             light = Path(tmp) / "qwen4_light.gguf"
             _write_qwen4_gguf(light, pad_bytes=int(12.5 * 2**30))
             cmd_base, _ = _prep(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "0"])
-            cmd_ref, _ = _prep(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "0", "--spec-tokens", "0"])
-            kv_base = int(cmd_base[cmd_base.index("--kv-cache-memory-bytes") + 1])
-            kv_ref = int(cmd_ref[cmd_ref.index("--kv-cache-memory-bytes") + 1])
+            kv_base = _est_kv(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "0"])
+            kv_ref = _est_kv(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "0", "--spec-tokens", "0"])
             self.assertGreater(kv_ref - kv_base, 1024 * 2**20)
             # Base (level 0) should not force --max-num-batched-tokens 8192; L1..L10 should!
             self.assertNotIn("--max-num-batched-tokens", cmd_base)
@@ -400,12 +412,8 @@ class TrustMeBro10Tests(unittest.TestCase):
                     "serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1"
                 ]))
                 cmd_5090_mtp, _ = cli.prepare_serve(a_m, f_m)
-                a_r, f_r = cli.parser().parse_known_args(cli._normalize_cli_argv([
-                    "serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1", "--spec-tokens", "0"
-                ]))
-                cmd_5090_ref, _ = cli.prepare_serve(a_r, f_r)
-            kv_5090_mtp = int(cmd_5090_mtp[cmd_5090_mtp.index("--kv-cache-memory-bytes") + 1])
-            kv_5090_ref = int(cmd_5090_ref[cmd_5090_ref.index("--kv-cache-memory-bytes") + 1])
+            kv_5090_mtp = _est_kv(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1"], gpu_5090)
+            kv_5090_ref = _est_kv(["serve", str(light), "--max-model-len", "73728", "--trust-me-bro", "1", "--spec-tokens", "0"], gpu_5090)
             self.assertGreaterEqual(kv_5090_ref - kv_5090_mtp, 1600 * 2**20)
             self.assertEqual(cmd_5090_mtp[cmd_5090_mtp.index("--max-num-batched-tokens") + 1], "8192")
 
@@ -541,11 +549,11 @@ class TrustMeBro10Tests(unittest.TestCase):
             def _kv_bytes(argv):
                 norm = cli._normalize_cli_argv(argv)
                 args, fwd = cli.parser().parse_known_args(norm)
-                with mock.patch.object(cli, "payload_root", return_value=payload), \
-                     mock.patch.object(cli, "query_gpu", return_value=gpu_3090), \
-                     mock.patch.object(cli, "check_host_compiler", return_value=None):
-                    cmd, _ = cli.prepare_serve(args, fwd)
-                return int(cmd[cmd.index("--kv-cache-memory-bytes") + 1])
+                est, _ = cli._auto_kv_cache_bytes(
+                    args.model, args.max_model_len, gpu_3090, 1, fwd, 2 * 2**30,
+                    trust_me_bro=getattr(args, "trust_me_bro", None), capability="8.6",
+                )
+                return est
 
             kv_mtp = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1"])
             kv_df_w4 = _kv_bytes(["serve", str(chima), "--max-model-len", "73728", "--trust-me-bro", "1", "--dflash", tmb.DFLASH2_DEFAULT_MODEL])

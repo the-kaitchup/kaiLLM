@@ -633,15 +633,9 @@ def _auto_kv_cache_bytes(
         # Qwen4-Exp automatically offloads routed MoE experts to CPU RAM on tight-VRAM GPUs (<10 GiB),
         # leaving ~3.42 GiB of resident non-expert weights in VRAM; reserve >=1.1 GiB scratch so
         # exact FP16 KV auto-sizes cleanly to ~1.0 GiB (~40k tokens) on 6 GB RTX 2060 & GTX 1660S.
-        if arch == "qwen4exp" and budget_bytes < 10 * _GIB and raw_weights > int(3.0 * _GIB):
+        qwen4_cpu_offload = arch == "qwen4exp" and budget_bytes < 10 * _GIB and raw_weights > int(3.0 * _GIB)
+        if qwen4_cpu_offload:
             raw_weights = int(3.5 * _GIB)
-            overhead = int(1.1 * _GIB) * stages
-        elif effective_per_gpu <= 16 * _GIB:
-            overhead = int(1.8 * _GIB) * stages
-        elif arch == "qwen4exp" and (_flag_value(forwarded, "--dflash") or (_flag_value(forwarded, "--spec-method") or "").lower() == "dflash"):
-            overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
-        else:
-            overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
         spec_tokens_raw = _flag_value(forwarded, "--spec-tokens")
         spec_method_raw = (_flag_value(forwarded, "--spec-method") or "").strip().lower()
@@ -710,10 +704,19 @@ def _auto_kv_cache_bytes(
                 max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
                 spec_vram = estimate_dflash_vram_bytes(dflash_model_ref, max_num_seqs=max_seqs_est) * stages
 
+        if qwen4_cpu_offload:
+            overhead = int(1.1 * _GIB) * stages
+        elif effective_per_gpu <= 16 * _GIB:
+            overhead = int(1.8 * _GIB) * stages
+        elif arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram"):
+            overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
+        else:
+            overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
         ) + spec_vram
-        weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method == "dflash") else 1.08
+        weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram")) else 1.08
         available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
 
         if not compressed and estimate is not None:
