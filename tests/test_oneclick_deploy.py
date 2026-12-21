@@ -477,10 +477,16 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(cands[0].entry.primary_file, "Qwen3.8-27B-UD-Q2_K_XL.gguf")
 
         # Generic non-Qwen4/non-Inkling TMB levels emit model-agnostic dense prefill TC activation quant
+        # with explicit zero-target-weight-modification guards and no Qwen4-only loop_breaker on L3!
         from kaillm import trust_me_bro
         spec_l1 = trust_me_bro.resolve_trust_me_bro(1, family={"architecture": "qwen35"}, capability="8.6")
         self.assertEqual(spec_l1.environment.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), "int8")
         self.assertEqual(spec_l1.activation_quant, "i8_row")
+        self.assertEqual(spec_l1.environment.get("KAILLM_T2_Q4_DENSE"), "0")
+        self.assertEqual(spec_l1.environment.get("KAILLM_T2_Q4_LMHEAD"), "0")
+        spec_l3 = trust_me_bro.resolve_trust_me_bro(3, family={"architecture": "qwen35"}, capability="8.6")
+        self.assertEqual(spec_l3.loop_breaker, "off")
+        self.assertEqual(spec_l3.environment.get("KAILLM_T2_Q4_DENSE"), "0")
 
         # Non-kaiPTQ Qwen3.8 on sm_86 gets KAILLM_ALLOW_QWEN35_SM86=1 + --no-enable-prefix-caching
         q38_fit = cands[0]

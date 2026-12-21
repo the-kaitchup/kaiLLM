@@ -926,6 +926,10 @@ def resolve_trust_me_bro(
     # Inkling 2 Mini and other architectures preserve legacy 0..3 behavior cleanly
     # while allowing 0..10 on the CLI.
     legacy = min(lvl, 3)
+    has_generic_mtp = bool(fam.get("mtp_layers", 0)) or str(fam.get("speculation", "")).lower() == "mtp"
+    gen_spec_method = "mtp" if has_generic_mtp else "none"
+    gen_spec_tokens = 4 if has_generic_mtp else 0
+    gen_spec_mode = "mtp_lossless" if has_generic_mtp else "off"
     if lvl == 0:
         return TrustMeBroLevelSpec(
             level=0,
@@ -946,13 +950,13 @@ def resolve_trust_me_bro(
             mamba_ssm_cache_dtype="auto",
             qsa_budget=0,
             moe_topk=0,
-            spec_mode="off",
-            spec_tokens=0,
+            spec_mode=gen_spec_mode,
+            spec_tokens=gen_spec_tokens,
             spec_fallback="none",
             loop_breaker="off",
             legacy_tmb_level=0,
             environment={"KAILLM_TRUST_ME_BRO_LEVEL": "0"},
-            spec_method="none",
+            spec_method=gen_spec_method,
             spec_model=None,
         )
     if arch in ("inkling2_loop", "inkling2"):
@@ -993,24 +997,33 @@ def resolve_trust_me_bro(
 
     # Model-agnostic GGUF/dense/hybrid ladder (Qwen3.5/3.8, DaisyRose, Nanbeige, LFM3, Hy4, custom GGUFs):
     # applies ephemeral L2-chunked INT8/FP8 dense prefill TC + MoE act-quant + optional FP8 KV on sm89+
-    # without modifying target weights.
+    # with explicit zero-target-weight-modification guards (no Q4/I8/FP8 target weight re-quantization).
     cap_t = parse_capability(cap_str)
     dense_tc_mode = "fp8" if cap_t >= (8, 9) else "int8"
     act_q = "fp8_row" if cap_t >= (8, 9) else "i8_row"
     kv_m_l2 = "fp8" if cap_t >= (8, 9) else "bf16"
     vllm_kv_l2 = "fp8" if cap_t >= (8, 9) else "auto"
+    no_weight_mod = {
+        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
+        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
+        "KAILLM_T2_Q4_DENSE": "0",
+        "KAILLM_T2_Q4_LMHEAD": "0",
+        "KAILLM_T2_I8_MOE": "0",
+        "KAILLM_T2_FP8_MOE": "0",
+    }
     gen_map = {
         1: (
             "generic_tmb1_act",
             "L1 Dense/MoE ActQuant",
             "near_lossless",
-            f"Ephemeral {dense_tc_mode.upper()} dense prefill TC + {act_q} MoE activations (exact BF16 KV, 0% weight mod).",
+            f"Ephemeral {dense_tc_mode.upper()} dense prefill TC (min_m=256) + {act_q} MoE activations (exact BF16 KV, 0% weight mod).",
             act_q,
             "bf16",
             "auto",
             1.00,
             "off",
             {
+                **no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "256",
@@ -1021,13 +1034,14 @@ def resolve_trust_me_bro(
             "generic_tmb2_fast",
             "L2 Aggressive ActQuant",
             "balanced",
-            f"Aggressive {dense_tc_mode.upper()} dense prefill TC (min_m=128) + {act_q} + {kv_m_l2} KV.",
+            f"Aggressive {dense_tc_mode.upper()} dense prefill TC (min_m=128) + {act_q} + {kv_m_l2} KV (0% weight mod).",
             act_q,
             kv_m_l2,
             vllm_kv_l2,
             0.54 if kv_m_l2 == "fp8" else 1.00,
             "off",
             {
+                **no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "128",
@@ -1036,19 +1050,22 @@ def resolve_trust_me_bro(
         ),
         3: (
             "generic_tmb3_max",
-            "L3 Max Speed + LoopGuard",
+            "L3 Max Speed + Lossy Spec",
             "aggressive",
-            f"Max-speed {dense_tc_mode.upper()} dense prefill TC (min_m=64) + {act_q} + {kv_m_l2} KV + strong loop breaker.",
+            f"Max-speed {dense_tc_mode.upper()} dense prefill TC (min_m=64) + {act_q} + {kv_m_l2} KV + lossy spec acceptance (0% weight mod).",
             act_q,
             kv_m_l2,
             vllm_kv_l2,
             0.54 if kv_m_l2 == "fp8" else 1.00,
-            "strong",
+            "off",
             {
+                **no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
                 "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "64",
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_N_CHUNK": "4096",
                 "KAILLM_ACT_QUANT_MOE": act_q,
+                "KAILLM_T2_LOSSY_SPEC": "1",
             },
         ),
     }
@@ -1072,13 +1089,13 @@ def resolve_trust_me_bro(
         mamba_ssm_cache_dtype="auto",
         qsa_budget=0,
         moe_topk=0,
-        spec_mode="off",
-        spec_tokens=0,
+        spec_mode=("mtp_lossy" if (has_generic_mtp and legacy >= 3) else gen_spec_mode),
+        spec_tokens=gen_spec_tokens,
         spec_fallback="none",
         loop_breaker=g_lb,
         legacy_tmb_level=legacy,
         environment=g_env,
-        spec_method="none",
+        spec_method=gen_spec_method,
         spec_model=None,
     )
 

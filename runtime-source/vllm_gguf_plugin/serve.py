@@ -534,6 +534,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "0"
         if (
             args.max_num_batched_tokens > 2048
+            or (arch != "lfm3" and args.max_num_batched_tokens > 512 and (args.max_model_len or 0) >= 65536)
             or (getattr(args, "dspark", None) and args.max_num_batched_tokens > 512)
         )
         else "1"
