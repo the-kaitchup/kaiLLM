@@ -2204,6 +2204,27 @@ def _find_external_scripts() -> tuple[Path | None, Path | None]:
     return None, None
 
 
+_AVAIL_KV_GIB_RE = re.compile(r"Available KV cache memory:\s*([0-9]+(?:\.[0-9]+)?)\s*GiB", re.IGNORECASE)
+_GPU_KV_TOKENS_RE = re.compile(r"GPU KV cache size:\s*([0-9,]+)\s*tokens", re.IGNORECASE)
+
+
+def _parse_kv_profile_from_log(log_text: str) -> tuple[float | None, int | None]:
+    """Extract vLLM's empirically profiled `(available_kv_gib, gpu_kv_cache_tokens)` from an EngineCore log."""
+    avail_gib: float | None = None
+    kv_tokens: int | None = None
+    for m in _AVAIL_KV_GIB_RE.finditer(log_text or ""):
+        try:
+            avail_gib = round(float(m.group(1)), 2)
+        except ValueError:
+            pass
+    for m in _GPU_KV_TOKENS_RE.finditer(log_text or ""):
+        try:
+            kv_tokens = int(m.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    return avail_gib, kv_tokens
+
+
 def run_autotune(
     model_arg: str,
     *,
@@ -2356,6 +2377,7 @@ def run_autotune(
 
         child_env = dict(os.environ)
         child_env["PYTHONSAFEPATH"] = "1"
+        child_env["KAILLM_NO_AUTO_ADJUST"] = "1"
         if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
             child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
 
@@ -2529,9 +2551,15 @@ def run_autotune(
                     if drafts_delta > 0:
                         entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
 
-                    # Detect mid-probe EngineCore crashes / CUDA OOM so a crashed batch never passes as status=ok.
+                    # Detect mid-probe EngineCore crashes / CUDA OOM & record vLLM's empirical KV capacity.
                     logf.flush()
-                    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:].lower()
+                    full_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    avail_kv_gib, gpu_kv_toks = _parse_kv_profile_from_log(full_log)
+                    if avail_kv_gib is not None:
+                        entry["available_kv_gib"] = avail_kv_gib
+                    if gpu_kv_toks is not None:
+                        entry["gpu_kv_cache_tokens"] = gpu_kv_toks
+                    log_tail = full_log[-3000:].lower()
                     mid_oom = "out of memory" in log_tail or "outofmemoryerror" in log_tail
                     mid_dead = proc.poll() is not None or "enginedeaderror" in log_tail
                     if mid_oom:

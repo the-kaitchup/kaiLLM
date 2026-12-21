@@ -1397,6 +1397,38 @@ def _prompt_options(
             print(st.yellow("  Enter 1, 2, m, or press Enter to confirm."))
 
 
+def _reconcile_fit_with_profiled_kv(
+    fit: FitEvaluation,
+    profiled_kv_tokens: int | None,
+) -> tuple[FitEvaluation, str | None]:
+    """Align `fit.target_context` & `auto_consensus_n` to vLLM's live GPU-profiled KV capacity."""
+    if not profiled_kv_tokens or int(profiled_kv_tokens) <= 0:
+        return fit, None
+    kv_toks = int(profiled_kv_tokens)
+    safe_cap = int(kv_toks * 0.95)
+    new_ctx = fit.target_context
+    if fit.target_context > safe_cap:
+        ladder_ok = [c for c in _PREFLIGHT_CONTEXT_LADDER if c <= safe_cap and c < fit.target_context]
+        new_ctx = ladder_ok[0] if ladder_ok else max(4096, min(kv_toks, (safe_cap // 4096) * 4096))
+    # Cap auto Consensus N so parallel streams never exceed profiled GPU KV capacity.
+    est_n = max(1, min(fit.auto_consensus_n, max(1, kv_toks // 32_768)))
+    if new_ctx == fit.target_context and est_n == fit.auto_consensus_n and kv_toks == fit.est_kv_tokens:
+        return fit, None
+    updated = _dc_replace(
+        fit,
+        target_context=new_ctx,
+        est_kv_tokens=kv_toks,
+        auto_consensus_n=est_n,
+    )
+    note = None
+    if new_ctx != fit.target_context or est_n != fit.auto_consensus_n:
+        note = (
+            f"aligned context {_fmt_ctx(fit.target_context)} -> {_fmt_ctx(new_ctx)} "
+            f"(Consensus N={est_n}) to match live vLLM KV capacity ({kv_toks:,} tokens)"
+        )
+    return updated, note
+
+
 def _run_autotune_step(
     python_exe: Path,
     paths: dict[str, str | None],
@@ -1411,8 +1443,8 @@ def _run_autotune_step(
     min_ear: float = 0.95,
     st: _Style,
     dry_run: bool = False,
-) -> int | None:
-    """Run `kaillm autotune` for the selected checkpoint and return the winning `--trust-me-bro` level."""
+) -> tuple[int | None, int | None]:
+    """Run `kaillm autotune` for the selected checkpoint and return `(winning_level, profiled_kv_tokens)`."""
     print(st.bold("[5/6] Auto-Tuning Checkpoint for Your Exact Hardware"), flush=True)
     eta = "1–4 hours" if mode == "full" else "20–60 minutes"
     print(st.yellow(f"  Note: Auto-tuning benchmarks candidate speed/quality levels and can take {eta}."), flush=True)
@@ -1450,7 +1482,7 @@ def _run_autotune_step(
     if dry_run:
         cmd.append("--dry-run")
         print("  [dry-run] Would run:", " ".join(cmd), flush=True)
-        return None
+        return None, None
 
     tune_env = {**os.environ, "PYTHONSAFEPATH": "1"}
     if fit.entry.architecture == "qwen35" and fit.entry.tier != "chimachima":
@@ -1460,20 +1492,20 @@ def _run_autotune_step(
         res = subprocess.run(cmd, env=tune_env, cwd=tune_cwd, check=False)
         if res.returncode != 0:
             print(st.yellow(f"  Warning: autotune exited with code {res.returncode}; continuing with safe default level 0."))
-            return None
+            return None, None
     except KeyboardInterrupt:
         print(st.yellow("\n  Auto-tune skipped by user; continuing with default serving."))
-        return None
+        return None, None
 
-    # Read winning level from cached autotune profile using exact quality guardrails (ΔKL <= budget, EAR >= min_ear).
+    # Read winning level + real vLLM-profiled KV capacity from cached autotune profile.
     try:
         probe = (
-            "import sys; from kaillm import autotune; "
+            "import json, sys; from kaillm import autotune; "
             "gpu = autotune.detect_gpu_profile(sys.argv[1]); "
             "mod = autotune.detect_model_profile(sys.argv[2], ple=sys.argv[3] or None); "
             "prof = autotune.load_profile(autotune.profile_cache_path(gpu, mod)); "
             "sel = autotune.select_best_level(prof, max_kld=float(sys.argv[4]), min_ear=float(sys.argv[5])) if prof else None; "
-            "print(sel['level'] if sel else '')"
+            "print(json.dumps({'level': sel.get('level'), 'gpu_kv_cache_tokens': sel.get('gpu_kv_cache_tokens')}) if sel else '')"
         )
         out = subprocess.check_output(
             [
@@ -1485,13 +1517,17 @@ def _run_autotune_step(
             cwd=tune_cwd,
             text=True,
         ).strip()
-        if out.isdigit():
-            chosen = int(out)
-            print(st.green(f"  Auto-tune complete! Selected optimal --trust-me-bro level: L{chosen}\n"))
-            return chosen
-    except (OSError, subprocess.SubprocessError, ValueError):
+        if out:
+            parsed = json.loads(out)
+            lvl_val = parsed.get("level")
+            kv_toks = parsed.get("gpu_kv_cache_tokens")
+            if lvl_val is not None:
+                chosen_lvl = int(lvl_val)
+                print(st.green(f"  Auto-tune complete! Selected optimal --trust-me-bro level: L{chosen_lvl}\n"))
+                return chosen_lvl, (int(kv_toks) if kv_toks else None)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         pass
-    return None
+    return None, None
 
 
 _PREFLIGHT_CONTEXT_LADDER: tuple[int, ...] = (
@@ -2385,8 +2421,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Step 5: Optional Auto-Tune
     tmb_level: int | None = None
+    profiled_kv_tokens: int | None = None
     if autotune_on:
-        tmb_level = _run_autotune_step(
+        tmb_level, profiled_kv_tokens = _run_autotune_step(
             py_exe,
             paths,
             chosen,
@@ -2400,6 +2437,10 @@ def main(argv: list[str] | None = None) -> int:
             st=st,
             dry_run=args.dry_run,
         )
+        if not args.dry_run and profiled_kv_tokens:
+            chosen, kv_note = _reconcile_fit_with_profiled_kv(chosen, profiled_kv_tokens)
+            if kv_note:
+                print(st.yellow(f"  Note: {kv_note}\n"))
     else:
         print(st.dim("[5/6] Auto-tune skipped (unchecked).\n"))
 

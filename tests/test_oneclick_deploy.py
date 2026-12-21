@@ -656,6 +656,59 @@ class OneClickDeployTests(unittest.TestCase):
                     self.assertIn("--max-num-batched-tokens", cmd32)
                     self.assertEqual(cmd32[cmd32.index("--max-num-batched-tokens") + 1], "8192")
 
+        # 6. autotune log KV parser + deploy profiled-KV reconciliation + cli._serve_with_auto_adjust
+        sample_log = (
+            "(EngineCore pid=1) INFO [gpu_worker.py:766] Available KV cache memory: 10.18 GiB\n"
+            "(EngineCore pid=1) INFO [kv_cache_utils.py:1101] GPU KV cache size: 104,476 tokens, Maximum concurrency: 1.42x\n"
+        )
+        avail_gib, kv_toks = autotune._parse_kv_profile_from_log(sample_log)
+        self.assertAlmostEqual(avail_gib, 10.18, places=2)
+        self.assertEqual(kv_toks, 104476)
+
+        ink_fit = next(r for r in deploy.recommend_models(hw) if r.entry.architecture == "inkling2_loop")
+        big_ctx_fit = deploy._dc_replace(ink_fit, target_context=196_608, auto_consensus_n=3)
+        reconciled, note = deploy._reconcile_fit_with_profiled_kv(big_ctx_fit, 104_476)
+        self.assertEqual(reconciled.target_context, 98_304)
+        self.assertIsNotNone(note)
+        unchanged, note_ok = deploy._reconcile_fit_with_profiled_kv(big_ctx_fit, 215_000)
+        self.assertEqual(unchanged.target_context, 196_608)
+        self.assertIsNone(note_ok)
+
+        # Simulated vLLM startup KV-OOM -> cli._serve_with_auto_adjust steps 196608 -> 122880 and succeeds!
+        seen_cmds: list[list[str]] = []
+        class _FakeProc:
+            def __init__(self, lines, rc):
+                self.stdout = iter(lines)
+                self._rc = rc
+            def wait(self, timeout=None):
+                return self._rc
+            def poll(self):
+                return self._rc
+            def terminate(self):
+                pass
+            def kill(self):
+                pass
+
+        def _fake_popen(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            if len(seen_cmds) == 1:
+                return _FakeProc([
+                    "ValueError: To serve at least one request with the model's max seq len (196608), "
+                    "10.34 GiB KV cache is needed, which is larger than the available KV cache memory (7.84 GiB). "
+                    "Based on the available memory, the estimated maximum model length is 130912.\n"
+                ], 1)
+            return _FakeProc(["INFO: Application startup complete.\n"], 0)
+
+        with mock.patch.object(cli.subprocess, "Popen", side_effect=_fake_popen), \
+             mock.patch("time.sleep"):
+            rc = cli._serve_with_auto_adjust(
+                ["python", "serve.py", "--max-model-len", "196608"],
+                {},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(seen_cmds[1][seen_cmds[1].index("--max-model-len") + 1], "122880")
+
 
 if __name__ == "__main__":
     unittest.main()

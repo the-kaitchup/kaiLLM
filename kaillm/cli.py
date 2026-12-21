@@ -1157,18 +1157,15 @@ def prepare_serve(args, forwarded):
         and (gpu is None or gpu["total_memory_MiB"] is None or gpu["total_memory_MiB"] * _MIB * stages >= 20 * _GIB)
         and not any(a == "--max-num-batched-tokens" or a.startswith("--max-num-batched-tokens=") for a in forwarded)
     ):
-        # Bumping max_num_batched_tokens to 8192 boosts grouped MoE prefill and large-VRAM GPUs
-        # (>=30 GiB), but on <=28 GiB GPUs with dense models (e.g. 27B on 24 GiB RTX 3090) it eats
-        # ~1.6 GiB of KV cache activation workspace with zero prefill gain over 2048.
+        # Bumping max_num_batched_tokens to 8192 boosts Qwen4 (tiny QSA KV) and large-VRAM GPUs
+        # (>=30 GiB), but on <=28 GiB GPUs with dense or Inkling checkpoints it consumes ~1.6-2.2 GiB
+        # of extra activation workspace during vLLM profiling, starving KV cache capacity.
         _total_vram = (gpu["total_memory_MiB"] * _MIB * stages) if (gpu and gpu.get("total_memory_MiB")) else None
-        _is_moe_model = True
+        _arch_mbt = ""
         if Path(model).is_file():
             _hdr_mbt = _read_gguf_kv_header(Path(model))
             _arch_mbt = str(_hdr_mbt.get("general.architecture") or "").lower()
-            _exp_cnt = int(_hdr_mbt.get(f"{_arch_mbt}.expert_count") or 0) if _arch_mbt else 0
-            if _arch_mbt and _arch_mbt not in ("qwen4exp", "inkling2_loop", "inkling2") and _exp_cnt <= 0:
-                _is_moe_model = False
-        if _is_moe_model or _total_vram is None or _total_vram >= 30 * _GIB:
+        if _arch_mbt == "qwen4exp" or _total_vram is None or _total_vram >= 30 * _GIB:
             command.extend(["--max-num-batched-tokens", "8192"])
     if args.dry_run:
         command.extend(["--dry-run", "--compute-capability", capability])
@@ -1208,6 +1205,126 @@ def _normalize_cli_argv(argv):
             out.append(tok)
             i += 1
     return out
+
+
+_VLLM_EST_MAX_LEN_RE = re.compile(r"estimated maximum model length is (\d+)", re.IGNORECASE)
+
+
+def _replace_max_model_len(command: list[str], new_ctx: int) -> tuple[list[str], int | None]:
+    """Return `(updated_command, previous_ctx)` with `--max-model-len` set to `new_ctx`."""
+    out = list(command)
+    prev: int | None = None
+    for i, tok in enumerate(out):
+        if tok == "--max-model-len" and i + 1 < len(out):
+            try:
+                prev = int(out[i + 1])
+            except ValueError:
+                prev = None
+            out[i + 1] = str(new_ctx)
+            return out, prev
+        if tok.startswith("--max-model-len="):
+            try:
+                prev = int(tok.split("=", 1)[1])
+            except ValueError:
+                prev = None
+            out[i] = f"--max-model-len={new_ctx}"
+            return out, prev
+    out.extend(["--max-model-len", str(new_ctx)])
+    return out, prev
+
+
+def _serve_with_auto_adjust(command: list[str], environment: dict[str, str], *, max_retries: int = 2) -> int:
+    """Run vLLM serve and transparently self-heal `--max-model-len` if live GPU profiling reports a tighter KV fit."""
+    import signal
+    import time
+
+    cur_cmd = list(command)
+    active_proc: list[subprocess.Popen | None] = [None]
+
+    def _forward_sig(signum, _frame):
+        p = active_proc[0]
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _forward_sig)
+        except (ValueError, OSError):
+            prev_sigterm = None
+
+    try:
+        for attempt in range(max_retries + 1):
+            t0 = time.monotonic()
+            ring: list[str] = []
+            started = False
+            proc = subprocess.Popen(
+                cur_cmd,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                bufsize=1,
+            )
+            active_proc[0] = proc
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    if not started:
+                        ring.append(line)
+                        if len(ring) > 160:
+                            ring.pop(0)
+                        if "application startup complete" in line.lower():
+                            started = True
+                            ring.clear()
+                rc = int(proc.wait())
+            except KeyboardInterrupt:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=15)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                return 130
+            finally:
+                active_proc[0] = None
+
+            elapsed = time.monotonic() - t0
+            if rc == 0 or started or attempt >= max_retries or elapsed >= 420.0:
+                return rc
+
+            tail = "".join(ring)
+            m_est = _VLLM_EST_MAX_LEN_RE.search(tail)
+            if not m_est:
+                return rc
+            est_max = int(m_est.group(1))
+            safe_ctx = max(4096, min(est_max, (int(est_max * 0.95) // 4096) * 4096))
+            updated_cmd, prev_ctx = _replace_max_model_len(cur_cmd, safe_ctx)
+            if prev_ctx is not None and safe_ctx >= prev_ctx:
+                return rc
+            print(
+                f"kaiLLM: live vLLM GPU profiler reported max context {est_max:,}; "
+                f"auto-adjusting --max-model-len {prev_ctx or 'auto'} -> {safe_ctx} and restarting...",
+                file=sys.stderr,
+                flush=True,
+            )
+            cur_cmd = updated_cmd
+            time.sleep(2.0)
+        return 1
+    finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
 
 
 def main(argv=None):
@@ -1257,7 +1374,9 @@ def main(argv=None):
                 return 0
             args.trust_me_bro = chosen
         command, environment = prepare_serve(args, forwarded)
-        return exec_or_run(command, environment)
+        if getattr(args, "dry_run", False) or os.environ.get("KAILLM_NO_AUTO_ADJUST", "").strip() == "1":
+            return exec_or_run(command, environment)
+        return _serve_with_auto_adjust(command, environment)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
         arguments.exit(2, "kaillm: " + str(error) + "\n")
 
