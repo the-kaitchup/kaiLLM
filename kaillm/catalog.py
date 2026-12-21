@@ -1174,6 +1174,9 @@ def _variant_rank_key(ev: FitEvaluation) -> tuple[int, int, int, int]:
     return (reaches_full, ev.target_context, ev.entry.vram_weight_bytes, kv_prec)
 
 
+rank_fit_evaluation = _variant_rank_key
+
+
 def recommend_models(
     hw: HardwareProfile,
     *,

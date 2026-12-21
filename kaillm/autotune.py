@@ -2131,7 +2131,12 @@ def run_autotune(
     engram_pin_rec = recommended_engram_pin(host_ram_gib)
     cpath = profile_cache_path(gpu, model, cache_dir=cache_dir)
 
-    cand_levels = levels if levels is not None else list(range(MIN_TRUST_ME_BRO_LEVEL, MAX_TRUST_ME_BRO_LEVEL + 1))
+    if levels is not None:
+        cand_levels = levels
+    elif model.architecture in ("inkling2_loop", "inkling2"):
+        cand_levels = [0, 1, 2, 3]
+    else:
+        cand_levels = list(range(MIN_TRUST_ME_BRO_LEVEL, MAX_TRUST_ME_BRO_LEVEL + 1))
     cand_batches = batches if batches is not None else [1, 2, 4, 8]
 
     if render_only or (not force and not dry_run and cpath.is_file()):

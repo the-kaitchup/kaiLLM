@@ -199,7 +199,7 @@ The fastest way to install kaiLLM, download the best model for your GPU, and sta
 
 What the one-click installer does automatically:
 1. Detects your NVIDIA GPU, VRAM, host RAM, and disk space and matches the exact (or nearest) kaiLLM-optimized GPU profile.
-2. Prompts you to pick a model ranked strictly as **Chimachima (kaiPTQ) → Dondon (GGUF) → other public checkpoints**, automatically selecting the version that maximizes GPU memory utilization at **262k context** (or the largest context below 262k).
+2. Prompts you to pick a model ranked strictly as **Chimachima (kaiPTQ) → Dondon (GGUF) → other public checkpoints**, automatically selecting the version that maximizes GPU memory utilization at **262k context** (or the largest context below 262k). You can also enter **`c`** (or paste any `owner/repo`, Hugging Face URL, or local `.gguf` — or pass `--repo owner/repo [--gguf Q4_K_M]`) to browse and pick any GGUF directly from Hugging Face.
 3. Enables two options by default (both toggleable before starting):
    - **`[x]` Auto-tune checkpoint** — optimizes kaiLLM (`--trust-me-bro`) for your exact `(GPU, model)` config (warns that full auto-tuning can take a few hours; results are cached for instant future launches).
    - **`[x]` Consensus decoding** — enables zero-execution consensus with **`--consensus auto`**, automatically adjusting stream count `N` (`1..5`) to available KV cache memory.

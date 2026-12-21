@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -49,12 +50,14 @@ from .catalog import (
     TARGET_CONTEXT_TOKENS,
     TIER_LABELS,
     CheckpointEntry,
+    CompanionFile,
     FitEvaluation,
     HardwareProfile,
     detect_hardware,
     evaluate_checkpoint_fit,
     find_checkpoint_by_id,
     gpu_match_badge,
+    rank_fit_evaluation,
     recommend_models,
 )
 
@@ -228,6 +231,275 @@ def _list_hf_repo_files(repo_id: str, revision: str = "main") -> list[tuple[str,
     return out
 
 
+_SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_ALL_CAPS: tuple[str, ...] = ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1")
+_QWEN4_CAPS: tuple[str, ...] = ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
+
+
+def _slugify_custom(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip()).strip("-").lower()
+    return slug[:80] or "custom-gguf"
+
+
+def normalize_hf_repo_id(raw: str) -> str | None:
+    """Parse `owner/repo`, `hf://owner/repo`, or `https://huggingface.co/owner/repo/...` into `owner/repo`."""
+    text = raw.strip()
+    if not text or text.startswith("-") or text.endswith(".gguf"):
+        return None
+    if text.startswith("hf://"):
+        text = text[5:]
+    elif text.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(text)
+        if parsed.netloc.lower() not in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            return None
+        text = parsed.path.lstrip("/")
+        if text.startswith("models/"):
+            text = text[7:]
+    parts = [p for p in text.strip("/").split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if not re.match(r"^[A-Za-z0-9._-]+$", owner) or not re.match(r"^[A-Za-z0-9._-]+$", repo):
+        return None
+    return f"{owner}/{repo}"
+
+
+def _infer_custom_arch_and_tier(repo_id: str, filename: str) -> tuple[str, str, int, tuple[str, ...]]:
+    """Infer architecture, tier label, native context cap, and supported CUDA caps from repo/file names."""
+    hay = f"{repo_id} {filename}".lower()
+    if "chimachima" in hay or "kaiptq" in hay:
+        tier = "chimachima"
+    elif "dondon" in hay:
+        tier = "dondon"
+    else:
+        tier = "public"
+
+    if "inkling" in hay:
+        return "inkling2_loop", tier, 262_144, _ALL_CAPS
+    if "qwen4" in hay or "qwen-4" in hay:
+        return "qwen4exp", tier, 262_144, _QWEN4_CAPS
+    if any(tok in hay for tok in ("qwen3.5", "qwen3_5", "qwen3.8", "qwen3_8", "daisyrose")):
+        return "qwen35", tier, 262_144, _ALL_CAPS
+    if "nanbeige" in hay:
+        return "nanbeige", tier, 131_072, _ALL_CAPS
+    if "lfm3" in hay or "lfm-3" in hay:
+        return "lfm3", tier, 32_768, _ALL_CAPS
+    if "hy4" in hay or "hy_v4" in hay or "hunyuan" in hay:
+        return "hy_v4_flash", tier, 262_144, _ALL_CAPS
+    return "gguf", tier, 262_144, _ALL_CAPS
+
+
+def _is_aux_gguf(rel_path: str) -> bool:
+    low = Path(rel_path).name.lower()
+    return (
+        low.startswith("mmproj")
+        or "-mmproj" in low
+        or "_mmproj" in low
+        or low.startswith("dspark")
+        or "draft" in low
+    )
+
+
+def build_local_gguf_fit(
+    gguf_path: Path,
+    hw: HardwareProfile,
+    *,
+    max_context_cap: int = TARGET_CONTEXT_TOKENS,
+) -> FitEvaluation:
+    """Create a FitEvaluation for an existing local GGUF file (grouping split shards if present)."""
+    p = gguf_path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Local GGUF file not found: {p}")
+
+    extra_files: list[str] = []
+    shard_sizes: list[int] = [p.stat().st_size]
+    m = _SPLIT_GGUF_RE.match(p.name)
+    if m:
+        prefix, idx_s, total_s = m.group(1), int(m.group(2)), int(m.group(3))
+        if idx_s != 1:
+            shard1 = p.with_name(f"{prefix}-00001-of-{total_s:05d}.gguf")
+            if shard1.is_file():
+                p = shard1
+                shard_sizes = [p.stat().st_size]
+        for s_idx in range(2, total_s + 1):
+            sib = p.with_name(f"{prefix}-{s_idx:05d}-of-{total_s:05d}.gguf")
+            if sib.is_file():
+                extra_files.append(str(sib))
+                shard_sizes.append(sib.stat().st_size)
+
+    arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(p.parent.name, p.name)
+    total_disk = sum(shard_sizes)
+    if arch == "qwen4exp" and len(shard_sizes) == 2 and 9.5e9 <= shard_sizes[1] <= 13.5e9:
+        vram_bytes, host_engram = shard_sizes[0], shard_sizes[1]
+    else:
+        vram_bytes, host_engram = total_disk, 0
+
+    entry = CheckpointEntry(
+        id=f"local-{_slugify_custom(p.stem)}",
+        family_id=f"local-{_slugify_custom(p.parent.name)}",
+        family_name=p.parent.name or "Local GGUF",
+        family_description=f"Local GGUF checkpoint ({p})",
+        variant_label=p.name,
+        tier=tier,
+        architecture=arch,
+        repo_id="__local__",
+        primary_file=str(p),
+        extra_files=tuple(extra_files),
+        vram_weight_bytes=vram_bytes,
+        host_engram_bytes=host_engram,
+        disk_bytes=total_disk,
+        native_context_len=native_ctx,
+        supported_capabilities=caps,
+        optimized_gpus=(),
+    )
+    return evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap)
+
+
+def discover_hf_gguf_candidates(
+    repo_id: str,
+    hw: HardwareProfile,
+    *,
+    max_context_cap: int = TARGET_CONTEXT_TOKENS,
+    revision: str = "main",
+    files: list[tuple[str, int]] | None = None,
+) -> list[FitEvaluation]:
+    """List GGUF checkpoints in a Hugging Face repo, group split shards, and rank fit for `hw`."""
+    repo_files = files if files is not None else _list_hf_repo_files(repo_id, revision=revision)
+    gguf_files = [(path, sz) for path, sz in repo_files if path.lower().endswith(".gguf")]
+    if not gguf_files:
+        raise ValueError(f"No .gguf files found in Hugging Face repo '{repo_id}' (revision '{revision}').")
+
+    # Detect companion dspark drafter in the same repo (prefer Q8_0).
+    dspark_candidates = [
+        (path, sz) for path, sz in gguf_files if Path(path).name.lower().startswith("dspark")
+    ]
+    dspark_companion: CompanionFile | None = None
+    if dspark_candidates:
+        dspark_candidates.sort(key=lambda t: (0 if "q8_0" in t[0].lower() else 1, t[0].lower()))
+        dp_path, dp_sz = dspark_candidates[0]
+        dspark_companion = CompanionFile(
+            repo_id=repo_id,
+            path=dp_path,
+            size_bytes=dp_sz or int(0.40 * _GB),
+            role="dspark",
+        )
+
+    # Group split GGUF shards (`*-00001-of-0000N.gguf`) into single logical checkpoints.
+    split_groups: dict[tuple[str, str, int], dict[int, tuple[str, int]]] = {}
+    singles: list[tuple[str, int]] = []
+    for rel_path, sz in gguf_files:
+        if _is_aux_gguf(rel_path):
+            continue
+        p = Path(rel_path)
+        m = _SPLIT_GGUF_RE.match(p.name)
+        if m:
+            key = (str(p.parent), m.group(1), int(m.group(3)))
+            split_groups.setdefault(key, {})[int(m.group(2))] = (rel_path, sz)
+        else:
+            singles.append((rel_path, sz))
+
+    grouped_items: list[tuple[str, tuple[str, ...], list[int], str]] = []
+    for (_, prefix, _total), shard_map in sorted(split_groups.items()):
+        ordered = [shard_map[k] for k in sorted(shard_map.keys())]
+        primary = ordered[0][0]
+        extras = tuple(x[0] for x in ordered[1:])
+        sizes = [x[1] for x in ordered]
+        label = f"{prefix}.gguf ({len(ordered)} shards)"
+        grouped_items.append((primary, extras, sizes, label))
+    for rel_path, sz in sorted(singles):
+        grouped_items.append((rel_path, (), [sz], Path(rel_path).name))
+
+    if not grouped_items:
+        raise ValueError(
+            f"Repo '{repo_id}' only contains auxiliary GGUF files (mmproj/drafters), no target model GGUFs."
+        )
+
+    repo_short = repo_id.split("/")[-1]
+    evals: list[FitEvaluation] = []
+    for primary, extras, sizes, label in grouped_items:
+        arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, primary)
+        total_disk = sum(sizes)
+        # Qwen4 split GGUFs store the ~11.5 GB Engram table in shard 2 (host RAM, 0 VRAM).
+        if arch == "qwen4exp" and len(sizes) == 2 and 9.5e9 <= sizes[1] <= 13.5e9:
+            vram_bytes = sizes[0]
+            host_engram = sizes[1]
+        else:
+            vram_bytes = total_disk
+            host_engram = 0
+
+        companion: CompanionFile | None = None
+        if arch == "inkling2_loop" and dspark_companion is not None:
+            companion = dspark_companion
+        elif arch == "qwen4exp" and "35b" in f"{repo_id} {primary}".lower():
+            companion = CompanionFile(
+                repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
+                path="",
+                size_bytes=int(0.45 * _GB),
+                role="dflash_repo",
+            )
+
+        entry = CheckpointEntry(
+            id=f"custom-{_slugify_custom(repo_id)}-{_slugify_custom(Path(primary).stem)}",
+            family_id=f"custom-{_slugify_custom(repo_id)}",
+            family_name=repo_short,
+            family_description=f"Custom Hugging Face repo ({repo_id})",
+            variant_label=label,
+            tier=tier,
+            architecture=arch,
+            repo_id=repo_id,
+            primary_file=primary,
+            extra_files=extras,
+            vram_weight_bytes=vram_bytes,
+            host_engram_bytes=host_engram,
+            disk_bytes=total_disk,
+            native_context_len=native_ctx,
+            supported_capabilities=caps,
+            optimized_gpus=(),
+            companion_drafter=companion,
+        )
+        evals.append(evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap))
+
+    # Fitting checkpoints first (ordered by VRAM-max at 262k), then non-fitting smallest-first.
+    fitting = [e for e in evals if e.fits]
+    fitting.sort(key=rank_fit_evaluation, reverse=True)
+    too_large = [e for e in evals if not e.fits]
+    too_large.sort(key=lambda e: e.entry.vram_weight_bytes)
+    return fitting + too_large
+
+
+def _select_gguf_from_candidates(
+    candidates: list[FitEvaluation],
+    gguf_query: str | None,
+) -> FitEvaluation:
+    """Select a GGUF from discovered repo candidates by query (exact/substring) or #1 best fit."""
+    if gguf_query:
+        needle = gguf_query.strip().lower()
+        for ev in candidates:
+            if (
+                ev.entry.primary_file.lower() == needle
+                or Path(ev.entry.primary_file).name.lower() == needle
+                or ev.entry.variant_label.lower() == needle
+            ):
+                return ev
+        matches = [
+            ev for ev in candidates
+            if needle in ev.entry.primary_file.lower() or needle in ev.entry.variant_label.lower()
+        ]
+        if matches:
+            fitting_m = [m for m in matches if m.fits]
+            return fitting_m[0] if fitting_m else matches[0]
+        avail = ", ".join(Path(c.entry.primary_file).name for c in candidates[:8])
+        raise ValueError(f"No GGUF matching {gguf_query!r} found. Available: {avail}")
+
+    fitting = [ev for ev in candidates if ev.fits]
+    if fitting:
+        return fitting[0]
+    raise ValueError(
+        f"None of the {len(candidates)} GGUFs in {candidates[0].entry.repo_id} fit this GPU "
+        f"(smallest requires {_fmt_gb(candidates[0].entry.vram_weight_bytes)} VRAM)."
+    )
+
+
 def download_file_resumable(
     url: str,
     dest: Path,
@@ -314,7 +586,10 @@ def download_checkpoint_bundle(
     entry = fit.entry
     model_dir = target_models_dir / entry.id
 
-    if entry.is_directory:
+    if entry.repo_id == "__local__":
+        local_model = Path(entry.primary_file)
+        local_tokenizer = None
+    elif entry.is_directory:
         local_model = model_dir / entry.primary_file
         local_tokenizer = (local_model / entry.tokenizer_subdir) if entry.tokenizer_subdir else None
     else:
@@ -343,16 +618,19 @@ def download_checkpoint_bundle(
     if dry_run:
         return result
 
-    model_dir.mkdir(parents=True, exist_ok=True)
-    if entry.is_directory:
-        files = _list_hf_subdir_files(entry.repo_id, entry.primary_file)
-        for rel_path, sz in files:
-            dest = model_dir / rel_path
-            download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, expected_size=sz, label=Path(rel_path).name)
+    if entry.repo_id == "__local__":
+        print(f"  [local] {local_model}", flush=True)
     else:
-        for rel_path in (entry.primary_file, *entry.extra_files):
-            dest = model_dir / Path(rel_path).name
-            download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, label=Path(rel_path).name)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        if entry.is_directory:
+            files = _list_hf_subdir_files(entry.repo_id, entry.primary_file)
+            for rel_path, sz in files:
+                dest = model_dir / rel_path
+                download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, expected_size=sz, label=Path(rel_path).name)
+        else:
+            for rel_path in (entry.primary_file, *entry.extra_files):
+                dest = model_dir / Path(rel_path).name
+                download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, label=Path(rel_path).name)
 
     if entry.companion_ple is not None and local_ple is not None:
         download_file_resumable(
@@ -647,6 +925,138 @@ def _render_model_table(recs: list[FitEvaluation], hw: HardwareProfile, st: _Sty
     print()
 
 
+def _render_custom_repo_table(
+    repo_id: str,
+    candidates: list[FitEvaluation],
+    hw: HardwareProfile,
+    st: _Style,
+) -> None:
+    print()
+    print(st.bold(f"  Custom Repo: {repo_id} ({len(candidates)} GGUF checkpoint{'s' if len(candidates) != 1 else ''})"))
+    print(st.dim("  Ranked by best GPU fit (maximizes VRAM at 262k or max achievable context below 262k)"))
+    print()
+    hdr = f"  {'#':>2}  {'GGUF File':<44} {'Weights':>8} {'Context':>8} {'KV':>5} {'Auto-N':>7} {'Status'}"
+    print(st.bold(hdr))
+    print("  " + "─" * 94)
+    first_fit_shown = False
+    for idx, ev in enumerate(candidates, 1):
+        e = ev.entry
+        label = e.variant_label if len(e.variant_label) <= 44 else ("…" + e.variant_label[-43:])
+        if ev.fits:
+            star = st.green("★") if not first_fit_shown else " "
+            status_txt = st.green("Best fit") if not first_fit_shown else st.green("Fits")
+            first_fit_shown = True
+            ctx_s = _fmt_ctx(ev.target_context)
+            kv_s = "bf16" if ev.kv_mode == "auto" else ev.kv_mode
+            n_s = f"N={ev.auto_consensus_n}" if ev.auto_consensus_n >= 2 else "off"
+        else:
+            star = " "
+            status_txt = st.red("Too large")
+            ctx_s = "-"
+            kv_s = "-"
+            n_s = "-"
+        print(f"  {idx:>2}{star} {label:<44} {_fmt_gb(e.vram_weight_bytes):>8} {ctx_s:>8} {kv_s:>5} {n_s:>7} {status_txt}")
+        if ev.fits and (e.host_engram_bytes > 0 or ev.use_dflash or ev.use_dspark):
+            bits = []
+            if e.host_engram_bytes > 0:
+                bits.append(f"+{_fmt_gb(e.host_engram_bytes)} host RAM Engram")
+            if ev.use_dflash:
+                bits.append("DFlash2 spec")
+            elif ev.use_dspark:
+                bits.append("DSpark spec")
+            print(st.dim("      " + " · ".join(bits)))
+    print()
+
+
+def _prompt_custom_repo_choice(
+    hw: HardwareProfile,
+    st: _Style,
+    *,
+    max_context_cap: int,
+    non_interactive: bool,
+    initial_input: str | None = None,
+    requested_gguf: str | None = None,
+    revision: str = "main",
+) -> FitEvaluation | None:
+    """Prompt for a custom Hugging Face repo (or local .gguf) and let the user pick a GGUF."""
+    raw = initial_input
+    while True:
+        if not raw:
+            raw = _prompt_input(
+                "  Enter Hugging Face repo (e.g. owner/repo or URL) or local .gguf path ('b' to go back): ",
+                "",
+            )
+            if not raw or raw.lower() in ("b", "back"):
+                return None
+
+        # Direct local .gguf path support
+        cand_path = Path(raw).expanduser()
+        if raw.lower().endswith(".gguf") and cand_path.is_file():
+            ev = build_local_gguf_fit(cand_path, hw, max_context_cap=max_context_cap)
+            if not ev.fits:
+                print(st.yellow(f"  Warning: {cand_path.name} may not fit this GPU ({ev.reason})."))
+                if non_interactive:
+                    raise ValueError(f"Local GGUF {cand_path.name} does not fit your GPU: {ev.reason}")
+            return ev
+
+        repo_id = normalize_hf_repo_id(raw)
+        if not repo_id:
+            if non_interactive:
+                raise ValueError(f"Invalid Hugging Face repo or GGUF path: {raw!r}")
+            print(st.yellow("  Enter a Hugging Face repo like 'owner/repo', a huggingface.co URL, or a local .gguf file."))
+            raw = None
+            continue
+
+        print(st.dim(f"  Fetching GGUF list from https://huggingface.co/{repo_id} ..."), flush=True)
+        try:
+            candidates = discover_hf_gguf_candidates(
+                repo_id, hw, max_context_cap=max_context_cap, revision=revision
+            )
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if non_interactive:
+                raise RuntimeError(f"Could not inspect Hugging Face repo {repo_id!r}: {exc}") from exc
+            print(st.red(f"  Could not load repo '{repo_id}': {exc}"))
+            raw = None
+            continue
+
+        if requested_gguf:
+            chosen = _select_gguf_from_candidates(candidates, requested_gguf)
+            if not chosen.fits:
+                print(st.yellow(f"  Warning: {chosen.entry.variant_label} may exceed GPU VRAM ({chosen.reason})."))
+            return chosen
+
+        _render_custom_repo_table(repo_id, candidates, hw, st)
+        if non_interactive:
+            chosen = _select_gguf_from_candidates(candidates, None)
+            print(f"  Auto-selected #1: {st.bold(chosen.entry.family_name + ' — ' + chosen.entry.variant_label)}\n")
+            return chosen
+
+        while True:
+            ans = _prompt_input(f"  Choose a GGUF number (1-{len(candidates)}, 'b' to go back) [1]: ", "1")
+            if ans == "":
+                ans = "1"
+            if ans.lower() in ("b", "back"):
+                return None
+            if ans.isdigit():
+                idx = int(ans)
+                if 1 <= idx <= len(candidates):
+                    pick = candidates[idx - 1]
+                    if not pick.fits:
+                        confirm = _prompt_input(
+                            st.yellow(f"  Warning: {pick.reason}. Continue anyway? [y/N]: "),
+                            "n",
+                        )
+                        if confirm.lower() not in ("y", "yes"):
+                            continue
+                    return pick
+            # Also allow typing a quant substring like Q4_K_M directly
+            try:
+                pick = _select_gguf_from_candidates(candidates, ans)
+                return pick
+            except ValueError:
+                print(st.yellow(f"  Enter a number 1-{len(candidates)}, a quant name (e.g. Q4_K_M), or 'b' to go back."))
+
+
 def _prompt_model_choice(
     hw: HardwareProfile,
     st: _Style,
@@ -654,15 +1064,47 @@ def _prompt_model_choice(
     max_context_cap: int,
     non_interactive: bool,
     requested_model: str | None,
+    requested_repo: str | None = None,
+    requested_gguf: str | None = None,
+    revision: str = "main",
 ) -> FitEvaluation:
-    recs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
-    if not recs:
-        raise RuntimeError(
-            f"No catalog checkpoints fit {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}). "
-            "Check CUDA compute capability (7.5–12.1 supported) or pass a custom GGUF via `kaillm serve`."
+    if requested_repo:
+        picked = _prompt_custom_repo_choice(
+            hw,
+            st,
+            max_context_cap=max_context_cap,
+            non_interactive=non_interactive,
+            initial_input=requested_repo,
+            requested_gguf=requested_gguf,
+            revision=revision,
         )
+        if picked is not None:
+            return picked
+
+    recs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
+    if not recs and not requested_model:
+        if non_interactive:
+            raise RuntimeError(
+                f"No catalog checkpoints fit {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}). "
+                "Pass `--repo owner/repo` or a custom GGUF via `kaillm serve`."
+            )
 
     if requested_model:
+        # Allow passing a local .gguf path or HF owner/repo directly to --model as well.
+        if requested_model.lower().endswith(".gguf") and Path(requested_model).expanduser().is_file():
+            return build_local_gguf_fit(Path(requested_model), hw, max_context_cap=max_context_cap)
+        if normalize_hf_repo_id(requested_model) is not None and find_checkpoint_by_id(requested_model) is None:
+            picked = _prompt_custom_repo_choice(
+                hw,
+                st,
+                max_context_cap=max_context_cap,
+                non_interactive=non_interactive,
+                initial_input=requested_model,
+                requested_gguf=requested_gguf,
+                revision=revision,
+            )
+            if picked is not None:
+                return picked
         entry = find_checkpoint_by_id(requested_model)
         if entry is None:
             # Also match by family_id (uses promoted winner for that family)
@@ -676,7 +1118,7 @@ def _prompt_model_choice(
                 if needle in ev.entry.id.lower() or needle in ev.entry.variant_label.lower():
                     return ev
             raise ValueError(
-                f"Unknown catalog model {requested_model!r}. Run with `--check --all-variants` to list valid IDs."
+                f"Unknown catalog model {requested_model!r}. Run with `--check --all-variants` or `--repo owner/repo`."
             )
         ev = evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap)
         if not ev.fits:
@@ -685,17 +1127,21 @@ def _prompt_model_choice(
 
     expanded = False
     current = recs
-    _render_model_table(current, hw, st, expanded=False)
+    if current:
+        _render_model_table(current, hw, st, expanded=False)
 
     if non_interactive:
         print(f"  Auto-selected #1: {st.bold(current[0].entry.family_name + ' — ' + current[0].entry.variant_label)}\n")
         return current[0]
 
     while True:
-        hint = "[1]" if not expanded else "[1]"
-        toggle_txt = ", 'a' for all variants (incl. Dondon/Public)" if not expanded else ", 'r' for recommended view"
-        ans = _prompt_input(f"  Choose a model number (1-{len(current)}{toggle_txt}) {hint}: ", "1")
-        if ans == "":
+        hint = "[1]" if current else ""
+        toggle_txt = ", 'a' for all variants" if not expanded else ", 'r' for recommended"
+        ans = _prompt_input(
+            f"  Choose a model (1-{len(current)}{toggle_txt}, 'c' for custom HF repo/GGUF) {hint}: ",
+            "1" if current else "c",
+        )
+        if ans == "" and current:
             return current[0]
         low = ans.lower()
         if low == "a" and not expanded:
@@ -708,11 +1154,35 @@ def _prompt_model_choice(
             current = recs
             _render_model_table(current, hw, st, expanded=False)
             continue
+        if low in ("c", "custom", "repo", "hf"):
+            picked = _prompt_custom_repo_choice(
+                hw, st, max_context_cap=max_context_cap, non_interactive=False, revision=revision
+            )
+            if picked is not None:
+                return picked
+            if current:
+                _render_model_table(current, hw, st, expanded=expanded)
+            continue
         if ans.isdigit():
             idx = int(ans)
             if 1 <= idx <= len(current):
                 return current[idx - 1]
-        print(st.yellow(f"  Please enter a number between 1 and {len(current)}, or 'a' to expand all variants."))
+        # Allow pasting an HF repo (`owner/repo` / URL) or local `.gguf` directly at the prompt!
+        if normalize_hf_repo_id(ans) is not None or (ans.lower().endswith(".gguf") and Path(ans).expanduser().is_file()):
+            picked = _prompt_custom_repo_choice(
+                hw,
+                st,
+                max_context_cap=max_context_cap,
+                non_interactive=False,
+                initial_input=ans,
+                revision=revision,
+            )
+            if picked is not None:
+                return picked
+            if current:
+                _render_model_table(current, hw, st, expanded=expanded)
+            continue
+        print(st.yellow(f"  Enter 1-{len(current)}, 'a' for all variants, 'c' (or paste owner/repo) for a custom GGUF."))
 
 
 def _prompt_options(
@@ -802,7 +1272,13 @@ def _run_autotune_step(
 
     # Use 73728 (8k+64k) cap for autotune matrix if model context >= 73728, else model's target context.
     tune_ctx = min(fit.target_context, 73_728) if fit.target_context >= 73_728 else fit.target_context
-    eff_levels = levels or ("0-10" if mode == "full" else "0,1,2,3,5")
+    if levels:
+        eff_levels = levels
+    elif fit.entry.architecture in ("inkling2_loop", "inkling2"):
+        # Inkling 2 Mini has 4 distinct levels (L0 exact, L1 balanced, L2 aggressive, L3 wild).
+        eff_levels = "0,1,2,3"
+    else:
+        eff_levels = "0-10" if mode == "full" else "0,1,2,3,5"
     cmd = [
         str(python_exe), "-m", "kaillm.cli", "autotune",
         str(paths["model_path"]),
@@ -896,7 +1372,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--all-variants", action="store_true", help="Show all fitting checkpoints across all tiers during --check")
     ap.add_argument("--no-start", action="store_true", help="Install, download, and write launcher without starting the server")
     ap.add_argument("--skip-install", action="store_true", help="Skip runtime installation (use existing kaillm install)")
-    ap.add_argument("--model", help="Catalog checkpoint ID (e.g. qwen4-chimachima-q3_k_s) or family ID (e.g. qwen4-35b-a3b)")
+    ap.add_argument("--model", help="Catalog checkpoint ID (e.g. qwen4-chimachima-q3_k_s), family ID, HF repo, or local .gguf")
+    ap.add_argument("--repo", default=None, help="Custom Hugging Face repo (e.g. owner/repo or URL) to choose a GGUF from")
+    ap.add_argument("--gguf", default=None, help="GGUF filename or quant substring within --repo (e.g. Q4_K_M)")
+    ap.add_argument("--revision", default="main", help="Hugging Face repo revision/branch for --repo (default: main)")
     ap.add_argument("--context", type=int, default=TARGET_CONTEXT_TOKENS,
                     help="Maximum target context length (default: 262144)")
     ap.add_argument("--autotune", action=argparse.BooleanOptionalAction, default=True,
@@ -997,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
         and not args.setup
         and not args.dry_run
         and not args.model
+        and not args.repo
         and Path(str(saved.get("model_path") or "")).exists()
     ):
         _render_banner(st)
@@ -1022,9 +1502,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run and args.emit_json:
         recs = recommend_models(hw, max_context_cap=args.context, include_all_variants=args.all_variants)
         promoted = recommend_models(hw, max_context_cap=args.context, include_all_variants=False)
-        chosen = _resolve_requested_model(
-            hw, max_context_cap=args.context, requested_model=args.model, recs=promoted
-        )
+        if args.repo:
+            repo_id = normalize_hf_repo_id(args.repo)
+            if not repo_id:
+                raise ValueError(f"Invalid Hugging Face repo: {args.repo!r}")
+            repo_cands = discover_hf_gguf_candidates(
+                repo_id, hw, max_context_cap=args.context, revision=args.revision
+            )
+            chosen = _select_gguf_from_candidates(repo_cands, args.gguf)
+            recs = repo_cands
+        else:
+            chosen = _resolve_requested_model(
+                hw, max_context_cap=args.context, requested_model=args.model, recs=promoted
+            )
         plan: dict[str, Any] = {
             "schema": DEPLOYMENT_SCHEMA,
             "hardware": hw.to_dict(),
@@ -1069,6 +1559,9 @@ def main(argv: list[str] | None = None) -> int:
         max_context_cap=args.context,
         non_interactive=non_interactive,
         requested_model=args.model,
+        requested_repo=args.repo,
+        requested_gguf=args.gguf,
+        revision=args.revision,
     )
 
     if chosen.warnings:

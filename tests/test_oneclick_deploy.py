@@ -268,6 +268,102 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertIn("--dflash", args_l1)
         self.assertNotIn("--spec-tokens", args_l1)
 
+    def test_inkling_autotune_defaults_to_four_distinct_levels(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        ink = [r for r in catalog.recommend_models(hw) if r.entry.family_id == "inkling-2-mini"][0]
+        paths = deploy.download_checkpoint_bundle(ink, Path("/tmp/kaillm-test-models"), dry_run=True)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            deploy._run_autotune_step(
+                Path(sys.executable),
+                paths,
+                ink,
+                device="0",
+                host="127.0.0.1",
+                port=8000,
+                mode="full",
+                st=deploy._Style(False),
+                dry_run=True,
+            )
+        self.assertIn("--levels 0,1,2,3", buf.getvalue())
+        self.assertIn("--dspark", buf.getvalue())
+
+    def test_custom_hf_repo_normalization_and_gguf_discovery(self):
+        self.assertEqual(
+            deploy.normalize_hf_repo_id("https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/main"),
+            "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ",
+        )
+        self.assertEqual(deploy.normalize_hf_repo_id("hf://owner/repo-gguf"), "owner/repo-gguf")
+        self.assertEqual(deploy.normalize_hf_repo_id("owner/repo"), "owner/repo")
+        self.assertIsNone(deploy.normalize_hf_repo_id("not-a-repo"))
+        self.assertIsNone(deploy.normalize_hf_repo_id("/tmp/local.gguf"))
+
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        fake_files = [
+            ("README.md", 2048),
+            ("mmproj-BF16.gguf", 900_000_000),
+            ("dspark-Inkling-2-Mini-Q8_0.gguf", 400_000_000),
+            ("Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf", 12_000_000_000),
+            ("Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_S.gguf", 10_800_000_000),
+            ("Inkling-2-Mini-chimachima-kaiPTQ-Q8_0.gguf", 26_000_000_000),
+        ]
+        cands = deploy.discover_hf_gguf_candidates(
+            "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ", hw, files=fake_files
+        )
+        # Excludes mmproj & dspark; ranks largest fitting (Q3_K_M) #1, Q3_K_S #2, too-large Q8_0 last
+        self.assertEqual(len(cands), 3)
+        self.assertTrue(cands[0].fits)
+        self.assertIn("Q3_K_M", cands[0].entry.primary_file)
+        self.assertTrue(cands[0].use_dspark)
+        self.assertEqual(cands[0].entry.companion_drafter.path, "dspark-Inkling-2-Mini-Q8_0.gguf")
+        self.assertTrue(cands[1].fits)
+        self.assertIn("Q3_K_S", cands[1].entry.primary_file)
+        self.assertFalse(cands[2].fits)
+        self.assertIn("Q8_0", cands[2].entry.primary_file)
+
+        # Split Qwen4 GGUF groups shards and separates shard 2 host Engram
+        q4_files = [
+            ("Q3_K_S/Qwen4-35B-A3B-Q3_K_S-00001-of-00002.gguf", 17_850_000_000),
+            ("Q3_K_S/Qwen4-35B-A3B-Q3_K_S-00002-of-00002.gguf", 11_520_000_000),
+        ]
+        q4_cands = deploy.discover_hf_gguf_candidates("owner/Qwen4-35B-A3B-custom", hw, files=q4_files)
+        self.assertEqual(len(q4_cands), 1)
+        self.assertTrue(q4_cands[0].fits)
+        self.assertEqual(len(q4_cands[0].entry.extra_files), 1)
+        self.assertEqual(q4_cands[0].entry.host_engram_bytes, 11_520_000_000)
+        self.assertTrue(q4_cands[0].use_dflash)
+
+    def test_interactive_custom_repo_picker_and_local_gguf(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        fake_files = [
+            ("Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_M.gguf", 12_000_000_000),
+            ("Inkling-2-Mini-chimachima-kaiPTQ-Q3_K_S.gguf", 10_800_000_000),
+            ("dspark-Inkling-2-Mini-Q8_0.gguf", 400_000_000),
+        ]
+        with (
+            mock.patch.object(deploy, "_list_hf_repo_files", return_value=fake_files),
+            mock.patch("builtins.input", side_effect=["c", "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ", "2"]),
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            picked = deploy._prompt_model_choice(
+                hw,
+                deploy._Style(False),
+                max_context_cap=262_144,
+                non_interactive=False,
+                requested_model=None,
+            )
+        self.assertIn("Q3_K_S", picked.entry.primary_file)
+        self.assertTrue(picked.use_dspark)
+
+        # Local .gguf path skips downloading in download_checkpoint_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            local_gguf = Path(tmp) / "custom-7b-Q4_K_M.gguf"
+            local_gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+            ev = deploy.build_local_gguf_fit(local_gguf, hw)
+            self.assertTrue(ev.fits)
+            paths = deploy.download_checkpoint_bundle(ev, Path(tmp) / "cache", dry_run=False)
+            self.assertEqual(Path(paths["model_path"]).resolve(), local_gguf.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
