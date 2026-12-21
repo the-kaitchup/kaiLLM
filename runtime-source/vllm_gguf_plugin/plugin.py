@@ -111,6 +111,11 @@ def _patch_engine_args() -> None:
 
                     metadata_path = prepare_nanbeige_metadata(gguf_model)
                     metadata_family = "Nanbeige"
+                if metadata_path is None:
+                    from .config_parser import prepare_generic_gguf_metadata
+
+                    metadata_path = prepare_generic_gguf_metadata(gguf_model)
+                    metadata_family = str(arch or "GGUF")
             if metadata_path is not None:
                 from .qwen35_defaults import configure_local_qwen35_defaults
 

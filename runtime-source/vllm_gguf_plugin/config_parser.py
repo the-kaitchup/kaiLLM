@@ -24,6 +24,53 @@ from .qwen4_metadata import (
 )
 
 
+def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
+    """Materialize cached HF config + tokenizer directly from a standard standalone GGUF file.
+
+    Enables one-click serving of standard GGUF architectures (Llama, Qwen2/3, Gemma2/3,
+    Mistral, Phi3, etc.) even when only the `.gguf` file was downloaded (no adjacent config.json).
+    """
+    import hashlib
+    import json
+    import os
+    import tempfile
+    from filelock import FileLock
+
+    p = Path(model)
+    if not p.is_file() or (p.parent / "config.json").is_file():
+        return None
+    fingerprint = repr(("generic-gguf-v1", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
+    key = hashlib.sha256(fingerprint.encode()).hexdigest()
+    root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    destination = root / "vllm-gguf-generic" / key
+    if (destination / "complete.json").is_file():
+        return str(destination)
+    try:
+        from transformers import AutoConfig, AutoTokenizer
+
+        cfg = AutoConfig.from_pretrained(str(p.parent), gguf_file=p.name)
+    except Exception:
+        return None
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(destination) + ".lock"):
+        if (destination / "complete.json").is_file():
+            return str(destination)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            tmp_path = Path(tmp)
+            cfg.save_pretrained(str(tmp_path))
+            try:
+                tok = AutoTokenizer.from_pretrained(str(p.parent), gguf_file=p.name)
+                tok.save_pretrained(str(tmp_path))
+            except Exception:
+                pass
+            (tmp_path / "complete.json").write_text(
+                json.dumps({"source": str(p.resolve()), "version": 1}),
+                encoding="utf-8",
+            )
+            tmp_path.rename(destination)
+    return str(destination)
+
+
 class GGUFConfigParser(ConfigParserBase):
     def parse(
         self,
@@ -133,6 +180,8 @@ class GGUFConfigParser(ConfigParserBase):
 
                 if metadata_path := prepare_nanbeige_metadata(model):
                     return metadata_path
+            if generic_path := prepare_generic_gguf_metadata(model):
+                return generic_path
             return Path(model).parent
         if is_remote_gguf(model):
             repo_id, _ = split_remote_gguf(model)

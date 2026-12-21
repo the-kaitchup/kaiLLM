@@ -440,9 +440,15 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
         per_token = int(n_layers * 2 * hkv * hd * 2 * 1.05)
     else:
         n_layers = _first_int(md, f"{arch}.block_count", 0)
-        hkv = _first_int(md, f"{arch}.attention.head_count_kv", 0)
+        hc = _first_int(md, f"{arch}.attention.head_count", 0)
+        hkv = _first_int(md, f"{arch}.attention.head_count_kv", 0) or hc
         hd = _first_int(md, f"{arch}.attention.key_length", 0)
-        per_token = int(n_layers * 2 * hkv * hd * 2 * 1.15)
+        if hd <= 0:
+            emb = _first_int(md, f"{arch}.embedding_length", 0)
+            hd = (emb // hc) if (emb > 0 and hc > 0) else 128
+        # Gemma 3 uses 5:1 sliding-window-to-global attention; only ~1/6 of layers hold full-context KV.
+        eff_layers = max(1, (n_layers + 5) // 6) if arch == "gemma3" and n_layers > 0 else n_layers
+        per_token = int(eff_layers * 2 * hkv * hd * 2 * 1.15)
     if per_token <= 0:
         return None
     min_kv = _align_up(max_model_len * per_token + fixed, 64 * _MIB)

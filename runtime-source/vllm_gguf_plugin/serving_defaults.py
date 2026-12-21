@@ -96,6 +96,42 @@ def _shards(path):
     return [path.with_name(f"{match['stem']}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
 
 
+_STANDARD_GGUF_ARCHITECTURES = frozenset({
+    "llama",
+    "mistral",
+    "qwen2",
+    "qwen2moe",
+    "qwen3",
+    "qwen3moe",
+    "gemma2",
+    "gemma3",
+    "gemma4",
+    "phi3",
+    "starcoder2",
+    "deepseek2",
+    "olmoe",
+    "cohere",
+    "command-r",
+    "minimax-m2",
+    "lfm2",
+    "gpt-oss",
+    "gptoss",
+    "nemotron",
+    "falcon",
+    "bloom",
+})
+
+_DEDICATED_GGUF_ARCHITECTURES = frozenset({
+    "lfm3",
+    "qwen35",
+    "qwen4exp",
+    "hy_v4_flash",
+    "inkling2_loop",
+    "inkling2",
+    "nanbeige",
+})
+
+
 def inspect(model):
     """Validate a local GGUF or Humming target and derive its serving defaults."""
     result = {"architecture": None, "format": "gguf", "humming": False,
@@ -118,13 +154,21 @@ def inspect(model):
     if architecture == "inkling2" and "inkling2.num_loops" not in metadata:
         raise ValueError(f"{path.name} uses an unsupported Inkling GGUF layout. "
                          "Choose a fixed-loop Inkling 2 Mini GGUF.")
-    if architecture not in ("lfm3", "qwen35", "qwen4exp", "hy_v4_flash", "inkling2_loop", "inkling2", "nanbeige"):
+    if architecture not in _DEDICATED_GGUF_ARCHITECTURES and architecture not in _STANDARD_GGUF_ARCHITECTURES:
         raise ValueError(f"{path.name} declares unsupported GGUF architecture {architecture!r}. "
-                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, fixed-loop Inkling 2 Mini, and Nanbeige.")
+                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, fixed-loop Inkling 2 Mini, "
+                         "Nanbeige, and standard GGUF architectures (Llama, Qwen2/3, Gemma2/3, Mistral, Phi3, DeepSeek2).")
     for shard in _shards(path)[1:]:
         if shard.is_file():
             names += read_header(shard)[1]
     result["architecture"] = architecture
+    if architecture in _STANDARD_GGUF_ARCHITECTURES:
+        result["speculation"] = "none"
+        result["tokenizer"] = None
+        result["itq"] = any(name.startswith("itq.table.") for name in names)
+        result["environment"] = dict(QWEN35_ENVIRONMENT)
+        result["cudagraph_mode"] = "FULL_DECODE_ONLY"
+        return result
     if architecture == "qwen35":
         layers = int(metadata.get("qwen35.nextn_predict_layers", 0) or 0)
         result["mtp_layers"] = layers if any(".nextn." in name for name in names) else 0
