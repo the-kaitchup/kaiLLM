@@ -167,13 +167,31 @@ def compile_probe(nvcc, include, cache, label):
     }
 
 
+def _find_cuda_include_dir(cuda_home: Path) -> Path:
+    """Locate the CUDA toolkit include directory across x86_64 and aarch64/SBSA layouts."""
+    direct = cuda_home / "include"
+    if direct.is_dir():
+        return direct
+    import platform
+
+    machine = platform.machine().lower()
+    machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    candidates = [cuda_home / "targets" / f"{machine}-linux" / "include"]
+    if machine == "aarch64":
+        candidates.append(cuda_home / "targets" / "sbsa-linux" / "include")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return direct
+
+
 @lru_cache(maxsize=8)
 def select_cuda_headers(nvcc, cuda_home):
     """Snapshot a process's toolchain; disk choices include actual header hashes."""
     # Preserve the caller's nvcc invocation path: SDK symlinks/wrappers can
     # determine where nvcc finds its profile and device compiler tools.
     nvcc, cuda_home = Path(nvcc).absolute(), Path(cuda_home).resolve()
-    include = cuda_home / "include"
+    include = _find_cuda_include_dir(cuda_home)
     if IS_WINDOWS:
         # Windows MSVC does not suffer from the Linux glibc 2.43 rsqrtf noexcept mismatch.
         return {

@@ -4,9 +4,10 @@ the fast ITQ expert kernels (128B-coalesced decode, split-K GEMV, int8 prefill, 
 CUDA glue / attention kernels, the zero-workspace convolutions and the lighter profile run.
 
 KAILLM_INKLING_BLACKWELL_FAST:
-  auto (default)  on for Ampere sm_86 (RTX 3080 / 3090 / 3060) and Blackwell sm_120 (RTX 5090 / 5080 / PRO 6000)
-                  and sm_121 (DGX Spark GB10); every other GPU runs main's paths;
-  1               on for every GPU the native builds support (sm_86 / sm_120 / sm_121);
+  auto (default)  on for supported Turing/Ampere/Ada/Hopper/Blackwell targets (sm_75, sm_80, sm_86, sm_89,
+                  sm_90, sm_100 B100/B200/GB200, sm_103 B300, sm_120 RTX 50xx/PRO 6000, sm_121 DGX Spark GB10);
+                  every other GPU runs main's paths;
+  1               on for every GPU the native builds support;
   0               off everywhere.
 The per-path switches (KAILLM_INKLING_FUSED_MIX, KAILLM_INKLING_FAST_IQ_MOE, ...) still turn one path off while this
 switch is on.  Code that checks enabled() takes main's code when it returns False.
@@ -27,7 +28,7 @@ import torch
 
 ENV = "KAILLM_INKLING_BLACKWELL_FAST"
 TARGET = (12, 0)
-TARGETS = frozenset(((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)))
+TARGETS = frozenset(((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)))
 # Turing sm_75 GPUs based on TU116 / TU117 lack Tensor Cores (any mma.sync / wmma PTX traps with illegal instruction).
 _NO_TC_TURING_RE = re.compile(
     r"\b(?:GTX\s*16\d\d|T[456]00|T550|T1000|T1200|T2000|MX[45]50|30HX)\b",
@@ -153,6 +154,15 @@ def is_gb10(t) -> bool:
         return False
     cap = _capability(idx)
     return cap == (12, 1)
+
+
+def is_blackwell(t) -> bool:
+    """True on Blackwell GPUs: datacenter sm_100/sm_103 (B100/B200/GB200/B300) and sm_120/sm_121 (RTX 50xx/PRO/GB10)."""
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    cap = _capability(idx)
+    return cap in ((10, 0), (10, 3), (12, 0), (12, 1))
 
 
 def trust_me_bro_level() -> int:

@@ -127,11 +127,14 @@ def find_cuda_lib_dir(cuda_home: Path) -> Path | None:
 
     machine = platform.machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
-    for cand in (
+    candidates = [
         cuda_home / "lib",
         cuda_home / "lib64",
         cuda_home / "targets" / f"{machine}-linux" / "lib",
-    ):
+    ]
+    if machine == "aarch64":
+        candidates.append(cuda_home / "targets" / "sbsa-linux" / "lib")
+    for cand in candidates:
         if cand.is_dir() and any(cand.glob("libcudart.so*")):
             return cand
     return None

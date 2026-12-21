@@ -338,3 +338,33 @@ For `ssm_beta` it's about 0.99 against 0.09.
 **Not yet run on a GPU:** the `nemochonk` view, split files, a non-BF16
 `token_embd`, mixed-type parts, and the public files' expert and matrix types at
 Mistral 5's shapes (512 experts, L = 768, F = 4096).
+
+## Other Blackwell GPUs (`sm_100`, `sm_103`) and DGX Spark (`sm_121`, aarch64)
+
+kaiLLM's native architecture registry (`native/cuda_architecture.py`), Blackwell
+kernel gate (`inkling/blackwell.py`), and `_C_gguf` build recipe
+(`tests/gpu/build_c_gguf.sh`) support the full Blackwell family:
+
+| Target | GPUs | Host Arch | Minimum `nvcc` | `_C_gguf` `TORCH_CUDA_ARCH_LIST` | Safetensors MXFP4 Routing | GGUF Expert Path (`nemochonk` / `mistral5`) |
+|---|---|---|---|---|---|---|
+| `sm_100` | B100 / B200 / GB200 | `x86_64` / `aarch64` | `>= 12.9` | `10.0` | Fork native SM100 CuTe DSL | `iq_cuda` / `itq_moe` + `_C_gguf` (`sm_100`) |
+| `sm_103` | B300 | `x86_64` | `>= 12.9` | `10.3` | Fork native SM100 CuTe DSL | `iq_cuda` / `itq_moe` + `_C_gguf` (`sm_103`) |
+| `sm_120` | RTX PRO 6000 / 5090 / 5080 | `x86_64` | `>= 13.0` | `12.0` | `is_sm12x()` -> Humming / `Mxfp4MoEMethod` | `iq_cuda` / `itq_moe` + `_C_gguf` (`sm_120`) |
+| `sm_121` | DGX Spark (GB10, 128 GB UMA) | `aarch64` | `>= 13.0` | `12.1` | `is_sm12x()` -> Humming / `Mxfp4MoEMethod` | `iq_cuda` (GB10 L2 chunking) / `itq_moe` + `_C_gguf` (`sm_121`) |
+
+### DGX Spark (`sm_121`, aarch64) notes
+
+- **Use Mistral's `16916ca8d` aarch64 vLLM fork, NOT kaiLLM's standalone Spark vLLM (`f3871c3cb`).**
+  kaiLLM's `native/spark.py` (`CORE_COMMIT = "f3871c3cb"`) is for standalone Inkling/GGUF serving and
+  does not ship `vllm.models.mistral.mistral_large5`. Mistral 5 Nano on DGX Spark requires Mistral's
+  `Mistral5-NemoChonk-Preview` fork (`16916ca8d`) built for Linux `aarch64`, paired with `nvcc >= 13.0`
+  and `_C_gguf` compiled with `TORCH_CUDA_ARCH_LIST=12.1`. Use
+  `vllm_gguf_plugin.native.spark.verify_mistral5_spark_env(...)` to verify an environment before serving.
+- **Unified Memory (128 GB UMA):** GB10 shares 128 GB between CPU and GPU (`nvidia-smi` reports `[N/A]`
+  for VRAM). `inkling/blackwell.py` (`is_gb10`) and `inkling/iq_cuda.py` (`default_expert_chunk`)
+  automatically tune workspace chunking for GB10's 24 MiB L2 cache, and `host_tables.host_alias` keeps
+  pinned `token_embd` views zero-copy under unified addressing. Size `--gpu-memory-utilization` /
+  `--kv-cache-memory-bytes` conservatively to leave host headroom alongside the GGUF weights.
+- **SBSA / `aarch64` CUDA toolkits:** On GB200 (`sm_100`, `aarch64`) and DGX Spark (`sm_121`, `aarch64`),
+  `tests/gpu/build_c_gguf.sh`, `native/platform_compat.py`, and `native/cuda_toolchain.py` automatically
+  resolve `lib`, `lib64`, `targets/aarch64-linux/lib`, and `targets/sbsa-linux/lib` under `CUDA_HOME`.

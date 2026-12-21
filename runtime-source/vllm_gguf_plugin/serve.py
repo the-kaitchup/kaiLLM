@@ -440,7 +440,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         arch_env = selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH", "")
         cap_hint = {
             "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
-            "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
+            "sm90": "9.0", "sm100": "10.0", "sm103": "10.3", "sm120": "12.0", "sm121": "12.1",
         }.get(arch_env)
     act_quant_info = resolve_serving_plan(
         getattr(args, "plan", None),

@@ -2,7 +2,7 @@
 """Unified activation quantization policy & Humming overlay staging for kaiLLM.
 
 Covers all three Qwen4 quantization families across Ampere (sm_80/sm_86),
-Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_120/sm_121):
+Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_103/sm_120/sm_121):
 
   * Dondon / GGUF MoE (`itq=False`, `format="gguf"`):
       - `auto` / `i8_row`   -> `KAILLM_ACT_QUANT_MOE=i8_row`     (universal sm_80+)
@@ -71,6 +71,7 @@ SUPPORTED_COMPUTE_CAPABILITIES = (
     "8.9",
     "9.0",
     "10.0",
+    "10.3",
     "12.0",
     "12.1",
 )
