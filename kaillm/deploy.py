@@ -1475,6 +1475,8 @@ def _run_autotune_step(
         cmd.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):
         cmd.extend(["--tokenizer", str(paths["tokenizer_path"])])
+    if fit.kv_mode and fit.kv_mode != "auto" and fit.entry.architecture != "qwen4exp":
+        cmd.extend(["--kv-cache-dtype", str(fit.kv_mode)])
     if paths.get("dflash_path"):
         cmd.extend(["--dflash", str(paths["dflash_path"])])
     elif paths.get("dspark_path"):
