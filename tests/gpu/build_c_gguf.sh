@@ -8,10 +8,10 @@ set -eu
 PY=${1:?usage: build_c_gguf.sh <python> <outdir>}; OUT=${2:?usage: build_c_gguf.sh <python> <outdir>}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SP=$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-if [ -x "$SP/nvidia/cu13/bin/nvcc" ]; then
-  export CUDA_HOME=$SP/nvidia/cu13
-elif [ -n "${CUDA_HOME:-}" ] && [ -x "$CUDA_HOME/bin/nvcc" ]; then
+if [ -n "${CUDA_HOME:-}" ] && [ -x "$CUDA_HOME/bin/nvcc" ]; then
   export CUDA_HOME
+elif [ -x "$SP/nvidia/cu13/bin/nvcc" ]; then
+  export CUDA_HOME=$SP/nvidia/cu13
 elif [ -x /usr/local/cuda/bin/nvcc ]; then
   export CUDA_HOME=/usr/local/cuda
 fi
