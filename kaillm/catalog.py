@@ -465,10 +465,10 @@ MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
     _inkling_entry("dondon", "kaitchup/Inkling-2-Mini-dondon-GGUF", "Inkling-2-Mini-dondon-Q2_K_S.gguf", "Dondon GGUF Q2_K_S", 7.99, dspark_repo="kaitchup/Inkling-2-Mini-dondon-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
     _inkling_entry("dondon", "kaitchup/Inkling-2-Mini-dondon-GGUF", "Inkling-2-Mini-dondon-Q2_K_XXS.gguf", "Dondon GGUF Q2_K_XXS", 6.48, dspark_repo="kaitchup/Inkling-2-Mini-dondon-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf", cpu_offload=True),
     _inkling_entry("public", "ggml-org/Inkling-2-Mini-GGUF", "Inkling-2-Mini-Q8_0.gguf", "ggml-org Q8_0", 27.82),
-    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q8_K_XL.gguf", "Unsloth UD-Q8_K_XL", 22.87),
-    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "Unsloth UD-Q4_K_XL", 17.63),
-    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q3_K_XL.gguf", "Unsloth UD-Q3_K_XL", 13.63),
-    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q2_K_XL.gguf", "Unsloth UD-Q2_K_XL", 9.14),
+    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q8_K_XL.gguf", "Unsloth UD-Q8_K_XL", 22.87, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
+    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "Unsloth UD-Q4_K_XL", 17.63, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
+    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q3_K_XL.gguf", "Unsloth UD-Q3_K_XL", 13.63, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
+    _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q2_K_XL.gguf", "Unsloth UD-Q2_K_XL", 9.14, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
 
     # ---------------- Qwen3.8 27B ----------------
     CheckpointEntry(

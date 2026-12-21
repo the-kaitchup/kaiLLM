@@ -2008,6 +2008,50 @@ def _builtin_probe_benchmark(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _stream_completion(payload_dict: dict[str, Any], timeout_s: float = 300.0) -> tuple[int, float, float, float]:
+        """Stream `/v1/completions` SSE to separate TTFT (prefill) from pure decode throughput."""
+        body_payload = {
+            **payload_dict,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        req = urllib.request.Request(
+            f"{base_url}/v1/completions",
+            data=json.dumps(body_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        t_start = time.monotonic()
+        t_first: float | None = None
+        comp_tokens = 0
+        chunks_with_text = 0
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_s = line[5:].strip()
+                if not data_s or data_s == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data_s)
+                except ValueError:
+                    continue
+                usage = ev.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens"):
+                    comp_tokens = int(usage["completion_tokens"])
+                choices = ev.get("choices") or []
+                if choices and (choices[0].get("text") or ""):
+                    if t_first is None:
+                        t_first = time.monotonic()
+                    chunks_with_text += 1
+        t_end = time.monotonic()
+        if comp_tokens <= 0:
+            comp_tokens = max(chunks_with_text, int(payload_dict.get("max_tokens") or 1))
+        if t_first is None:
+            t_first = t_start
+        return comp_tokens, t_start, t_first, t_end
+
     # Warmup prefill + decode (~256 prompt tokens) so first-call activation-quant Triton/CUDA
     # JIT compilation never skews the timed prefill probe on L1..L10.
     try:
@@ -2035,32 +2079,38 @@ def _builtin_probe_benchmark(
     except (urllib.error.URLError, TimeoutError, OSError):
         pp_tok_s = None
 
-    # 2) Batched decode throughput probe across B in batches
-    def _one_req(idx: int) -> tuple[int, float]:
-        t0 = time.monotonic()
-        body = _post_completion({
+    # 2) Pure batched decode throughput probe across B in batches (TTFT excluded via SSE!)
+    def _one_req(idx: int) -> tuple[int, float, float, float]:
+        req_payload = {
             "model": served_model,
             "prompt": f"[req {idx} {time.monotonic_ns()}] {prompt}",
             "max_tokens": decode_tokens,
             "temperature": 0.0,
             "ignore_eos": True,
-        })
-        dt = max(time.monotonic() - t0, 1e-6)
-        comp = int((body.get("usage") or {}).get("completion_tokens") or decode_tokens)
-        return comp, dt
+        }
+        try:
+            return _stream_completion(req_payload)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            t0 = time.monotonic()
+            body = _post_completion(req_payload)
+            t1 = time.monotonic()
+            comp = int((body.get("usage") or {}).get("completion_tokens") or decode_tokens)
+            return comp, t0, t0, t1
 
     batch_tok_s: dict[str, float] = {}
     batch_per_req_tok_s: dict[str, float] = {}
     for b in batches:
         try:
-            t0 = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=b) as pool:
                 futs = [pool.submit(_one_req, i) for i in range(b)]
                 results = [f.result() for f in futs]
-            wall = max(time.monotonic() - t0, 1e-6)
-            total_comp = sum(r[0] for r in results)
-            batch_tok_s[str(b)] = round(total_comp / wall, 2)
-            batch_per_req_tok_s[str(b)] = round(total_comp / wall / b, 2)
+            # Exclude prefill TTFT: measure pure decode span from first emitted token to last token.
+            t_dec_start = min(r[2] for r in results)
+            t_dec_end = max(r[3] for r in results)
+            dec_wall = max(t_dec_end - t_dec_start, 1e-6)
+            total_dec_toks = sum(max(1, r[0] - (1 if r[2] > r[1] else 0)) for r in results)
+            batch_tok_s[str(b)] = round(total_dec_toks / dec_wall, 2)
+            batch_per_req_tok_s[str(b)] = round(total_dec_toks / dec_wall / b, 2)
         except (urllib.error.URLError, TimeoutError, OSError):
             break
 

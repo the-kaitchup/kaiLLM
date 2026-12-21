@@ -959,13 +959,77 @@ def resolve_trust_me_bro(
             spec_method=gen_spec_method,
             spec_model=None,
         )
+    no_weight_mod = {
+        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
+        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
+        "KAILLM_T2_Q4_DENSE": "0",
+        "KAILLM_T2_Q4_LMHEAD": "0",
+        "KAILLM_T2_TOP_K": "8",
+        "KAILLM_T2_LOOP_TOP_K": "8",
+        "KAILLM_T2_PRUNE_RATIO": "0.0",
+    }
+
     if arch in ("inkling2_loop", "inkling2"):
+        # Pure 3-axis Inkling ladder (ZERO target weight re-quantization, ZERO MoE pruning):
+        # combines Quest sparse attention + on-the-fly INT8/FP8 MoE activations + model-agnostic
+        # critical-token ConfGate speculative verification on DSpark.
         tier_map = {
-            1: ("inkling_tmb1", "L1 Balanced", "near_lossless", "Quest256 sparse attn + FP8/INT8 prefill MoE + W4A8/W5A8 dense & lm_head + exact spec."),
-            2: ("inkling_tmb2", "L2 Aggressive", "aggressive", "Quest112 sparse attn + pass-aware MoE top-k + W4A8 lm_head + calibrated lossy spec."),
-            3: ("inkling_tmb3", "L3 Wild", "extreme", "Quest64 sparse attn + aggressive MoE top-k + W4A8 drafter + wild anti-looping lossy spec."),
+            1: (
+                "inkling_tmb1",
+                "L1 Balanced",
+                "near_lossless",
+                "Quest256 sparse attn + INT8/FP8 MoE activations + calibrated ConfGate-all DSpark spec (0% weight mod).",
+                {
+                    **no_weight_mod,
+                    "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                    "KAILLM_T2_LOSSY_SPEC": "1",
+                    "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                    "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                    "KAILLM_T2_SPEC_CRIT_MODE": "all",
+                    "KAILLM_T2_SPEC_NONCRIT_GAP": "6.0",
+                    "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                    "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                    "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+                },
+            ),
+            2: (
+                "inkling_tmb2",
+                "L2 Aggressive",
+                "aggressive",
+                "Quest112 sparse attn + INT8/FP8 MoE activations + ConfGate math_key_stop DSpark spec (0% weight mod).",
+                {
+                    **no_weight_mod,
+                    "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                    "KAILLM_T2_LOSSY_SPEC": "1",
+                    "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                    "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                    "KAILLM_T2_SPEC_CRIT_MODE": "math_key_stop",
+                    "KAILLM_T2_SPEC_NONCRIT_GAP": "10.0",
+                    "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                    "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                    "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+                },
+            ),
+            3: (
+                "inkling_tmb3",
+                "L3 Wild",
+                "extreme",
+                "Quest64 sparse attn + INT8/FP8 MoE activations + ConfGate digits_stop DSpark K=6 spec (0% weight mod).",
+                {
+                    **no_weight_mod,
+                    "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                    "KAILLM_T2_LOSSY_SPEC": "1",
+                    "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                    "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                    "KAILLM_T2_SPEC_CRIT_MODE": "digits_stop",
+                    "KAILLM_T2_SPEC_NONCRIT_GAP": "14.0",
+                    "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                    "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                    "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
+                },
+            ),
         }
-        name, label, risk, desc = tier_map[legacy]
+        name, label, risk, desc, ink_env = tier_map[legacy]
         return TrustMeBroLevelSpec(
             level=lvl,
             name=name if lvl <= 3 else f"{name}_l{lvl}",
@@ -975,7 +1039,7 @@ def resolve_trust_me_bro(
             architecture=arch,
             checkpoint_format=fmt,
             capability=cap_str,
-            activation_quant="none",
+            activation_quant="fp8_row" if parse_capability(cap_str) >= (8, 9) else "i8_row",
             kv_mode="bf16",
             vllm_kv_cache_dtype="auto",
             kv_bytes_factor=1.00,
@@ -984,92 +1048,112 @@ def resolve_trust_me_bro(
             mamba_cache_dtype="auto",
             mamba_ssm_cache_dtype="auto",
             qsa_budget=0,
-            moe_topk=0,
+            moe_topk=8,
             spec_mode="off",
             spec_tokens=0,
             spec_fallback="none",
             loop_breaker="off",
             legacy_tmb_level=legacy,
-            environment={"KAILLM_TRUST_ME_BRO_LEVEL": str(lvl)},
+            environment=ink_env,
             spec_method="none",
             spec_model=None,
         )
 
-    # Model-agnostic GGUF/dense/hybrid ladder (Qwen3.5/3.8, DaisyRose, Nanbeige, LFM3, Hy4, custom GGUFs):
-    # applies ephemeral L2-chunked INT8/FP8 dense prefill TC + MoE act-quant + optional FP8 KV on sm89+
-    # with explicit zero-target-weight-modification guards (no Q4/I8/FP8 target weight re-quantization).
+    # Model-agnostic GGUF/dense/hybrid ladder (Qwen3.5/3.8, DaisyRose, Nanbeige, LFM3, Hy4, Llama, Qwen3, Gemma3):
+    # - Zero target weight modification and zero MoE pruning across ALL levels.
+    # - Never forces slow Triton INT8 chunked prefill over fast native compact CUDA kernels on sm_86;
+    #   enables FP8 dense prefill TC only on sm_89+ where native FP8 Tensor Cores win.
+    # - Uses universal model-agnostic MTP draft scaling (K=4 -> 6 -> 8 -> 10) + critical-token ConfGate
+    #   lossy verification (`all -> math_key_stop -> digits_stop`) + FP8 KV on sm_89+ + MoE act-quant.
     cap_t = parse_capability(cap_str)
-    dense_tc_mode = "fp8" if cap_t >= (8, 9) else "int8"
-    act_q = "fp8_row" if cap_t >= (8, 9) else "i8_row"
-    kv_m_l2 = "fp8" if cap_t >= (8, 9) else "bf16"
-    vllm_kv_l2 = "fp8" if cap_t >= (8, 9) else "auto"
-    no_weight_mod = {
-        "KAILLM_ACT_QUANT_DENSE_FP8": "off",
-        "KAILLM_ACT_QUANT_DENSE_HADAMARD": "0",
-        "KAILLM_T2_Q4_DENSE": "0",
-        "KAILLM_T2_Q4_LMHEAD": "0",
+    has_fp8 = cap_t >= (8, 9)
+    act_q = "fp8_row" if has_fp8 else "i8_row"
+    kv_m_l2 = "fp8" if has_fp8 else "bf16"
+    vllm_kv_l2 = "fp8" if has_fp8 else "auto"
+    gen_no_weight_mod = {
+        **no_weight_mod,
         "KAILLM_T2_I8_MOE": "0",
         "KAILLM_T2_FP8_MOE": "0",
     }
+    if has_fp8:
+        gen_no_weight_mod["KAILLM_ACT_QUANT_DENSE_PREFILL_TC"] = "fp8"
+        gen_no_weight_mod["KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M"] = "256"
+
     gen_map = {
         1: (
-            "generic_tmb1_act",
-            "L1 Dense/MoE ActQuant",
+            "generic_tmb1_fast",
+            "L1 ConfGate-All + ActQuant",
             "near_lossless",
-            f"Ephemeral {dense_tc_mode.upper()} dense prefill TC (min_m=256) + {act_q} MoE activations (exact BF16 KV, 0% weight mod).",
+            f"mbt=8192 + {act_q} MoE + {'FP8 dense prefill TC + ' if has_fp8 else ''}K=6 MTP ConfGate-all (0% weight mod).",
             act_q,
             "bf16",
             "auto",
             1.00,
-            "off",
+            6 if has_generic_mtp else 0,
             {
-                **no_weight_mod,
+                **gen_no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "256",
                 "KAILLM_ACT_QUANT_MOE": act_q,
+                "KAILLM_T2_LOSSY_SPEC": "1",
+                "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                "KAILLM_T2_SPEC_CRIT_MODE": "all",
+                "KAILLM_T2_SPEC_NONCRIT_GAP": "6.0",
+                "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             },
         ),
         2: (
-            "generic_tmb2_fast",
-            "L2 Aggressive ActQuant",
+            "generic_tmb2_balanced",
+            "L2 ConfGate-MathKey + KV",
             "balanced",
-            f"Aggressive {dense_tc_mode.upper()} dense prefill TC (min_m=128) + {act_q} + {kv_m_l2} KV (0% weight mod).",
+            f"mbt=8192 + {act_q} + {kv_m_l2} KV + K=8 MTP ConfGate math_key_stop (0% weight mod).",
             act_q,
             kv_m_l2,
             vllm_kv_l2,
             0.54 if kv_m_l2 == "fp8" else 1.00,
-            "off",
+            8 if has_generic_mtp else 0,
             {
-                **no_weight_mod,
+                **gen_no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "128",
                 "KAILLM_ACT_QUANT_MOE": act_q,
+                "KAILLM_T2_LOSSY_SPEC": "1",
+                "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                "KAILLM_T2_SPEC_CRIT_MODE": "math_key_stop",
+                "KAILLM_T2_SPEC_NONCRIT_GAP": "10.0",
+                "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             },
         ),
         3: (
             "generic_tmb3_max",
-            "L3 Max Speed + Lossy Spec",
+            "L3 ConfGate-Digits + Max",
             "aggressive",
-            f"Max-speed {dense_tc_mode.upper()} dense prefill TC (min_m=64) + {act_q} + {kv_m_l2} KV + lossy spec acceptance (0% weight mod).",
+            f"mbt=8192 + {act_q} + {kv_m_l2} KV + K=10 MTP ConfGate digits_stop (0% weight mod).",
             act_q,
             kv_m_l2,
             vllm_kv_l2,
             0.54 if kv_m_l2 == "fp8" else 1.00,
-            "off",
+            10 if has_generic_mtp else 0,
             {
-                **no_weight_mod,
+                **gen_no_weight_mod,
                 "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "64",
-                "KAILLM_ACT_QUANT_DENSE_PREFILL_N_CHUNK": "4096",
                 "KAILLM_ACT_QUANT_MOE": act_q,
                 "KAILLM_T2_LOSSY_SPEC": "1",
+                "KAILLM_T2_SPEC_ACCEPT_NONCRIT": "1",
+                "KAILLM_T2_SPEC_PROTECT_CRITICAL": "1",
+                "KAILLM_T2_SPEC_CRIT_MODE": "digits_stop",
+                "KAILLM_T2_SPEC_NONCRIT_GAP": "14.0",
+                "KAILLM_T2_SPEC_CRIT_GAP": "0.0",
+                "KAILLM_T2_SPEC_PROTECT_HESITATION": "1",
+                "KAILLM_T2_SPEC_EXACT_PERIOD": "0",
             },
         ),
     }
-    name, label, risk, desc, g_act, g_kvm, g_vkv, g_kvf, g_lb, g_env = gen_map[legacy]
+    name, label, risk, desc, g_act, g_kvm, g_vkv, g_kvf, g_spec_k, g_env = gen_map[legacy]
     return TrustMeBroLevelSpec(
         level=lvl,
         name=name if lvl <= 3 else f"{name}_l{lvl}",
@@ -1089,10 +1173,10 @@ def resolve_trust_me_bro(
         mamba_ssm_cache_dtype="auto",
         qsa_budget=0,
         moe_topk=0,
-        spec_mode=("mtp_lossy" if (has_generic_mtp and legacy >= 3) else gen_spec_mode),
-        spec_tokens=gen_spec_tokens,
+        spec_mode=("mtp_lossy" if has_generic_mtp else "off"),
+        spec_tokens=g_spec_k,
         spec_fallback="none",
-        loop_breaker=g_lb,
+        loop_breaker="off",
         legacy_tmb_level=legacy,
         environment=g_env,
         spec_method=gen_spec_method,

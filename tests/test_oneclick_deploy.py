@@ -476,17 +476,46 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(len(cands), 1)
         self.assertEqual(cands[0].entry.primary_file, "Qwen3.8-27B-UD-Q2_K_XL.gguf")
 
-        # Generic non-Qwen4/non-Inkling TMB levels emit model-agnostic dense prefill TC activation quant
-        # with explicit zero-target-weight-modification guards and no Qwen4-only loop_breaker on L3!
+        # Generic non-Qwen4/non-Inkling TMB levels use model-agnostic ConfGate + MTP K scaling,
+        # avoid slower sm_86 Triton INT8 dense prefill over native compact CUDA, enable FP8 dense TC on sm_89+,
+        # and enforce zero target weight modification & zero MoE pruning across Inkling + generic models!
         from kaillm import trust_me_bro
-        spec_l1 = trust_me_bro.resolve_trust_me_bro(1, family={"architecture": "qwen35"}, capability="8.6")
-        self.assertEqual(spec_l1.environment.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), "int8")
-        self.assertEqual(spec_l1.activation_quant, "i8_row")
+        spec_l1 = trust_me_bro.resolve_trust_me_bro(
+            1, family={"architecture": "qwen35", "speculation": "mtp", "mtp_layers": 1}, capability="8.6"
+        )
+        self.assertNotIn("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", spec_l1.environment)
+        self.assertEqual(spec_l1.spec_tokens, 6)
+        self.assertEqual(spec_l1.environment.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT"), "1")
         self.assertEqual(spec_l1.environment.get("KAILLM_T2_Q4_DENSE"), "0")
         self.assertEqual(spec_l1.environment.get("KAILLM_T2_Q4_LMHEAD"), "0")
-        spec_l3 = trust_me_bro.resolve_trust_me_bro(3, family={"architecture": "qwen35"}, capability="8.6")
+        spec_l1_5090 = trust_me_bro.resolve_trust_me_bro(
+            1, family={"architecture": "qwen35", "speculation": "mtp", "mtp_layers": 1}, capability="12.0"
+        )
+        self.assertEqual(spec_l1_5090.environment.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), "fp8")
+        spec_l3 = trust_me_bro.resolve_trust_me_bro(
+            3, family={"architecture": "qwen35", "speculation": "mtp", "mtp_layers": 1}, capability="8.6"
+        )
         self.assertEqual(spec_l3.loop_breaker, "off")
+        self.assertEqual(spec_l3.spec_tokens, 10)
+        self.assertEqual(spec_l3.environment.get("KAILLM_T2_SPEC_CRIT_MODE"), "digits_stop")
         self.assertEqual(spec_l3.environment.get("KAILLM_T2_Q4_DENSE"), "0")
+
+        ink_l2 = trust_me_bro.resolve_trust_me_bro(2, family={"architecture": "inkling2_loop"}, capability="8.6")
+        self.assertEqual(ink_l2.environment.get("KAILLM_T2_Q4_DENSE"), "0")
+        self.assertEqual(ink_l2.environment.get("KAILLM_T2_TOP_K"), "8")
+        self.assertEqual(ink_l2.environment.get("KAILLM_T2_PRUNE_RATIO"), "0.0")
+        self.assertEqual(ink_l2.environment.get("KAILLM_T2_SPEC_CRIT_MODE"), "math_key_stop")
+
+        # Unsloth Inkling repo prefers dspark-Inkling-2-Mini-Q8_0.gguf over Q8_0_Old & BF16
+        ink_unsloth_files = [
+            ("dspark-Inkling-2-Mini-Q8_0_Old.gguf", 400_000_000),
+            ("dspark-Inkling-2-Mini-Q8_0.gguf", 500_000_000),
+            ("dspark/dspark-Inkling-2-Mini-BF16.gguf", 650_000_000),
+            ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9_140_000_000),
+        ]
+        ink_cands = deploy.discover_hf_gguf_candidates("unsloth/Inkling-2-Mini-GGUF", hw, files=ink_unsloth_files)
+        self.assertEqual(len(ink_cands), 1)
+        self.assertEqual(ink_cands[0].entry.companion_drafter.path, "dspark-Inkling-2-Mini-Q8_0.gguf")
 
         # Non-kaiPTQ Qwen3.8 on sm_86 gets KAILLM_ALLOW_QWEN35_SM86=1 + --no-enable-prefix-caching
         q38_fit = cands[0]

@@ -374,7 +374,12 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         directory, config = prepare(args.dspark, args.model, materialize=not getattr(args, 'dry_run', False))
         tmb_level = min(3, int(tmb_arg)) if isinstance(tmb_arg, (bool, int)) else 0
         default_lossy = '1' if tmb_level >= 2 else '0'
-        t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', default_lossy) == '1'
+        tmb_lossy_def = (
+            tmb_spec.environment.get('KAILLM_T2_LOSSY_SPEC', default_lossy)
+            if tmb_spec is not None
+            else default_lossy
+        )
+        t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', tmb_lossy_def) == '1'
         default_tokens = min(6 if tmb_level >= 3 else 5, config['block_size'] - 1)
         tokens = default_tokens if args.spec_tokens is None else args.spec_tokens
         if not 1 <= tokens < config['block_size']:
@@ -470,9 +475,12 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         else:
             tokens, spec = 0, None
     elif speculation == "mtp":
-        tokens = policy.choose_mtp_tokens(max_num_seqs)
-        if args.spec_tokens is not None:
-            tokens = args.spec_tokens
+        if tmb_spec is not None and args.spec_tokens is None and int(tmb_spec.spec_tokens or 0) > 0:
+            tokens = int(tmb_spec.spec_tokens)
+        else:
+            tokens = policy.choose_mtp_tokens(max_num_seqs)
+            if args.spec_tokens is not None:
+                tokens = args.spec_tokens
         spec = policy.mtp_config(tokens)
     elif speculation == "none" and args.spec_tokens is None:
         tokens, spec = 0, None

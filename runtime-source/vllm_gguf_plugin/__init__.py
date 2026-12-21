@@ -129,6 +129,44 @@ def _patch_qwen35_text_only_mtp():
     cls._kaillm_text_mtp_patched = True
 
 
+def _patch_global_spec_verify():
+    """Register model-agnostic critical-token ConfGate mask & TRUST_DRAFT fast-verify for ALL architectures."""
+    import os
+
+    accept_nc = os.environ.get("KAILLM_T2_SPEC_ACCEPT_NONCRIT", "0").strip().lower() in ("1", "true", "yes", "on")
+    protect_crit = os.environ.get("KAILLM_T2_SPEC_PROTECT_CRITICAL", "").strip().lower() in ("1", "true", "yes", "on")
+    trust_all = os.environ.get("KAILLM_T2_LOSSY_ACCEPT_ALL", "0").strip().lower() in ("1", "true", "yes", "on")
+    if not (accept_nc or protect_crit or trust_all):
+        return
+    try:
+        from functools import wraps
+        from vllm.v1.worker.gpu import model_runner as mr_mod
+        from .qwen4.runtime_patches import (
+            _maybe_register_critical_token_mask,
+            _patch_trust_draft_fast_verify,
+        )
+
+        runner_cls = mr_mod.GPUModelRunner
+        if (accept_nc or protect_crit) and not getattr(runner_cls, "_kaillm_global_crit_mask_patched", False):
+            orig_load = runner_cls.load_model
+
+            @wraps(orig_load)
+            def _load_with_global_crit_mask(self, *args, **kwargs):
+                res = orig_load(self, *args, **kwargs)
+                try:
+                    _maybe_register_critical_token_mask(self.vllm_config)
+                except Exception:
+                    pass
+                return res
+
+            runner_cls.load_model = _load_with_global_crit_mask
+            runner_cls._kaillm_global_crit_mask_patched = True
+        if trust_all:
+            _patch_trust_draft_fast_verify()
+    except Exception:
+        pass
+
+
 def register():
     import os
 
@@ -141,6 +179,10 @@ def register():
     register_dspine()
     try:
         _patch_qwen35_text_only_mtp()
+    except Exception:
+        pass
+    try:
+        _patch_global_spec_verify()
     except Exception:
         pass
     if os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "").strip():

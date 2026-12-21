@@ -442,7 +442,13 @@ def discover_hf_gguf_candidates(
     ]
     dspark_companion: CompanionFile | None = None
     if dspark_candidates:
-        dspark_candidates.sort(key=lambda t: (0 if "q8_0" in t[0].lower() else 1, t[0].lower()))
+        dspark_candidates.sort(
+            key=lambda t: (
+                1 if "_old" in t[0].lower() else 0,
+                0 if t[0].lower().endswith("q8_0.gguf") else (1 if "q8_0" in t[0].lower() else 2),
+                t[0].lower(),
+            )
+        )
         dp_path, dp_sz = dspark_candidates[0]
         dspark_companion = CompanionFile(
             repo_id=repo_id,
@@ -524,8 +530,13 @@ def discover_hf_gguf_candidates(
             host_engram = 0
 
         companion: CompanionFile | None = None
-        if arch == "inkling2_loop" and dspark_companion is not None:
-            companion = dspark_companion
+        if arch == "inkling2_loop":
+            companion = dspark_companion or CompanionFile(
+                repo_id="unsloth/Inkling-2-Mini-GGUF",
+                path="dspark-Inkling-2-Mini-Q8_0.gguf",
+                size_bytes=int(0.50 * _GB),
+                role="dspark",
+            )
         elif arch == "qwen4exp" and "35b" in f"{repo_id} {primary}".lower():
             companion = CompanionFile(
                 repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
