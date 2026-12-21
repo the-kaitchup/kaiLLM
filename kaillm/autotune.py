@@ -2052,14 +2052,32 @@ def _builtin_probe_benchmark(
             t_first = t_start
         return comp_tokens, t_start, t_first, t_end
 
-    # Warmup prefill + decode (~256 prompt tokens) so first-call activation-quant Triton/CUDA
-    # JIT compilation never skews the timed prefill probe on L1..L10.
+    # Warmup long-prompt prefill + multi-token speculative decode + B=2 batched decode
+    # BEFORE any timed probe so first-call Triton/CUDA JIT compilations (unified attention,
+    # GDN delta-rule update, ConfGate rejection sampler) never fire mid-benchmark.
     try:
-        warmup_prompt = prompt_unit * 18
         _post_completion(
-            {"model": served_model, "prompt": f"[warmup] {warmup_prompt}", "max_tokens": 8, "temperature": 0.0},
+            {"model": served_model, "prompt": f"[warmup1] {prompt}", "max_tokens": 32, "temperature": 0.0, "ignore_eos": True},
             timeout_s=180.0,
         )
+        warmup_short = prompt_unit * 18
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [
+                pool.submit(
+                    _post_completion,
+                    {
+                        "model": served_model,
+                        "prompt": f"[warmup2_{i}] {warmup_short}",
+                        "max_tokens": 16,
+                        "temperature": 0.0,
+                        "ignore_eos": True,
+                    },
+                    180.0,
+                )
+                for i in range(2)
+            ]
+            for f in futs:
+                f.result()
     except (urllib.error.URLError, TimeoutError, OSError):
         pass
 

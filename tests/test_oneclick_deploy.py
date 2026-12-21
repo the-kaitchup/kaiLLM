@@ -616,6 +616,46 @@ class OneClickDeployTests(unittest.TestCase):
             )
             self.assertIn('set "FOO=100%%FAST"', bat.read_text(encoding="utf-8"))
 
+        # 5. Dense GGUFs on <=28 GiB GPUs keep default max_num_batched_tokens (do not waste 1.6 GiB KV on 8192)
+        with tempfile.TemporaryDirectory() as tmp:
+            p_dense = Path(tmp) / "dense_qwen35.gguf"
+            def _s2(text: str) -> bytes:
+                b = text.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+            entries2 = [
+                ("general.architecture", 8, _s2("qwen35")),
+                ("qwen35.context_length", 4, struct.pack("<I", 262144)),
+                ("qwen35.block_count", 4, struct.pack("<I", 64)),
+            ]
+            buf2 = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries2)))
+            for k, kind, payload in entries2:
+                buf2 += _s2(k) + struct.pack("<I", kind) + payload
+            p_dense.write_bytes(bytes(buf2))
+
+            payload = Path(tmp) / "payload"
+            (payload / "venv/bin").mkdir(parents=True)
+            (payload / "venv/bin/python").write_text("", encoding="utf-8")
+            (payload / "deployment").mkdir(parents=True)
+            (payload / "deployment/serve.py").write_text("", encoding="utf-8")
+
+            gpu_24g = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24100, "name": "RTX 3090"}
+            gpu_32g = {"compute_capability": "12.0", "total_memory_MiB": 32607, "free_memory_MiB": 32000, "name": "RTX 5090"}
+            with mock.patch.object(cli, "payload_root", return_value=payload), \
+                 mock.patch.object(cli, "check_host_compiler", return_value=None):
+                with mock.patch.object(cli, "query_gpu", return_value=gpu_24g):
+                    a24, f24 = cli.parser().parse_known_args(cli._normalize_cli_argv([
+                        "serve", str(p_dense), "--max-model-len", "73728", "--trust-me-bro", "1"
+                    ]))
+                    cmd24, _ = cli.prepare_serve(a24, f24)
+                    self.assertNotIn("--max-num-batched-tokens", cmd24)
+                with mock.patch.object(cli, "query_gpu", return_value=gpu_32g):
+                    a32, f32 = cli.parser().parse_known_args(cli._normalize_cli_argv([
+                        "serve", str(p_dense), "--max-model-len", "73728", "--trust-me-bro", "1"
+                    ]))
+                    cmd32, _ = cli.prepare_serve(a32, f32)
+                    self.assertIn("--max-num-batched-tokens", cmd32)
+                    self.assertEqual(cmd32[cmd32.index("--max-num-batched-tokens") + 1], "8192")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1157,7 +1157,19 @@ def prepare_serve(args, forwarded):
         and (gpu is None or gpu["total_memory_MiB"] is None or gpu["total_memory_MiB"] * _MIB * stages >= 20 * _GIB)
         and not any(a == "--max-num-batched-tokens" or a.startswith("--max-num-batched-tokens=") for a in forwarded)
     ):
-        command.extend(["--max-num-batched-tokens", "8192"])
+        # Bumping max_num_batched_tokens to 8192 boosts grouped MoE prefill and large-VRAM GPUs
+        # (>=30 GiB), but on <=28 GiB GPUs with dense models (e.g. 27B on 24 GiB RTX 3090) it eats
+        # ~1.6 GiB of KV cache activation workspace with zero prefill gain over 2048.
+        _total_vram = (gpu["total_memory_MiB"] * _MIB * stages) if (gpu and gpu.get("total_memory_MiB")) else None
+        _is_moe_model = True
+        if Path(model).is_file():
+            _hdr_mbt = _read_gguf_kv_header(Path(model))
+            _arch_mbt = str(_hdr_mbt.get("general.architecture") or "").lower()
+            _exp_cnt = int(_hdr_mbt.get(f"{_arch_mbt}.expert_count") or 0) if _arch_mbt else 0
+            if _arch_mbt and _arch_mbt not in ("qwen4exp", "inkling2_loop", "inkling2") and _exp_cnt <= 0:
+                _is_moe_model = False
+        if _is_moe_model or _total_vram is None or _total_vram >= 30 * _GIB:
+            command.extend(["--max-num-batched-tokens", "8192"])
     if args.dry_run:
         command.extend(["--dry-run", "--compute-capability", capability])
     environment = dict(os.environ)
