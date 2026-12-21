@@ -49,6 +49,7 @@ from .catalog import (
     MODEL_CATALOG,
     TARGET_CONTEXT_TOKENS,
     TIER_LABELS,
+    TIER_PRIORITY,
     CheckpointEntry,
     CompanionFile,
     FitEvaluation,
@@ -60,6 +61,7 @@ from .catalog import (
     rank_fit_evaluation,
     recommend_models,
 )
+from dataclasses import replace as _dc_replace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEPLOYMENT_SCHEMA = "kaillm-deployment-v1"
@@ -1344,6 +1346,470 @@ def _run_autotune_step(
     return None
 
 
+_PREFLIGHT_CONTEXT_LADDER: tuple[int, ...] = (
+    262_144,
+    196_608,
+    131_072,
+    98_304,
+    65_536,
+    49_152,
+    32_768,
+    16_384,
+    8_192,
+)
+
+_RECOVERABLE_STARTUP_MARKERS: tuple[str, ...] = (
+    "out of memory",
+    "outofmemoryerror",
+    "cuda error: out of memory",
+    "of kv cache, but only",
+    "turboquant kv cache requires",
+    "notimplementederror",
+    "enginedeaderror",
+)
+
+
+def _extract_error_summary(output: str) -> str:
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        low = ln.lower()
+        if any(tok in low for tok in ("kaillm:", "outofmemory", "out of memory", "notimplementederror", "valueerror:", "runtimeerror:")):
+            return ln[:240]
+    return lines[-1][:240] if lines else "unknown startup error"
+
+
+def _probe_serve_dry_run(
+    python_exe: Path,
+    serve_args: list[str],
+    serve_env: dict[str, str],
+    *,
+    cwd: str | None = None,
+) -> tuple[bool, str]:
+    """Validate exact `kaillm serve ... --dry-run` against the real downloaded GGUF and live GPU VRAM."""
+    py_safe = ["-P"] if sys.version_info >= (3, 11) else []
+    cmd = [str(python_exe), *py_safe, "-m", "kaillm.cli", *serve_args, "--dry-run"]
+    env = {**os.environ, **serve_env, "PYTHONSAFEPATH": "1"}
+    try:
+        res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if res.returncode == 0:
+        return True, ""
+    return False, _extract_error_summary((res.stderr or "") + "\n" + (res.stdout or ""))
+
+
+def find_alternative_checkpoints(
+    failed_fit: FitEvaluation,
+    hw: HardwareProfile,
+    *,
+    max_context_cap: int = TARGET_CONTEXT_TOKENS,
+    limit: int = 3,
+) -> list[FitEvaluation]:
+    """Suggest smaller/better-fitting checkpoints (same family first, then other recommended families)."""
+    all_evs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=True)
+    same_family = [
+        ev for ev in all_evs
+        if ev.entry.id != failed_fit.entry.id
+        and ev.entry.family_id == failed_fit.entry.family_id
+        and ev.entry.vram_weight_bytes < failed_fit.entry.vram_weight_bytes
+    ]
+    same_family.sort(
+        key=lambda ev: (
+            TIER_PRIORITY.get(ev.entry.tier, 99),
+            tuple(-x for x in rank_fit_evaluation(ev)),
+        )
+    )
+    other_families = [
+        ev for ev in recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
+        if ev.entry.family_id != failed_fit.entry.family_id
+        and ev.entry.vram_weight_bytes <= failed_fit.entry.vram_weight_bytes
+    ]
+    seen: set[str] = set()
+    out: list[FitEvaluation] = []
+    for ev in (*same_family, *other_families):
+        if ev.entry.id not in seen:
+            seen.add(ev.entry.id)
+            out.append(ev)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def auto_adjust_fit_settings(
+    python_exe: Path,
+    fit: FitEvaluation,
+    paths: dict[str, str | None],
+    *,
+    host: str,
+    port: int,
+    device: str,
+    enable_consensus: bool,
+    consensus_n: str | int,
+    trust_me_bro_level: int | None,
+    hw: HardwareProfile,
+    dry_run_probe: Any = None,
+) -> tuple[FitEvaluation | None, dict[str, str | None], int | None, str | None, str]:
+    """Probe exact `kaillm serve --dry-run` and automatically search safer settings if initial config fails.
+
+    Returns `(adjusted_fit_or_None, adjusted_paths, adjusted_tmb_level, adjustment_note, initial_error)`.
+    """
+    probe_fn = dry_run_probe or _probe_serve_dry_run
+    model_parent = str(Path(paths["model_path"]).parent) if paths.get("model_path") and Path(paths["model_path"]).parent.is_dir() else None
+
+    def _try_one(cand_fit: FitEvaluation, cand_paths: dict[str, str | None], cand_tmb: int | None) -> tuple[bool, str]:
+        s_args, s_env = build_serve_spec(
+            cand_fit,
+            cand_paths,
+            host=host,
+            port=port,
+            device=device,
+            enable_consensus=enable_consensus,
+            consensus_n=consensus_n,
+            trust_me_bro_level=cand_tmb,
+            hw=hw,
+        )
+        return probe_fn(python_exe, s_args, s_env, cwd=model_parent)
+
+    ok, init_err = _try_one(fit, paths, trust_me_bro_level)
+    if ok:
+        return fit, paths, trust_me_bro_level, None, ""
+
+    candidates: list[tuple[FitEvaluation, dict[str, str | None], int | None, str]] = []
+    low_err = init_err.lower()
+
+    # 1. If a tuned TMB level failed validation, try exact L0 first.
+    if trust_me_bro_level is not None and int(trust_me_bro_level) > 0:
+        candidates.append((fit, dict(paths), 0, f"reverted --trust-me-bro L{trust_me_bro_level} -> L0 (exact)"))
+
+    # 2. If a non-auto KV dtype caused NotImplementedError or unsupported KV, switch to auto (bf16).
+    base_kv_modes: list[str] = [fit.kv_mode]
+    if fit.entry.architecture == "qwen4exp":
+        for m in ("k8v4", "tq4", "auto"):
+            if m not in base_kv_modes:
+                base_kv_modes.append(m)
+    elif fit.kv_mode != "auto" or "turboquant" in low_err or "notimplementederror" in low_err:
+        if "auto" not in base_kv_modes:
+            base_kv_modes.insert(0, "auto")
+
+    # 3. Try more compact KV modes at the current context first (Qwen4).
+    for kv_m in base_kv_modes:
+        if kv_m != fit.kv_mode:
+            c_fit = _dc_replace(fit, kv_mode=kv_m)
+            candidates.append((c_fit, dict(paths), trust_me_bro_level, f"switched KV cache {fit.kv_mode} -> {kv_m}"))
+
+    # 4. Step down --max-model-len along the context ladder (highest achievable context first).
+    smaller_ctxs = [c for c in _PREFLIGHT_CONTEXT_LADDER if c < fit.target_context]
+    for ctx in smaller_ctxs:
+        for kv_m in base_kv_modes:
+            c_fit = _dc_replace(fit, target_context=ctx, kv_mode=kv_m)
+            kv_note = f", KV={kv_m}" if kv_m != fit.kv_mode else ""
+            candidates.append(
+                (c_fit, dict(paths), 0 if (trust_me_bro_level and trust_me_bro_level > 0) else trust_me_bro_level,
+                 f"lowered context {_fmt_ctx(fit.target_context)} -> {_fmt_ctx(ctx)}{kv_note}")
+            )
+
+    # 5. If a drafter (--dspark / --dflash) is active, try disabling it to reclaim VRAM & KV headroom.
+    if paths.get("dspark_path") or paths.get("dflash_path"):
+        no_draft_paths = {**paths, "dspark_path": None, "dflash_path": None}
+        for ctx in [fit.target_context, *smaller_ctxs]:
+            c_fit = _dc_replace(fit, target_context=ctx, use_dspark=False, use_dflash=False)
+            candidates.append(
+                (c_fit, no_draft_paths, 0 if (trust_me_bro_level and trust_me_bro_level > 0) else trust_me_bro_level,
+                 f"disabled speculative drafter + context {_fmt_ctx(ctx)}")
+            )
+
+    # 6. Last resort: disable multi-stream consensus at smallest feasible context.
+    if enable_consensus:
+        for ctx in [fit.target_context, *smaller_ctxs]:
+            c_fit = _dc_replace(fit, target_context=ctx, auto_consensus_n=1, use_dspark=False, use_dflash=False)
+            no_draft_paths = {**paths, "dspark_path": None, "dflash_path": None}
+            candidates.append((c_fit, no_draft_paths, 0, f"single-stream (consensus off) + context {_fmt_ctx(ctx)}"))
+
+    for cand_fit, cand_paths, cand_tmb, desc in candidates:
+        c_ok, _ = _try_one(cand_fit, cand_paths, cand_tmb)
+        if c_ok:
+            return cand_fit, cand_paths, cand_tmb, desc, init_err
+
+    return None, paths, trust_me_bro_level, None, init_err
+
+
+def _preflight_validate_and_recover(
+    python_exe: Path,
+    chosen: FitEvaluation,
+    paths: dict[str, str | None],
+    *,
+    target_models_dir: Path,
+    host: str,
+    port: int,
+    device: str,
+    enable_consensus: bool,
+    consensus_n: str | int,
+    trust_me_bro_level: int | None,
+    hw: HardwareProfile,
+    st: _Style,
+    non_interactive: bool,
+    max_context_cap: int = TARGET_CONTEXT_TOKENS,
+    dry_run_probe: Any = None,
+) -> tuple[FitEvaluation, dict[str, str | None], int | None]:
+    """Validate launch plan against real GGUF & live GPU VRAM; auto-adjust settings or offer another model."""
+    adj_fit, adj_paths, adj_tmb, note, init_err = auto_adjust_fit_settings(
+        python_exe,
+        chosen,
+        paths,
+        host=host,
+        port=port,
+        device=device,
+        enable_consensus=enable_consensus,
+        consensus_n=consensus_n,
+        trust_me_bro_level=trust_me_bro_level,
+        hw=hw,
+        dry_run_probe=dry_run_probe,
+    )
+    if note is None and adj_fit is not None:
+        return chosen, paths, trust_me_bro_level
+
+    alts = find_alternative_checkpoints(chosen, hw, max_context_cap=max_context_cap)
+    print(st.yellow(f"\n  Pre-flight check caught a fit issue with {chosen.entry.variant_label}:"))
+    print(st.yellow(f"    {init_err}"))
+
+    if non_interactive:
+        if adj_fit is not None:
+            print(st.green(f"  Auto-adjusted settings: {note} (verified to fit live GPU VRAM)."))
+            if alts:
+                alt = alts[0]
+                print(
+                    st.dim(
+                        f"  Tip: for larger context, you can also run with `--model {alt.entry.id}` "
+                        f"({alt.entry.variant_label}, {_fmt_gb(alt.entry.vram_weight_bytes)}, {_fmt_ctx(alt.target_context)} ctx)."
+                    )
+                )
+            print()
+            return adj_fit, adj_paths, adj_tmb
+        if alts:
+            alt = alts[0]
+            print(
+                st.green(
+                    f"  Auto-switching to best fitting alternative: {alt.entry.family_name} — "
+                    f"{alt.entry.variant_label} ({_fmt_gb(alt.entry.vram_weight_bytes)}, {_fmt_ctx(alt.target_context)} ctx).\n"
+                )
+            )
+            alt_paths = download_checkpoint_bundle(alt, target_models_dir, dry_run=False)
+            return alt, alt_paths, 0
+        raise RuntimeError(f"Could not auto-adjust settings for {chosen.entry.variant_label}: {init_err}")
+
+    # Interactive recovery menu: let the user accept adjusted settings OR switch to a suggested smaller model!
+    menu: list[tuple[str, Any]] = []
+    print()
+    if adj_fit is not None:
+        menu.append(("adjust", (adj_fit, adj_paths, adj_tmb)))
+        print(
+            f"  {st.bold(str(len(menu)))}. Auto-adjusted settings for this model: "
+            f"{st.green(note)} (verified)"
+        )
+    for alt in alts:
+        menu.append(("switch", alt))
+        kv_s = "bf16" if alt.kv_mode == "auto" else alt.kv_mode
+        n_s = f"N={alt.auto_consensus_n}" if alt.auto_consensus_n >= 2 else "single-stream"
+        print(
+            f"  {st.bold(str(len(menu)))}. Switch to alternative model: "
+            f"{st.cyan(alt.entry.family_name + ' — ' + alt.entry.variant_label)} "
+            f"({_fmt_gb(alt.entry.vram_weight_bytes)}, {_fmt_ctx(alt.target_context)} {kv_s}, {n_s})"
+        )
+    if not menu:
+        raise RuntimeError(f"No valid fallback found for {chosen.entry.variant_label}: {init_err}")
+
+    while True:
+        ans = _prompt_input(f"  Choose recovery option (1-{len(menu)}) [1]: ", "1")
+        if ans == "":
+            ans = "1"
+        if ans.isdigit() and 1 <= int(ans) <= len(menu):
+            kind, payload = menu[int(ans) - 1]
+            if kind == "adjust":
+                a_fit, a_paths, a_tmb = payload
+                print(st.green(f"  Applied adjusted settings: {note}\n"))
+                return a_fit, a_paths, a_tmb
+            alt_fit = payload
+            print(st.green(f"  Switching to {alt_fit.entry.family_name} — {alt_fit.entry.variant_label}...\n"))
+            alt_paths = download_checkpoint_bundle(alt_fit, target_models_dir, dry_run=False)
+            return alt_fit, alt_paths, 0
+        print(st.yellow(f"  Please enter a number between 1 and {len(menu)}."))
+
+
+def _launch_server_with_recovery(
+    kaillm_bin: Path,
+    python_exe: Path,
+    chosen: FitEvaluation,
+    paths: dict[str, str | None],
+    serve_args: list[str],
+    serve_env: dict[str, str],
+    *,
+    script_dir: Path,
+    target_models_dir: Path,
+    host: str,
+    port: int,
+    device: str,
+    enable_consensus: bool,
+    consensus_n: str | int,
+    trust_me_bro_level: int | None,
+    autotune_on: bool,
+    autotune_mode: str,
+    hw: HardwareProfile,
+    st: _Style,
+    non_interactive: bool,
+    max_retries: int = 2,
+) -> int:
+    """Start kaiLLM interactively and auto-recover if startup crashes with CUDA OOM or KV mismatch."""
+    cur_fit = chosen
+    cur_paths = dict(paths)
+    cur_tmb = trust_me_bro_level
+    cur_args = list(serve_args)
+    cur_env = dict(serve_env)
+
+    for attempt in range(max_retries + 1):
+        full_env = {**os.environ, **cur_env}
+        t0 = time.monotonic()
+        ring: list[str] = []
+        proc = subprocess.Popen(
+            [str(kaillm_bin), *cur_args],
+            env=full_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                ring.append(line)
+                if len(ring) > 120:
+                    ring.pop(0)
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.terminate()
+                proc.wait(timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            return 130
+
+        elapsed = time.monotonic() - t0
+        tail_text = "".join(ring)
+        low_tail = tail_text.lower()
+        is_recoverable = rc != 0 and elapsed < 420.0 and any(m in low_tail for m in _RECOVERABLE_STARTUP_MARKERS)
+        if not is_recoverable or attempt >= max_retries:
+            return rc
+
+        err_line = _extract_error_summary(tail_text)
+        print(st.yellow(f"\n  Server startup failed ({err_line}). Attempting automatic recovery..."), flush=True)
+
+        # Pick next safer runtime setting: first drop TMB if >0, else step context down, else drop drafter.
+        next_fit: FitEvaluation | None = None
+        next_paths = dict(cur_paths)
+        next_tmb = cur_tmb
+        note = ""
+        if cur_tmb is not None and int(cur_tmb) > 0:
+            next_fit = cur_fit
+            next_tmb = 0
+            note = f"reverted --trust-me-bro L{cur_tmb} -> L0 (exact)"
+        else:
+            smaller = [c for c in _PREFLIGHT_CONTEXT_LADDER if c < cur_fit.target_context]
+            if smaller:
+                next_fit = _dc_replace(cur_fit, target_context=smaller[0])
+                note = f"lowered context {_fmt_ctx(cur_fit.target_context)} -> {_fmt_ctx(smaller[0])}"
+            elif cur_paths.get("dspark_path") or cur_paths.get("dflash_path"):
+                next_fit = _dc_replace(cur_fit, use_dspark=False, use_dflash=False)
+                next_paths = {**cur_paths, "dspark_path": None, "dflash_path": None}
+                note = "disabled speculative drafter to free VRAM"
+
+        alts = find_alternative_checkpoints(cur_fit, hw)
+        if non_interactive:
+            if next_fit is None:
+                return rc
+            print(st.green(f"  Auto-retrying with safer settings: {note}\n"), flush=True)
+            cur_fit, cur_paths, cur_tmb = next_fit, next_paths, next_tmb
+        else:
+            opts: list[tuple[str, Any]] = []
+            if next_fit is not None:
+                opts.append(("retry", (next_fit, next_paths, next_tmb)))
+                print(f"  1. Retry with safer settings: {st.green(note)}")
+            for alt in alts[:2]:
+                opts.append(("switch", alt))
+                print(
+                    f"  {len(opts)}. Switch to smaller model: "
+                    f"{st.cyan(alt.entry.family_name + ' — ' + alt.entry.variant_label)} "
+                    f"({_fmt_gb(alt.entry.vram_weight_bytes)}, {_fmt_ctx(alt.target_context)})"
+                )
+            opts.append(("exit", None))
+            print(f"  {len(opts)}. Exit")
+            ans = _prompt_input(f"  Choose recovery option (1-{len(opts)}) [1]: ", "1") or "1"
+            if not ans.isdigit() or not (1 <= int(ans) <= len(opts)):
+                return rc
+            kind, payload = opts[int(ans) - 1]
+            if kind == "exit":
+                return rc
+            if kind == "retry":
+                cur_fit, cur_paths, cur_tmb = payload
+            else:
+                cur_fit = payload
+                cur_paths = download_checkpoint_bundle(cur_fit, target_models_dir, dry_run=False)
+                cur_tmb = 0
+
+        cur_args, cur_env = build_serve_spec(
+            cur_fit,
+            cur_paths,
+            host=host,
+            port=port,
+            device=device,
+            enable_consensus=enable_consensus,
+            consensus_n=consensus_n,
+            trust_me_bro_level=cur_tmb,
+            hw=hw,
+        )
+        launcher_script = write_launch_script(
+            script_dir,
+            str(kaillm_bin),
+            cur_args,
+            cur_env,
+            model_label=f"{cur_fit.entry.family_name} {cur_fit.entry.variant_label}",
+        )
+        save_deployment({
+            "schema": DEPLOYMENT_SCHEMA,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "checkpoint_id": cur_fit.entry.id,
+            "family_id": cur_fit.entry.family_id,
+            "family_name": cur_fit.entry.family_name,
+            "variant_label": cur_fit.entry.variant_label,
+            "tier": cur_fit.entry.tier,
+            "target_context": cur_fit.target_context,
+            "kv_mode": cur_fit.kv_mode,
+            "autotune_enabled": autotune_on,
+            "autotune_mode": autotune_mode,
+            "trust_me_bro_level": cur_tmb,
+            "consensus_enabled": bool(enable_consensus and cur_fit.auto_consensus_n >= 2),
+            "consensus_n": consensus_n,
+            "auto_consensus_n": cur_fit.auto_consensus_n,
+            "model_path": cur_paths["model_path"],
+            "ple_path": cur_paths["ple_path"],
+            "dflash_path": cur_paths["dflash_path"],
+            "dspark_path": cur_paths["dspark_path"],
+            "kaillm_exe": str(kaillm_bin),
+            "launcher_script": str(launcher_script),
+            "host": host,
+            "port": port,
+            "serve_args": cur_args,
+            "serve_env": cur_env,
+            "hardware": hw.to_dict(),
+        })
+        print(st.dim(f"  Updated launcher: {launcher_script}\n"), flush=True)
+    return 1
+
+
 def _print_connect_guide(host: str, port: int, launcher_script: Path, st: _Style) -> None:
     base_url = f"http://{host}:{port}/v1"
     print(st.bold("Quick Connect (OpenAI-compatible API & Coding Agents)"))
@@ -1596,10 +2062,29 @@ def main(argv: list[str] | None = None) -> int:
     paths = download_checkpoint_bundle(chosen, target_models_dir, dry_run=args.dry_run)
     print()
 
+    # Pre-flight validation against the real downloaded GGUF & live GPU VRAM before auto-tuning or launching.
+    py_exe = find_installed_python(kaillm_bin)
+    if not args.dry_run:
+        chosen, paths, _ = _preflight_validate_and_recover(
+            py_exe,
+            chosen,
+            paths,
+            target_models_dir=target_models_dir,
+            host=args.host,
+            port=args.port,
+            device=args.device,
+            enable_consensus=consensus_on,
+            consensus_n=args.consensus_n,
+            trust_me_bro_level=None,
+            hw=hw,
+            st=st,
+            non_interactive=non_interactive,
+            max_context_cap=args.context,
+        )
+
     # Step 5: Optional Auto-Tune
     tmb_level: int | None = None
     if autotune_on:
-        py_exe = find_installed_python(kaillm_bin)
         tmb_level = _run_autotune_step(
             py_exe,
             paths,
@@ -1616,6 +2101,25 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print(st.dim("[5/6] Auto-tune skipped (unchecked).\n"))
+
+    # Re-validate after auto-tune if a non-zero --trust-me-bro level was selected (extra workspace VRAM).
+    if not args.dry_run and tmb_level is not None and int(tmb_level) > 0:
+        chosen, paths, tmb_level = _preflight_validate_and_recover(
+            py_exe,
+            chosen,
+            paths,
+            target_models_dir=target_models_dir,
+            host=args.host,
+            port=args.port,
+            device=args.device,
+            enable_consensus=consensus_on,
+            consensus_n=args.consensus_n,
+            trust_me_bro_level=tmb_level,
+            hw=hw,
+            st=st,
+            non_interactive=non_interactive,
+            max_context_cap=args.context,
+        )
 
     # Step 6: Build serve command, write one-click launcher & saved profile
     serve_args, serve_env = build_serve_spec(
@@ -1690,8 +2194,27 @@ def main(argv: list[str] | None = None) -> int:
 
     print(st.green("Starting kaiLLM server (Ctrl+C to stop)..."))
     print(st.dim("  First start compiles GPU CUDA kernels for your exact architecture (~3–10 min once; cached for fast future launches).\n"), flush=True)
-    full_env = {**os.environ, **serve_env}
-    return exec_or_run([str(kaillm_bin), *serve_args], full_env)
+    return _launch_server_with_recovery(
+        kaillm_bin,
+        py_exe,
+        chosen,
+        paths,
+        serve_args,
+        serve_env,
+        script_dir=script_dir,
+        target_models_dir=target_models_dir,
+        host=args.host,
+        port=args.port,
+        device=args.device,
+        enable_consensus=consensus_on,
+        consensus_n=args.consensus_n,
+        trust_me_bro_level=tmb_level,
+        autotune_on=autotune_on,
+        autotune_mode=autotune_mode,
+        hw=hw,
+        st=st,
+        non_interactive=non_interactive,
+    )
 
 
 if __name__ == "__main__":

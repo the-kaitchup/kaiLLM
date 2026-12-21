@@ -2384,7 +2384,24 @@ def run_autotune(
                     entry["mtp_accept_rate"] = round(acc_tok_delta / draft_tok_delta, 4)
                 if drafts_delta > 0:
                     entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
-                entry["status"] = "preemption" if preempt_delta > 0 else ("ok" if entry["batch_tok_s"] else "failed")
+
+                # Detect mid-probe EngineCore crashes / CUDA OOM so a crashed batch never passes as status=ok.
+                logf.flush()
+                log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:].lower()
+                mid_oom = "out of memory" in log_tail or "outofmemoryerror" in log_tail
+                mid_dead = proc.poll() is not None or "enginedeaderror" in log_tail
+                if mid_oom:
+                    entry["status"] = "oom"
+                    entry["error"] = "CUDA out of memory during batched benchmark probe"
+                elif mid_dead:
+                    entry["status"] = "failed"
+                    entry["error"] = "EngineCore exited during benchmark probe"
+                elif preempt_delta > 0:
+                    entry["status"] = "preemption"
+                elif entry["batch_tok_s"]:
+                    entry["status"] = "ok"
+                else:
+                    entry["status"] = "failed"
                 print(
                     f"[autotune] {_lvl_tag(lvl)} ({spec.name}): status={entry['status']} "
                     f"B1={entry['batch_tok_s'].get('1')} tok/s PP={entry['pp8k_tok_s']} tok/s "

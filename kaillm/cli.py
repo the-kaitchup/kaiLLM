@@ -1063,6 +1063,10 @@ def prepare_serve(args, forwarded):
         getattr(args, "trust_me_bro", None) is not None
         and int(args.trust_me_bro) >= 1
         and int(getattr(args, "max_model_len", 0) or 0) >= 8192
+        and (
+            (Path(model).is_file() and _read_gguf_kv_header(Path(model)).get("general.architecture") == "qwen4exp")
+            or Path(model).is_dir()
+        )
         and (gpu is None or gpu["total_memory_MiB"] is None or gpu["total_memory_MiB"] * _MIB * stages >= 20 * _GIB)
         and not any(a == "--max-num-batched-tokens" or a.startswith("--max-num-batched-tokens=") for a in forwarded)
     ):

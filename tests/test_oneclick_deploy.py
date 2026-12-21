@@ -374,6 +374,96 @@ class OneClickDeployTests(unittest.TestCase):
             paths = deploy.download_checkpoint_bundle(ev, Path(tmp) / "cache", dry_run=False)
             self.assertEqual(Path(paths["model_path"]).resolve(), local_gguf.resolve())
 
+    def test_preflight_auto_adjusts_settings_and_suggests_smaller_model(self):
+        from dataclasses import replace as dc_replace
+
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        q3m_entry = catalog.find_checkpoint_by_id("inkling-chimachima-q3_k_m")
+        # Simulate stale/over-optimistic 262k target (like custom GGUF or busy GPU)
+        fit_262k = dc_replace(catalog.evaluate_checkpoint_fit(q3m_entry, hw), target_context=262_144)
+        paths = deploy.download_checkpoint_bundle(fit_262k, Path("/tmp/kaillm-test-models"), dry_run=True)
+
+        # Fake live cli.py dry-run probe: rejects >131072, accepts <=131072
+        def fake_probe(_py, s_args, _s_env, cwd=None):
+            ctx_idx = s_args.index("--max-model-len") + 1
+            ctx = int(s_args[ctx_idx])
+            if ctx > 131_072:
+                return False, "kaillm: Requested --max-model-len 262144 needs about 13.62 GiB of KV cache, but only 7.88 GiB is estimated available"
+            return True, ""
+
+        adj_fit, _adj_paths, _tmb, note, err = deploy.auto_adjust_fit_settings(
+            Path(sys.executable),
+            fit_262k,
+            paths,
+            host="127.0.0.1",
+            port=8000,
+            device="0",
+            enable_consensus=True,
+            consensus_n="auto",
+            trust_me_bro_level=None,
+            hw=hw,
+            dry_run_probe=fake_probe,
+        )
+        self.assertIsNotNone(adj_fit)
+        self.assertEqual(adj_fit.target_context, 131_072)
+        self.assertIn("128k", note)
+        self.assertIn("13.62 GiB", err)
+
+        # Alternative model suggestions must put smaller same-family checkpoint (Q2_K_S, 192k) first!
+        alts = deploy.find_alternative_checkpoints(fit_262k, hw)
+        self.assertTrue(alts)
+        self.assertEqual(alts[0].entry.id, "inkling-chimachima-q2_k_s")
+        self.assertEqual(alts[0].target_context, 196_608)
+
+        # Interactive recovery: user picks option [2] to switch to smaller suggested model (Q2_K_S)
+        with (
+            mock.patch("builtins.input", return_value="2"),
+            mock.patch.object(deploy, "download_checkpoint_bundle", return_value={"model_path": "/cache/q2ks.gguf", "ple_path": None, "dflash_path": None, "dspark_path": "/cache/dspark.gguf", "tokenizer_path": None}),
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            rec_fit, rec_paths, rec_tmb = deploy._preflight_validate_and_recover(
+                Path(sys.executable),
+                fit_262k,
+                paths,
+                target_models_dir=Path("/tmp/kaillm-test-models"),
+                host="127.0.0.1",
+                port=8000,
+                device="0",
+                enable_consensus=True,
+                consensus_n="auto",
+                trust_me_bro_level=None,
+                hw=hw,
+                st=deploy._Style(False),
+                non_interactive=False,
+                dry_run_probe=fake_probe,
+            )
+        self.assertEqual(rec_fit.entry.id, "inkling-chimachima-q2_k_s")
+        self.assertEqual(rec_paths["model_path"], "/cache/q2ks.gguf")
+        self.assertEqual(rec_tmb, 0)
+
+        # If tuned --trust-me-bro 3 fails validation, auto-adjust falls back to L0 exact first!
+        def fail_tmb_probe(_py, s_args, _s_env, cwd=None):
+            if "--trust-me-bro" in s_args:
+                return False, "kaillm: Requested --max-model-len 131072 needs extra workspace"
+            return True, ""
+
+        adj2, _, tmb2, note2, _ = deploy.auto_adjust_fit_settings(
+            Path(sys.executable),
+            catalog.evaluate_checkpoint_fit(q3m_entry, hw),
+            paths,
+            host="127.0.0.1",
+            port=8000,
+            device="0",
+            enable_consensus=True,
+            consensus_n="auto",
+            trust_me_bro_level=3,
+            hw=hw,
+            dry_run_probe=fail_tmb_probe,
+        )
+        self.assertIsNotNone(adj2)
+        self.assertEqual(tmb2, 0)
+        self.assertIn("L0", note2)
+
 
 if __name__ == "__main__":
     unittest.main()
