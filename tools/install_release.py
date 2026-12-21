@@ -106,7 +106,13 @@ def install(archive=None, prefix=None, bin_dir=None):
         # The release installer runs `python -m kaillm.install_native_runtime`. PYTHONSAFEPATH keeps the current
         # directory off its module path: run from this checkout, the checkout's kaillm/ folder would shadow the
         # installed package.
-        environment = {**os.environ, "PYTHONSAFEPATH": "1"}
+        # Always prefer uv's standalone managed CPython so `Python.h` headers are bundled for
+        # Triton's CUDA driver compilation even on bare Linux systems without `python3-dev`.
+        environment = {
+            **os.environ,
+            "PYTHONSAFEPATH": "1",
+            "UV_PYTHON_PREFERENCE": os.environ.get("UV_PYTHON_PREFERENCE", "only-managed"),
+        }
         if bin_dir is not None:
             environment["KAILLM_BIN_DIR"] = str(bin_dir)
         # A checkout installer publishes its launcher after validation. Omit

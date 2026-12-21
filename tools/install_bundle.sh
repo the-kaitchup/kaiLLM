@@ -43,7 +43,7 @@ mkdir -p -- "$kaillm_prefix"
 kaillm_prefix=$(CDPATH= cd -- "$kaillm_prefix" && pwd)
 printf '%s\n' 'kaiLLM 0.1.0rc6' > "$kaillm_prefix/.kaillm-installation"
 if [[ ! -x $kaillm_prefix/venv/bin/python ]]; then
-  "$kaillm_uv" venv --python 3.12 "$kaillm_prefix/venv"
+  UV_PYTHON_PREFERENCE="${UV_PYTHON_PREFERENCE:-only-managed}" "$kaillm_uv" venv --python 3.12 "$kaillm_prefix/venv"
 fi
 "$kaillm_uv" pip install --python "$kaillm_prefix/venv/bin/python" --no-deps \
   --requirement "$kaillm_release_dir/requirements-torch.txt"

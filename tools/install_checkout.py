@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -158,14 +159,27 @@ def overlay(package, files, revision):
     atomic_write(package / "_runtime" / STAMP, (revision + "\n").encode())
 
 
+def _python_has_headers(python):
+    if not Path(python).is_file():
+        return False
+    probe = "from pathlib import Path; import sysconfig; raise SystemExit(0 if (Path(sysconfig.get_path('include') or '') / 'Python.h').is_file() else 1)"
+    try:
+        return subprocess.run([str(python), "-I", "-c", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
 def validate(python, package, revision):
     probe = (
         "from pathlib import Path\n"
-        "import sys\n"
+        "import sys, sysconfig\n"
         "from kaillm.cli import payload_root\n"
         "root = payload_root()\n"
         f"if root != Path(sys.argv[1]) / '_runtime' or (root / {STAMP!r}).read_text().strip() != sys.argv[2]:\n"
         "    raise RuntimeError('The interpreter did not load the checkout runtime')\n"
+        "inc = Path(sysconfig.get_path('include') or '') / 'Python.h'\n"
+        "if not inc.is_file():\n"
+        "    raise RuntimeError(f'Installed venv Python is missing C development headers ({inc}); Triton requires Python.h')\n"
     )
     subprocess.run([str(python), "-IB", "-c", probe, str(package), revision], check=True)
     subprocess.run([str(python), "-IB", str(package / "_runtime/deployment/serve.py"), "--help"],
@@ -211,6 +225,12 @@ def install(project=PROJECT, archive=None, prefix=None):
     with install_lock(base):
         prepare_prefix(base, destination, revision)
         ready = owns_prefix(destination, READY, revision)
+        if ready and not _python_has_headers(python):
+            # Heal older venvs created from a headerless system Python (missing Python.h for Triton).
+            print("Rebuilding kaiLLM venv with standalone managed Python (Python.h headers missing)...", flush=True)
+            shutil.rmtree(destination / "venv", ignore_errors=True)
+            (destination / READY).unlink(missing_ok=True)
+            ready = False
         if not ready:
             with tempfile.TemporaryDirectory(prefix=".kaillm-bin-", dir=base) as scratch:
                 install_release(archive=archive, prefix=destination, bin_dir=Path(scratch))

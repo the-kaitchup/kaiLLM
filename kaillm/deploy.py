@@ -994,7 +994,8 @@ def _install_runtime(
             return existing
         raise RuntimeError("Linux installer install.sh not found in this checkout.")
     print("  Installing/verifying isolated kaiLLM Linux runtime (`bash install.sh`)...", flush=True)
-    subprocess.run(["bash", str(installer_sh)], cwd=str(project_root), check=True)
+    inst_env = {**os.environ, "UV_PYTHON_PREFERENCE": os.environ.get("UV_PYTHON_PREFERENCE", "only-managed")}
+    subprocess.run(["bash", str(installer_sh)], cwd=str(project_root), env=inst_env, check=True)
     return find_installed_kaillm()
 
 

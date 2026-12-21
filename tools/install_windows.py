@@ -174,7 +174,10 @@ def run_install(args: argparse.Namespace) -> int:
 
     if not venv_python(venv_dir).is_file():
         if uv:
-            subprocess.run([uv, "venv", "--python", args.python_version, str(venv_dir)], check=True)
+            subprocess.run(
+                [uv, "venv", "--python-preference", "only-managed", "--python", args.python_version, str(venv_dir)],
+                check=True,
+            )
         else:
             subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
 
