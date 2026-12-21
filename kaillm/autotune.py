@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 
 from . import cli
+from ._platform import IS_WINDOWS, available_host_ram_gib
 from .models import resolve_model, resolve_ple
 from .trust_me_bro import (
     DFLASH2_DEFAULT_MODEL,
@@ -97,37 +98,14 @@ def detect_available_host_ram_gib(
     cgroup_v1_cur: Path = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
     proc_meminfo: Path = Path("/proc/meminfo"),
 ) -> float | None:
-    """Detect available host RAM in GiB, respecting cgroup v2/v1 container limits."""
-    candidates: list[float] = []
-    # Check cgroup v2 first, then cgroup v1 (containers like Vast.ai often expose
-    # host /proc/meminfo while enforcing a smaller cgroup RAM ceiling).
-    for lim_p, cur_p in ((cgroup_v2_max, cgroup_v2_cur), (cgroup_v1_max, cgroup_v1_cur)):
-        try:
-            raw_lim = lim_p.read_text(encoding="utf-8").strip()
-            if raw_lim.isdigit():
-                lim_b = int(raw_lim)
-                # Ignore kernel sentinel "unlimited" values (>= 1 PiB)
-                if 0 < lim_b < (1 << 50):
-                    cur_b = 0
-                    if cur_p.is_file():
-                        raw_cur = cur_p.read_text(encoding="utf-8").strip()
-                        if raw_cur.isdigit():
-                            cur_b = int(raw_cur)
-                    candidates.append(max(0, lim_b - cur_b) / _GIB)
-        except OSError:
-            pass
-
-    try:
-        for line in proc_meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    candidates.append((int(parts[1]) * 1024) / _GIB)
-                    break
-    except OSError:
-        pass
-
-    return round(min(candidates), 2) if candidates else None
+    """Detect available host RAM in GiB (Linux cgroup v2/v1 + /proc/meminfo, Windows GlobalMemoryStatusEx)."""
+    return available_host_ram_gib(
+        cgroup_v2_max=cgroup_v2_max,
+        cgroup_v2_cur=cgroup_v2_cur,
+        cgroup_v1_max=cgroup_v1_max,
+        cgroup_v1_cur=cgroup_v1_cur,
+        proc_meminfo=proc_meminfo,
+    )
 
 
 def recommended_engram_pin(
@@ -1760,6 +1738,25 @@ def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 7
 def _stop_server(proc: subprocess.Popen, *, term_timeout_s: float = 20.0, kill_timeout_s: float = 30.0) -> None:
     if proc.poll() is not None:
         return
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=term_timeout_s,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except subprocess.TimeoutExpired:
+            pass
+        return
     pgid: int | None = None
     try:
         cand = os.getpgid(proc.pid)
@@ -2023,13 +2020,16 @@ def run_autotune(
             child_env = dict(os.environ)
             if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
                 child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
-            proc = subprocess.Popen(
-                serve_argv,
-                stdout=logf,
-                stderr=subprocess.STDOUT,
-                env=child_env,
-                start_new_session=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdout": logf,
+                "stderr": subprocess.STDOUT,
+                "env": child_env,
+            }
+            if IS_WINDOWS:
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(serve_argv, **popen_kwargs)
             try:
                 ok, err = _wait_for_health(base_url, proc)
                 if not ok:

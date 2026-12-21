@@ -53,6 +53,107 @@ def cache_root() -> Path:
     return Path.home() / ".cache"
 
 
+def config_root() -> Path:
+    """Return user config directory for kaiLLM (`~/.config/kaillm` or `%LOCALAPPDATA%\\kaillm`)."""
+    env_xdg = os.getenv("XDG_CONFIG_HOME")
+    if env_xdg:
+        return Path(env_xdg) / "kaillm"
+    if IS_WINDOWS:
+        local = os.getenv("LOCALAPPDATA")
+        if local:
+            return Path(local) / "kaillm"
+        return Path.home() / "AppData" / "Local" / "kaillm"
+    return Path.home() / ".config" / "kaillm"
+
+
+def models_root() -> Path:
+    """Return default local checkpoint download directory."""
+    env_dir = os.getenv("KAILLM_MODELS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if IS_WINDOWS:
+        local = os.getenv("LOCALAPPDATA")
+        if local:
+            return Path(local) / "kaillm" / "models"
+        return Path.home() / "AppData" / "Local" / "kaillm" / "models"
+    return cache_root() / "kaillm" / "models"
+
+
+def available_host_ram_gib(
+    *,
+    cgroup_v2_max: Path = Path("/sys/fs/cgroup/memory.max"),
+    cgroup_v2_cur: Path = Path("/sys/fs/cgroup/memory.current"),
+    cgroup_v1_max: Path = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    cgroup_v1_cur: Path = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    proc_meminfo: Path = Path("/proc/meminfo"),
+) -> float | None:
+    """Return available host RAM in GiB (Linux cgroup + /proc/meminfo, Windows GlobalMemoryStatusEx)."""
+    gib = float(2**30)
+    if IS_WINDOWS:
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullAvailPhys / gib, 2)
+        except (AttributeError, OSError):
+            return None
+        return None
+
+    candidates: list[float] = []
+    for lim_p, cur_p in ((cgroup_v2_max, cgroup_v2_cur), (cgroup_v1_max, cgroup_v1_cur)):
+        try:
+            raw_lim = lim_p.read_text(encoding="utf-8").strip()
+            if raw_lim.isdigit():
+                lim_b = int(raw_lim)
+                if 0 < lim_b < (1 << 50):
+                    cur_b = 0
+                    if cur_p.is_file():
+                        raw_cur = cur_p.read_text(encoding="utf-8").strip()
+                        if raw_cur.isdigit():
+                            cur_b = int(raw_cur)
+                    candidates.append(max(0, lim_b - cur_b) / gib)
+        except OSError:
+            pass
+    try:
+        for line in proc_meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    candidates.append((int(parts[1]) * 1024) / gib)
+                    break
+    except OSError:
+        pass
+    return round(min(candidates), 2) if candidates else None
+
+
+def enable_windows_ansi() -> bool:
+    """Enable VT100 ANSI escape processing on Windows 10/11 consoles (no-op on POSIX)."""
+    if not IS_WINDOWS:
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except (AttributeError, OSError):
+        return False
+
+
 def exec_or_run(command: list[str], environment: dict[str, str]) -> int:
     """Replace current process on POSIX (`os.execve`); run child cleanly on Windows.
 

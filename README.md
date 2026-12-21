@@ -184,7 +184,28 @@ kaiPTQ checkpoints require a compatible runtime.
 
 ## Install
 
-### Linux x86-64
+### One-Click Deployment (Windows & Linux)
+
+The fastest way to install kaiLLM, download the best model for your GPU, and start serving:
+
+- **Windows 10/11:** Double-click **`START-HERE.bat`** in File Explorer (or run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy`). Missing Python 3.12 is installed automatically for your user account without admin rights.
+- **Linux (x86-64 & DGX Spark):**
+  ```bash
+  git clone --branch feat/trust-me-bro-10-autotune https://github.com/the-kaitchup/kaiLLM.git
+  cd kaiLLM
+  ./setup.sh
+  ```
+- **Already installed:** Run `kaillm deploy` anytime (or `./setup.sh --check` / `START-HERE.bat --check` to preview recommendations without downloading).
+
+What the one-click installer does automatically:
+1. Detects your NVIDIA GPU, VRAM, host RAM, and disk space and matches the exact (or nearest) kaiLLM-optimized GPU profile.
+2. Prompts you to pick a model ranked strictly as **Chimachima (kaiPTQ) → Dondon (GGUF) → other public checkpoints**, automatically selecting the version that maximizes GPU memory utilization at **262k context** (or the largest context below 262k).
+3. Enables two options by default (both toggleable before starting):
+   - **`[x]` Auto-tune checkpoint** — optimizes kaiLLM (`--trust-me-bro`) for your exact `(GPU, model)` config (warns that full auto-tuning can take a few hours; results are cached for instant future launches).
+   - **`[x]` Consensus decoding** — enables zero-execution consensus with **`--consensus auto`**, automatically adjusting stream count `N` (`1..5`) to available KV cache memory.
+4. Installs the isolated runtime, downloads all required shards/Engram/drafter files (resumable), writes a standalone `run-kaillm.sh` / `run-kaillm.bat` launcher, and starts the OpenAI-compatible server on `http://127.0.0.1:8000/v1`.
+
+### Manual Linux x86-64 Install
 
 Install Python 3.9 or newer, a C++ compiler, and an NVIDIA driver compatible
 with CUDA 13.

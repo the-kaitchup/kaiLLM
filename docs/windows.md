@@ -15,7 +15,23 @@ This document describes how to install, build, and run **kaiLLM** natively on **
 
 ---
 
-## 2. Installation
+## 2. One-Click Deployment & Manual Installation
+
+### One-Click (Recommended)
+
+Double-click **`START-HERE.bat`** in File Explorer (or run from PowerShell):
+
+```powershell
+.\START-HERE.bat
+# Or preview GPU recommendations and planned command without modifying disk:
+.\START-HERE.bat --check
+# Or via install.ps1:
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
+```
+
+`START-HERE.bat` automatically installs 64-bit Python 3.12 (per-user via `winget` / `python.org`, no admin needed) if missing, detects your NVIDIA GPU and VRAM, recommends models in **Chimachima → Dondon → Public** order sized for **262k context** (or max below 262k), offers **Auto-tune** (checked by default, with a multi-hour time warning) and **Consensus** (checked by default, auto-adjusted `N`), downloads all model shards, writes a double-clickable `run-kaillm.bat`, and launches the server. Pass `--vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl` if PyPI lacks a prebuilt Windows vLLM wheel for your Python/CUDA version.
+
+### Manual PowerShell Installation
 
 Run from a PowerShell terminal (or an **x64 Native Tools Command Prompt for VS** so `cl.exe` is on `PATH`):
 

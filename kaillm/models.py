@@ -7,6 +7,7 @@ import re
 
 
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_SPLIT_GGUF_RE = re.compile(r"^(?P<prefix>.*)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$", re.IGNORECASE)
 
 
 def validate_filename(filename, suffixes=(".gguf",)):
@@ -85,4 +86,13 @@ def resolve_model(reference, *, filename=None, revision="main", dry_run=False):
             raise ValueError("This repository needs an explicit GGUF filename: "
                              "kaillm serve owner/repository:filename.gguf")
         filename = validate_filename(files[0])
-    return hf_hub_download(repo_id=repository, filename=filename, revision=revision)
+    first_path = hf_hub_download(repo_id=repository, filename=filename, revision=revision)
+    match = _SPLIT_GGUF_RE.match(filename)
+    if match is not None:
+        count = int(match["count"])
+        prefix = match["prefix"]
+        for shard_idx in range(1, count + 1):
+            shard_name = f"{prefix}-{shard_idx:05d}-of-{count:05d}.gguf"
+            if shard_name != filename:
+                hf_hub_download(repo_id=repository, filename=shard_name, revision=revision)
+    return first_path

@@ -1,0 +1,1175 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One-click Windows & Linux interactive deployment wizard for kaiLLM.
+
+Inspired by Strata (`START-HERE.bat` / `setup.sh`) and TensorFold (`start --check`):
+  1. Inspects local GPU(s), VRAM, host RAM, disk space, and CUDA/compiler toolchain.
+  2. Recommends models optimized for your GPU (or the nearest profile), strictly promoting:
+       Chimachima (kaiPTQ) -> Dondon (GGUF) -> other public checkpoints
+     and choosing the version maximizing GPU memory at 262k context (or max below 262k).
+  3. Presents interactive checkboxes with BOTH enabled by default:
+       [x] Auto-tune checkpoint for your exact GPU & model (warns it can take a few hours)
+       [x] Consensus decoding with auto-adjusted N based on available GPU memory
+  4. Installs/updates the isolated kaiLLM runtime (Linux `install.sh` or Windows `install_windows.py`).
+  5. Downloads all required model shards, Engram (--ple), and drafter files with resume support.
+  6. Runs optional auto-tuning, saves `~/.config/kaillm/deployment.json` (or `%LOCALAPPDATA%\\kaillm`),
+     writes one-click `run-kaillm.sh` / `run-kaillm.bat`, and starts the OpenAI-compatible server.
+
+Uses only the Python standard library so it works before any runtime venv exists.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from ._platform import (
+    IS_WINDOWS,
+    config_root,
+    enable_windows_ansi,
+    exec_or_run,
+    find_msvc_cl,
+    find_nvcc,
+    models_root,
+)
+from .catalog import (
+    MODEL_CATALOG,
+    TARGET_CONTEXT_TOKENS,
+    TIER_LABELS,
+    CheckpointEntry,
+    FitEvaluation,
+    HardwareProfile,
+    detect_hardware,
+    evaluate_checkpoint_fit,
+    find_checkpoint_by_id,
+    gpu_match_badge,
+    recommend_models,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEPLOYMENT_SCHEMA = "kaillm-deployment-v1"
+_GIB = float(2**30)
+_GB = float(10**9)
+
+
+class _Style:
+    def __init__(self, enabled: bool) -> None:
+        self.on = enabled
+
+    def _w(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.on else text
+
+    def bold(self, s: str) -> str:
+        return self._w("1", s)
+
+    def dim(self, s: str) -> str:
+        return self._w("2", s)
+
+    def cyan(self, s: str) -> str:
+        return self._w("36", s)
+
+    def green(self, s: str) -> str:
+        return self._w("32", s)
+
+    def yellow(self, s: str) -> str:
+        return self._w("33", s)
+
+    def red(self, s: str) -> str:
+        return self._w("31", s)
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if not sys.stdout.isatty():
+        return False
+    return enable_windows_ansi()
+
+
+def _fmt_ctx(tokens: int) -> str:
+    if tokens >= 262_144:
+        return "262k"
+    if tokens >= 1024 and tokens % 1024 == 0:
+        return f"{tokens // 1024}k"
+    return f"{tokens:,}"
+
+
+def _fmt_gb(num_bytes: int) -> str:
+    return f"{num_bytes / _GB:.1f} GB"
+
+
+def _fmt_gib(num_bytes: int) -> str:
+    return f"{num_bytes / _GIB:.1f} GiB"
+
+
+def deployment_config_path() -> Path:
+    return config_root() / "deployment.json"
+
+
+def load_saved_deployment(path: Path | None = None) -> dict[str, Any] | None:
+    cfg_path = path or deployment_config_path()
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("schema") == DEPLOYMENT_SCHEMA:
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def save_deployment(data: dict[str, Any], path: Path | None = None) -> Path:
+    cfg_path = path or deployment_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cfg_path)
+    return cfg_path
+
+
+def find_installed_kaillm(*, is_windows: bool | None = None) -> Path | None:
+    """Locate an installed `kaillm` executable/launcher across standard Linux & Windows paths."""
+    win = IS_WINDOWS if is_windows is None else is_windows
+    if win:
+        local = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        for cand in (
+            local / "kaillm/venv/Scripts/kaillm.exe",
+            local / "kaillm/bin/kaillm.cmd",
+        ):
+            if cand.is_file():
+                return cand
+        found = shutil.which("kaillm.exe") or shutil.which("kaillm.cmd") or shutil.which("kaillm")
+        return Path(found) if found else None
+
+    bin_dir = Path(os.environ.get("KAILLM_BIN_DIR") or (Path.home() / ".local/bin")).expanduser()
+    for cand in (
+        bin_dir / "kaillm",
+        Path.home() / ".local/share/kaillm/spark/bin/kaillm",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("kaillm")
+    return Path(found) if found else None
+
+
+def find_installed_python(kaillm_bin: Path | None = None, *, is_windows: bool | None = None) -> Path:
+    """Locate the Python interpreter belonging to an installed kaiLLM environment."""
+    win = IS_WINDOWS if is_windows is None else is_windows
+    if win:
+        local = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        cand = local / "kaillm/venv/Scripts/python.exe"
+        if cand.is_file():
+            return cand
+    elif kaillm_bin is not None and kaillm_bin.is_file():
+        try:
+            text = kaillm_bin.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("exec "):
+                    parts = shlex.split(line[5:])
+                    if parts:
+                        target = Path(parts[0])
+                        py = target.parent / "python"
+                        if py.is_file():
+                            return py
+        except OSError:
+            pass
+    return Path(sys.executable)
+
+
+def _hf_headers() -> dict[str, str]:
+    headers = {"User-Agent": "kaillm-oneclick-deploy/1.0"}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    return headers
+
+
+def _hf_resolve_url(repo_id: str, rel_path: str, revision: str = "main") -> str:
+    encoded = "/".join(urllib.parse.quote(part, safe="") for part in rel_path.split("/"))
+    return f"https://huggingface.co/{repo_id}/resolve/{revision}/{encoded}?download=true"
+
+
+def _list_hf_subdir_files(repo_id: str, subdir: str, revision: str = "main") -> list[tuple[str, int]]:
+    prefix = subdir.strip("/")
+    url = f"https://huggingface.co/api/models/{repo_id}/tree/{revision}/{urllib.parse.quote(prefix)}?recursive=true"
+    req = urllib.request.Request(url, headers=_hf_headers())
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+    out: list[tuple[str, int]] = []
+    for item in items:
+        if item.get("type") == "file" and item.get("path"):
+            out.append((str(item["path"]), int(item.get("size", 0) or 0)))
+    return out
+
+
+def _list_hf_repo_files(repo_id: str, revision: str = "main") -> list[tuple[str, int]]:
+    url = f"https://huggingface.co/api/models/{repo_id}/tree/{revision}?recursive=true"
+    req = urllib.request.Request(url, headers=_hf_headers())
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+    out: list[tuple[str, int]] = []
+    for item in items:
+        if item.get("type") == "file" and item.get("path"):
+            out.append((str(item["path"]), int(item.get("size", 0) or 0)))
+    return out
+
+
+def download_file_resumable(
+    url: str,
+    dest: Path,
+    *,
+    expected_size: int = 0,
+    label: str | None = None,
+    retries: int = 4,
+) -> Path:
+    """Resumable HTTPS download with HTTP Range support, atomic rename, and live progress bar."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and (expected_size <= 0 or dest.stat().st_size == expected_size):
+        print(f"  [cached] {label or dest.name} ({dest.stat().st_size / _GB:.2f} GB)", flush=True)
+        return dest
+
+    part = dest.with_name(dest.name + ".part")
+    name = label or dest.name
+
+    for attempt in range(1, retries + 1):
+        existing = part.stat().st_size if part.is_file() else 0
+        headers = _hf_headers()
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                if status == 206:
+                    mode = "ab"
+                    content_len = int(resp.headers.get("Content-Length", "0") or 0)
+                    total = existing + content_len if content_len > 0 else expected_size
+                else:
+                    mode = "wb"
+                    existing = 0
+                    content_len = int(resp.headers.get("Content-Length", "0") or 0)
+                    total = content_len if content_len > 0 else expected_size
+
+                written = existing
+                t0 = time.monotonic()
+                last_print = 0.0
+                with part.open(mode) as fh:
+                    while True:
+                        chunk = resp.read(2 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        written += len(chunk)
+                        now = time.monotonic()
+                        if now - last_print >= 0.4 or (total > 0 and written >= total):
+                            elapsed = max(now - t0, 1e-3)
+                            speed_mb = (written - existing) / elapsed / 1e6
+                            if total > 0:
+                                pct = min(100.0, 100.0 * written / total)
+                                eta_s = max(0.0, (total - written) / max(speed_mb * 1e6, 1.0))
+                                eta_str = f"{int(eta_s // 60)}m{int(eta_s % 60):02d}s" if eta_s >= 60 else f"{int(eta_s)}s"
+                                msg = f"\r  Downloading {name}: {pct:5.1f}% ({written / _GB:.2f}/{total / _GB:.2f} GB) {speed_mb:5.1f} MB/s ETA {eta_str}   "
+                            else:
+                                msg = f"\r  Downloading {name}: {written / _GB:.2f} GB ({speed_mb:5.1f} MB/s)   "
+                            sys.stdout.write(msg)
+                            sys.stdout.flush()
+                            last_print = now
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                if total > 0 and written < total:
+                    raise IOError(f"Short read for {name}: got {written} of {total} bytes")
+                part.replace(dest)
+                return dest
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            sys.stdout.write("\n")
+            if attempt >= retries:
+                raise RuntimeError(f"Failed downloading {name} after {retries} attempts: {exc}") from exc
+            wait_s = min(15, 2**attempt)
+            print(f"  [retry {attempt}/{retries}] {name}: {exc} (waiting {wait_s}s)...", flush=True)
+            time.sleep(wait_s)
+    return dest
+
+
+def download_checkpoint_bundle(
+    fit: FitEvaluation,
+    target_models_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, str | None]:
+    """Download all shards + optional PLE + optional drafter into `target_models_dir`."""
+    entry = fit.entry
+    model_dir = target_models_dir / entry.id
+
+    if entry.is_directory:
+        local_model = model_dir / entry.primary_file
+        local_tokenizer = (local_model / entry.tokenizer_subdir) if entry.tokenizer_subdir else None
+    else:
+        local_model = model_dir / Path(entry.primary_file).name
+        local_tokenizer = None
+
+    local_ple: Path | None = None
+    if entry.companion_ple is not None:
+        local_ple = target_models_dir / "shared" / Path(entry.companion_ple.path).name
+
+    local_dflash: Path | None = None
+    local_dspark: Path | None = None
+    if fit.use_dflash and entry.companion_drafter is not None:
+        slug = entry.companion_drafter.repo_id.split("/")[-1]
+        local_dflash = target_models_dir / "drafters" / slug
+    elif fit.use_dspark and entry.companion_drafter is not None:
+        local_dspark = model_dir / Path(entry.companion_drafter.path).name
+
+    result = {
+        "model_path": str(local_model),
+        "ple_path": str(local_ple) if local_ple else None,
+        "dflash_path": str(local_dflash) if local_dflash else None,
+        "dspark_path": str(local_dspark) if local_dspark else None,
+        "tokenizer_path": str(local_tokenizer) if local_tokenizer else None,
+    }
+    if dry_run:
+        return result
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if entry.is_directory:
+        files = _list_hf_subdir_files(entry.repo_id, entry.primary_file)
+        for rel_path, sz in files:
+            dest = model_dir / rel_path
+            download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, expected_size=sz, label=Path(rel_path).name)
+    else:
+        for rel_path in (entry.primary_file, *entry.extra_files):
+            dest = model_dir / Path(rel_path).name
+            download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, label=Path(rel_path).name)
+
+    if entry.companion_ple is not None and local_ple is not None:
+        download_file_resumable(
+            _hf_resolve_url(entry.companion_ple.repo_id, entry.companion_ple.path),
+            local_ple,
+            expected_size=entry.companion_ple.size_bytes,
+            label=local_ple.name,
+        )
+
+    if fit.use_dflash and entry.companion_drafter is not None and local_dflash is not None:
+        local_dflash.mkdir(parents=True, exist_ok=True)
+        for rel_path, sz in _list_hf_repo_files(entry.companion_drafter.repo_id):
+            dest = local_dflash / rel_path
+            download_file_resumable(
+                _hf_resolve_url(entry.companion_drafter.repo_id, rel_path),
+                dest,
+                expected_size=sz,
+                label=f"{local_dflash.name}/{rel_path}",
+            )
+
+    if fit.use_dspark and entry.companion_drafter is not None and local_dspark is not None:
+        download_file_resumable(
+            _hf_resolve_url(entry.companion_drafter.repo_id, entry.companion_drafter.path),
+            local_dspark,
+            label=local_dspark.name,
+        )
+
+    return result
+
+
+def build_serve_spec(
+    fit: FitEvaluation,
+    paths: dict[str, str | None],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    device: str = "0",
+    enable_consensus: bool = True,
+    consensus_n: str | int = "auto",
+    trust_me_bro_level: int | None = None,
+    hw: HardwareProfile | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build deterministic `kaillm serve` CLI arguments and runtime environment."""
+    entry = fit.entry
+    args: list[str] = [
+        "serve",
+        str(paths["model_path"]),
+        "--max-model-len", str(fit.target_context),
+        "--host", str(host),
+        "--port", str(port),
+        "--device", str(device),
+        "--served-model-name", "kaillm",
+    ]
+    if paths.get("ple_path"):
+        args.extend(["--ple", str(paths["ple_path"])])
+    if paths.get("tokenizer_path"):
+        args.extend(["--tokenizer", str(paths["tokenizer_path"])])
+    if fit.kv_mode and fit.kv_mode != "auto":
+        args.extend(["--kv-cache-dtype", fit.kv_mode])
+    if paths.get("dflash_path"):
+        args.extend(["--dflash", str(paths["dflash_path"]), "--spec-tokens", "3"])
+    elif paths.get("dspark_path"):
+        args.extend(["--dspark", str(paths["dspark_path"])])
+    if entry.architecture == "qwen4exp":
+        # Qwen4 GDN hybrid attention needs prefix caching disabled to avoid Mamba align-mode 1072-token pages.
+        args.append("--no-enable-prefix-caching")
+    if trust_me_bro_level is not None and int(trust_me_bro_level) > 0:
+        args.extend(["--trust-me-bro", str(int(trust_me_bro_level))])
+
+    env: dict[str, str] = {
+        "KAILLM_GDN_SINGLE_SLOT": "1",
+        "KAILLM_GGUF_MMA_MOE": "1",
+        "KAILLM_GGUF_DENSE_MMA": "1",
+        "KAILLM_ITQ_MMA_MOE": "1",
+        "KAILLM_ITQ_MMA_MIN_R": "1024",
+        "KAILLM_ITQ_GROUPED_MIN_R": "128",
+    }
+
+    if entry.architecture == "qwen4exp":
+        env.update({
+            "KAILLM_QWEN4_KV_SINK_TOKENS": "16",
+            "KAILLM_QWEN4_KV_RECENT_TOKENS": "64",
+            "KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL": "1",
+            "KAILLM_QWEN4_QSA_BUDGET": "2048",
+        })
+        if hw is not None and hw.host_ram_gib is not None and hw.host_ram_gib >= 110.0:
+            env["KAILLM_QWEN4_ENGRAM_PIN"] = "1"
+
+    eff_consensus_n = fit.auto_consensus_n if str(consensus_n).strip().lower() == "auto" else int(consensus_n)
+    if enable_consensus and eff_consensus_n >= 2:
+        args.extend([
+            "--consensus", str(consensus_n),
+            "--consensus-strategy", "critique",
+            "--consensus-portfolio", "canonical",
+            "--consensus-top-logprobs", "5",
+        ])
+        env.update({
+            "KAILLM_CONSENSUS_NO_MAJORITY": "1",
+            "KAILLM_CONSENSUS_CASCADE": "1",
+            "KAILLM_CONSENSUS_CASCADE_MODE": "tiered_inverted_band",
+            "KAILLM_CONSENSUS_TIER1_TOK": "12000",
+            "KAILLM_CONSENSUS_CASCADE_MAX_TOK": "36000",
+            "KAILLM_CONSENSUS_TIER3_TOK": "36000",
+            "KAILLM_CONSENSUS_RESCUE_CAP": "-1",
+            "KAILLM_CONSENSUS_CONCLUDE_ON_TRUNC": "1",
+            "KAILLM_CONSENSUS_LONG_AUDIT_FIX_ONLY": "1",
+            "KAILLM_CONSENSUS_LONG_AUDIT_MAX_CONF": "6.8",
+            "KAILLM_CONSENSUS_REASONING_AUDIT_CONF": "6.0",
+            "KAILLM_CONSENSUS_AUDIT_MODE": "dryrun",
+            "KAILLM_CONSENSUS_AUDIT_EFFORT": "medium",
+            "KAILLM_CONSENSUS_AUDIT_MAX_TOK": "8192",
+            "KAILLM_CONSENSUS_CODE_STRAGGLER": "1",
+            "KAILLM_CONSENSUS_CODE_AST_QUORUM": "0.0",
+            "KAILLM_CONSENSUS_CODE_JUDGE": "1",
+            "KAILLM_CONSENSUS_CODE_JUDGE_MODE": "dryrun_critique",
+            "KAILLM_CONSENSUS_CODE_JUDGE_EFFORT": "high",
+            "KAILLM_CONSENSUS_CODE_JUDGE_MAX_TOK": "16384",
+        })
+    return args, env
+
+
+def write_launch_script(
+    dest_dir: Path,
+    kaillm_exe: str,
+    serve_args: list[str],
+    serve_env: dict[str, str],
+    *,
+    model_label: str,
+    is_windows: bool | None = None,
+) -> Path:
+    """Write a standalone one-click launch script (`run-kaillm.bat` on Windows, `run-kaillm.sh` on Linux)."""
+    win = IS_WINDOWS if is_windows is None else is_windows
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if win:
+        script_path = dest_dir / "run-kaillm.bat"
+        lines = [
+            "@echo off",
+            f"rem One-click kaiLLM launcher for {model_label}",
+            "setlocal",
+            'set "PYTHONUTF8=1"',
+            f"title kaiLLM - {model_label}",
+        ]
+        for k, v in sorted(serve_env.items()):
+            lines.append(f'set "{k}={v}"')
+        quoted_args = " ".join(f'"{a}"' if (" " in a or ";" in a) else a for a in serve_args)
+        lines.append(f'"{kaillm_exe}" {quoted_args} %*')
+        lines.append("if errorlevel 1 pause")
+        script_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return script_path
+
+    script_path = dest_dir / "run-kaillm.sh"
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# One-click kaiLLM launcher for {model_label}",
+        "set -euo pipefail",
+    ]
+    for k, v in sorted(serve_env.items()):
+        lines.append(f"export {k}={shlex.quote(v)}")
+    quoted_cmd = " ".join(shlex.quote(a) for a in [kaillm_exe, *serve_args])
+    lines.append(f'exec {quoted_cmd} "$@"')
+    script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        script_path.chmod(0o755)
+    except OSError:
+        pass
+    return script_path
+
+
+def _install_runtime(
+    *,
+    project_root: Path,
+    vllm_wheel: str | None = None,
+    vllm_index: str | None = None,
+    vllm_no_deps: bool = False,
+    dry_run: bool = False,
+) -> Path | None:
+    """Install or update the isolated kaiLLM runtime using the platform-native installer."""
+    existing = find_installed_kaillm()
+    if dry_run:
+        return existing or (
+            Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "kaillm/bin/kaillm.cmd"
+            if IS_WINDOWS
+            else Path.home() / ".local/bin/kaillm"
+        )
+
+    if IS_WINDOWS:
+        installer = project_root / "tools/install_windows.py"
+        if not installer.is_file():
+            if existing is not None:
+                return existing
+            raise RuntimeError("Windows installer tools/install_windows.py not found in this checkout.")
+        cmd = [sys.executable, str(installer)]
+        if vllm_wheel:
+            cmd.extend(["--vllm-wheel", vllm_wheel])
+        if vllm_index:
+            cmd.extend(["--vllm-index", vllm_index])
+        if vllm_no_deps:
+            cmd.append("--vllm-no-deps")
+        print("  Installing kaiLLM Windows runtime (venv + PyTorch CUDA + Triton-Windows + runtime overlay)...", flush=True)
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(
+                "Windows runtime installation failed. If PyPI has no native Windows vLLM wheel for your Python/CUDA, "
+                "re-run with `--vllm-wheel <path-or-url-to-vllm-windows.whl>` (see docs/windows.md)."
+            )
+        return find_installed_kaillm()
+
+    installer_sh = project_root / "install.sh"
+    if not installer_sh.is_file():
+        if existing is not None:
+            return existing
+        raise RuntimeError("Linux installer install.sh not found in this checkout.")
+    print("  Installing/verifying isolated kaiLLM Linux runtime (`bash install.sh`)...", flush=True)
+    subprocess.run(["bash", str(installer_sh)], cwd=str(project_root), check=True)
+    return find_installed_kaillm()
+
+
+def _prompt_input(prompt: str, default: str = "") -> str:
+    try:
+        raw = input(prompt)
+    except EOFError:
+        return default
+    return raw.strip() if raw is not None else default
+
+
+def _render_banner(st: _Style) -> None:
+    print()
+    print(st.cyan("╔══════════════════════════════════════════════════════════════════════════╗"))
+    print(st.cyan("║") + st.bold("                 kaiLLM — One-Click Local Deployment                      ") + st.cyan("║"))
+    print(st.cyan("║") + "       Fast GGUF & kaiPTQ Inference · Auto-Tune · Consensus Decoding      " + st.cyan("║"))
+    print(st.cyan("╚══════════════════════════════════════════════════════════════════════════╝"))
+    print()
+
+
+def _render_hardware(hw: HardwareProfile, st: _Style) -> None:
+    vram_txt = (
+        f"{hw.total_vram_mib / 1024:.1f} GiB total"
+        + (f" ({hw.free_vram_mib / 1024:.1f} GiB free)" if hw.free_vram_mib is not None else "")
+        if hw.total_vram_mib is not None
+        else "Unified memory"
+    )
+    match_txt = (
+        f"{hw.matched_gpu_profile} (exact optimized profile)"
+        if hw.exact_gpu_match
+        else f"{hw.matched_gpu_profile} (nearest optimized profile)"
+    )
+    print(st.bold("[1/6] Hardware & Environment"))
+    print(f"  OS / Arch       : {hw.os_name} {hw.arch}")
+    print(f"  GPU             : {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}, {vram_txt})")
+    print(f"  Matched Profile : {st.green(match_txt)}")
+    if hw.host_ram_gib is not None:
+        print(f"  System RAM      : {hw.host_ram_gib:.1f} GiB available")
+    if hw.disk_free_gib is not None:
+        print(f"  Disk Free       : {hw.disk_free_gib:.1f} GiB")
+    nvcc = find_nvcc()
+    if IS_WINDOWS:
+        cl = find_msvc_cl()
+        print(f"  Windows Tools   : nvcc={'ok' if nvcc else 'missing (CUDA 13 needed)'}, MSVC cl.exe={'ok' if cl else 'missing (VS C++ Build Tools)'}")
+    else:
+        print(f"  CUDA Compiler   : {nvcc or 'bundled/auto'}")
+    print()
+
+
+def _render_model_table(recs: list[FitEvaluation], hw: HardwareProfile, st: _Style, *, expanded: bool = False) -> None:
+    title = "All Compatible Checkpoints" if expanded else "Recommended Models for Your GPU"
+    print(st.bold(f"[2/6] {title}"))
+    print(st.dim("  Priority: Chimachima (kaiPTQ) -> Dondon (GGUF) -> Public · Sized to maximize VRAM at 262k (or max below 262k)"))
+    print()
+    hdr = f"  {'#':>2}  {'Model':<16} {'Checkpoint':<29} {'Tier':<11} {'Weights':>8} {'Context':>8} {'KV':>5} {'Auto-N':>7}"
+    print(st.bold(hdr))
+    print("  " + "─" * 92)
+    for idx, ev in enumerate(recs, 1):
+        e = ev.entry
+        tier_short = {"chimachima": "Chimachima", "dondon": "Dondon", "public": "Public"}.get(e.tier, e.tier)
+        star = st.green("★") if idx == 1 else " "
+        ctx_s = _fmt_ctx(ev.target_context)
+        n_s = f"N={ev.auto_consensus_n}" if ev.auto_consensus_n >= 2 else "off"
+        kv_s = "bf16" if ev.kv_mode == "auto" else ev.kv_mode
+        line = f"  {idx:>2}{star} {e.family_name:<15} {e.variant_label:<29} {tier_short:<11} {_fmt_gb(e.vram_weight_bytes):>8} {ctx_s:>8} {kv_s:>5} {n_s:>7}"
+        print(line)
+        badge = gpu_match_badge(e, hw)
+        extra_bits = [badge, f"VRAM ~{_fmt_gib(ev.vram_used_bytes)} ({int(ev.vram_utilization * 100)}%)"]
+        if e.host_engram_bytes > 0:
+            extra_bits.append(f"+{_fmt_gb(e.host_engram_bytes)} host RAM Engram")
+        if ev.use_dflash:
+            extra_bits.append("DFlash2 spec")
+        elif ev.use_dspark:
+            extra_bits.append("DSpark spec")
+        print(st.dim("      " + " · ".join(extra_bits)))
+    print()
+
+
+def _prompt_model_choice(
+    hw: HardwareProfile,
+    st: _Style,
+    *,
+    max_context_cap: int,
+    non_interactive: bool,
+    requested_model: str | None,
+) -> FitEvaluation:
+    recs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
+    if not recs:
+        raise RuntimeError(
+            f"No catalog checkpoints fit {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}). "
+            "Check CUDA compute capability (7.5–12.1 supported) or pass a custom GGUF via `kaillm serve`."
+        )
+
+    if requested_model:
+        entry = find_checkpoint_by_id(requested_model)
+        if entry is None:
+            # Also match by family_id (uses promoted winner for that family)
+            for ev in recs:
+                if ev.entry.family_id.lower() == requested_model.strip().lower():
+                    return ev
+            # Match across all variants by substring
+            needle = requested_model.strip().lower()
+            all_evs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=True)
+            for ev in all_evs:
+                if needle in ev.entry.id.lower() or needle in ev.entry.variant_label.lower():
+                    return ev
+            raise ValueError(
+                f"Unknown catalog model {requested_model!r}. Run with `--check --all-variants` to list valid IDs."
+            )
+        ev = evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap)
+        if not ev.fits:
+            raise ValueError(f"Selected checkpoint {entry.id} does not fit your GPU: {ev.reason}")
+        return ev
+
+    expanded = False
+    current = recs
+    _render_model_table(current, hw, st, expanded=False)
+
+    if non_interactive:
+        print(f"  Auto-selected #1: {st.bold(current[0].entry.family_name + ' — ' + current[0].entry.variant_label)}\n")
+        return current[0]
+
+    while True:
+        hint = "[1]" if not expanded else "[1]"
+        toggle_txt = ", 'a' for all variants (incl. Dondon/Public)" if not expanded else ", 'r' for recommended view"
+        ans = _prompt_input(f"  Choose a model number (1-{len(current)}{toggle_txt}) {hint}: ", "1")
+        if ans == "":
+            return current[0]
+        low = ans.lower()
+        if low == "a" and not expanded:
+            expanded = True
+            current = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=True)
+            _render_model_table(current, hw, st, expanded=True)
+            continue
+        if low == "r" and expanded:
+            expanded = False
+            current = recs
+            _render_model_table(current, hw, st, expanded=False)
+            continue
+        if ans.isdigit():
+            idx = int(ans)
+            if 1 <= idx <= len(current):
+                return current[idx - 1]
+        print(st.yellow(f"  Please enter a number between 1 and {len(current)}, or 'a' to expand all variants."))
+
+
+def _prompt_options(
+    fit: FitEvaluation,
+    hw: HardwareProfile,
+    st: _Style,
+    *,
+    autotune_enabled: bool,
+    autotune_mode: str,
+    consensus_enabled: bool,
+    non_interactive: bool,
+) -> tuple[bool, str, bool]:
+    """Interactive checkboxes with Auto-tune (with multi-hour warning) & Consensus checked by default."""
+    auto_on = autotune_enabled
+    mode = autotune_mode
+    cons_on = consensus_enabled
+
+    def _print_boxes() -> None:
+        print(st.bold("[3/6] Deployment Options (both checked by default)"))
+        box_a = st.green("[x]") if auto_on else "[ ]"
+        box_c = st.green("[x]") if cons_on else "[ ]"
+        eta_txt = "typically 1–4 hours" if mode == "full" else "typically 20–60 minutes (full mode: 1–4 hours)"
+        print(f"  {box_a} 1. Auto-tune checkpoint for your exact GPU & model ({st.bold(mode)} mode)")
+        print("         Optimizes kaiLLM's speed/quality profile for this exact hardware + checkpoint.")
+        print(st.yellow(f"         WARNING: Auto-tuning can take a long time ({eta_txt})."))
+        print(st.dim("         Results are cached locally so all future launches start immediately."))
+        print()
+        if fit.auto_consensus_n >= 2:
+            n_desc = f"auto-adjusted N={fit.auto_consensus_n} streams for ~{fit.est_kv_tokens // 1000}k KV tokens"
+        else:
+            n_desc = "auto-disabled on this GPU (VRAM too tight for multi-stream KV; runs single-stream safely)"
+        print(f"  {box_c} 2. Consensus decoding ({st.bold(n_desc)})")
+        print("         Batches parallel streams with zero-execution critique & tiered cascade for higher accuracy;")
+        print("         N automatically adapts to available GPU memory at launch.")
+        print()
+
+    _print_boxes()
+    if non_interactive:
+        return auto_on, mode, cons_on
+
+    while True:
+        ans = _prompt_input(
+            "  Toggle options (1 = auto-tune, 2 = consensus, m = quick/full mode), or Enter to continue [Enter]: ",
+            "",
+        )
+        if ans == "":
+            return auto_on, mode, cons_on
+        tokens = [tok.strip().lower() for tok in ans.replace(",", " ").split() if tok.strip()]
+        changed = False
+        for tok in tokens:
+            if tok in ("1", "a", "autotune"):
+                auto_on = not auto_on
+                changed = True
+            elif tok in ("2", "c", "consensus"):
+                cons_on = not cons_on
+                changed = True
+            elif tok in ("m", "mode"):
+                mode = "quick" if mode == "full" else "full"
+                changed = True
+        if changed:
+            print()
+            _print_boxes()
+        else:
+            print(st.yellow("  Enter 1, 2, m, or press Enter to confirm."))
+
+
+def _run_autotune_step(
+    python_exe: Path,
+    paths: dict[str, str | None],
+    fit: FitEvaluation,
+    *,
+    device: str,
+    host: str,
+    port: int,
+    mode: str,
+    st: _Style,
+    dry_run: bool = False,
+) -> int | None:
+    """Run `kaillm autotune` for the selected checkpoint and return the winning `--trust-me-bro` level."""
+    print(st.bold("[5/6] Auto-Tuning Checkpoint for Your Exact Hardware"))
+    eta = "1–4 hours" if mode == "full" else "20–60 minutes"
+    print(st.yellow(f"  Note: Auto-tuning benchmarks candidate speed/quality levels and can take {eta}."))
+    print(st.dim("  Press Ctrl+C to skip auto-tuning and fall back to default serving.\n"))
+
+    # Use 73728 (8k+64k) cap for autotune matrix if model context >= 73728, else model's target context.
+    tune_ctx = min(fit.target_context, 73_728) if fit.target_context >= 73_728 else fit.target_context
+    cmd = [
+        str(python_exe), "-m", "kaillm.cli", "autotune",
+        str(paths["model_path"]),
+        "--device", str(device),
+        "--host", str(host),
+        "--port", str(port),
+        "--max-model-len", str(tune_ctx),
+        "--mode", str(mode),
+    ]
+    if paths.get("ple_path"):
+        cmd.extend(["--ple", str(paths["ple_path"])])
+    if paths.get("tokenizer_path"):
+        cmd.extend(["--tokenizer", str(paths["tokenizer_path"])])
+    if dry_run:
+        cmd.append("--dry-run")
+        print("  [dry-run] Would run:", " ".join(cmd))
+        return None
+
+    try:
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            print(st.yellow(f"  Warning: autotune exited with code {res.returncode}; continuing with safe default level 0."))
+            return None
+    except KeyboardInterrupt:
+        print(st.yellow("\n  Auto-tune skipped by user; continuing with default serving."))
+        return None
+
+    # Read winning level from cached autotune profile if present.
+    try:
+        probe = (
+            "import json, sys; from kaillm import autotune; "
+            "gpu = autotune.detect_gpu_profile(sys.argv[1]); "
+            "mod = autotune.detect_model_profile(sys.argv[2], ple=sys.argv[3] or None); "
+            "prof = autotune.load_profile(autotune.cache_path(gpu, mod)); "
+            "sel = autotune.select_best_level(prof) if prof else None; "
+            "print(sel['level'] if sel else '')"
+        )
+        out = subprocess.check_output(
+            [str(python_exe), "-c", probe, str(device), str(paths["model_path"]), str(paths.get("ple_path") or "")],
+            text=True,
+        ).strip()
+        if out.isdigit():
+            chosen = int(out)
+            print(st.green(f"  Auto-tune complete! Selected optimal --trust-me-bro level: L{chosen}\n"))
+            return chosen
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def _print_connect_guide(host: str, port: int, launcher_script: Path, st: _Style) -> None:
+    base_url = f"http://{host}:{port}/v1"
+    print(st.bold("Quick Connect (OpenAI-compatible API & Coding Agents)"))
+    print(f"  Endpoint        : {st.cyan(base_url)}")
+    print(f"  Model name      : {st.bold('kaillm')}")
+    print(f"  Re-launch later : {st.green(str(launcher_script))}")
+    print()
+    print(st.dim("  Test with curl:"))
+    print(f"    curl http://{host}:{port}/v1/chat/completions -H 'Content-Type: application/json' \\")
+    print('      -d \'{"model":"kaillm","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}\'')
+    print()
+    print(st.dim("  Coding agents (OpenCode / Continue / Cursor / Codex):"))
+    print(f"    OPENAI_BASE_URL={base_url}  OPENAI_API_KEY=local-kaillm  model=kaillm")
+    print()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="kaillm deploy",
+        description="One-click Windows/Linux hardware-aware installer, model selector, auto-tuner, and consensus launcher.",
+    )
+    ap.add_argument("--yes", "-y", action="store_true", help="Accept recommended defaults without interactive prompts")
+    ap.add_argument("--setup", action="store_true", help="Re-run interactive setup even if a saved deployment exists")
+    ap.add_argument("--check", "--dry-run", dest="dry_run", action="store_true",
+                    help="Inspect hardware, print recommendations and launch plan without installing or downloading")
+    ap.add_argument("--all-variants", action="store_true", help="Show all fitting checkpoints across all tiers during --check")
+    ap.add_argument("--no-start", action="store_true", help="Install, download, and write launcher without starting the server")
+    ap.add_argument("--skip-install", action="store_true", help="Skip runtime installation (use existing kaillm install)")
+    ap.add_argument("--model", help="Catalog checkpoint ID (e.g. qwen4-chimachima-q3_k_s) or family ID (e.g. qwen4-35b-a3b)")
+    ap.add_argument("--context", type=int, default=TARGET_CONTEXT_TOKENS,
+                    help="Maximum target context length (default: 262144)")
+    ap.add_argument("--autotune", action=argparse.BooleanOptionalAction, default=True,
+                    help="Run checkpoint auto-tuning for this exact GPU+model (checked by default; can take a few hours)")
+    ap.add_argument("--autotune-mode", choices=("quick", "full"), default="full",
+                    help="Auto-tune depth: full (8k/64k B=1..8, 1–4 hours, default) or quick (20–60 min)")
+    ap.add_argument("--consensus", action=argparse.BooleanOptionalAction, default=True,
+                    help="Enable consensus decoding with auto-adjusted N based on GPU memory (checked by default)")
+    ap.add_argument("--consensus-n", default="auto",
+                    help="Consensus stream count ('auto' by default, or explicit integer >= 1)")
+    ap.add_argument("--device", default="0", help="CUDA device ID(s) (default: 0)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8000, help="HTTP port (default: 8000)")
+    ap.add_argument("--models-dir", type=Path, default=None, help="Directory for downloaded model checkpoints")
+    ap.add_argument("--vllm-wheel", default=None, help="Windows: path/URL to native Windows vLLM wheel")
+    ap.add_argument("--vllm-index", default=None, help="Windows: extra pip index URL for Windows vLLM wheel")
+    ap.add_argument("--vllm-no-deps", action="store_true", help="Windows: pass --no-deps for vLLM wheel")
+    ap.add_argument("--json", dest="emit_json", action="store_true", help="With --check, output machine-readable JSON")
+    ap.add_argument("--simulate-gpu", default=None, help=argparse.SUPPRESS)
+    return ap
+
+
+def _parse_simulated_gpu(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("--simulate-gpu expects a JSON object")
+    return data
+
+
+def _launch_saved_profile(saved: dict[str, Any], st: _Style, *, no_start: bool) -> int:
+    label = f"{saved.get('family_name', '')} — {saved.get('variant_label', saved.get('checkpoint_id', ''))}"
+    launcher_script = Path(str(saved.get("launcher_script") or ""))
+    kaillm_exe = str(saved.get("kaillm_exe") or find_installed_kaillm() or "kaillm")
+    serve_args = list(saved.get("serve_args") or [])
+    serve_env = dict(saved.get("serve_env") or {})
+    host = str(saved.get("host") or "127.0.0.1")
+    port = int(saved.get("port") or 8000)
+
+    print(st.green(f"Using saved deployment: {label}"))
+    print(f"  Context : {_fmt_ctx(int(saved.get('target_context', TARGET_CONTEXT_TOKENS)))} | "
+          f"Consensus: {'on (' + str(saved.get('consensus_n', 'auto')) + ')' if saved.get('consensus_enabled') else 'off'} | "
+          f"Auto-tune: {'L' + str(saved['trust_me_bro_level']) if saved.get('trust_me_bro_level') is not None else 'default'}")
+    print(st.dim("  (Pass --setup to choose a different model or change options.)\n"))
+    _print_connect_guide(host, port, launcher_script, st)
+    if no_start:
+        return 0
+    full_env = {**os.environ, **serve_env}
+    return exec_or_run([kaillm_exe, *serve_args], full_env)
+
+
+def _resolve_requested_model(
+    hw: HardwareProfile,
+    *,
+    max_context_cap: int,
+    requested_model: str | None,
+    recs: list[FitEvaluation],
+) -> FitEvaluation | None:
+    if not recs:
+        return None
+    if not requested_model:
+        return recs[0]
+    entry = find_checkpoint_by_id(requested_model)
+    if entry is not None:
+        ev = evaluate_checkpoint_fit(entry, hw, max_context_cap=max_context_cap)
+        if not ev.fits:
+            raise ValueError(f"Selected checkpoint {entry.id} does not fit your GPU: {ev.reason}")
+        return ev
+    for ev in recs:
+        if ev.entry.family_id.lower() == requested_model.strip().lower():
+            return ev
+    needle = requested_model.strip().lower()
+    for ev in recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=True):
+        if needle in ev.entry.id.lower() or needle in ev.entry.variant_label.lower():
+            return ev
+    raise ValueError(
+        f"Unknown catalog model {requested_model!r}. Run with `--check --all-variants` to list valid IDs."
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    st = _Style(_use_color() and not args.emit_json)
+    non_interactive = bool(args.yes or args.dry_run or not sys.stdin.isatty())
+
+    # Strata-style fast-path on repeat runs when a valid saved deployment exists.
+    saved = load_saved_deployment()
+    if (
+        saved is not None
+        and not args.setup
+        and not args.dry_run
+        and not args.model
+        and Path(str(saved.get("model_path") or "")).exists()
+    ):
+        _render_banner(st)
+        if non_interactive:
+            return _launch_saved_profile(saved, st, no_start=args.no_start)
+        label = f"{saved.get('family_name', '')} ({saved.get('variant_label', '')})"
+        ans = _prompt_input(f"Saved setup found: {label}. Press Enter to start, or 's' to reconfigure [Enter]: ", "")
+        if ans.lower() not in ("s", "setup", "reconfigure"):
+            return _launch_saved_profile(saved, st, no_start=args.no_start)
+
+    if not args.emit_json:
+        _render_banner(st)
+
+    target_models_dir = (args.models_dir or models_root()).expanduser().resolve()
+    gpu_override = _parse_simulated_gpu(args.simulate_gpu)
+    try:
+        hw = detect_hardware(device=args.device, models_dir=target_models_dir, gpu_override=gpu_override)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(st.red(f"Error detecting NVIDIA GPU: {exc}"), file=sys.stderr)
+        print("Ensure an NVIDIA driver is installed and `nvidia-smi` is on PATH.", file=sys.stderr)
+        return 2
+
+    if args.dry_run and args.emit_json:
+        recs = recommend_models(hw, max_context_cap=args.context, include_all_variants=args.all_variants)
+        promoted = recommend_models(hw, max_context_cap=args.context, include_all_variants=False)
+        chosen = _resolve_requested_model(
+            hw, max_context_cap=args.context, requested_model=args.model, recs=promoted
+        )
+        plan: dict[str, Any] = {
+            "schema": DEPLOYMENT_SCHEMA,
+            "hardware": hw.to_dict(),
+            "recommendations": [r.to_dict() for r in recs],
+            "defaults": {
+                "autotune": bool(args.autotune),
+                "autotune_mode": args.autotune_mode,
+                "autotune_warning": "Auto-tuning can take a few hours (cached for future runs).",
+                "consensus": bool(args.consensus),
+                "consensus_n": args.consensus_n,
+            },
+        }
+        if chosen is not None:
+            paths = download_checkpoint_bundle(chosen, target_models_dir, dry_run=True)
+            s_args, s_env = build_serve_spec(
+                chosen,
+                paths,
+                host=args.host,
+                port=args.port,
+                device=args.device,
+                enable_consensus=bool(args.consensus),
+                consensus_n=args.consensus_n,
+                hw=hw,
+            )
+            plan["selected"] = chosen.to_dict()
+            plan["planned_paths"] = paths
+            plan["planned_serve_args"] = s_args
+            plan["planned_serve_env"] = s_env
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    _render_hardware(hw, st)
+
+    if args.dry_run and args.all_variants:
+        all_recs = recommend_models(hw, max_context_cap=args.context, include_all_variants=True)
+        _render_model_table(all_recs, hw, st, expanded=True)
+        return 0
+
+    chosen = _prompt_model_choice(
+        hw,
+        st,
+        max_context_cap=args.context,
+        non_interactive=non_interactive,
+        requested_model=args.model,
+    )
+
+    if chosen.warnings:
+        for w in chosen.warnings:
+            print(st.yellow(f"  Note: {w}"))
+        print()
+
+    autotune_on, autotune_mode, consensus_on = _prompt_options(
+        chosen,
+        hw,
+        st,
+        autotune_enabled=bool(args.autotune),
+        autotune_mode=args.autotune_mode,
+        consensus_enabled=bool(args.consensus),
+        non_interactive=non_interactive,
+    )
+
+    # Step 4: Install / verify runtime
+    print(st.bold("[4/6] Runtime & Checkpoint Preparation"))
+    if args.skip_install:
+        kaillm_bin = find_installed_kaillm() or Path("kaillm")
+        print(f"  Using existing kaiLLM installation: {kaillm_bin}")
+    else:
+        kaillm_bin = _install_runtime(
+            project_root=PROJECT_ROOT,
+            vllm_wheel=args.vllm_wheel,
+            vllm_index=args.vllm_index,
+            vllm_no_deps=bool(args.vllm_no_deps),
+            dry_run=args.dry_run,
+        ) or Path("kaillm")
+
+    paths = download_checkpoint_bundle(chosen, target_models_dir, dry_run=args.dry_run)
+    print()
+
+    # Step 5: Optional Auto-Tune
+    tmb_level: int | None = None
+    if autotune_on:
+        py_exe = find_installed_python(kaillm_bin)
+        tmb_level = _run_autotune_step(
+            py_exe,
+            paths,
+            chosen,
+            device=args.device,
+            host=args.host,
+            port=args.port,
+            mode=autotune_mode,
+            st=st,
+            dry_run=args.dry_run,
+        )
+    else:
+        print(st.dim("[5/6] Auto-tune skipped (unchecked).\n"))
+
+    # Step 6: Build serve command, write one-click launcher & saved profile
+    serve_args, serve_env = build_serve_spec(
+        chosen,
+        paths,
+        host=args.host,
+        port=args.port,
+        device=args.device,
+        enable_consensus=consensus_on,
+        consensus_n=args.consensus_n,
+        trust_me_bro_level=tmb_level,
+        hw=hw,
+    )
+
+    print(st.bold("[6/6] Launch Configuration"))
+    print(f"  Model     : {chosen.entry.family_name} — {chosen.entry.variant_label} ({TIER_LABELS.get(chosen.entry.tier, chosen.entry.tier)})")
+    print(f"  Context   : {_fmt_ctx(chosen.target_context)} ({chosen.target_context:,} tokens) | KV: {chosen.kv_mode}")
+    print(f"  Consensus : {'enabled (' + str(args.consensus_n) + f' -> N={chosen.auto_consensus_n})' if (consensus_on and chosen.auto_consensus_n >= 2) else 'off'}")
+    print(f"  Auto-tune : {'enabled (' + autotune_mode + (f', L{tmb_level}' if tmb_level is not None else '') + ')' if autotune_on else 'off'}")
+    print(f"  Command   : {kaillm_bin} {' '.join(serve_args)}\n")
+
+    if args.dry_run:
+        print(st.green("Dry-run complete (no files written, no model downloaded)."))
+        return 0
+
+    script_dir = PROJECT_ROOT if (PROJECT_ROOT / "pyproject.toml").is_file() else config_root()
+    launcher_script = write_launch_script(
+        script_dir,
+        str(kaillm_bin),
+        serve_args,
+        serve_env,
+        model_label=f"{chosen.entry.family_name} {chosen.entry.variant_label}",
+    )
+
+    profile_record = {
+        "schema": DEPLOYMENT_SCHEMA,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "checkpoint_id": chosen.entry.id,
+        "family_id": chosen.entry.family_id,
+        "family_name": chosen.entry.family_name,
+        "variant_label": chosen.entry.variant_label,
+        "tier": chosen.entry.tier,
+        "target_context": chosen.target_context,
+        "kv_mode": chosen.kv_mode,
+        "autotune_enabled": autotune_on,
+        "autotune_mode": autotune_mode,
+        "trust_me_bro_level": tmb_level,
+        "consensus_enabled": bool(consensus_on and chosen.auto_consensus_n >= 2),
+        "consensus_n": args.consensus_n,
+        "auto_consensus_n": chosen.auto_consensus_n,
+        "model_path": paths["model_path"],
+        "ple_path": paths["ple_path"],
+        "dflash_path": paths["dflash_path"],
+        "dspark_path": paths["dspark_path"],
+        "kaillm_exe": str(kaillm_bin),
+        "launcher_script": str(launcher_script),
+        "host": args.host,
+        "port": args.port,
+        "serve_args": serve_args,
+        "serve_env": serve_env,
+        "hardware": hw.to_dict(),
+    }
+    saved_path = save_deployment(profile_record)
+    print(st.dim(f"  Saved profile  : {saved_path}"))
+    print(st.dim(f"  Launcher script: {launcher_script}\n"))
+
+    _print_connect_guide(args.host, args.port, launcher_script, st)
+
+    if args.no_start:
+        print(st.green(f"Deployment ready! Start anytime with: {launcher_script}"))
+        return 0
+
+    print(st.green("Starting kaiLLM server (Ctrl+C to stop)..."))
+    print(st.dim("  First start compiles GPU CUDA kernels for your exact architecture (~3–10 min once; cached for fast future launches).\n"), flush=True)
+    full_env = {**os.environ, **serve_env}
+    return exec_or_run([str(kaillm_bin), *serve_args], full_env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -196,17 +196,110 @@ def _has_flag(forwarded: list[str], name: str) -> bool:
 
 
 def _consensus_streams(forwarded: list[str]) -> int:
-    """Return requested --consensus stream count from forwarded flags (0 if disabled)."""
+    """Return requested --consensus stream count from forwarded flags (0 if disabled or auto-unresolved)."""
     for i, item in enumerate(forwarded):
         if item == "--consensus":
-            if i + 1 < len(forwarded) and forwarded[i + 1].isdigit():
-                return int(forwarded[i + 1])
+            if i + 1 < len(forwarded):
+                nxt = forwarded[i + 1].strip().lower()
+                if nxt.isdigit():
+                    return int(nxt)
+                if nxt == "auto":
+                    return 0
             return 5
         if item.startswith("--consensus="):
-            raw = item.split("=", 1)[1]
+            raw = item.split("=", 1)[1].strip().lower()
             if raw.isdigit():
                 return int(raw)
+            if raw == "auto":
+                return 0
     return 0
+
+
+def _has_consensus_auto(forwarded: list[str]) -> bool:
+    for i, item in enumerate(forwarded):
+        if item == "--consensus" and i + 1 < len(forwarded) and forwarded[i + 1].strip().lower() == "auto":
+            return True
+        if item.startswith("--consensus=") and item.split("=", 1)[1].strip().lower() == "auto":
+            return True
+    return False
+
+
+def _replace_consensus_arg(forwarded: list[str], n: int) -> list[str]:
+    """Replace `--consensus auto` with `--consensus <N>` (or strip it when N <= 1)."""
+    out: list[str] = []
+    i = 0
+    while i < len(forwarded):
+        item = forwarded[i]
+        if item == "--consensus" and i + 1 < len(forwarded) and forwarded[i + 1].strip().lower() == "auto":
+            if n >= 2:
+                out.extend(["--consensus", str(n)])
+            i += 2
+            continue
+        if item.startswith("--consensus=") and item.split("=", 1)[1].strip().lower() == "auto":
+            if n >= 2:
+                out.extend(["--consensus", str(n)])
+            i += 1
+            continue
+        out.append(item)
+        i += 1
+    return out
+
+
+def compute_auto_consensus_n(
+    kv_bytes: int,
+    kv_bytes_per_token: float | None,
+    max_model_len: int,
+    *,
+    architecture: str | None = None,
+    fixed_kv_bytes: int = 384 * _MIB,
+) -> tuple[int, int]:
+    """Choose consensus stream count N in [1..5] from available KV cache memory.
+
+    Returns ``(n_streams, estimated_kv_tokens)``. ``n_streams == 1`` means available KV
+    headroom is too tight for multi-stream consensus and consensus should be disabled.
+    """
+    usable_kv = max(0, int(kv_bytes) - int(fixed_kv_bytes))
+    if kv_bytes_per_token and kv_bytes_per_token > 0:
+        est_kv_tokens = int(usable_kv // kv_bytes_per_token)
+    else:
+        est_kv_tokens = int(usable_kv // 32768)
+
+    if kv_bytes < _GIB or est_kv_tokens < 48_000:
+        # Allow small-context models (e.g., LFM3 at 32k) when KV holds >= 2x full context.
+        if max_model_len <= 32768 and kv_bytes >= _GIB and est_kv_tokens >= int(2.0 * max_model_len):
+            pass
+        else:
+            return 1, est_kv_tokens
+
+    if max_model_len <= 65536:
+        ratio = est_kv_tokens / max(float(max_model_len), 1.0)
+        if ratio >= 6.0 and kv_bytes >= 3 * _GIB:
+            n = 5
+        elif ratio >= 4.0 and kv_bytes >= 2 * _GIB:
+            n = 4
+        elif ratio >= 2.5 and kv_bytes >= int(1.5 * _GIB):
+            n = 3
+        elif ratio >= 1.5 and kv_bytes >= _GIB:
+            n = 2
+        else:
+            n = 1
+    else:
+        if est_kv_tokens >= 900_000 and kv_bytes >= 8 * _GIB:
+            n = 5
+        elif est_kv_tokens >= 500_000 and kv_bytes >= int(4.5 * _GIB):
+            n = 4
+        elif est_kv_tokens >= 200_000 and kv_bytes >= 2 * _GIB:
+            n = 3
+        elif est_kv_tokens >= 64_000 and kv_bytes >= _GIB:
+            n = 2
+        else:
+            n = 1
+
+    # Guard per-stream recurrent state on Qwen4 (single-slot FP32 GDN ~300 MiB/seq).
+    if architecture == "qwen4exp" and n > 2:
+        max_by_gdn = max(2, int((kv_bytes * 0.45) // (300 * _MIB)))
+        n = min(n, max_by_gdn)
+    return max(1, min(5, n)), est_kv_tokens
 
 
 def _align_up(value: int, step: int) -> int:
@@ -544,6 +637,8 @@ def _auto_kv_cache_bytes(
             overhead = int(1.1 * _GIB) * stages
         elif effective_per_gpu <= 16 * _GIB:
             overhead = int(1.8 * _GIB) * stages
+        elif arch == "qwen4exp" and (_flag_value(forwarded, "--dflash") or (_flag_value(forwarded, "--spec-method") or "").lower() == "dflash"):
+            overhead = max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
         else:
             overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
 
@@ -617,7 +712,8 @@ def _auto_kv_cache_bytes(
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
         ) + spec_vram
-        available_kv = _align_down(budget_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
+        weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method == "dflash") else 1.08
+        available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
 
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
@@ -802,6 +898,16 @@ def parser():
     tune.add_argument("--render-only", action="store_true", help="Render cached profile tables without benchmarking")
     tune.add_argument("--dry-run", action="store_true", help="Inspect hardware/model + candidate ladder without running GPU benchmarks")
     tune.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
+
+    deploy = commands.add_parser(
+        "deploy",
+        help="Interactive one-click GPU-aware model selector, downloader, auto-tuner, and consensus launcher",
+    )
+    deploy.add_argument("--yes", "-y", action="store_true", help="Accept recommended GPU defaults without prompts")
+    deploy.add_argument("--setup", action="store_true", help="Re-run interactive setup even if a saved profile exists")
+    deploy.add_argument("--check", "--dry-run", dest="dry_run", action="store_true",
+                        help="Inspect hardware and recommended models without downloading or starting")
+    deploy.add_argument("--no-start", action="store_true", help="Prepare environment, model, and scripts without starting the server")
     return result
 
 
@@ -871,6 +977,43 @@ def prepare_serve(args, forwarded):
             avail_note = f" from {eff_mib * _MIB * world_size / _GIB:.1f} GiB available VRAM"
         print(f"kaiLLM: auto-sized --kv-cache-memory-bytes to {kv / _GIB:.2f} GiB{avail_note} "
               f"(max-model-len {args.max_model_len})", file=sys.stderr)
+    if _has_consensus_auto(forwarded):
+        est_bpt = None
+        est_arch = None
+        m_path = Path(model)
+        if m_path.is_file():
+            md_c = _read_gguf_kv_header(m_path)
+            est_arch = md_c.get("general.architecture")
+            kv_est = _estimate_kv_bytes(m_path, args.max_model_len, has_dspark=_has_flag(forwarded, "--dspark"))
+            if kv_est is not None:
+                est_bpt = max(1.0, (kv_est[0] - 384 * _MIB) / max(args.max_model_len, 1))
+        elif m_path.is_dir() and (m_path / "config.json").is_file():
+            kv_est, est_arch = _estimate_humming_kv_bytes(m_path, args.max_model_len)
+            if kv_est is not None:
+                est_bpt = max(1.0, (kv_est[0] - 384 * _MIB) / max(args.max_model_len, 1))
+        if est_arch == "qwen4exp" and est_bpt is not None:
+            kv_dtype_c = (_flag_value(forwarded, "--kv-cache-dtype") or "auto").lower()
+            kv_mode_c = normalize_kv_mode(kv_dtype_c, capability=capability) if kv_dtype_c not in ("auto", "bf16", "bfloat16", "fp16", "float16", "half") else "bf16"
+            if kv_mode_c != "bf16":
+                cal_factors = {"k8v4": 0.40, "tq4": 0.26, "tq35": 0.23, "tq3": 0.20, "k4v2": 0.22, "tq25": 0.17}
+                est_bpt *= cal_factors.get(kv_mode_c, estimate_qwen4_kv_factor(kv_mode_c, capability=capability))
+        auto_n, est_kv_tok = compute_auto_consensus_n(
+            kv * world_size, est_bpt, args.max_model_len, architecture=est_arch
+        )
+        forwarded = _replace_consensus_arg(forwarded, auto_n)
+        if not args.dry_run:
+            if auto_n >= 2:
+                print(
+                    f"kaiLLM: auto-adjusted --consensus N={auto_n} "
+                    f"(~{est_kv_tok:,} KV tokens in {kv * world_size / _GIB:.2f} GiB KV cache)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"kaiLLM: auto-disabled --consensus (only ~{est_kv_tok:,} KV tokens in "
+                    f"{kv * world_size / _GIB:.2f} GiB KV cache; running single-stream to avoid OOM)",
+                    file=sys.stderr,
+                )
     effective_max_num_seqs = max(args.max_num_seqs, _consensus_streams(forwarded))
     command = [sys.executable, str(launcher), model,
                "--max-num-seqs", str(effective_max_num_seqs),
@@ -993,6 +1136,12 @@ def main(argv=None):
             from . import autotune
 
             return autotune.run_autotune_cli(args, forwarded)
+        if args.command == "deploy":
+            from . import deploy
+
+            # Forward full raw argv after 'deploy' so `kaillm deploy` supports every wizard flag cleanly.
+            sub_idx = raw_argv.index("deploy") + 1 if "deploy" in raw_argv else 1
+            return deploy.main(raw_argv[sub_idx:])
         if getattr(args, "autotune", False):
             from . import autotune
 

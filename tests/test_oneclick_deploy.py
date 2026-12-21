@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for one-click Windows/Linux deployment, GPU-aware catalog, and auto Consensus N."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+PROJECT = Path(__file__).resolve().parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+
+from kaillm import catalog, cli, deploy, models  # noqa: E402
+
+
+class OneClickDeployTests(unittest.TestCase):
+    def _hw(self, name: str, cap: str, vram_mib: int | None, ram_gib: float = 64.0) -> catalog.HardwareProfile:
+        with mock.patch.object(catalog, "available_host_ram_gib", return_value=ram_gib):
+            return catalog.detect_hardware(
+                gpu_override={"name": name, "compute_capability": cap, "total_memory_MiB": vram_mib}
+            )
+
+    def test_rtx3090_promotes_chimachima_and_maximizes_vram_at_262k(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        self.assertEqual(hw.matched_gpu_profile, "RTX 3090")
+        self.assertTrue(hw.exact_gpu_match)
+        recs = catalog.recommend_models(hw)
+        by_fam = {r.entry.family_id: r for r in recs}
+
+        # Qwen4-35B-A3B: Chimachima Q3_K_S (17.85 GB) maximizes 24 GB VRAM at full 262k context!
+        q4 = by_fam["qwen4-35b-a3b"]
+        self.assertEqual(q4.entry.tier, "chimachima")
+        self.assertEqual(q4.entry.id, "qwen4-chimachima-q3_k_s")
+        self.assertEqual(q4.target_context, 262_144)
+        self.assertEqual(q4.auto_consensus_n, 3)
+        self.assertTrue(q4.use_dflash)
+
+        # Inkling 2 Mini: Chimachima Q3_K_M (12.0 GB) at 262k
+        ink = by_fam["inkling-2-mini"]
+        self.assertEqual(ink.entry.tier, "chimachima")
+        self.assertEqual(ink.entry.id, "inkling-chimachima-q3_k_m")
+        self.assertEqual(ink.target_context, 262_144)
+        self.assertGreaterEqual(ink.auto_consensus_n, 3)
+
+    def test_rtx3060_12gb_maximizes_context_below_262k_without_oom(self):
+        hw = self._hw("NVIDIA GeForce RTX 3060", "8.6", 12288)
+        recs = catalog.recommend_models(hw)
+        by_fam = {r.entry.family_id: r for r in recs}
+        q4 = by_fam["qwen4-35b-a3b"]
+        self.assertEqual(q4.entry.tier, "chimachima")
+        self.assertEqual(q4.entry.id, "qwen4-chimachima-iq2_xxs")
+        self.assertGreaterEqual(q4.target_context, 16_384)
+        self.assertLess(q4.target_context, 262_144)
+        # Tight 12 GB GPU auto-disables multi-stream consensus (N=1) to prevent OOM
+        self.assertEqual(q4.auto_consensus_n, 1)
+
+    def test_rtx5090_and_pro6000_tier_promotion_chimachima_then_dondon_then_public(self):
+        hw_5090 = self._hw("NVIDIA GeForce RTX 5090", "12.0", 32768)
+        recs_5090 = {r.entry.family_id: r for r in catalog.recommend_models(hw_5090)}
+        self.assertEqual(recs_5090["qwen4-35b-a3b"].entry.tier, "chimachima")
+        self.assertEqual(recs_5090["qwen4-35b-a3b"].auto_consensus_n, 5)
+
+        # RTX PRO 6000 96 GB: Hy4 Flash has NO Chimachima -> must promote Dondon (largest fitting at 262k)
+        hw_pro = self._hw("NVIDIA RTX PRO 6000 Blackwell", "12.0", 98304, ram_gib=256.0)
+        recs_pro = {r.entry.family_id: r for r in catalog.recommend_models(hw_pro)}
+        hy4 = recs_pro["hy4-flash"]
+        self.assertEqual(hy4.entry.tier, "dondon")
+        self.assertEqual(hy4.entry.id, "hy4-dondon-q3_k_xxs")
+        self.assertEqual(hy4.target_context, 262_144)
+
+        # Synthetic fallback to public when neither chimachima nor dondon exists
+        public_only = (
+            catalog.CheckpointEntry(
+                id="toy-pub-large", family_id="toy", family_name="Toy", family_description="Toy",
+                variant_label="Public Large", tier="public", architecture="lfm3",
+                repo_id="org/toy", primary_file="toy-lg.gguf",
+                vram_weight_bytes=int(10 * 1e9), disk_bytes=int(10 * 1e9),
+                native_context_len=262_144, supported_capabilities=("8.6",),
+            ),
+            catalog.CheckpointEntry(
+                id="toy-pub-small", family_id="toy", family_name="Toy", family_description="Toy",
+                variant_label="Public Small", tier="public", architecture="lfm3",
+                repo_id="org/toy", primary_file="toy-sm.gguf",
+                vram_weight_bytes=int(4 * 1e9), disk_bytes=int(4 * 1e9),
+                native_context_len=262_144, supported_capabilities=("8.6",),
+            ),
+        )
+        hw_3090 = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        with mock.patch.object(catalog, "MODEL_CATALOG", public_only):
+            toy_recs = catalog.recommend_models(hw_3090)
+        self.assertEqual(len(toy_recs), 1)
+        self.assertEqual(toy_recs[0].entry.id, "toy-pub-large")
+        self.assertEqual(toy_recs[0].entry.tier, "public")
+
+    def test_nearest_gpu_match_for_unlisted_gpu(self):
+        hw = self._hw("NVIDIA GeForce RTX 4080 SUPER", "8.9", 16384)
+        self.assertFalse(hw.exact_gpu_match)
+        self.assertIn(hw.matched_gpu_profile, ("RTX 5070 Ti", "RTX 5080"))
+        recs = catalog.recommend_models(hw)
+        self.assertTrue(any(r.entry.family_id == "qwen4-35b-a3b" for r in recs))
+
+    def test_dgx_spark_gb10_only_recommends_supported_inkling(self):
+        hw = self._hw("NVIDIA GB10", "12.1", None, ram_gib=128.0)
+        recs = catalog.recommend_models(hw)
+        self.assertEqual([r.entry.family_id for r in recs], ["inkling-2-mini"])
+        self.assertEqual(recs[0].entry.tier, "chimachima")
+
+    def test_auto_consensus_n_scales_with_kv_memory(self):
+        bpt = 9_000.0
+        n_tiny, _ = cli.compute_auto_consensus_n(int(0.8 * 2**30), bpt, 262_144, architecture="qwen4exp")
+        n_tight, _ = cli.compute_auto_consensus_n(int(1.4 * 2**30), bpt, 262_144, architecture="qwen4exp")
+        n_med, _ = cli.compute_auto_consensus_n(int(3.0 * 2**30), bpt, 262_144, architecture="qwen4exp")
+        n_hi, _ = cli.compute_auto_consensus_n(int(6.0 * 2**30), bpt, 262_144, architecture="qwen4exp")
+        n_max, _ = cli.compute_auto_consensus_n(int(12.0 * 2**30), bpt, 262_144, architecture="qwen4exp")
+        self.assertEqual(n_tiny, 1)
+        self.assertEqual(n_tight, 2)
+        self.assertEqual(n_med, 3)
+        self.assertEqual(n_hi, 4)
+        self.assertEqual(n_max, 5)
+
+    def test_cli_replaces_consensus_auto_flag(self):
+        self.assertTrue(cli._has_consensus_auto(["--consensus", "auto"]))
+        self.assertTrue(cli._has_consensus_auto(["--consensus=auto"]))
+        self.assertEqual(cli._replace_consensus_arg(["--foo", "--consensus", "auto", "--bar"], 4),
+                         ["--foo", "--consensus", "4", "--bar"])
+        self.assertEqual(cli._replace_consensus_arg(["--consensus=auto", "--bar"], 1), ["--bar"])
+
+    def test_defaults_both_autotune_and_consensus_checked_with_hours_warning(self):
+        ap = deploy.build_parser()
+        parsed = ap.parse_args([])
+        self.assertTrue(parsed.autotune)
+        self.assertTrue(parsed.consensus)
+        self.assertEqual(parsed.consensus_n, "auto")
+        self.assertEqual(parsed.context, 262_144)
+
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        fit = catalog.recommend_models(hw)[0]
+        buf = io.StringIO()
+        # Simulate toggling option 1 off, then back on, then pressing Enter
+        with mock.patch("sys.stdout", buf), mock.patch.object(deploy, "_prompt_input", side_effect=["1", "1", ""]):
+            auto_on, mode, cons_on = deploy._prompt_options(
+                fit, hw, deploy._Style(False),
+                autotune_enabled=True, autotune_mode="full", consensus_enabled=True, non_interactive=False,
+            )
+        out = buf.getvalue()
+        self.assertTrue(auto_on)
+        self.assertTrue(cons_on)
+        self.assertEqual(mode, "full")
+        self.assertIn("[x] 1. Auto-tune checkpoint", out)
+        self.assertIn("hours", out.lower())
+        self.assertIn("[x] 2. Consensus decoding", out)
+        self.assertIn("N=3", out)
+
+    def test_launch_scripts_windows_and_linux(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        fit = catalog.recommend_models(hw)[0]
+        paths = {
+            "model_path": "/models/qwen4.gguf",
+            "ple_path": None,
+            "dflash_path": "/models/dflash2",
+            "dspark_path": None,
+            "tokenizer_path": None,
+        }
+        s_args, s_env = deploy.build_serve_spec(fit, paths, enable_consensus=True, consensus_n="auto", hw=hw)
+        self.assertIn("--consensus", s_args)
+        self.assertIn("auto", s_args)
+        self.assertIn("--no-enable-prefix-caching", s_args)
+        self.assertIn("--max-model-len", s_args)
+        self.assertIn("262144", s_args)
+        self.assertEqual(s_env["KAILLM_CONSENSUS_NO_MAJORITY"], "1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sh = deploy.write_launch_script(
+                tdir, "/home/u/.local/bin/kaillm", s_args, s_env, model_label="Qwen4 Chimachima", is_windows=False
+            )
+            self.assertEqual(sh.name, "run-kaillm.sh")
+            sh_txt = sh.read_text(encoding="utf-8")
+            self.assertIn("exec /home/u/.local/bin/kaillm serve", sh_txt)
+            self.assertIn("--consensus auto", sh_txt)
+
+            bat = deploy.write_launch_script(
+                tdir, r"C:\Users\u\AppData\Local\kaillm\bin\kaillm.cmd", s_args, s_env,
+                model_label="Qwen4 Chimachima", is_windows=True,
+            )
+            self.assertEqual(bat.name, "run-kaillm.bat")
+            bat_bytes = bat.read_bytes()
+            self.assertIn(b"\r\n", bat_bytes)
+            bat_txt = bat.read_text(encoding="utf-8")
+            self.assertIn('set "PYTHONUTF8=1"', bat_txt)
+            self.assertIn("--consensus auto", bat_txt)
+
+            cfg_p = deploy.save_deployment({"schema": deploy.DEPLOYMENT_SCHEMA, "checkpoint_id": fit.entry.id}, tdir / "dep.json")
+            loaded = deploy.load_saved_deployment(cfg_p)
+            self.assertEqual(loaded["checkpoint_id"], fit.entry.id)
+
+    def test_deploy_check_json_is_pure_valid_json(self):
+        sim = json.dumps({"name": "NVIDIA GeForce RTX 3090", "compute_capability": "8.6", "total_memory_MiB": 24576})
+        out = subprocess.check_output(
+            [sys.executable, str(PROJECT / "tools/deploy.py"), "--check", "--json", "--simulate-gpu", sim],
+            text=True,
+        )
+        data = json.loads(out)
+        self.assertEqual(data["schema"], deploy.DEPLOYMENT_SCHEMA)
+        self.assertTrue(data["defaults"]["autotune"])
+        self.assertTrue(data["defaults"]["consensus"])
+        self.assertEqual(data["defaults"]["consensus_n"], "auto")
+        self.assertEqual(data["selected"]["entry"]["id"], "qwen4-chimachima-q3_k_s")
+        self.assertEqual(data["selected"]["target_context"], 262_144)
+
+    def test_resolve_model_fetches_all_split_shards(self):
+        fetched: list[str] = []
+
+        def fake_dl(repo_id, filename, revision="main"):
+            fetched.append(filename)
+            return f"/cache/{filename}"
+
+        fake_hub = mock.MagicMock(hf_hub_download=fake_dl)
+        with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+            out = models.resolve_model(
+                "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ:Q3_K_S/Qwen4-35B-A3B-chimachima-kaiPTQ-Q3_K_S-00001-of-00002.gguf"
+            )
+        self.assertTrue(out.endswith("00001-of-00002.gguf"))
+        self.assertEqual(len(fetched), 2)
+        self.assertTrue(fetched[1].endswith("00002-of-00002.gguf"))
+
+
+if __name__ == "__main__":
+    unittest.main()

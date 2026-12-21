@@ -3,12 +3,22 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 --vllm-wheel C:\path\to\vllm-windows.whl
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 --dry-run
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Installer = Join-Path $ScriptDir "tools\install_windows.py"
+$DeployFlag = $false
+$ForwardArgs = @()
+foreach ($a in $args) {
+    if ($a -eq "-Deploy" -or $a -eq "--deploy") {
+        $DeployFlag = $true
+    } else {
+        $ForwardArgs += $a
+    }
+}
+$Installer = if ($DeployFlag) { Join-Path $ScriptDir "tools\deploy.py" } else { Join-Path $ScriptDir "tools\install_windows.py" }
 
 function Find-Python {
     foreach ($candidate in @("python", "python3", "py")) {
@@ -30,5 +40,5 @@ if ($PyCmd.Length -gt 1) {
     $PrefixArgs = $PyCmd[1..($PyCmd.Length - 1)]
 }
 
-& $Exe @PrefixArgs $Installer @args
+& $Exe @PrefixArgs $Installer @ForwardArgs
 exit $LASTEXITCODE
