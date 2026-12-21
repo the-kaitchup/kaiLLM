@@ -413,7 +413,9 @@ def build_serve_spec(
     if fit.kv_mode and fit.kv_mode != "auto":
         args.extend(["--kv-cache-dtype", fit.kv_mode])
     if paths.get("dflash_path"):
-        args.extend(["--dflash", str(paths["dflash_path"]), "--spec-tokens", "3"])
+        args.extend(["--dflash", str(paths["dflash_path"])])
+        if trust_me_bro_level is None or int(trust_me_bro_level) <= 0:
+            args.extend(["--spec-tokens", "3"])
     elif paths.get("dspark_path"):
         args.extend(["--dspark", str(paths["dspark_path"])])
     if entry.architecture == "qwen4exp":
@@ -786,17 +788,21 @@ def _run_autotune_step(
     host: str,
     port: int,
     mode: str,
+    levels: str | None = None,
+    budget_kld: float = 0.02,
+    min_ear: float = 0.95,
     st: _Style,
     dry_run: bool = False,
 ) -> int | None:
     """Run `kaillm autotune` for the selected checkpoint and return the winning `--trust-me-bro` level."""
-    print(st.bold("[5/6] Auto-Tuning Checkpoint for Your Exact Hardware"))
+    print(st.bold("[5/6] Auto-Tuning Checkpoint for Your Exact Hardware"), flush=True)
     eta = "1–4 hours" if mode == "full" else "20–60 minutes"
-    print(st.yellow(f"  Note: Auto-tuning benchmarks candidate speed/quality levels and can take {eta}."))
-    print(st.dim("  Press Ctrl+C to skip auto-tuning and fall back to default serving.\n"))
+    print(st.yellow(f"  Note: Auto-tuning benchmarks candidate speed/quality levels and can take {eta}."), flush=True)
+    print(st.dim("  Press Ctrl+C to skip auto-tuning and fall back to default serving.\n"), flush=True)
 
     # Use 73728 (8k+64k) cap for autotune matrix if model context >= 73728, else model's target context.
     tune_ctx = min(fit.target_context, 73_728) if fit.target_context >= 73_728 else fit.target_context
+    eff_levels = levels or ("0-10" if mode == "full" else "0,1,2,3,5")
     cmd = [
         str(python_exe), "-m", "kaillm.cli", "autotune",
         str(paths["model_path"]),
@@ -804,19 +810,28 @@ def _run_autotune_step(
         "--host", str(host),
         "--port", str(port),
         "--max-model-len", str(tune_ctx),
+        "--levels", str(eff_levels),
+        "--budget", str(budget_kld),
+        "--min-ear", str(min_ear),
         "--mode", str(mode),
     ]
     if paths.get("ple_path"):
         cmd.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):
         cmd.extend(["--tokenizer", str(paths["tokenizer_path"])])
+    if paths.get("dflash_path"):
+        cmd.extend(["--dflash", str(paths["dflash_path"])])
+    elif paths.get("dspark_path"):
+        cmd.extend(["--dspark", str(paths["dspark_path"])])
     if dry_run:
         cmd.append("--dry-run")
-        print("  [dry-run] Would run:", " ".join(cmd))
+        print("  [dry-run] Would run:", " ".join(cmd), flush=True)
         return None
 
+    tune_env = {**os.environ, "PYTHONSAFEPATH": "1"}
+    tune_cwd = str(Path(paths["model_path"]).parent) if Path(paths["model_path"]).parent.is_dir() else None
     try:
-        res = subprocess.run(cmd, check=False)
+        res = subprocess.run(cmd, env=tune_env, cwd=tune_cwd, check=False)
         if res.returncode != 0:
             print(st.yellow(f"  Warning: autotune exited with code {res.returncode}; continuing with safe default level 0."))
             return None
@@ -824,18 +839,24 @@ def _run_autotune_step(
         print(st.yellow("\n  Auto-tune skipped by user; continuing with default serving."))
         return None
 
-    # Read winning level from cached autotune profile if present.
+    # Read winning level from cached autotune profile using exact quality guardrails (ΔKL <= budget, EAR >= min_ear).
     try:
         probe = (
-            "import json, sys; from kaillm import autotune; "
+            "import sys; from kaillm import autotune; "
             "gpu = autotune.detect_gpu_profile(sys.argv[1]); "
             "mod = autotune.detect_model_profile(sys.argv[2], ple=sys.argv[3] or None); "
-            "prof = autotune.load_profile(autotune.cache_path(gpu, mod)); "
-            "sel = autotune.select_best_level(prof) if prof else None; "
+            "prof = autotune.load_profile(autotune.profile_cache_path(gpu, mod)); "
+            "sel = autotune.select_best_level(prof, max_kld=float(sys.argv[4]), min_ear=float(sys.argv[5])) if prof else None; "
             "print(sel['level'] if sel else '')"
         )
         out = subprocess.check_output(
-            [str(python_exe), "-c", probe, str(device), str(paths["model_path"]), str(paths.get("ple_path") or "")],
+            [
+                str(python_exe), "-c", probe,
+                str(device), str(paths["model_path"]), str(paths.get("ple_path") or ""),
+                str(budget_kld), str(min_ear),
+            ],
+            env=tune_env,
+            cwd=tune_cwd,
             text=True,
         ).strip()
         if out.isdigit():
@@ -882,6 +903,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Run checkpoint auto-tuning for this exact GPU+model (checked by default; can take a few hours)")
     ap.add_argument("--autotune-mode", choices=("quick", "full"), default="full",
                     help="Auto-tune depth: full (8k/64k B=1..8, 1–4 hours, default) or quick (20–60 min)")
+    ap.add_argument("--autotune-levels", default=None,
+                    help="Optional candidate level list for auto-tune (e.g. '0,1,2,3'; default: 0-10 in full, 0,1,2,3,5 in quick)")
+    ap.add_argument("--autotune-budget", type=float, default=0.02,
+                    help="Maximum allowed ΔKL@10 budget for auto-tune selection (default: 0.02)")
+    ap.add_argument("--autotune-min-ear", type=float, default=0.95,
+                    help="Minimum allowed EAR@10 for auto-tune selection (default: 0.95)")
     ap.add_argument("--consensus", action=argparse.BooleanOptionalAction, default=True,
                     help="Enable consensus decoding with auto-adjusted N based on GPU memory (checked by default)")
     ap.add_argument("--consensus-n", default="auto",
@@ -1088,6 +1115,9 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             mode=autotune_mode,
+            levels=args.autotune_levels,
+            budget_kld=float(args.autotune_budget),
+            min_ear=float(args.autotune_min_ear),
             st=st,
             dry_run=args.dry_run,
         )

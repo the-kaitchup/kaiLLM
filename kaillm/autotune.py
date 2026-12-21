@@ -1837,6 +1837,113 @@ def _query_gpu_used_mib(device: str = "0") -> float | None:
         return None
 
 
+def _wait_for_vram_clear(device: str = "0", *, threshold_mib: float = 1500.0, timeout_s: float = 25.0) -> None:
+    """Wait after stopping vLLM until CUDA context teardown frees GPU VRAM."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        used = _query_gpu_used_mib(device)
+        if used is None or used <= threshold_mib:
+            return
+        time.sleep(1.5)
+
+
+_BUILTIN_VAL_PROMPTS: tuple[str, ...] = (
+    "Write a concise Python function `merge_intervals(intervals)` that merges overlapping [start, end] pairs and explain its time complexity in one sentence:\n",
+    "Solve step by step: A train travels 180 km at 60 km/h and returns along the same route at 90 km/h. What is its average speed for the round trip?\n",
+    "Briefly explain why quantized KV caches preserve recent tokens and initial attention sink tokens in higher precision:\n",
+    "Given an array of integers nums and target k, prove whether a two-pointer scan works when nums can contain negative integers:\n",
+)
+
+
+def _extract_top_logprobs_list(choice: dict[str, Any]) -> list[dict[str, float]]:
+    lp_obj = choice.get("logprobs") or {}
+    top = lp_obj.get("top_logprobs") or []
+    out: list[dict[str, float]] = []
+    for pos in top:
+        if isinstance(pos, dict) and pos:
+            out.append({str(k): float(v) for k, v in pos.items() if v is not None})
+        else:
+            out.append({})
+    return out
+
+
+def _paired_kl_and_ear(
+    base_positions: list[dict[str, float]],
+    cand_positions: list[dict[str, float]],
+) -> tuple[float | None, float | None]:
+    """Compute mean paired top-K KL divergence (base || cand) and Exact Argmax Agreement Rate."""
+    n = min(len(base_positions), len(cand_positions))
+    if n <= 0:
+        return None, None
+    kl_sum = 0.0
+    ear_hits = 0
+    valid = 0
+    for b_map, c_map in zip(base_positions[:n], cand_positions[:n]):
+        if not b_map or not c_map:
+            continue
+        b_top = max(b_map.items(), key=lambda kv: kv[1])[0]
+        c_top = max(c_map.items(), key=lambda kv: kv[1])[0]
+        if b_top == c_top:
+            ear_hits += 1
+        # Compute true Gibbs-inequality KL divergence D_KL(P_base || Q_cand) over base's
+        # top-K support plus residual tail mass (vLLM returns full-vocab log-softmax logprobs).
+        p_raw = {k: math.exp(min(0.0, float(v))) for k, v in b_map.items()}
+        p_sum = sum(p_raw.values())
+        if p_sum <= 1.0001 and p_sum > 0.0:
+            p_rem = max(0.0, 1.0 - p_sum)
+            c_vals = {k: math.exp(min(0.0, float(v))) for k, v in c_map.items()}
+            c_floor = math.exp(min(0.0, min(c_map.values()) - 2.0))
+            q_raw = {k: c_vals.get(k, c_floor) for k in b_map}
+            q_sum = sum(q_raw.values())
+            if p_rem > 1e-9:
+                q_rem = max(1e-12, 1.0 - q_sum) if q_sum < 1.0 else max(1e-12, p_rem * 1e-3)
+                p_norm = p_sum + p_rem
+                q_norm = q_sum + q_rem
+                kl = sum(
+                    (p / p_norm) * math.log((p / p_norm) / max(1e-15, q_raw[k] / q_norm))
+                    for k, p in p_raw.items()
+                    if p > 0.0
+                )
+                kl += (p_rem / p_norm) * math.log((p_rem / p_norm) / max(1e-15, q_rem / q_norm))
+            else:
+                q_norm = max(q_sum, 1e-15)
+                kl = sum(
+                    (p / p_sum) * math.log((p / p_sum) / max(1e-15, q_raw[k] / q_norm))
+                    for k, p in p_raw.items()
+                    if p > 0.0
+                )
+        else:
+            b_max = max(b_map.values())
+            b_exp = {k: math.exp(v - b_max) for k, v in b_map.items()}
+            b_z = sum(b_exp.values()) or 1.0
+            c_floor = min(c_map.values()) - 2.0
+            c_aligned = {k: c_map.get(k, c_floor) for k in b_map}
+            c_max = max(c_aligned.values())
+            c_exp = {k: math.exp(v - c_max) for k, v in c_aligned.items()}
+            c_z = sum(c_exp.values()) or 1.0
+            kl = sum(
+                (b_exp[k] / b_z) * math.log((b_exp[k] / b_z) / max(1e-15, c_exp[k] / c_z))
+                for k in b_map
+                if b_exp[k] > 0.0
+            )
+        kl_sum += max(0.0, kl)
+        valid += 1
+    if valid == 0:
+        return None, None
+    return round(kl_sum / valid, 5), round(ear_hits / valid, 5)
+
+
+def _unique_8gram_ratio(texts: list[str]) -> float | None:
+    grams: list[tuple[str, ...]] = []
+    for txt in texts:
+        toks = txt.split()
+        if len(toks) >= 8:
+            grams.extend(tuple(toks[i : i + 8]) for i in range(len(toks) - 7))
+    if not grams:
+        return None
+    return round(len(set(grams)) / len(grams), 4)
+
+
 def _builtin_probe_benchmark(
     base_url: str,
     *,
@@ -1844,45 +1951,137 @@ def _builtin_probe_benchmark(
     batches: list[int],
     prompt_tokens: int = 512,
     decode_tokens: int = 128,
+    baseline_val: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Zero-dependency OpenAI HTTP fallback probe when external harness scripts aren't present."""
+    """Self-contained zero-dependency OpenAI HTTP speed + paired ΔKL@10 / EAR@10 probe."""
     import concurrent.futures
 
     prompt_unit = "Explain sparse attention, KV cache compression, and speculative decoding carefully. "
     prompt = prompt_unit * max(1, prompt_tokens // 14)
 
-    def _one_req(idx: int) -> tuple[int, float]:
-        payload = json.dumps({
-            "model": served_model,
-            "prompt": f"[req {idx}] {prompt}",
-            "max_tokens": decode_tokens,
-            "temperature": 0.0,
-            "ignore_eos": True,
-        }).encode("utf-8")
+    def _post_completion(payload_dict: dict[str, Any], timeout_s: float = 300.0) -> dict[str, Any]:
         req = urllib.request.Request(
             f"{base_url}/v1/completions",
-            data=payload,
+            data=json.dumps(payload_dict).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    # Warmup prefill + decode (~256 prompt tokens) so first-call activation-quant Triton/CUDA
+    # JIT compilation never skews the timed prefill probe on L1..L10.
+    try:
+        warmup_prompt = prompt_unit * 18
+        _post_completion(
+            {"model": served_model, "prompt": f"[warmup] {warmup_prompt}", "max_tokens": 8, "temperature": 0.0},
+            timeout_s=180.0,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    # 1) Prefill throughput probe (max_tokens=1 on long prompt)
+    pp_tok_s: float | None = None
+    try:
         t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=300.0) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        pp_body = _post_completion({
+            "model": served_model,
+            "prompt": f"[pp_probe] {prompt}",
+            "max_tokens": 1,
+            "temperature": 0.0,
+        })
         dt = max(time.monotonic() - t0, 1e-6)
-        usage = body.get("usage") or {}
-        comp = int(usage.get("completion_tokens") or decode_tokens)
+        p_tok = int((pp_body.get("usage") or {}).get("prompt_tokens") or prompt_tokens)
+        pp_tok_s = round(p_tok / dt, 1)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pp_tok_s = None
+
+    # 2) Batched decode throughput probe across B in batches
+    def _one_req(idx: int) -> tuple[int, float]:
+        t0 = time.monotonic()
+        body = _post_completion({
+            "model": served_model,
+            "prompt": f"[req {idx} {time.monotonic_ns()}] {prompt}",
+            "max_tokens": decode_tokens,
+            "temperature": 0.0,
+            "ignore_eos": True,
+        })
+        dt = max(time.monotonic() - t0, 1e-6)
+        comp = int((body.get("usage") or {}).get("completion_tokens") or decode_tokens)
         return comp, dt
 
     batch_tok_s: dict[str, float] = {}
+    batch_per_req_tok_s: dict[str, float] = {}
     for b in batches:
-        t0 = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=b) as pool:
-            futs = [pool.submit(_one_req, i) for i in range(b)]
-            results = [f.result() for f in futs]
-        wall = max(time.monotonic() - t0, 1e-6)
-        total_comp = sum(r[0] for r in results)
-        batch_tok_s[str(b)] = round(total_comp / wall, 2)
-    return {"batch_tok_s": batch_tok_s, "pp8k_tok_s": None}
+        try:
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=b) as pool:
+                futs = [pool.submit(_one_req, i) for i in range(b)]
+                results = [f.result() for f in futs]
+            wall = max(time.monotonic() - t0, 1e-6)
+            total_comp = sum(r[0] for r in results)
+            batch_tok_s[str(b)] = round(total_comp / wall, 2)
+            batch_per_req_tok_s[str(b)] = round(total_comp / wall / b, 2)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            break
+
+    # 3) Paired quality probe (exact teacher-forced ΔKL@10, EAR@10, Token Efficiency, 8-gram coherence)
+    val_gen_texts: list[str] = []
+    val_total_tokens = 0
+    for p_txt in _BUILTIN_VAL_PROMPTS:
+        try:
+            body = _post_completion({
+                "model": served_model,
+                "prompt": p_txt,
+                "max_tokens": 160,
+                "temperature": 0.0,
+            })
+            ch = (body.get("choices") or [{}])[0]
+            val_gen_texts.append(str(ch.get("text") or ""))
+            val_total_tokens += int((body.get("usage") or {}).get("completion_tokens") or 0)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            val_gen_texts.append("")
+
+    # Capture teacher-forced top-10 logprobs over baseline continuations (exact paired ΔKL@10 / EAR@10!)
+    ref_continuations = (baseline_val or {}).get("continuations") or val_gen_texts
+    tf_positions: list[dict[str, float]] = []
+    for p_txt, c_txt in zip(_BUILTIN_VAL_PROMPTS, ref_continuations):
+        if not c_txt:
+            continue
+        try:
+            body = _post_completion({
+                "model": served_model,
+                "prompt": p_txt + c_txt,
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "echo": True,
+                "logprobs": 10,
+            })
+            ch = (body.get("choices") or [{}])[0]
+            pos = _extract_top_logprobs_list(ch)
+            # Keep the last ~128 completion token positions for clean paired comparison
+            tf_positions.extend(pos[-128:])
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+
+    kld_short: float | None = None
+    ear_short: float | None = None
+    if baseline_val is None:
+        kld_short = 0.0
+        ear_short = 1.0
+    elif baseline_val.get("tf_positions") and tf_positions:
+        kld_short, ear_short = _paired_kl_and_ear(baseline_val["tf_positions"], tf_positions)
+
+    return {
+        "batch_tok_s": batch_tok_s,
+        "batch_per_req_tok_s": batch_per_req_tok_s,
+        "pp8k_tok_s": pp_tok_s,
+        "kld_short": kld_short,
+        "ear_short": ear_short,
+        "val_total_tokens": val_total_tokens if val_total_tokens > 0 else None,
+        "unique_8gram_ratio": _unique_8gram_ratio(val_gen_texts),
+        "val_bundle": {"continuations": ref_continuations, "tf_positions": tf_positions},
+    }
 
 
 def _find_external_scripts() -> tuple[Path | None, Path | None]:
@@ -1947,18 +2146,28 @@ def run_autotune(
     family = model.as_family()
     entries: list[dict[str, Any]] = []
     speed_script, val_script = _find_external_scripts()
+    builtin_base_val: dict[str, Any] | None = None
 
     for lvl in cand_levels:
         spec = resolve_trust_me_bro(lvl, family=family, capability=gpu.compute_capability)
         feas = estimate_level_feasibility(
             spec, gpu, model, max_model_len=max_model_len, max_num_seqs=max(cand_batches)
         )
+        spec_dict = spec.to_dict()
+        extra_list = list(extra_serve_args or ())
+        if "--dflash" in extra_list or any(a.startswith("--dflash=") for a in extra_list):
+            spec_dict["spec_method"] = "dflash"
+            if int(spec_dict.get("spec_tokens") or 0) > 7:
+                spec_dict["spec_tokens"] = 7
+        elif "--dspark" in extra_list or any(a.startswith("--dspark=") for a in extra_list):
+            spec_dict["spec_method"] = "dspark"
         entry: dict[str, Any] = {
             "level": lvl,
             "name": spec.name,
             "label": spec.label,
             "risk_tier": spec.risk_tier,
-            "spec": spec.to_dict(),
+            "spec": spec_dict,
+            "spec_method": spec_dict.get("spec_method"),
             "feasibility": feas,
             "status": "planned" if dry_run else "pending",
             "error": None,
@@ -1991,12 +2200,16 @@ def run_autotune(
         if not feas["feasible"]:
             entry["status"] = "oom"
             entry["error"] = feas["reason"]
+            print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): skipped (infeasible: {feas['reason']})", flush=True)
             entries.append(entry)
             continue
 
         # Launch isolated `kaillm serve` for this candidate level.
+        # `-P` (Python 3.11+) + `PYTHONSAFEPATH=1` ensure running from a source checkout
+        # never shadows the installed `kaillm/_runtime` package.
+        py_safe_flags = ["-P"] if sys.version_info >= (3, 11) else []
         serve_argv = [
-            sys.executable, "-m", "kaillm.cli", "serve", resolved_model,
+            sys.executable, *py_safe_flags, "-m", "kaillm.cli", "serve", resolved_model,
             "--trust-me-bro", str(lvl),
             "--max-model-len", str(max_model_len),
             "--max-num-seqs", str(max(cand_batches)),
@@ -2004,6 +2217,10 @@ def run_autotune(
             "--device", device,
             "--served-model-name", "kaillm",
         ]
+        if model.architecture == "qwen4exp" and not any(
+            a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
+        ):
+            serve_argv.append("--no-enable-prefix-caching")
         if resolved_ple:
             serve_argv.extend(["--ple", resolved_ple])
         if tokenizer:
@@ -2011,6 +2228,7 @@ def run_autotune(
         if extra_serve_args:
             serve_argv.extend(extra_serve_args)
 
+        print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): launching server...", flush=True)
         log_dir = Path(out_dir).expanduser() / "logs" if out_dir else default_cache_dir(cache_dir) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{model.slug}_L{lvl}.log"
@@ -2018,6 +2236,7 @@ def run_autotune(
 
         with open(log_path, "w", encoding="utf-8") as logf:
             child_env = dict(os.environ)
+            child_env["PYTHONSAFEPATH"] = "1"
             if model.architecture == "qwen4exp" and "KAILLM_QWEN4_ENGRAM_PIN" not in child_env:
                 child_env["KAILLM_QWEN4_ENGRAM_PIN"] = engram_pin_rec
             popen_kwargs: dict[str, Any] = {
@@ -2037,6 +2256,7 @@ def run_autotune(
                     is_oom = "out of memory" in tail.lower() or "cuda error: out of memory" in tail.lower()
                     entry["status"] = "oom" if is_oom else "failed"
                     entry["error"] = err
+                    print(f"[autotune] {_lvl_tag(lvl)} ({spec.name}): {entry['status']} ({err})", flush=True)
                     entries.append(entry)
                     continue
 
@@ -2084,11 +2304,19 @@ def run_autotune(
                         base_url,
                         served_model="kaillm",
                         batches=cand_batches,
-                        prompt_tokens=2048 if mode == "full" else 512,
-                        decode_tokens=512 if mode == "full" else 128,
+                        prompt_tokens=4096 if mode == "full" else 1024,
+                        decode_tokens=512 if mode == "full" else 192,
+                        baseline_val=builtin_base_val,
                     )
                     entry["batch_tok_s"] = pdata["batch_tok_s"]
+                    entry["batch_per_req_tok_s"] = pdata.get("batch_per_req_tok_s") or {}
                     entry["pp8k_tok_s"] = pdata["pp8k_tok_s"]
+                    entry["kld_short"] = pdata.get("kld_short")
+                    entry["ear_short"] = pdata.get("ear_short")
+                    entry["val_total_tokens"] = pdata.get("val_total_tokens")
+                    entry["unique_8gram_ratio"] = pdata.get("unique_8gram_ratio")
+                    if builtin_base_val is None and pdata.get("val_bundle"):
+                        builtin_base_val = pdata["val_bundle"]
 
                 vram_after_speed = _query_gpu_used_mib(device) or 0.0
                 peak_vram = max(peak_vram, vram_after_speed)
@@ -2150,9 +2378,15 @@ def run_autotune(
                 if drafts_delta > 0:
                     entry["mtp_mean_accept_len"] = round(1.0 + acc_tok_delta / drafts_delta, 3)
                 entry["status"] = "preemption" if preempt_delta > 0 else ("ok" if entry["batch_tok_s"] else "failed")
+                print(
+                    f"[autotune] {_lvl_tag(lvl)} ({spec.name}): status={entry['status']} "
+                    f"B1={entry['batch_tok_s'].get('1')} tok/s PP={entry['pp8k_tok_s']} tok/s "
+                    f"KLD={entry['kld_short']} EAR={entry['ear_short']} pre={preempt_delta}",
+                    flush=True,
+                )
             finally:
                 _stop_server(proc)
-                time.sleep(3.0)
+                _wait_for_vram_clear(device)
         entries.append(entry)
 
     annotate_pareto_and_derived(entries, target_batch=target_batch)
@@ -2172,7 +2406,8 @@ def run_autotune(
     }
     profile["recommended_levels"] = compute_recommended_tiers(profile, target_batch=target_batch)
 
-    if not dry_run:
+    has_any_ok = any(e.get("status") == "ok" for e in entries)
+    if not dry_run and has_any_ok:
         save_profile(profile, cpath)
 
     if out_dir:

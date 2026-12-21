@@ -230,6 +230,44 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(len(fetched), 2)
         self.assertTrue(fetched[1].endswith("00002-of-00002.gguf"))
 
+    def test_builtin_paired_kl_and_ear_exact_and_diverged(self):
+        import math
+        from kaillm import autotune
+
+        pos_base = [
+            {"a": -0.1, "b": -2.3, "c": -4.0},
+            {"x": -0.2, "y": -1.7, "z": -3.5},
+        ]
+        kl_same, ear_same = autotune._paired_kl_and_ear(pos_base, pos_base)
+        self.assertEqual(kl_same, 0.0)
+        self.assertEqual(ear_same, 1.0)
+
+        # True Gibbs-inequality KL on small perturbation P=(0.5,0.5) vs Q=(0.55,0.45) is ~0.00503 (NOT inflated 10x)
+        p50 = [{"a": math.log(0.5), "b": math.log(0.5)}]
+        q55 = [{"a": math.log(0.55), "b": math.log(0.45)}]
+        kl_small, ear_small = autotune._paired_kl_and_ear(p50, q55)
+        self.assertAlmostEqual(kl_small, 0.00503, places=4)
+        self.assertEqual(ear_small, 1.0)
+
+        pos_shifted = [
+            {"a": -0.12, "b": -2.2, "c": -4.0},
+            {"y": -0.2, "x": -1.7, "z": -3.5},  # argmax flipped
+        ]
+        kl_div, ear_div = autotune._paired_kl_and_ear(pos_base, pos_shifted)
+        self.assertGreater(kl_div, 0.0)
+        self.assertEqual(ear_div, 0.5)
+
+    def test_build_serve_spec_preserves_tmb_dflash_spec_tokens(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        fit = catalog.recommend_models(hw)[0]
+        paths = deploy.download_checkpoint_bundle(fit, Path("/tmp/kaillm-test-models"), dry_run=True)
+        args_l0, _ = deploy.build_serve_spec(fit, paths, trust_me_bro_level=0, hw=hw)
+        self.assertIn("--spec-tokens", args_l0)
+        args_l1, _ = deploy.build_serve_spec(fit, paths, trust_me_bro_level=1, hw=hw)
+        self.assertIn("--trust-me-bro", args_l1)
+        self.assertIn("--dflash", args_l1)
+        self.assertNotIn("--spec-tokens", args_l1)
+
 
 if __name__ == "__main__":
     unittest.main()
