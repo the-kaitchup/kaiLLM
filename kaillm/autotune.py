@@ -2133,10 +2133,10 @@ def run_autotune(
 
     if levels is not None:
         cand_levels = levels
-    elif model.architecture in ("inkling2_loop", "inkling2"):
-        cand_levels = [0, 1, 2, 3]
-    else:
+    elif model.architecture == "qwen4exp":
         cand_levels = list(range(MIN_TRUST_ME_BRO_LEVEL, MAX_TRUST_ME_BRO_LEVEL + 1))
+    else:
+        cand_levels = [0, 1, 2, 3]
     cand_batches = batches if batches is not None else [1, 2, 4, 8]
 
     if render_only or (not force and not dry_run and cpath.is_file()):

@@ -58,7 +58,17 @@ class InklingDSparkSpeculator(DSparkSpeculator):
         return count + 1
 
     def _precompute_context_kv(self, start, end, dummy_run=False):
-        if self._capturing_query or self._context_graph is None:
+        manager = getattr(self, "query_cudagraph_manager", None)
+        graphs_valid = (
+            self._context_graph is not None
+            and manager is not None
+            and bool(getattr(manager, "_graphs_captured", False))
+        )
+        if self._capturing_query or not graphs_valid:
+            if self._context_graph is not None and not self._capturing_query and not graphs_valid:
+                # Discard stale DraftContextGraph captured against throwaway KV tensors during
+                # vLLM's native profile_cudagraph_memory() once vLLM resets query_cudagraph_manager.
+                self._context_graph = None
             if self._graph_observer is not None:
                 self._graph_observer.draft_fallback('Uncaptured Inkling context projection')
             return super()._precompute_context_kv(start, end, dummy_run)

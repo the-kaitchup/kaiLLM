@@ -955,12 +955,104 @@ def resolve_trust_me_bro(
             spec_method="none",
             spec_model=None,
         )
-    tier_map = {
-        1: ("inkling_tmb1", "L1 Balanced", "near_lossless", "Quest256 sparse attn + FP8/INT8 prefill MoE + W4A8/W5A8 dense & lm_head + exact spec."),
-        2: ("inkling_tmb2", "L2 Aggressive", "aggressive", "Quest112 sparse attn + pass-aware MoE top-k + W4A8 lm_head + calibrated lossy spec."),
-        3: ("inkling_tmb3", "L3 Wild", "extreme", "Quest64 sparse attn + aggressive MoE top-k + W4A8 drafter + wild anti-looping lossy spec."),
+    if arch in ("inkling2_loop", "inkling2"):
+        tier_map = {
+            1: ("inkling_tmb1", "L1 Balanced", "near_lossless", "Quest256 sparse attn + FP8/INT8 prefill MoE + W4A8/W5A8 dense & lm_head + exact spec."),
+            2: ("inkling_tmb2", "L2 Aggressive", "aggressive", "Quest112 sparse attn + pass-aware MoE top-k + W4A8 lm_head + calibrated lossy spec."),
+            3: ("inkling_tmb3", "L3 Wild", "extreme", "Quest64 sparse attn + aggressive MoE top-k + W4A8 drafter + wild anti-looping lossy spec."),
+        }
+        name, label, risk, desc = tier_map[legacy]
+        return TrustMeBroLevelSpec(
+            level=lvl,
+            name=name if lvl <= 3 else f"{name}_l{lvl}",
+            label=label if lvl <= 3 else f"L{lvl} (legacy {legacy})",
+            risk_tier=risk,
+            description=desc,
+            architecture=arch,
+            checkpoint_format=fmt,
+            capability=cap_str,
+            activation_quant="none",
+            kv_mode="bf16",
+            vllm_kv_cache_dtype="auto",
+            kv_bytes_factor=1.00,
+            kv_sink_tokens=0,
+            kv_recent_tokens=0,
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+            qsa_budget=0,
+            moe_topk=0,
+            spec_mode="off",
+            spec_tokens=0,
+            spec_fallback="none",
+            loop_breaker="off",
+            legacy_tmb_level=legacy,
+            environment={"KAILLM_TRUST_ME_BRO_LEVEL": str(lvl)},
+            spec_method="none",
+            spec_model=None,
+        )
+
+    # Model-agnostic GGUF/dense/hybrid ladder (Qwen3.5/3.8, DaisyRose, Nanbeige, LFM3, Hy4, custom GGUFs):
+    # applies ephemeral L2-chunked INT8/FP8 dense prefill TC + MoE act-quant + optional FP8 KV on sm89+
+    # without modifying target weights.
+    cap_t = parse_capability(cap_str)
+    dense_tc_mode = "fp8" if cap_t >= (8, 9) else "int8"
+    act_q = "fp8_row" if cap_t >= (8, 9) else "i8_row"
+    kv_m_l2 = "fp8" if cap_t >= (8, 9) else "bf16"
+    vllm_kv_l2 = "fp8" if cap_t >= (8, 9) else "auto"
+    gen_map = {
+        1: (
+            "generic_tmb1_act",
+            "L1 Dense/MoE ActQuant",
+            "near_lossless",
+            f"Ephemeral {dense_tc_mode.upper()} dense prefill TC + {act_q} MoE activations (exact BF16 KV, 0% weight mod).",
+            act_q,
+            "bf16",
+            "auto",
+            1.00,
+            "off",
+            {
+                "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "256",
+                "KAILLM_ACT_QUANT_MOE": act_q,
+            },
+        ),
+        2: (
+            "generic_tmb2_fast",
+            "L2 Aggressive ActQuant",
+            "balanced",
+            f"Aggressive {dense_tc_mode.upper()} dense prefill TC (min_m=128) + {act_q} + {kv_m_l2} KV.",
+            act_q,
+            kv_m_l2,
+            vllm_kv_l2,
+            0.54 if kv_m_l2 == "fp8" else 1.00,
+            "off",
+            {
+                "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "128",
+                "KAILLM_ACT_QUANT_MOE": act_q,
+            },
+        ),
+        3: (
+            "generic_tmb3_max",
+            "L3 Max Speed + LoopGuard",
+            "aggressive",
+            f"Max-speed {dense_tc_mode.upper()} dense prefill TC (min_m=64) + {act_q} + {kv_m_l2} KV + strong loop breaker.",
+            act_q,
+            kv_m_l2,
+            vllm_kv_l2,
+            0.54 if kv_m_l2 == "fp8" else 1.00,
+            "strong",
+            {
+                "KAILLM_TRUST_ME_BRO_LEVEL": str(lvl),
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_TC": dense_tc_mode,
+                "KAILLM_ACT_QUANT_DENSE_PREFILL_MIN_M": "64",
+                "KAILLM_ACT_QUANT_MOE": act_q,
+            },
+        ),
     }
-    name, label, risk, desc = tier_map[legacy]
+    name, label, risk, desc, g_act, g_kvm, g_vkv, g_kvf, g_lb, g_env = gen_map[legacy]
     return TrustMeBroLevelSpec(
         level=lvl,
         name=name if lvl <= 3 else f"{name}_l{lvl}",
@@ -970,10 +1062,10 @@ def resolve_trust_me_bro(
         architecture=arch,
         checkpoint_format=fmt,
         capability=cap_str,
-        activation_quant="none",
-        kv_mode="bf16",
-        vllm_kv_cache_dtype="auto",
-        kv_bytes_factor=1.00,
+        activation_quant=g_act,
+        kv_mode=g_kvm,
+        vllm_kv_cache_dtype=g_vkv,
+        kv_bytes_factor=g_kvf,
         kv_sink_tokens=0,
         kv_recent_tokens=0,
         mamba_cache_dtype="auto",
@@ -983,9 +1075,9 @@ def resolve_trust_me_bro(
         spec_mode="off",
         spec_tokens=0,
         spec_fallback="none",
-        loop_breaker="off",
+        loop_breaker=g_lb,
         legacy_tmb_level=legacy,
-        environment={"KAILLM_TRUST_ME_BRO_LEVEL": str(lvl)},
+        environment=g_env,
         spec_method="none",
         spec_model=None,
     )

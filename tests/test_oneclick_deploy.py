@@ -464,6 +464,24 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(tmb2, 0)
         self.assertIn("L0", note2)
 
+    def test_vllm_native_profiling_and_qwen38_repo_filtering(self):
+        hw = self._hw("NVIDIA GeForce RTX 3090", "8.6", 24576)
+        # Filter out imatrix & MTP auxiliary GGUFs from custom HF repos (e.g. Unsloth Qwen3.8 27B)
+        fake_qwen38 = [
+            ("MTP/mtp-Qwen3.8-27B-Q4_0.gguf", 1_400_000_000),
+            ("imatrix_unsloth.gguf", 12_000_000),
+            ("Qwen3.8-27B-UD-Q2_K_XL.gguf", 9_900_000_000),
+        ]
+        cands = deploy.discover_hf_gguf_candidates("unsloth/Qwen3.8-27B-GGUF", hw, files=fake_qwen38)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].entry.primary_file, "Qwen3.8-27B-UD-Q2_K_XL.gguf")
+
+        # Generic non-Qwen4/non-Inkling TMB levels emit model-agnostic dense prefill TC activation quant
+        from kaillm import trust_me_bro
+        spec_l1 = trust_me_bro.resolve_trust_me_bro(1, family={"architecture": "qwen35"}, capability="8.6")
+        self.assertEqual(spec_l1.environment.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC"), "int8")
+        self.assertEqual(spec_l1.activation_quant, "i8_row")
+
 
 if __name__ == "__main__":
     unittest.main()

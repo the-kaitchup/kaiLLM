@@ -292,13 +292,18 @@ def _infer_custom_arch_and_tier(repo_id: str, filename: str) -> tuple[str, str, 
 
 
 def _is_aux_gguf(rel_path: str) -> bool:
-    low = Path(rel_path).name.lower()
+    p = Path(rel_path)
+    low = p.name.lower()
+    parts_low = [part.lower() for part in p.parts[:-1]]
     return (
-        low.startswith("mmproj")
+        low.startswith(("mmproj", "imatrix", "dspark", "mtp-", "mtp_", "engram", "ple-", "ple_"))
         or "-mmproj" in low
         or "_mmproj" in low
-        or low.startswith("dspark")
+        or "-imatrix" in low
+        or "_imatrix" in low
         or "draft" in low
+        or "mtp" in parts_low
+        or "engram" in parts_low
     )
 
 
@@ -1276,11 +1281,11 @@ def _run_autotune_step(
     tune_ctx = min(fit.target_context, 73_728) if fit.target_context >= 73_728 else fit.target_context
     if levels:
         eff_levels = levels
-    elif fit.entry.architecture in ("inkling2_loop", "inkling2"):
-        # Inkling 2 Mini has 4 distinct levels (L0 exact, L1 balanced, L2 aggressive, L3 wild).
-        eff_levels = "0,1,2,3"
-    else:
+    elif fit.entry.architecture == "qwen4exp":
         eff_levels = "0-10" if mode == "full" else "0,1,2,3,5"
+    else:
+        # Non-Qwen4 architectures expose 4 distinct levels (L0 exact, L1 balanced, L2 aggressive, L3 wild).
+        eff_levels = "0,1,2,3"
     cmd = [
         str(python_exe), "-m", "kaillm.cli", "autotune",
         str(paths["model_path"]),
@@ -1363,10 +1368,14 @@ _RECOVERABLE_STARTUP_MARKERS: tuple[str, ...] = (
     "outofmemoryerror",
     "cuda error: out of memory",
     "of kv cache, but only",
+    "larger than the available kv cache memory",
+    "estimated maximum model length is",
     "turboquant kv cache requires",
     "notimplementederror",
     "enginedeaderror",
 )
+
+_VLLM_EST_MAX_LEN_RE = re.compile(r"estimated maximum model length is (\d+)", re.IGNORECASE)
 
 
 def _extract_error_summary(output: str) -> str:
@@ -1708,16 +1717,27 @@ def _launch_server_with_recovery(
         err_line = _extract_error_summary(tail_text)
         print(st.yellow(f"\n  Server startup failed ({err_line}). Attempting automatic recovery..."), flush=True)
 
-        # Pick next safer runtime setting: first drop TMB if >0, else step context down, else drop drafter.
+        # Pick next safer runtime setting: if vLLM's native profiler reported the exact
+        # maximum model length that fits, align cleanly to it; else drop TMB -> step context -> drop drafter.
         next_fit: FitEvaluation | None = None
         next_paths = dict(cur_paths)
         next_tmb = cur_tmb
         note = ""
-        if cur_tmb is not None and int(cur_tmb) > 0:
+        m_est = _VLLM_EST_MAX_LEN_RE.search(tail_text)
+        if m_est:
+            est_max = int(m_est.group(1))
+            # Pick highest clean ladder step <= 95% of vLLM's empirical max, or round down to 4096-tok multiple.
+            safe_budget = int(est_max * 0.95)
+            ladder_fit = [c for c in _PREFLIGHT_CONTEXT_LADDER if c <= safe_budget and c < cur_fit.target_context]
+            safe_ctx = ladder_fit[0] if ladder_fit else max(4096, (safe_budget // 4096) * 4096)
+            if safe_ctx < cur_fit.target_context:
+                next_fit = _dc_replace(cur_fit, target_context=safe_ctx)
+                note = f"adjusted context {_fmt_ctx(cur_fit.target_context)} -> {_fmt_ctx(safe_ctx)} (from vLLM profiler max {est_max:,})"
+        if next_fit is None and cur_tmb is not None and int(cur_tmb) > 0:
             next_fit = cur_fit
             next_tmb = 0
             note = f"reverted --trust-me-bro L{cur_tmb} -> L0 (exact)"
-        else:
+        elif next_fit is None:
             smaller = [c for c in _PREFLIGHT_CONTEXT_LADDER if c < cur_fit.target_context]
             if smaller:
                 next_fit = _dc_replace(cur_fit, target_context=smaller[0])

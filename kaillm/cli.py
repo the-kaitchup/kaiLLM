@@ -716,29 +716,6 @@ def _auto_kv_cache_bytes(
         weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method == "dflash") else 1.08
         available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
 
-        # Model-agnostic workspace budgeting for 8192-token chunked prefill under --trust-me-bro >= 1:
-        # reserve ~1.25 GiB for prefill activations + quantized MoE workspaces whenever KV headroom allows,
-        # so ALL architectures get fast 8k prefill batches without starving activation memory.
-        explicit_mbt = _flag_value(forwarded, "--max-num-batched-tokens")
-        wants_tmb_8k_batch = (
-            tmb_level is not None
-            and int(tmb_level) >= 1
-            and max_model_len >= 8192
-            and budget_bytes >= 20 * _GIB
-            and explicit_mbt is None
-        )
-        prefill_8k_reserve = 1280 * _MIB * stages
-        min_kv_floor = estimate[0] if estimate is not None else 2 * _GIB
-        tmb_8k_ok = False
-        if wants_tmb_8k_batch and available_kv - prefill_8k_reserve >= (2 * _GIB if compressed else min_kv_floor):
-            available_kv = _align_down(available_kv - prefill_8k_reserve, 64 * _MIB)
-            tmb_8k_ok = True
-        elif explicit_mbt is not None and explicit_mbt.isdigit() and int(explicit_mbt) >= 4096:
-            if available_kv - prefill_8k_reserve >= (1 * _GIB if compressed else min_kv_floor):
-                available_kv = _align_down(available_kv - prefill_8k_reserve, 64 * _MIB)
-        if meta_out is not None:
-            meta_out["tmb_8k_batch_ok"] = tmb_8k_ok
-
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
             if available_kv < min_kv:
@@ -978,14 +955,25 @@ def prepare_serve(args, forwarded):
         if getattr(args, "ple", None) is not None
         else None
     )
+    explicit_kv = args.kv_cache_memory_bytes
+    use_vllm_native_profiling = (
+        explicit_kv is None
+        and not small_dspine
+        and not _has_flag(forwarded, "--cpu-fit")
+        and gpu is not None
+        and gpu.get("total_memory_MiB") is not None
+    )
+    kv = explicit_kv
     auto_sized_kv = False
+    est_kv_bytes: int | None = explicit_kv
     kv_meta: dict = {}
     if kv is None:
         base_kv = 2**30 if small_dspine else (2 if capability in ("7.5", "8.6") else 4) * 2**30
         if small_dspine:
             kv = base_kv
+            est_kv_bytes = kv
         else:
-            kv, auto_sized_kv = _auto_kv_cache_bytes(
+            est_kv_bytes, auto_sized_kv = _auto_kv_cache_bytes(
                 model,
                 args.max_model_len,
                 gpu,
@@ -996,7 +984,26 @@ def prepare_serve(args, forwarded):
                 capability=capability,
                 meta_out=kv_meta,
             )
-    if auto_sized_kv and not args.dry_run:
+            if not use_vllm_native_profiling:
+                kv = est_kv_bytes
+    native_gpu_util: float | None = None
+    if use_vllm_native_profiling and not _has_flag(forwarded, "--gpu-memory-utilization"):
+        total_mib = gpu["total_memory_MiB"]
+        free_mib = gpu.get("free_memory_MiB")
+        # Default to vLLM's standard 0.90 utilization, capped safely below live free VRAM on shared/desktop GPUs.
+        native_gpu_util = 0.90
+        if free_mib is not None and total_mib and total_mib > 0:
+            free_ratio = float(free_mib) / float(total_mib)
+            if free_ratio < 0.93:
+                native_gpu_util = max(0.50, round(free_ratio - 0.03, 2))
+    if use_vllm_native_profiling and not args.dry_run:
+        util_disp = _flag_value(forwarded, "--gpu-memory-utilization") or f"{native_gpu_util:.2f}"
+        print(
+            f"kaiLLM: using vLLM native memory profiling (--gpu-memory-utilization {util_disp}, "
+            f"max-model-len {args.max_model_len})",
+            file=sys.stderr,
+        )
+    elif auto_sized_kv and kv is not None and not args.dry_run:
         avail_note = ""
         if gpu is not None and gpu.get("total_memory_MiB") is not None:
             eff_mib = min(gpu["total_memory_MiB"], gpu["free_memory_MiB"]) if gpu.get("free_memory_MiB") is not None else gpu["total_memory_MiB"]
@@ -1023,28 +1030,30 @@ def prepare_serve(args, forwarded):
             if kv_mode_c != "bf16":
                 cal_factors = {"k8v4": 0.40, "tq4": 0.26, "tq35": 0.23, "tq3": 0.20, "k4v2": 0.22, "tq25": 0.17}
                 est_bpt *= cal_factors.get(kv_mode_c, estimate_qwen4_kv_factor(kv_mode_c, capability=capability))
+        kv_for_consensus = (kv if kv is not None else est_kv_bytes) or (2 * _GIB)
         auto_n, est_kv_tok = compute_auto_consensus_n(
-            kv * world_size, est_bpt, args.max_model_len, architecture=est_arch
+            kv_for_consensus * world_size, est_bpt, args.max_model_len, architecture=est_arch
         )
         forwarded = _replace_consensus_arg(forwarded, auto_n)
         if not args.dry_run:
             if auto_n >= 2:
                 print(
                     f"kaiLLM: auto-adjusted --consensus N={auto_n} "
-                    f"(~{est_kv_tok:,} KV tokens in {kv * world_size / _GIB:.2f} GiB KV cache)",
+                    f"(~{est_kv_tok:,} KV tokens in ~{kv_for_consensus * world_size / _GIB:.2f} GiB KV cache)",
                     file=sys.stderr,
                 )
             else:
                 print(
                     f"kaiLLM: auto-disabled --consensus (only ~{est_kv_tok:,} KV tokens in "
-                    f"{kv * world_size / _GIB:.2f} GiB KV cache; running single-stream to avoid OOM)",
+                    f"~{kv_for_consensus * world_size / _GIB:.2f} GiB KV cache; running single-stream to avoid OOM)",
                     file=sys.stderr,
                 )
     effective_max_num_seqs = max(args.max_num_seqs, _consensus_streams(forwarded))
     command = [sys.executable, str(launcher), model,
                "--max-num-seqs", str(effective_max_num_seqs),
                "--max-model-len", str(args.max_model_len),
-               "--kv-cache-memory-bytes", str(kv),
+               *(("--kv-cache-memory-bytes", str(kv)) if kv is not None else ()),
+               *(("--gpu-memory-utilization", f"{native_gpu_util:.2f}") if native_gpu_util is not None else ()),
                "--host", args.host, "--port", str(args.port),
                "--served-model-name", args.served_model_name,
                "--device", device, *forwarded]
@@ -1087,7 +1096,6 @@ def prepare_serve(args, forwarded):
         and int(getattr(args, "max_model_len", 0) or 0) >= 8192
         and (gpu is None or gpu["total_memory_MiB"] is None or gpu["total_memory_MiB"] * _MIB * stages >= 20 * _GIB)
         and not any(a == "--max-num-batched-tokens" or a.startswith("--max-num-batched-tokens=") for a in forwarded)
-        and kv_meta.get("tmb_8k_batch_ok", True)
     ):
         command.extend(["--max-num-batched-tokens", "8192"])
     if args.dry_run:

@@ -1070,8 +1070,10 @@ class TestQwen4GGUF(unittest.TestCase):
             self.assertIn("--ple", cmd)
             self.assertEqual(cmd[cmd.index("--ple") + 1], os.path.abspath(ext_ple))
             self.assertEqual(env["KAILLM_QWEN4_PLE"], os.path.abspath(ext_ple))
-            kv = int(cmd[cmd.index("--kv-cache-memory-bytes") + 1])
-            self.assertGreater(kv, 2 * (2**30))
+            # Native vLLM memory profiling is used by default on discrete GPUs (no static --kv-cache-memory-bytes).
+            self.assertNotIn("--kv-cache-memory-bytes", cmd)
+            self.assertIn("--gpu-memory-utilization", cmd)
+            kv = 4 * (2**30)
 
             # 3. vllm_gguf_plugin/serve.py: --ple sets KAILLM_QWEN4_PLE; omitted preserves inherited env.
             selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}

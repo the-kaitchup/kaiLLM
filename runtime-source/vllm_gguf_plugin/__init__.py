@@ -93,6 +93,8 @@ def _register_environment_variables():
 
 
 def register():
+    import os
+
     _register_environment_variables()
     from .plugin import register as register_plugin
 
@@ -100,6 +102,13 @@ def register():
     from .dspine import register_dspine
 
     register_dspine()
+    if os.environ.get("KAILLM_ACT_QUANT_DENSE_PREFILL_TC", "").strip():
+        try:
+            from .qwen4.runtime_patches import _patch_dense_prefill_tc
+
+            _patch_dense_prefill_tc()
+        except Exception:
+            pass
     return result
 
 
