@@ -88,6 +88,8 @@ class TestGGUFDecodeKernels(unittest.TestCase):
         src = (RUNTIME_SRC / "vllm_gguf_plugin/quantization/fused_moe.py").read_text(encoding="utf-8")
         self.assertIn("valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)", src)
         self.assertIn("safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))", src)
+        rp_src = (RUNTIME_SRC / "vllm_gguf_plugin/qwen4/runtime_patches.py").read_text(encoding="utf-8")
+        self.assertIn('"cpu-offloaded moe" in reason.lower()', rp_src)
 
 
 if __name__ == "__main__":

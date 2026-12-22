@@ -79,7 +79,14 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
         target = "PIECEWISE" if breakable else "NONE"
     # Vision plus paged Engram can need full eager mode when draft experts spill
     # to host RAM on tight-VRAM GPUs. Opt-in per deployment.
-    if os.getenv("KAILLM_QWEN4_VISION_EAGER") == "1":
+    # CPU-offloaded MoE experts also break inside layer 0's MLP while Qwen4's async
+    # Engram prefetch stream is still unjoined until layer 1/2, causing CUDA piecewise
+    # capture to fail with cudaErrorStreamCaptureUnjoined (and PCIe-bound MoE streaming
+    # gains nothing from piecewise graph capture while consuming precious tight-VRAM headroom).
+    if os.getenv("KAILLM_QWEN4_VISION_EAGER") == "1" or (
+        "cpu-offloaded moe" in reason.lower()
+        and os.getenv("KAILLM_QWEN4_OFFLOAD_PIECEWISE", "0") != "1"
+    ):
         target = getattr(type(mode), "NONE", "NONE")
     prev_name = getattr(mode, "name", str(mode))
     new_name = getattr(target, "name", str(target))
