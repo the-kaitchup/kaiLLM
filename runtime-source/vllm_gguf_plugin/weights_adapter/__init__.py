@@ -10,6 +10,7 @@ def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
     """Return the adapter for *config*, falling back to the default."""
     from .default import GGUFWeightsAdapter
     from .gemma3 import Gemma3GGUFAdapter
+    from .gemma4 import Gemma4GGUFAdapter
     from .hy4 import Hy4GGUFAdapter
     from .inkling import InklingGGUFAdapter
     from .lfm3 import Lfm3GGUFAdapter
@@ -17,7 +18,7 @@ def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
     from .qwen35 import Qwen35GGUFAdapter
     from .qwen4 import Qwen4GGUFAdapter
 
-    for cls in (Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma3GGUFAdapter):
+    for cls in (Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma4GGUFAdapter, Gemma3GGUFAdapter):
         if cls.matches(config):
             return cls(config)
     return GGUFWeightsAdapter(config)
@@ -27,6 +28,7 @@ def __getattr__(name):
     modules = {
         "GGUFWeightsAdapter": ".default",
         "Gemma3GGUFAdapter": ".gemma3",
+        "Gemma4GGUFAdapter": ".gemma4",
         "NanbeigeGGUFAdapter": ".nanbeige",
         "Qwen35GGUFAdapter": ".qwen35",
         "Qwen4GGUFAdapter": ".qwen4",
@@ -47,6 +49,7 @@ __all__ = [
     "Flux2KleinDiffusionGGUFAdapter",
     "GGUFWeightsAdapter",
     "Gemma3GGUFAdapter",
+    "Gemma4GGUFAdapter",
     "NanbeigeGGUFAdapter",
     "QwenImageDiffusionGGUFAdapter",
     "Qwen35GGUFAdapter",

@@ -89,6 +89,7 @@ _ARCH_KV_BPT_BF16: dict[str, int] = {
     "nanbeige": 189_235,
     "lfm3": 16_589,
     "hy_v4_flash": 44_237,
+    "gemma4": 32_768,
 }
 
 _CONTEXT_LADDER: tuple[int, ...] = (

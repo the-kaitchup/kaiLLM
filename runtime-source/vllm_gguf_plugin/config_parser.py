@@ -158,6 +158,8 @@ class GGUFConfigParser(ConfigParserBase):
             )
         elif config.model_type in ("qwen3_5_moe_text", "qwen3_5_moe"):
             model_type = "Qwen3_5MoeForCausalLM"
+        elif config.model_type in ("gemma4_text", "gemma4"):
+            model_type = "Gemma4ForCausalLM"
         elif config.model_type == "qwen4_exp_mtp":
             model_type = "Qwen4ExpMTP"
         elif config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
@@ -203,6 +205,11 @@ class GGUFConfigParser(ConfigParserBase):
                     return metadata_path
             if arch in (None, "qwen35", "qwen35moe"):
                 if metadata_path := prepare_qwen35_metadata(model):
+                    return metadata_path
+            if arch in (None, "gemma4"):
+                from .gemma4_metadata import prepare_gemma4_metadata
+
+                if metadata_path := prepare_gemma4_metadata(model):
                     return metadata_path
             if arch in (None, "lfm3"):
                 from .lfm3_metadata import prepare_lfm3_metadata
