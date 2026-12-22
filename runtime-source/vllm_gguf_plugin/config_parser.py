@@ -156,6 +156,8 @@ class GGUFConfigParser(ConfigParserBase):
                 if getattr(config, "vision_config", None) is not None
                 else "Qwen4ExpForCausalLM"
             )
+        elif config.model_type in ("qwen3_5_moe_text", "qwen3_5_moe"):
+            model_type = "Qwen3_5MoeForCausalLM"
         elif config.model_type == "qwen4_exp_mtp":
             model_type = "Qwen4ExpMTP"
         elif config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
@@ -199,7 +201,7 @@ class GGUFConfigParser(ConfigParserBase):
             if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
                 if metadata_path := prepare_qwen4_metadata(model):
                     return metadata_path
-            if arch in (None, "qwen35"):
+            if arch in (None, "qwen35", "qwen35moe"):
                 if metadata_path := prepare_qwen35_metadata(model):
                     return metadata_path
             if arch in (None, "lfm3"):

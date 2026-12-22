@@ -27,7 +27,7 @@ from .base import BaseGGUFWeightsAdapter, GGUFLoadSpec
 logger = init_logger(__name__)
 
 
-def qwen35_name_map(num_layers: int) -> dict[str, str]:
+def qwen35_name_map(num_layers: int, *, is_moe: bool = False) -> dict[str, str]:
     mapping = {
         "token_embd.weight": "model.embed_tokens.weight",
         "output_norm.weight": "model.norm.weight",
@@ -36,9 +36,6 @@ def qwen35_name_map(num_layers: int) -> dict[str, str]:
     suffixes = {
         "attn_norm.weight": "input_layernorm.weight",
         "post_attention_norm.weight": "post_attention_layernorm.weight",
-        "ffn_gate.weight": "mlp.gate_proj.weight",
-        "ffn_up.weight": "mlp.up_proj.weight",
-        "ffn_down.weight": "mlp.down_proj.weight",
         "attn_q.weight": "self_attn.q_proj.weight",
         "attn_k.weight": "self_attn.k_proj.weight",
         "attn_v.weight": "self_attn.v_proj.weight",
@@ -55,6 +52,23 @@ def qwen35_name_map(num_layers: int) -> dict[str, str]:
         "ssm_norm.weight": "linear_attn.norm.weight",
         "ssm_out.weight": "linear_attn.out_proj.weight",
     }
+    if is_moe:
+        suffixes.update({
+            "ffn_gate_inp.weight": "mlp.gate.weight",
+            "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+            "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+            "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+            "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+            "ffn_gate_exps.weight": "mlp.experts.0.gate_proj.weight",
+            "ffn_up_exps.weight": "mlp.experts.0.up_proj.weight",
+            "ffn_down_exps.weight": "mlp.experts.0.down_proj.weight",
+        })
+    else:
+        suffixes.update({
+            "ffn_gate.weight": "mlp.gate_proj.weight",
+            "ffn_up.weight": "mlp.up_proj.weight",
+            "ffn_down.weight": "mlp.down_proj.weight",
+        })
     for layer in range(num_layers):
         for original, target in suffixes.items():
             mapping[f"blk.{layer}.{original}"] = f"model.layers.{layer}.{target}"
@@ -148,7 +162,12 @@ def is_qwen35_mtp(config) -> bool:
 class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
     @classmethod
     def matches(cls, config) -> bool:
-        return config.get_text_config().model_type in ("qwen3_5_text", "qwen3_5_mtp")
+        return config.get_text_config().model_type in (
+            "qwen3_5_text",
+            "qwen3_5_mtp",
+            "qwen3_5_moe_text",
+            "qwen3_5_moe_mtp",
+        )
 
     def prepare_model(self, model: torch.nn.Module) -> None:
         from vllm.model_executor.model_loader.reload import (
@@ -528,7 +547,8 @@ class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
         if row_splits:
             tensors = {t.name: t for t in gguf_tensor_views(tensors.values(), row_splits)}
             names = (set(tensors) - components) | set(logical)
-        mapping = qwen35_name_map(text_config.num_hidden_layers)
+        is_moe = text_config.model_type in ("qwen3_5_moe_text", "qwen3_5_moe_mtp")
+        mapping = qwen35_name_map(text_config.num_hidden_layers, is_moe=is_moe)
         expected = {
             "token_embd.weight",
             "output_norm.weight",
@@ -642,4 +662,8 @@ class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
             if getattr(self, "is_mtp", False) and name.startswith("model.") and "embed_tokens" not in name:
                 # Qwen3_5MTP.load_weights accepts mtp.* names and maps them to model.*.
                 name = "mtp." + name.removeprefix("model.")
+            if weight.ndim == 3 and ".experts.0." in name:
+                for expert_id, expert_weight in enumerate(weight.unbind(0)):
+                    yield name.replace(".experts.0.", f".experts.{expert_id}."), expert_weight
+                continue
             yield name, weight

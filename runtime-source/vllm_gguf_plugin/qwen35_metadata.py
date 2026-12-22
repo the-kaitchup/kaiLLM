@@ -13,7 +13,7 @@ from pathlib import Path
 import gguf
 from filelock import FileLock
 
-_CACHE_VERSION = 7
+_CACHE_VERSION = 8
 QWEN35_GDN_NORM_DTYPE = "float32"
 QWEN35_GDN_NORM_IMPL = "fla"
 QWEN35_PRETOKENIZER = (
@@ -26,7 +26,7 @@ QWEN35_PRETOKENIZER = (
 def configure_qwen35_gguf_norm(config) -> bool:
     """Include GGUF norm storage and CUDA dispatch in compilation hashes."""
     text_config = config.get_text_config()
-    if text_config.model_type != "qwen3_5_text":
+    if text_config.model_type not in ("qwen3_5_text", "qwen3_5_moe_text"):
         return False
     # This is implementation metadata, not a user-selectable precision option.
     # AOT graphs capture parameter dtype and implementation. Both must be in
@@ -84,10 +84,12 @@ def read_gguf_metadata(reader: gguf.GGUFReader) -> dict:
 
 
 def qwen35_config_dict(metadata: dict, tensor_names: set[str]) -> dict:
-    """Build a text config from the checkpoint, including its MTP convention."""
-    if metadata.get("general.architecture") != "qwen35":
-        raise ValueError("Expected a dense qwen35 GGUF checkpoint")
-    prefix = "qwen35."
+    """Build a text config from the checkpoint, including dense qwen35 and MoE qwen35moe."""
+    arch = metadata.get("general.architecture")
+    if arch not in ("qwen35", "qwen35moe"):
+        raise ValueError(f"Expected a qwen35 or qwen35moe GGUF checkpoint, got {arch!r}")
+    is_moe = arch == "qwen35moe"
+    prefix = f"{arch}."
 
     def required(name):
         key = prefix + name
@@ -103,12 +105,11 @@ def qwen35_config_dict(metadata: dict, tensor_names: set[str]) -> dict:
     if layers <= 0 or interval <= 0 or inner_size % value_heads:
         raise ValueError("Inconsistent Qwen3.5 layer or linear-attention dimensions")
     config = {
-        "model_type": "qwen3_5_text",
-        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_moe_text" if is_moe else "qwen3_5_text",
+        "architectures": ["Qwen3_5MoeForCausalLM"] if is_moe else ["Qwen3_5ForCausalLM"],
         "dtype": "float16",
         "vocab_size": len(metadata["tokenizer.ggml.tokens"]),
         "hidden_size": required("embedding_length"),
-        "intermediate_size": required("feed_forward_length"),
         "num_hidden_layers": layers,
         "num_attention_heads": required("attention.head_count"),
         "num_key_value_heads": required("attention.head_count_kv"),
@@ -143,12 +144,23 @@ def qwen35_config_dict(metadata: dict, tensor_names: set[str]) -> dict:
         "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
         "pad_token_id": metadata.get("tokenizer.ggml.padding_token_id"),
     }
+    if is_moe:
+        config.update({
+            "num_experts": required("expert_count"),
+            "num_experts_per_tok": required("expert_used_count"),
+            "moe_intermediate_size": required("expert_feed_forward_length"),
+            "shared_expert_intermediate_size": required("expert_shared_feed_forward_length"),
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+        })
+    else:
+        config["intermediate_size"] = required("feed_forward_length")
     return config
 
 
 def qwen35_tokenizer_dicts(metadata: dict) -> tuple[dict, dict]:
     """Preserve GGUF token IDs, control tokens, merges and chat template."""
-    if metadata.get("tokenizer.ggml.pre") != "qwen35":
+    if metadata.get("tokenizer.ggml.pre") not in ("qwen35", "qwen2"):
         raise ValueError("Unsupported Qwen3.5 GGUF tokenizer pre-tokenizer")
     tokens = metadata["tokenizer.ggml.tokens"]
     types = metadata["tokenizer.ggml.token_type"]
@@ -207,9 +219,11 @@ def qwen35_tokenizer_dicts(metadata: dict) -> tuple[dict, dict]:
             "merges": [merge.split(" ") for merge in metadata["tokenizer.ggml.merges"]],
         },
     }
+    arch_ctx = metadata.get("general.architecture") or "qwen35"
+    ctx_len = metadata.get(f"{arch_ctx}.context_length") or metadata.get("qwen35.context_length", 262144)
     tokenizer_config = {
         "tokenizer_class": "PreTrainedTokenizerFast",
-        "model_max_length": metadata["qwen35.context_length"],
+        "model_max_length": ctx_len,
         "clean_up_tokenization_spaces": False,
         "fix_mistral_regex": False,
         "add_bos_token": metadata.get("tokenizer.ggml.add_bos_token", False),
@@ -261,7 +275,7 @@ def prepare_qwen35_metadata(
         return str(destination)
     reader = gguf.GGUFReader(str(shards[0]))
     architecture = reader.get_field("general.architecture")
-    if architecture is None or architecture.contents() != "qwen35":
+    if architecture is None or architecture.contents() not in ("qwen35", "qwen35moe"):
         return None
     metadata = read_gguf_metadata(reader)
     tensor_names = {tensor.name for tensor in reader.tensors}
