@@ -775,8 +775,15 @@ _MOE_I8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], tuple[int, torch.
 
 def _cached_fp8_prescale(w: torch.Tensor, qt: int, rows: int, cols: int) -> float:
     # Works for BOTH nn.Parameter and registered buffer tensors (e.g. Qwen4GGUFExperts)!
+    # Transient inference-mode staging buffers (e.g. CPU-offloaded MoE) do not track `_version`
+    # and may be overwritten in place across layers, so never cache them.
+    if w.is_inference():
+        return compute_fp8_prescale(w, qt, rows, cols)
     key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
-    ver = int(getattr(w, "_version", 0))
+    try:
+        ver = int(getattr(w, "_version", 0))
+    except RuntimeError:
+        return compute_fp8_prescale(w, qt, rows, cols)
     cached = _MOE_FP8_SCALE_CACHE.get(key)
     if cached is not None and cached[0] == ver:
         return cached[1]
@@ -788,8 +795,13 @@ def _cached_fp8_prescale(w: torch.Tensor, qt: int, rows: int, cols: int) -> floa
 
 def _cached_i8_row_scales(w: torch.Tensor, qt: int, rows: int, cols: int) -> torch.Tensor:
     # Works for BOTH nn.Parameter and registered buffer tensors (e.g. Qwen4GGUFExperts)!
+    if w.is_inference():
+        return compute_i8_row_scales(w, qt, rows, cols)
     key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
-    ver = int(getattr(w, "_version", 0))
+    try:
+        ver = int(getattr(w, "_version", 0))
+    except RuntimeError:
+        return compute_i8_row_scales(w, qt, rows, cols)
     cached = _MOE_I8_SCALE_CACHE.get(key)
     if cached is not None and cached[0] == ver:
         return cached[1]

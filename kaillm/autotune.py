@@ -1777,7 +1777,7 @@ def _pick_free_port(host: str, preferred_port: int, *, max_scan: int = 40) -> in
         return int(s.getsockname()[1])
 
 
-def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 720.0) -> tuple[bool, str | None]:
+def _wait_for_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 1200.0) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout_s
     health_url = f"{base_url}/health"
     while time.monotonic() < deadline:

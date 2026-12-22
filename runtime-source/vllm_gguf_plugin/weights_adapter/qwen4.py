@@ -857,7 +857,13 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         layers_list = getattr(getattr(text_model, "model", None), "layers", None)
         if layers_list is None or not len(layers_list):
             return
-        total_exp = sum(self._layer_expert_bytes.values())
+        try:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+
+            tp_size = max(1, int(get_tensor_model_parallel_world_size()))
+        except Exception:
+            tp_size = 1
+        total_exp = sum(self._layer_expert_bytes.values()) // tp_size
         if total_exp <= 0:
             return
         free_bytes, total_bytes = torch.cuda.mem_get_info()
@@ -913,7 +919,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 )
             if routed is None:
                 continue
-            lbytes = self._layer_expert_bytes.get(idx, 0)
+            lbytes = self._layer_expert_bytes.get(idx, 0) // tp_size
             if not force and used + lbytes <= vram_budget:
                 used += lbytes
                 kept_vram += 1
