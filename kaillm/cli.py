@@ -608,6 +608,7 @@ def _auto_kv_cache_bytes(
     arch: str | None = None
     raw_weights = 0
     has_mtp = False
+    md: dict = {}
     if model_path.is_file():
         md = _read_gguf_kv_header(model_path)
         arch = md.get("general.architecture")
@@ -779,6 +780,11 @@ def _auto_kv_cache_bytes(
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
             if available_kv < min_kv:
+                if meta_out is not None:
+                    meta_out["available_kv_bytes"] = available_kv
+                    meta_out["min_kv_bytes"] = min_kv
+                    meta_out["budget_bytes"] = budget_bytes
+                    meta_out["native_ctx"] = _first_int(md, f"{arch}.context_length", 0) if (md and arch) else 0
                 raise ValueError(
                     f"Requested --max-model-len {max_model_len} needs about {min_kv / _GIB:.2f} GiB of KV cache, "
                     f"but only {max(available_kv, 0) / _GIB:.2f} GiB is estimated available after loading "
@@ -1033,17 +1039,54 @@ def prepare_serve(args, forwarded):
             kv = base_kv
             est_kv_bytes = kv
         else:
-            est_kv_bytes, auto_sized_kv = _auto_kv_cache_bytes(
-                model,
-                args.max_model_len,
-                gpu,
-                world_size,
-                forwarded,
-                base_kv,
-                trust_me_bro=getattr(args, "trust_me_bro", None),
-                capability=capability,
-                meta_out=kv_meta,
-            )
+            try:
+                est_kv_bytes, auto_sized_kv = _auto_kv_cache_bytes(
+                    model,
+                    args.max_model_len,
+                    gpu,
+                    world_size,
+                    forwarded,
+                    base_kv,
+                    trust_me_bro=getattr(args, "trust_me_bro", None),
+                    capability=capability,
+                    meta_out=kv_meta,
+                )
+            except ValueError:
+                avail_kv_b = int(kv_meta.get("available_kv_bytes") or 0)
+                min_kv_b = int(kv_meta.get("min_kv_bytes") or 0)
+                no_adj = os.environ.get("KAILLM_NO_AUTO_ADJUST", "").strip().lower() in ("1", "true", "yes")
+                _tot_m = (gpu or {}).get("total_memory_MiB")
+                _free_m = (gpu or {}).get("free_memory_MiB")
+                gpu_busy = bool(_tot_m and _free_m is not None and (float(_free_m) / float(_tot_m)) < 0.85)
+                if args.dry_run or no_adj or not gpu_busy or avail_kv_b < 512 * _MIB or min_kv_b <= 384 * _MIB:
+                    raise
+                bpt_est = max(1.0, (min_kv_b - 384 * _MIB) / max(args.max_model_len, 1))
+                fit_toks = int(max(0, avail_kv_b - 384 * _MIB) / bpt_est)
+                native_ctx = int(kv_meta.get("native_ctx") or 0)
+                if native_ctx > 0:
+                    fit_toks = min(fit_toks, native_ctx)
+                safe_ctx = max(4096, (int(fit_toks * 0.90) // 4096) * 4096)
+                if safe_ctx >= args.max_model_len:
+                    raise
+                orig_ctx = args.max_model_len
+                args.max_model_len = safe_ctx
+                bud_gib = float(kv_meta.get("budget_bytes") or 0) / _GIB
+                print(
+                    f"kaiLLM: live available VRAM ({bud_gib:.1f} GiB) is below requested --max-model-len {orig_ctx:,}; "
+                    f"auto-adjusting --max-model-len {orig_ctx:,} -> {safe_ctx:,}",
+                    file=sys.stderr,
+                )
+                est_kv_bytes, auto_sized_kv = _auto_kv_cache_bytes(
+                    model,
+                    args.max_model_len,
+                    gpu,
+                    world_size,
+                    forwarded,
+                    base_kv,
+                    trust_me_bro=getattr(args, "trust_me_bro", None),
+                    capability=capability,
+                    meta_out=kv_meta,
+                )
             if not use_vllm_native_profiling:
                 kv = est_kv_bytes
     native_gpu_util: float | None = None
@@ -1055,7 +1098,7 @@ def prepare_serve(args, forwarded):
         if free_mib is not None and total_mib and total_mib > 0:
             free_ratio = float(free_mib) / float(total_mib)
             if free_ratio < 0.93:
-                native_gpu_util = max(0.50, round(free_ratio - 0.03, 2))
+                native_gpu_util = max(0.15, round(free_ratio - 0.03, 2))
     if use_vllm_native_profiling and not args.dry_run:
         util_disp = _flag_value(forwarded, "--gpu-memory-utilization") or f"{native_gpu_util:.2f}"
         print(

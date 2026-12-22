@@ -388,11 +388,11 @@ def run_chaos_suite(
         subprocess.run(["pkill", "-9", "-f", "[V]LLM::EngineCore"], check=False)
         time.sleep(3)
 
-        # Allocate ~45% of GPU VRAM in a child torch process so KV headroom is genuinely reduced
+        # Allocate ~60% of GPU VRAM in a child torch process so KV headroom is genuinely reduced
         hog_code = (
             "import time, torch\n"
             "free_b, total_b = torch.cuda.mem_get_info(0)\n"
-            "alloc_mb = max(2048, int((total_b / (1024**2)) * 0.42))\n"
+            "alloc_mb = max(2048, int((total_b / (1024**2)) * 0.58))\n"
             "buf = torch.empty((alloc_mb * 1024 * 256,), dtype=torch.float32, device='cuda:0')\n"
             "print(f'HOG_READY={alloc_mb}', flush=True)\n"
             "time.sleep(600)\n"
@@ -402,6 +402,7 @@ def run_chaos_suite(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
         hog_ready = False
         t_hog = time.monotonic()
@@ -416,14 +417,14 @@ def run_chaos_suite(
 
         port_heal = autotune._pick_free_port("127.0.0.1", 8091)
         heal_log = Path("/tmp/kaillm_chaos_busy_vram.log")
-        # Pass an intentionally oversized context (262144) + explicit gpu-memory-utilization=0.52 so
-        # vLLM profiler hits KV-OOM on attempt 1 and kaillm serve self-heals on attempt 2!
+        # Request 40960 ctx (Qwen3-8B native) with ~58% VRAM occupied -> kaillm serve must
+        # auto-adjust --max-model-len & gpu-memory-utilization and boot cleanly without OOM!
         serve_cmd = [
             str(kaillm_bin),
             "serve",
             str(model_path),
             "--max-model-len",
-            "262144",
+            "40960",
             "--host",
             "127.0.0.1",
             "--port",
@@ -432,8 +433,6 @@ def run_chaos_suite(
             device,
             "--served-model-name",
             "kaillm",
-            "--gpu-memory-utilization",
-            "0.52",
         ]
         with open(heal_log, "w", encoding="utf-8") as lf:
             srv_proc = subprocess.Popen(
