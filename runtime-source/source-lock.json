@@ -605,7 +605,7 @@
     "vllm_gguf_plugin/weight_utils.py": "ca18aec27d9b5875c776d478495e45eca3f9020db0e5ebada2c0f42bb90a919c",
     "vllm_gguf_plugin/weights_adapter/__init__.py": "b4084b3eee8ab3ec33ff801ceed9c59f426598d9538d39a143bb1f7e201d1df6",
     "vllm_gguf_plugin/weights_adapter/base.py": "544c46a36e4d4839993d232e6052c7496764ac0f91c408227614f0f464ffb3bc",
-    "vllm_gguf_plugin/weights_adapter/default.py": "6f9b9f02a0888c103b53dea431d0c912244a0efaff668d49422fa160f1eaf7b1",
+    "vllm_gguf_plugin/weights_adapter/default.py": "761544b821d3f91f3abf6be45b1860101bfa5303d3b2cdaccd9528b10d3a87ee",
     "vllm_gguf_plugin/weights_adapter/diffusion/__init__.py": "1af8199a0e542315efc0b79fe741c9d32c103191c27a7562c0ca7d53909b2aed",
     "vllm_gguf_plugin/weights_adapter/diffusion/base.py": "f5f9c3be2469a7d1e926ccbda9b3a32f57479c8a903dc8ebb5dd9e5b76e8c507",
     "vllm_gguf_plugin/weights_adapter/diffusion/flux2_klein.py": "d5007751145b7a85c075486a704134ae1f11c569d2be78374f945737f2acb8a8",

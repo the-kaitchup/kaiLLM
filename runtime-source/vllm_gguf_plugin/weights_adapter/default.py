@@ -58,6 +58,8 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             model_type = "command-r"
         if model_type == "gemma3_text":
             model_type = "gemma3"
+        if model_type == "gemma4_text":
+            model_type = "gemma4"
         if model_type in ("deepseek_v3", "deepseek_v2"):
             model_type = "deepseek2"
             for idx in range(config.num_hidden_layers):
@@ -73,11 +75,17 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
                 gguf_to_hf_name_map[f"blk.{idx}.ffn_up_exps.weight"] = (
                     f"model.layers.{idx}.mlp.experts.0.up_proj.weight"
                 )
-                sideload_params.append(
-                    regex.compile(
-                        f"model\\.layers\\.{idx}"
-                        r"\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj\.weight"
-                    )
+                sideload_params.extend(
+                    [
+                        regex.compile(
+                            f"model\\.layers\\.{idx}"
+                            r"\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj\.weight"
+                        ),
+                        regex.compile(
+                            f"model\\.layers\\.{idx}"
+                            r"\.mlp\.experts\.(gate_up_proj|down_proj)"
+                        ),
+                    ]
                 )
         if model_type in ("qwen2_moe", "qwen3_moe"):
             model_type = model_type.replace("_", "")
@@ -91,11 +99,17 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
                 gguf_to_hf_name_map[f"blk.{idx}.ffn_up_exps.weight"] = (
                     f"model.layers.{idx}.mlp.experts.0.up_proj.weight"
                 )
-                sideload_params.append(
-                    regex.compile(
-                        f"model\\.layers\\.{idx}"
-                        r"\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj\.weight"
-                    )
+                sideload_params.extend(
+                    [
+                        regex.compile(
+                            f"model\\.layers\\.{idx}"
+                            r"\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj\.weight"
+                        ),
+                        regex.compile(
+                            f"model\\.layers\\.{idx}"
+                            r"\.mlp\.experts\.(gate_up_proj|down_proj)"
+                        ),
+                    ]
                 )
         if model_type == "olmoe":
             for idx in range(config.num_hidden_layers):
