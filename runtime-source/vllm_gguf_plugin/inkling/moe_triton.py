@@ -1497,3 +1497,157 @@ def grouped_moe_triton_mxfp4(
         num_stages=3,
     )
     return out
+
+
+# ----------------------------------------------------------------------------
+# Model-agnostic fused MoE epilogues (FP32/BF16/FP16 -> BF16/FP16):
+#   1. fused_silu_mul_f32_to_dtype / fused_gelu_tanh_mul_f32_to_dtype:
+#      eliminates `.to(x.dtype)` copy + extra HBM round-trip between w13 and act.
+#   2. fused_moe_weighted_sum_f32:
+#      fuses `.to(x.dtype)` + `topk_weights.to(...)` + `mul_` / `where` + `moe_sum`
+#      into a single exact-FP32 reduction kernel (4 fewer launches/layer).
+# ----------------------------------------------------------------------------
+
+@triton.jit(do_not_specialize=["R"])
+def _fused_gated_act_f32_kernel(
+    H,
+    OUT,
+    R,
+    INTER: tl.constexpr,
+    stride_h,
+    stride_o,
+    IS_GELU_TANH: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_I + tl.arange(0, BLOCK_I)
+    mask = col < INTER
+    base = row.to(tl.int64) * stride_h
+    g = tl.load(H + base + col, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(H + base + INTER + col, mask=mask, other=0.0).to(tl.float32)
+    if IS_GELU_TANH:
+        # 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) == g * sigmoid(2 * sqrt(2/pi) * (g + 0.044715 * g^3))
+        z2 = 1.5957691216057308 * (g + 0.044715 * g * g * g)
+        act_g = g * tl.sigmoid(z2)
+    else:
+        act_g = g * tl.sigmoid(g)
+    y = act_g * u
+    tl.store(OUT + row.to(tl.int64) * stride_o + col, y.to(OUT.dtype.element_ty), mask=mask)
+
+
+def fused_silu_mul_f32_to_dtype(h: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused FP32-accum SiLU-and-mul directly to `out_dtype` (`[R, 2*I]` -> `[R, I]`)."""
+    R, two_i = h.shape
+    inter = two_i // 2
+    out = torch.empty((R, inter), dtype=out_dtype, device=h.device)
+    if R == 0 or inter == 0:
+        return out
+    if h.is_cuda:
+        hc = h if h.stride(-1) == 1 else h.contiguous()
+        block_i = 512 if inter >= 512 else 256
+        grid = (R, triton.cdiv(inter, block_i))
+        _fused_gated_act_f32_kernel[grid](
+            hc, out, R, INTER=inter, stride_h=hc.stride(0), stride_o=out.stride(0),
+            IS_GELU_TANH=False, BLOCK_I=block_i, num_warps=4,
+        )
+        return out
+    g = h[:, :inter].float()
+    u = h[:, inter:].float()
+    out.copy_((torch.nn.functional.silu(g) * u).to(out_dtype))
+    return out
+
+
+def fused_gelu_tanh_mul_f32_to_dtype(h: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused FP32-accum GELU(approximate='tanh')-and-mul directly to `out_dtype` (`[R, 2*I]` -> `[R, I]`)."""
+    R, two_i = h.shape
+    inter = two_i // 2
+    out = torch.empty((R, inter), dtype=out_dtype, device=h.device)
+    if R == 0 or inter == 0:
+        return out
+    if h.is_cuda:
+        hc = h if h.stride(-1) == 1 else h.contiguous()
+        block_i = 512 if inter >= 512 else 256
+        grid = (R, triton.cdiv(inter, block_i))
+        _fused_gated_act_f32_kernel[grid](
+            hc, out, R, INTER=inter, stride_h=hc.stride(0), stride_o=out.stride(0),
+            IS_GELU_TANH=True, BLOCK_I=block_i, num_warps=4,
+        )
+        return out
+    g = h[:, :inter].float()
+    u = h[:, inter:].float()
+    out.copy_((torch.nn.functional.gelu(g, approximate="tanh") * u).to(out_dtype))
+    return out
+
+
+@triton.jit(do_not_specialize=["T"])
+def _fused_moe_weighted_sum_f32_kernel(
+    Y_PTR,
+    W_PTR,
+    ID_PTR,
+    OUT_PTR,
+    T,
+    H: tl.constexpr,
+    stride_y,
+    stride_w,
+    stride_id,
+    stride_o,
+    TOP_K: tl.constexpr,
+    CHECK_NEG: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = col < H
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    w_base = t.to(tl.int64) * stride_w
+    id_base = t.to(tl.int64) * stride_id
+    y_tok = t.to(tl.int64) * TOP_K
+    for ki in tl.static_range(TOP_K):
+        w = tl.load(W_PTR + w_base + ki).to(tl.float32)
+        if CHECK_NEG:
+            eid = tl.load(ID_PTR + id_base + ki)
+            if eid >= 0:
+                yv = tl.load(Y_PTR + (y_tok + ki) * stride_y + col, mask=mask, other=0.0).to(tl.float32)
+                acc += yv * w
+        else:
+            yv = tl.load(Y_PTR + (y_tok + ki) * stride_y + col, mask=mask, other=0.0).to(tl.float32)
+            acc += yv * w
+    tl.store(OUT_PTR + t.to(tl.int64) * stride_o + col, acc.to(OUT_PTR.dtype.element_ty), mask=mask)
+
+
+def fused_moe_weighted_sum_f32(
+    y: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out_hidden_states: torch.Tensor,
+    *,
+    check_negative_ids: bool = False,
+) -> torch.Tensor:
+    """Single-kernel FP32 weighted MoE reduce: `y[T*K, H]` + `topk_weights[T, K]` -> `out[T, H]`."""
+    T, top_k = topk_ids.shape
+    H = int(out_hidden_states.shape[-1])
+    if T == 0 or H == 0:
+        return out_hidden_states
+    if y.is_cuda and out_hidden_states.is_cuda and 1 <= top_k <= 16:
+        yc = y if (y.ndim == 2 and y.stride(-1) == 1) else y.reshape(T * top_k, H).contiguous()
+        wc = topk_weights if (topk_weights.ndim == 2 and topk_weights.stride(-1) == 1) else topk_weights.reshape(T, top_k).contiguous()
+        idc = topk_ids if (topk_ids.ndim == 2 and topk_ids.stride(-1) == 1) else topk_ids.reshape(T, top_k).contiguous()
+        block_h = 512 if H >= 512 else 256
+        grid = (T, triton.cdiv(H, block_h))
+        _fused_moe_weighted_sum_f32_kernel[grid](
+            yc, wc, idc, out_hidden_states,
+            T, H=H,
+            stride_y=yc.stride(0), stride_w=wc.stride(0), stride_id=idc.stride(0),
+            stride_o=out_hidden_states.stride(0),
+            TOP_K=top_k, CHECK_NEG=bool(check_negative_ids),
+            BLOCK_H=block_h, num_warps=4,
+        )
+        return out_hidden_states
+    y_3d = y.reshape(T, top_k, H).float()
+    w_3d = topk_weights.reshape(T, top_k, 1).float()
+    if check_negative_ids:
+        y_3d = torch.where(topk_ids.reshape(T, top_k, 1) >= 0, y_3d * w_3d, 0.0)
+    else:
+        y_3d = y_3d * w_3d
+    out_hidden_states.copy_(y_3d.sum(dim=1).to(out_hidden_states.dtype))
+    return out_hidden_states

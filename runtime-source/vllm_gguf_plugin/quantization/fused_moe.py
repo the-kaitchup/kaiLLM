@@ -88,14 +88,30 @@ def _fused_moe_gguf(
                     return out_hidden_states
             num_tokens, _ = x.shape
             top_k = topk_ids.shape[1]
-            out = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
-            out = act(out)
-            out = _iq_cuda.run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
+            use_fused_epilogue = os.environ.get("KAILLM_GGUF_MOE_FUSED_EPILOGUE", "1") != "0"
+            y1 = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True)
+            if use_fused_epilogue and activation_enum == MoEActivation.SILU:
+                from ..inkling.moe_triton import fused_silu_mul_f32_to_dtype
+                out = fused_silu_mul_f32_to_dtype(y1, x.dtype)
+            elif use_fused_epilogue and str(activation).lower() in ("gelu_pytorch_tanh", "gelu_tanh", "geglu_tanh", "gelu_new"):
+                from ..inkling.moe_triton import fused_gelu_tanh_mul_f32_to_dtype
+                out = fused_gelu_tanh_mul_f32_to_dtype(y1, x.dtype)
+            else:
+                out = act(y1.to(x.dtype) if y1.dtype != x.dtype else y1)
+            y2 = _iq_cuda.run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False)
             has_dynamic_prune = (
                 float(os.environ.get("KAILLM_QWEN4_MOE_PROB_THRESH", "0.0") or "0.0") > 0.0
                 or float(os.environ.get("KAILLM_QWEN4_MOE_CUM_PROB", "0.0") or "0.0") > 0.0
                 or float(os.environ.get("KAILLM_T2_PRUNE_RATIO", "0.0") or "0.0") > 0.0
             )
+            if use_fused_epilogue and 1 <= top_k <= 16:
+                from ..inkling.moe_triton import fused_moe_weighted_sum_f32
+                fused_moe_weighted_sum_f32(
+                    y2, topk_weights, topk_ids, out_hidden_states,
+                    check_negative_ids=has_dynamic_prune,
+                )
+                return out_hidden_states
+            out = y2.to(x.dtype) if y2.dtype != x.dtype else y2
             out_3d = out.reshape(num_tokens, top_k, w2.shape[1])
             w_3d = topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
             if has_dynamic_prune:

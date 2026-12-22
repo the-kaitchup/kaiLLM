@@ -94,7 +94,10 @@ def _fused_mul_mat_gguf(
     else:
         if x.is_cuda and x.ndim == 2 and x.dtype == torch.bfloat16 and qweight_type in gguf.GGML_QUANT_SIZES:
             import os as _os
-            _min_m = int(_os.getenv("KAILLM_GGUF_DENSE_MMA_MIN_M", "9"))
+            # Any M > mmvq_safe (e.g. M=3..8 for large K-quant projections where mmvq re-reads W
+            # M times, or M=9..512 batched decode/spec-verify) dispatches directly to zero-SMEM-weight
+            # in-register BF16 Tensor Core MMA (BM=16/32/64) instead of slow MMQ.
+            _min_m = int(_os.getenv("KAILLM_GGUF_DENSE_MMA_MIN_M", "3"))
             _max_m = int(_os.getenv("KAILLM_GGUF_DENSE_MMA_MAX_M", "512"))
             if _min_m <= x.shape[0] <= _max_m:
                 _bs, _ts = gguf.GGML_QUANT_SIZES[qweight_type]

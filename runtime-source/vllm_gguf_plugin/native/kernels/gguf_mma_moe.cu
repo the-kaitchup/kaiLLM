@@ -920,12 +920,13 @@ gguf_moe_mma_m16n64_kernel(
 
 // ============================================================================
 // 2. Universal Zero-sm_B In-Register Tensor Core MMA Dense GGUF Linear Kernel
-//    BM_TILES = 2 (BM=32, 16.9 KB SMEM) or BM_TILES = 4 (BM=64, 33.8 KB SMEM)
+//    BM_TILES = 1 (BM=16, 8.5 KB SMEM, 4 CTAs/SM for M<=16 decode/spec-verify),
+//    BM_TILES = 2 (BM=32, 16.9 KB SMEM), or BM_TILES = 4 (BM=64, 33.8 KB SMEM)
 //    BN = 64 (8 warps = 256 threads), BK = 256.
 //    Direct strided BF16 or FP32 write into out[m * out_stride + out_col_off + col]!
 // ============================================================================
 template <typename Runner, int BM_TILES>
-__global__ void __launch_bounds__(256, BM_TILES == 2 ? 3 : 2)
+__global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : (BM_TILES == 2 ? 3 : 2))
 gguf_dense_mma_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ w,
@@ -1089,7 +1090,13 @@ int launch_dense_mma(
     return int(cudaErrorInvalidValue);
   }
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  if (M >= 48) {
+  if (M <= 16) {
+    dim3 grid_dim((N + BN_MMA - 1) / BN_MMA, 1);
+    gguf_dense_mma_kernel<Runner, 1><<<grid_dim, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x),
+        reinterpret_cast<const uint8_t*>(w),
+        out, M, N, K, x_stride, out_stride, out_col_off, out_is_f32, runner);
+  } else if (M >= 48) {
     dim3 grid_dim((N + BN_MMA - 1) / BN_MMA, (M + 63) / 64);
     gguf_dense_mma_kernel<Runner, 4><<<grid_dim, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x),

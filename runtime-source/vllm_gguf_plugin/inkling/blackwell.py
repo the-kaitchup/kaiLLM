@@ -138,12 +138,21 @@ def has_tensor_cores(t) -> bool:
 
 
 def is_ampere(t) -> bool:
-    """True on Ampere sm_80/sm_86 GPUs (e.g. A100, RTX 3080, RTX 3090)."""
+    """True on Ampere sm_80/sm_86 GPUs (e.g. A100, RTX 3060, RTX 3080, RTX 3090)."""
     idx = _device_index(t)
     if idx is None:
         return False
     cap = _capability(idx)
     return cap in ((8, 0), (8, 6))
+
+
+def is_ada(t) -> bool:
+    """True on Ada Lovelace sm_89 GPUs (e.g. RTX 4060, RTX 4060 Ti, RTX 4080, RTX 4090)."""
+    idx = _device_index(t)
+    if idx is None:
+        return False
+    cap = _capability(idx)
+    return cap == (8, 9)
 
 
 def is_gb10(t) -> bool:

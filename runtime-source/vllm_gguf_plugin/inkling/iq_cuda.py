@@ -55,7 +55,7 @@ BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
 BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
 BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
 BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
-BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v4"
+BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v5"
 
 _MMA_SIMPLE_NAMES = {
     2: "q4_0",
@@ -871,7 +871,11 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
             dp4a_cap = (
                 _TURING_DP4A_MAX_R.get(qt, 0)
                 if is_turing
-                else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
+                else (
+                    _AMPERE_3090_DP4A_MAX_R.get(qt, 0)
+                    if (blackwell.is_ampere(dev) or blackwell.is_ada(dev))
+                    else 0
+                )
             )
         if (
             out is None
