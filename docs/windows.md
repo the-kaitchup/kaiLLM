@@ -29,7 +29,7 @@ Double-click **`START-HERE.bat`** in File Explorer (or run from PowerShell):
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
 ```
 
-`START-HERE.bat` automatically installs 64-bit Python 3.12 (per-user via `winget` / `python.org`, no admin needed) if missing, detects your NVIDIA GPU and VRAM, recommends models in **Chimachima → Dondon → Public** order sized for **262k context** (or max below 262k), offers **Auto-tune** (checked by default, with a multi-hour time warning) and **Consensus** (checked by default, auto-adjusted `N`), downloads all model shards, writes a double-clickable `run-kaillm.bat`, and launches the server. Pass `--vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl` if PyPI lacks a prebuilt Windows vLLM wheel for your Python/CUDA version.
+`START-HERE.bat` automatically installs 64-bit Python 3.12 (per-user via `winget` / `python.org`, no admin needed) if missing, detects your NVIDIA GPU and VRAM, recommends models in **Chimachima → Dondon → Public** order sized for **262k context** (or max below 262k), supports custom Hugging Face GGUF repositories (`--repo owner/repo [--gguf Q4_K_M]`, including native Gemma 4 E2B/E4B/26B-A4B/31B GGUFs), offers **Auto-tune** (checked by default, with a multi-hour time warning) and **Consensus** (checked by default, auto-adjusted `N`), downloads all model shards, writes a double-clickable `run-kaillm.bat`, and launches the server. Pass `--vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl` if PyPI lacks a prebuilt Windows vLLM wheel for your Python/CUDA version.
 
 ### Manual PowerShell Installation
 
@@ -117,6 +117,7 @@ kaillm serve C:\models\Qwen4-35B-A3B-dondon-IQ2_XXS.gguf ^
 
 ### Known Windows-Specific Limitations
 - **Canonical tmpfs CPU cache (`VLLM_GGUF_YAQA_PREFILL_CPU_CACHE=ram-bf16-v1`)**: Disabled by default (`none`); explicitly enabling it raises a clear error on Windows because it requires Linux `/dev/shm` tmpfs.
-- **Multi-GPU Tensor Parallelism (`--tensor-parallel-size > 1`)**: Requires NCCL (Linux-only); single-GPU (`TP=1`) is supported on Windows.
+- **Multi-GPU Tensor/Pipeline Parallelism (`--tensor-parallel-size > 1` / `--pipeline-parallel-size > 1`)**: Requires NCCL (Linux-only); single-GPU (`TP=1`, `PP=1`) is supported on Windows.
+- **Arch-matched FlashInfer JIT cache wheels (`kaillm/flashinfer_cache.py`)**: Published by FlashInfer for Linux `manylinux_2_28` only; skipped cleanly on Windows.
 - **Native Linux prebuilt release bundle (`install_native_runtime.py` / `patchelf` / `ld-linux`)**: Not used on Windows; `install.ps1` uses a standard Python 3.12 venv + native Windows wheels.
 - **WDDM vs. TCC CUDA Graph overhead**: On consumer GeForce GPUs under Windows WDDM, kernel launch overhead can be higher than Linux; CUDA Graph capture (`FULL_DECODE_ONLY` / `FULL`) mitigates most decode overhead.
