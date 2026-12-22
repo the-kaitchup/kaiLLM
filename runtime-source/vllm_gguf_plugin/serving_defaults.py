@@ -124,6 +124,7 @@ _STANDARD_GGUF_ARCHITECTURES = frozenset({
 _DEDICATED_GGUF_ARCHITECTURES = frozenset({
     "lfm3",
     "qwen35",
+    "qwen35moe",
     "qwen4exp",
     "hy_v4_flash",
     "inkling2_loop",
@@ -169,8 +170,8 @@ def inspect(model):
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         result["cudagraph_mode"] = "FULL_DECODE_ONLY"
         return result
-    if architecture == "qwen35":
-        layers = int(metadata.get("qwen35.nextn_predict_layers", 0) or 0)
+    if architecture in ("qwen35", "qwen35moe"):
+        layers = int(metadata.get(f"{architecture}.nextn_predict_layers", 0) or 0)
         result["mtp_layers"] = layers if any(".nextn." in name for name in names) else 0
         result["speculation"] = "mtp" if result["mtp_layers"] else "none"
         result["itq"] = any(name.startswith("itq.table.") for name in names)   # kaiPTQ (ITQ trellis) checkpoint

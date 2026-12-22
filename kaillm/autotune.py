@@ -2400,7 +2400,7 @@ def run_autotune(
                 "--device", device,
                 "--served-model-name", "kaillm",
             ]
-            if model.architecture in ("qwen4exp", "qwen35") and not any(
+            if model.architecture in ("qwen4exp", "qwen35", "qwen35moe") and not any(
                 a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
             ):
                 argv.append("--no-enable-prefix-caching")

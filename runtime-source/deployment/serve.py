@@ -63,7 +63,7 @@ def prepare(args, inherited, executable=sys.executable):
         sys.path.insert(0, str(ROOT / "gguf-reader"))
     # Qwen3.8 kaiPTQ (ITQ) checkpoints are qualified on sm_86 & sm_120; plain Qwen3.5/3.8 GGUFs
     # run experimentally on non-sm_120 GPUs unless explicitly disabled via KAILLM_ALLOW_QWEN35_SM86=0.
-    if family["architecture"] == "qwen35" and architecture != "sm120" and not family.get("itq"):
+    if family["architecture"] in ("qwen35", "qwen35moe") and architecture != "sm120" and not family.get("itq"):
         allow_q35 = os.environ.get("KAILLM_ALLOW_QWEN35_SM86", "1").strip().lower()
         if allow_q35 in ("0", "false", "no", "off"):
             raise ValueError("Qwen3.5/Qwen3.8 GGUFs are qualified on compute capability 12.0 only in this release "

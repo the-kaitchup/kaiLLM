@@ -85,6 +85,7 @@ _ARCH_KV_BPT_BF16: dict[str, int] = {
     # (1.65x = 54,067 B/tok when --dspark is active; matches kaillm/cli.py:_estimate_kv_bytes).
     "inkling2_loop": 44_237,
     "qwen35": 88_474,
+    "qwen35moe": 49_152,
     "nanbeige": 189_235,
     "lfm3": 16_589,
     "hy_v4_flash": 44_237,

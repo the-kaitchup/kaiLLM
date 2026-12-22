@@ -3,7 +3,7 @@
   "vllm_recorded_commit": "f3871c3cb",
   "compatible_base": "The exact compatible full base source is included in the release runtime wheel.",
   "source_files": {
-    "deployment/serve.py": "f3406fe6b3903a9a45a837f704a57f897e23882c9fd3e0d984ad8723658d709c",
+    "deployment/serve.py": "ad834b6b7bac7c269a9ee81e131179abc4da356953806203b2bea3fc437c87d2",
     "deployment/serving-catalog.json": "2f95cd22e5a5fe648c6be00a70355d66fe9643f437fc164306f96b76f293f4f3",
     "deployment/sitecustomize.py": "7bf5ab5b8b6cfb6473c1c233d6b7d34ff5f7a5a77ebdc2c043c686fc8507a06f",
     "gguf-reader/LICENSE": "ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38",
@@ -514,7 +514,7 @@
     "vllm_gguf_plugin/qwen4_metadata.py": "1a71686ad553dda4c0080062ee176278b6b40ee3fa1356bf638091e88b6336df",
     "vllm_gguf_plugin/qwen4_vision.py": "9a0ef726f5d4e7370abb61c6eeb1918a2313460b39959f81f85ada06b631a335",
     "vllm_gguf_plugin/serve.py": "e7b9aca8a203fcb46ce7da3894fc2a86eb7ead2b022085f12802013c59babafb",
-    "vllm_gguf_plugin/serving_defaults.py": "4963f869696e80f2db2bfc67823b5c0ffde96a4f53e6e5f4029711ed2f0d54d1",
+    "vllm_gguf_plugin/serving_defaults.py": "42450b93c09ecbe9f72b5d68b08aeda4d88ac2b2687dcbc28658a691d94c8538",
     "vllm_gguf_plugin/serving_policy.py": "003be39448faf9b32b1a504d5741358aaf663b9fc5fa5109b8a4555c8f3345f6",
     "vllm_gguf_plugin/spec_attention.py": "8f20b49c06f9a7093efc55f78cc9716989483b552806ba000b5873d79fc0dcc6",
     "vllm_gguf_plugin/tq_spec.py": "94eb651d8dd4ec9cde433f15d3ee590fa0de24624aaadfcd00f4262b7da26c55",

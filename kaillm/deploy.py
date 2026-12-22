@@ -396,8 +396,12 @@ def discover_hf_gguf_candidates(
         for sub in humming_dirs:
             arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, sub or repo_short)
             total_disk = sum(sz for _, sz in sf_dirs[sub])
-            # Qwen4 Humming checkpoints (e.g. Dokidoki) offload ~11.5 GB Engram to host RAM.
-            host_engram = int(11.5 * _GB) if (arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
+            engram_disk = sum(sz for p, sz in sf_dirs[sub] if "engram" in Path(p).name.lower())
+            # Qwen4 Humming checkpoints (e.g. Dokidoki) offload engram-*.safetensors to host RAM.
+            if engram_disk > 0:
+                host_engram = engram_disk
+            else:
+                host_engram = int(11.5 * _GB) if (arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
             vram_bytes = max(int(1.0 * _GB), total_disk - host_engram)
             label = f"{sub} (Humming safetensors)" if sub else f"{repo_short} (Humming safetensors)"
             comp_df = (
@@ -838,7 +842,7 @@ def build_serve_spec(
             args.extend(["--spec-tokens", "3"])
     elif paths.get("dspark_path"):
         args.extend(["--dspark", str(paths["dspark_path"])])
-    if entry.architecture in ("qwen4exp", "qwen35"):
+    if entry.architecture in ("qwen4exp", "qwen35", "qwen35moe"):
         # GDN/Mamba hybrid attention models need prefix caching disabled to avoid Mamba align-mode
         # 1072-token pages and keep single-slot GDN CUDA graphs active (including under --consensus).
         args.append("--no-enable-prefix-caching")
@@ -854,7 +858,7 @@ def build_serve_spec(
         "KAILLM_ITQ_GROUPED_MIN_R": "128",
     }
 
-    if entry.architecture == "qwen35" and entry.tier != "chimachima" and (hw is None or hw.compute_capability != "12.0"):
+    if entry.architecture in ("qwen35", "qwen35moe") and entry.tier != "chimachima" and (hw is None or hw.compute_capability != "12.0"):
         # Plain Qwen3.5/Qwen3.8 GGUFs require explicit opt-in outside sm_120 (Chimachima kaiPTQ is natively qualified on sm_86).
         env["KAILLM_ALLOW_QWEN35_SM86"] = "1"
 
@@ -1488,7 +1492,7 @@ def _run_autotune_step(
         return None, None
 
     tune_env = {**os.environ, "PYTHONSAFEPATH": "1"}
-    if fit.entry.architecture == "qwen35" and fit.entry.tier != "chimachima":
+    if fit.entry.architecture in ("qwen35", "qwen35moe") and fit.entry.tier != "chimachima":
         tune_env["KAILLM_ALLOW_QWEN35_SM86"] = "1"
     tune_cwd = str(Path(paths["model_path"]).parent) if Path(paths["model_path"]).parent.is_dir() else None
     try:
@@ -2364,7 +2368,7 @@ def main(argv: list[str] | None = None) -> int:
         for w in chosen.warnings:
             print(st.yellow(f"  Note: {w}"))
         print()
-    if chosen.entry.architecture == "qwen35" and chosen.entry.tier != "chimachima" and hw.compute_capability != "12.0":
+    if chosen.entry.architecture in ("qwen35", "qwen35moe") and chosen.entry.tier != "chimachima" and hw.compute_capability != "12.0":
         print(
             st.yellow(
                 f"  Note: Non-kaiPTQ Qwen3.5/Qwen3.8 GGUF on sm_{hw.compute_capability.replace('.', '')} uses "
