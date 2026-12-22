@@ -18,4 +18,8 @@ if str(PROJECT) not in sys.path:
 from kaillm.deploy import main  # noqa: E402
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, RuntimeError) as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        raise SystemExit(1)

@@ -842,6 +842,78 @@ class OneClickDeployTests(unittest.TestCase):
         args, _env = deploy.build_serve_spec(ev_big, paths, hw=hw12)
         self.assertGreaterEqual(int(args[args.index("--max-model-len") + 1]), 4096)
 
+    def test_tight_12gb_vram_util_auto_adjust_and_autotune_base_tq4_fallback(self):
+        from kaillm import autotune, cli, trust_me_bro
+
+        # 1. estimate_level_feasibility & Base tq4 auto-fallback on 12 GiB RTX 3060 for 9.25 GiB Qwen4 IQ2_XXS
+        gpu12 = autotune.detect_gpu_profile(
+            device="0",
+            gpu_override={
+                "compute_capability": "8.6",
+                "total_memory_MiB": 12288,
+                "free_memory_MiB": 11900,
+                "name": "NVIDIA GeForce RTX 3060",
+            },
+        )
+        mod_iq2 = autotune.ModelProfile(
+            path="/tmp/Qwen4-35B-A3B-chimachima-kaiPTQ-IQ2_XXS-00001-of-00002.gguf",
+            name="Qwen4-35B-A3B-chimachima-kaiPTQ-IQ2_XXS-00001-of-00002.gguf",
+            slug="qwen4_iq2_xxs",
+            architecture="qwen4exp",
+            checkpoint_format="itq",
+            vram_weight_bytes=int(9.25 * 1024**3),
+            has_mtp=True,
+            mtp_layers=1,
+            has_engram=True,
+            ple_path=None,
+            language_model_only=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(autotune, "detect_gpu_profile", return_value=gpu12), \
+                 mock.patch.object(autotune, "detect_model_profile", return_value=mod_iq2):
+                prof, _ = autotune.run_autotune(
+                    "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ:IQ2_XXS/Qwen4-35B-A3B-chimachima-kaiPTQ-IQ2_XXS-00001-of-00002.gguf",
+                    levels=[0, 1, 2, 5],
+                    max_model_len=32768,
+                    cache_dir=Path(tmp),
+                    dry_run=True,
+                    force=True,
+                )
+            by_lvl = {int(e["level"]): e for e in prof["levels"]}
+            self.assertTrue(by_lvl[0]["feasibility"]["feasible"], f"Base should auto-fallback to tq4: {by_lvl[0]}")
+            self.assertEqual(by_lvl[0]["spec"]["kv_mode"], "tq4")
+            self.assertTrue(by_lvl[1]["feasibility"]["feasible"])
+            self.assertTrue(by_lvl[2]["feasibility"]["feasible"])
+            self.assertTrue(by_lvl[5]["feasibility"]["feasible"])
+
+        # 2. _serve_with_auto_adjust bumps --gpu-memory-utilization 0.90 -> 0.95 on "No available memory for the cache blocks"
+        calls: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, lines, rc):
+                self.stdout = iter(lines)
+                self._rc = rc
+            def wait(self, timeout=None):
+                return self._rc
+            def poll(self):
+                return self._rc
+
+        def _fake_popen(cmd, **_kw):
+            calls.append(list(cmd))
+            if len(calls) == 1:
+                return _FakeProc(["ValueError: No available memory for the cache blocks.\n"], 1)
+            return _FakeProc(["INFO: Application startup complete.\n"], 0)
+
+        with mock.patch.object(cli.subprocess, "Popen", side_effect=_fake_popen), \
+             mock.patch("time.sleep", return_value=None):
+            rc = cli._serve_with_auto_adjust(
+                ["python", "serve.py", "m.gguf", "--gpu-memory-utilization", "0.90", "--max-model-len", "32768"],
+                {},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--gpu-memory-utilization") + 1], "0.95")
+
 
 if __name__ == "__main__":
     unittest.main()

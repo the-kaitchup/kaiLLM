@@ -18,7 +18,7 @@ Works repeatably for ANY `(model, GPU)` pair:
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import io
 import json
@@ -39,6 +39,7 @@ from ._platform import IS_WINDOWS, available_host_ram_gib
 from .models import resolve_model, resolve_ple
 from .trust_me_bro import (
     DFLASH2_DEFAULT_MODEL,
+    KV_MODE_MEMORY_FACTOR,
     MAX_TRUST_ME_BRO_LEVEL,
     MIN_TRUST_ME_BRO_LEVEL,
     TrustMeBroLevelSpec,
@@ -406,9 +407,19 @@ def estimate_level_feasibility(
     stages = max(1, int(getattr(gpu, "gpu_count", 1) or 1))
     per_gpu_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
     total_bytes = per_gpu_bytes * stages
-    weights_bytes = int(model.vram_weight_bytes * 1.08)
+    weight_pad = (
+        1.03
+        if (per_gpu_bytes <= 12.5 * _GIB and model.architecture == "qwen4exp" and model.checkpoint_format in ("itq", "gguf"))
+        else 1.08
+    )
+    weights_bytes = int(model.vram_weight_bytes * weight_pad)
     # Runtime scratch + CUDA graphs + PyTorch allocator overhead (scaled per GPU stage)
-    per_gpu_overhead = int(1.8 * _GIB) if per_gpu_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(per_gpu_bytes * 0.075))
+    if per_gpu_bytes <= 12.5 * _GIB:
+        per_gpu_overhead = int(1.30 * _GIB)
+    elif per_gpu_bytes <= 16 * _GIB:
+        per_gpu_overhead = int(1.8 * _GIB)
+    else:
+        per_gpu_overhead = max(int(2.4 * _GIB), int(per_gpu_bytes * 0.075))
     overhead_bytes = per_gpu_overhead * stages
 
     # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes).
@@ -2334,11 +2345,43 @@ def run_autotune(
 
     for lvl in cand_levels:
         spec = resolve_trust_me_bro(lvl, family=family, capability=gpu.compute_capability)
+        extra_list = list(extra_serve_args or ())
+        kv_override = _extract_cli_opt(extra_list, "--kv-cache-dtype")
+        level_kv_arg: str | None = None
+        if kv_override and kv_override.strip().lower() not in ("", "auto"):
+            norm_kv = normalize_kv_mode(kv_override, capability=gpu.compute_capability)
+            kv_fac = KV_MODE_MEMORY_FACTOR.get(norm_kv, 0.54 if norm_kv == "fp8" else spec.kv_bytes_factor)
+            spec = replace(spec, kv_mode=norm_kv, kv_bytes_factor=kv_fac)
         feas = estimate_level_feasibility(
             spec, gpu, model, max_model_len=max_model_len, max_num_seqs=max(cand_batches)
         )
+        # On tight-VRAM GPUs (e.g. 12 GiB RTX 3060), if Base (L0) bf16 KV does not fit max_model_len
+        # on Qwen4, automatically fall back Base's KV mode to compressed QSA KV (tq4 / k8v4) so Base
+        # can still establish a valid baseline instead of skipping as OOM.
+        if (
+            lvl == 0
+            and not feas["feasible"]
+            and model.architecture == "qwen4exp"
+            and not kv_override
+            and spec.kv_mode == "bf16"
+        ):
+            per_gpu_mib = gpu.free_memory_mib or gpu.total_memory_mib or 0
+            fallback_modes = ("tq4",) if per_gpu_mib <= 12_800 else ("k8v4", "tq4")
+            for cand_kv in fallback_modes:
+                cand_spec = replace(
+                    spec,
+                    kv_mode=cand_kv,
+                    kv_bytes_factor=KV_MODE_MEMORY_FACTOR.get(cand_kv, 0.365),
+                )
+                cand_feas = estimate_level_feasibility(
+                    cand_spec, gpu, model, max_model_len=max_model_len, max_num_seqs=max(cand_batches)
+                )
+                if cand_feas["feasible"]:
+                    spec = cand_spec
+                    feas = cand_feas
+                    level_kv_arg = cand_kv
+                    break
         spec_dict = spec.to_dict()
-        extra_list = list(extra_serve_args or ())
         if "--dflash" in extra_list or any(a.startswith("--dflash=") for a in extra_list):
             spec_dict["spec_method"] = "dflash"
             if int(spec_dict.get("spec_tokens") or 0) > 7:
@@ -2347,11 +2390,10 @@ def run_autotune(
             spec_dict["spec_method"] = "dspark"
             if int(spec_dict.get("spec_tokens") or 0) <= 0:
                 spec_dict["spec_tokens"] = 6 if lvl >= 3 else 5
-        kv_override = _extract_cli_opt(extra_list, "--kv-cache-dtype")
         if kv_override and kv_override.strip().lower() not in ("", "auto"):
-            norm_kv = normalize_kv_mode(kv_override, capability=gpu.compute_capability)
-            spec_dict["kv_mode"] = norm_kv
             spec_dict["vllm_kv_cache_dtype"] = kv_override.strip()
+        elif level_kv_arg is not None:
+            spec_dict["vllm_kv_cache_dtype"] = level_kv_arg
         entry: dict[str, Any] = {
             "level": lvl,
             "name": spec.name,
@@ -2429,6 +2471,8 @@ def run_autotune(
                 argv.extend(["--ple", resolved_ple])
             if tokenizer:
                 argv.extend(["--tokenizer", tokenizer])
+            if level_kv_arg is not None:
+                argv.extend(["--kv-cache-dtype", level_kv_arg])
             if extra_serve_args:
                 argv.extend(extra_serve_args)
             return argv
@@ -2470,6 +2514,7 @@ def run_autotune(
                             for m in (
                                 "out of memory",
                                 "cuda error: out of memory",
+                                "no available memory for the cache blocks",
                                 "kv cache is needed",
                                 "estimated maximum model length is",
                                 "larger than the available kv cache memory",

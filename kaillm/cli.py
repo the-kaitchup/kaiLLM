@@ -776,6 +776,10 @@ def _auto_kv_cache_bytes(
         ) + spec_vram
         weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram")) else 1.08
         available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
+        if meta_out is not None:
+            meta_out["raw_weights_bytes"] = raw_weights
+            meta_out["available_kv_bytes"] = available_kv
+            meta_out["budget_bytes"] = budget_bytes
 
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
@@ -1093,7 +1097,8 @@ def prepare_serve(args, forwarded):
     if use_vllm_native_profiling and not _has_flag(forwarded, "--gpu-memory-utilization"):
         total_mib = gpu["total_memory_MiB"]
         free_mib = gpu.get("free_memory_MiB")
-        # Default to vLLM's standard 0.90 utilization, capped safely below live free VRAM on shared/desktop GPUs.
+        # Default to vLLM's standard 0.90 utilization, capped safely below live free VRAM on shared/desktop GPUs,
+        # and nudged up to 0.95 on idle tight-VRAM GPUs where model weights occupy >=72% of total VRAM (e.g. 9.3 GiB on 12 GiB RTX 3060).
         native_gpu_util = 0.90
         if free_mib is not None and total_mib and total_mib > 0:
             free_ratio = float(free_mib) / float(total_mib)
@@ -1101,6 +1106,10 @@ def prepare_serve(args, forwarded):
                 total_gib = float(total_mib) / 1024.0
                 margin = max(0.06, min(0.12, 1.3 / max(total_gib, 1.0)))
                 native_gpu_util = max(0.15, round(free_ratio - margin, 2))
+            elif free_ratio >= 0.95:
+                raw_w_b = int(kv_meta.get("raw_weights_bytes") or 0)
+                if raw_w_b > 0 and (float(raw_w_b) / float(total_mib * _MIB * max(world_size, 1))) >= 0.72:
+                    native_gpu_util = min(0.95, round(free_ratio - 0.015, 2))
     if use_vllm_native_profiling and not args.dry_run:
         util_disp = _flag_value(forwarded, "--gpu-memory-utilization") or f"{native_gpu_util:.2f}"
         print(
@@ -1396,6 +1405,38 @@ def _serve_with_auto_adjust(command: list[str], environment: dict[str, str], *, 
                 continue
 
             low_tail = tail.lower()
+            if "no available memory for the cache blocks" in low_tail:
+                prev_util_raw = _flag_value(cur_cmd, "--gpu-memory-utilization")
+                prev_util = float(prev_util_raw) if prev_util_raw else 0.90
+                prev_ctx_raw = _flag_value(cur_cmd, "--max-model-len")
+                prev_ctx = int(prev_ctx_raw) if (prev_ctx_raw and prev_ctx_raw.isdigit()) else None
+                if prev_util < 0.95:
+                    new_util = min(0.95, round(prev_util + 0.05, 2))
+                    updated_cmd, _ = _replace_gpu_mem_util(cur_cmd, new_util)
+                    print(
+                        f"kaiLLM: live startup had no free KV cache blocks at --gpu-memory-utilization {prev_util:.2f}; "
+                        f"auto-adjusting -> {new_util:.2f} and restarting...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    cur_cmd = updated_cmd
+                    time.sleep(2.0)
+                    continue
+                if prev_ctx and prev_ctx > 4096:
+                    new_ctx = max(4096, ((prev_ctx // 2) // 4096) * 4096)
+                    if new_ctx < prev_ctx:
+                        updated_cmd, _ = _replace_max_model_len(cur_cmd, new_ctx)
+                        print(
+                            f"kaiLLM: live startup had no free KV cache blocks; "
+                            f"auto-adjusting --max-model-len {prev_ctx} -> {new_ctx} and restarting...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        cur_cmd = updated_cmd
+                        time.sleep(2.0)
+                        continue
+                return rc
+
             if any(tok in low_tail for tok in ("outofmemoryerror", "cuda out of memory", "free memory on device")):
                 prev_util_raw = _flag_value(cur_cmd, "--gpu-memory-utilization")
                 prev_util = float(prev_util_raw) if prev_util_raw else 0.90
