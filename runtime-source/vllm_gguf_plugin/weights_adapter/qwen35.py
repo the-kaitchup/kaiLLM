@@ -639,6 +639,8 @@ class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
                 weight = torch.log(-weight.float())
             elif name.endswith(".conv1d.weight"):
                 weight = weight.unsqueeze(1)
+            elif name.endswith(".shared_expert_gate.weight") and weight.ndim == 1:
+                weight = weight.unsqueeze(0)
             elif name == "model.norm.weight" or name.endswith(
                 (
                     ".input_layernorm.weight",

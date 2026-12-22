@@ -618,7 +618,7 @@
     "vllm_gguf_plugin/weights_adapter/inkling.py": "6c4255342d5aaddb52c9f816725d38e0fea7ed8c020611aaf0c1818eab83f0da",
     "vllm_gguf_plugin/weights_adapter/lfm3.py": "7b14b76326616f5539640eab1212f1246973eae95983a90bd95b85fdc55b091f",
     "vllm_gguf_plugin/weights_adapter/nanbeige.py": "2e7d17a0235c96a9fcf82ef905fdc7f82e18b669f9b2912afe88a6b053caba9d",
-    "vllm_gguf_plugin/weights_adapter/qwen35.py": "a759cc50006ec50f4cc4dec3a144ba799017b7a7631961465d4c1e108f180f8f",
+    "vllm_gguf_plugin/weights_adapter/qwen35.py": "126f4befa2153b07f10c38add9d2737fb62579491965d45d6e812f4df6aaac38",
     "vllm_gguf_plugin/weights_adapter/qwen4.py": "d6e20c2ff891a12eff7a3872f5fe011346dd07a36b14b243d07bb378ab124aa1",
     "vllm_gguf_plugin/yaqa_gguf.py": "ca50af1fe125a72ba0de5a4359a6c41218f09e61c7a7c92f0ed46cb9d7a28323"
   }
