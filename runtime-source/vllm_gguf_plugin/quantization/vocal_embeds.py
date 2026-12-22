@@ -154,7 +154,13 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
                 if len(outputs) == 1
                 else torch.ops.vllm._gguf_concat_projections(outputs)
             )
-            return output if bias is None else output + bias
+            if bias is None:
+                return output
+            if bias.shape[-1] != output.shape[-1]:
+                vstart = int(getattr(layer, "vocab_start_index", 0) or 0)
+                if bias.shape[-1] >= vstart + output.shape[-1]:
+                    bias = bias[..., vstart : vstart + output.shape[-1]]
+            return output + bias
         return super().apply(layer, x, bias)
 
     def _prepare_humming_weights(self, layer: torch.nn.Module) -> None:

@@ -6063,11 +6063,15 @@ def _patch_qwen4_dflash2() -> None:
                         if bias.device != hs.device:
                             bias = bias.to(hs.device)
                             dflash_model._kaillm_dflash_draft_bias = bias
+                        lm_h = getattr(dflash_model, "lm_head", None)
+                        vstart = int(getattr(lm_h, "vocab_start_index", 0) or 0)
+                        vlen = int(getattr(lm_h, "num_embeddings_per_partition", 0) or 0)
+                        eff_bias = bias[..., vstart : vstart + vlen] if (vlen > 0 and bias.shape[-1] > vlen) else bias
                         return dflash_model.candidate_logits_processor.get_top_k_tokens(
                             dflash_model.lm_head,
                             hs,
                             dflash_model.model.candidate_selector.top_k,
-                            embedding_bias=bias,
+                            embedding_bias=eff_bias,
                         )
                     return orig_compute_cands(hs)
 
@@ -6115,8 +6119,12 @@ def _patch_qwen4_dflash2() -> None:
                         if bias.device != hs.device:
                             bias = bias.to(hs.device)
                             dflash_model._kaillm_dflash_draft_bias = bias
+                        lm_h = getattr(dflash_model, "lm_head", None)
+                        vstart = int(getattr(lm_h, "vocab_start_index", 0) or 0)
+                        vlen = int(getattr(lm_h, "num_embeddings_per_partition", 0) or 0)
+                        eff_bias = bias[..., vstart : vstart + vlen] if (vlen > 0 and bias.shape[-1] > vlen) else bias
                         return dflash_model.logits_processor(
-                            dflash_model.lm_head, hs, embedding_bias=bias
+                            dflash_model.lm_head, hs, embedding_bias=eff_bias
                         )
                     return orig_compute_logits(hs)
 
