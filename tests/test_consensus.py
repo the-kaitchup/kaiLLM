@@ -71,9 +71,10 @@ class ConsensusCLITest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp) / "model.gguf"
             _write_inkling_gguf(model)
-            argv = serve._normalize_argv([
-                str(model), "--kv-cache-memory-bytes", "1048576", "--spec-tokens", "0", *extra,
-            ])
+            base_flags = [str(model), "--kv-cache-memory-bytes", "1048576"]
+            if "--speculative-config" not in extra:
+                base_flags += ["--spec-tokens", "0"]
+            argv = serve._normalize_argv([*base_flags, *extra])
             args = serve.parser().parse_args(argv)
             family = serving_defaults.inspect(model)
             target = {"conditional_adapter": None, "environment": {}}

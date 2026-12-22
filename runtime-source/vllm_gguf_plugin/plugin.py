@@ -451,6 +451,92 @@ def _register_omni_diffusion_quantization() -> None:
     register_quantization_override("gguf", lambda **kw: DiffusionGGUFConfig(**kw))
 
 
+def _patch_triton_unified_attn_low_smem() -> None:
+    """Keep wide-head Triton unified attention (e.g. Gemma 4 head_dim=512) within 64 KiB SMEM.
+
+    On GPUs with < 96 KiB opt-in shared memory per block (e.g. Turing sm_75, 64 KiB),
+    Triton's default prefill TILE_SIZE=32 and num_stages=3 require 98,304 bytes and fail
+    with OutOfResources when head_size > 256. Query device properties lazily inside the
+    attention call so registering this patch never initializes CUDA before fork.
+    """
+    try:
+        import vllm.v1.attention.ops.triton_unified_attention as tua
+    except Exception:
+        return
+    if getattr(tua, "_kaillm_low_smem_patched", False):
+        return
+
+    import torch
+
+    orig_get_tile_size = tua._get_tile_size
+    orig_kernel = tua.kernel_unified_attention
+    low_smem_cache: dict[int, bool] = {}
+
+    def _is_low_smem_device(dev: object = None) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        try:
+            idx = (
+                int(dev.index)
+                if hasattr(dev, "index") and dev.index is not None
+                else int(torch.cuda.current_device())
+            )
+        except Exception:
+            idx = 0
+        cached = low_smem_cache.get(idx)
+        if cached is not None:
+            return cached
+        try:
+            props = torch.cuda.get_device_properties(idx)
+            optin = getattr(props, "shared_memory_per_block_optin", 0) or getattr(
+                props, "shared_memory_per_block", 0
+            )
+            res = 0 < int(optin) < 98_304
+        except Exception:
+            res = False
+        low_smem_cache[idx] = res
+        return res
+
+    @wraps(orig_get_tile_size)
+    def _capped_get_tile_size(head_size, sliding_window, element_size, is_prefill):
+        tile = orig_get_tile_size(head_size, sliding_window, element_size, is_prefill)
+        if head_size > 256 and element_size >= 2 and _is_low_smem_device():
+            return min(tile, 16)
+        return tile
+
+    class _LowSmemKernelProxy:
+        def __getitem__(self, grid):
+            launcher = orig_kernel[grid]
+
+            def _launch(*args, **kwargs):
+                head_sz = int(
+                    kwargs.get("HEAD_SIZE_PADDED", kwargs.get("HEAD_SIZE", 0)) or 0
+                )
+                q_ptr = kwargs.get("query_ptr")
+                dev = getattr(q_ptr, "device", None)
+                if head_sz > 256 and _is_low_smem_device(dev):
+                    cur_stages = kwargs.get("num_stages")
+                    if cur_stages is None or int(cur_stages) > 1:
+                        kwargs["num_stages"] = 1
+                    cur_tile = kwargs.get("TILE_SIZE")
+                    if (
+                        cur_tile is not None
+                        and int(cur_tile) > 16
+                        and not kwargs.get("Q_IS_FP8", False)
+                    ):
+                        kwargs["TILE_SIZE"] = 16
+                return launcher(*args, **kwargs)
+
+            return _launch
+
+        def __getattr__(self, name):
+            return getattr(orig_kernel, name)
+
+    tua._get_tile_size = _capped_get_tile_size
+    tua.kernel_unified_attention = _LowSmemKernelProxy()
+    tua._kaillm_low_smem_patched = True
+
+
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
     from .hy4_registration import register_hy4
@@ -485,6 +571,7 @@ def register() -> None:
     _patch_speculator_probe()
     _patch_mtp_draft_config()
     _patch_diffusers_loader()
+    _patch_triton_unified_attn_low_smem()
     from .spec_attention import install as install_spec_attention
 
     install_spec_attention()

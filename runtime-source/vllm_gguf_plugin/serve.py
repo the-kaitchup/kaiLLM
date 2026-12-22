@@ -861,7 +861,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["KAILLM_CONSENSUS_PORTFOLIO"] = str(getattr(args, "consensus_portfolio", "diverse"))
         environment["KAILLM_CONSENSUS_EARLY_STOP"] = "1" if getattr(args, "consensus_early_stop", True) else "0"
         environment["KAILLM_CONSENSUS_TOP_LOGPROBS"] = str(consensus_top_lp)
-        environment["KAILLM_CONSENSUS_SPEC_ACTIVE"] = "1" if (spec is not None and tokens > 0) else "0"
+        has_forwarded_spec = "--speculative-config" in overrides
+        environment["KAILLM_CONSENSUS_SPEC_ACTIVE"] = (
+            "1" if ((spec is not None and tokens > 0) or has_forwarded_spec) else "0"
+        )
     _prepend_nvrtc_lib_dirs(environment)
     return {
         "command": command, "environment": environment,

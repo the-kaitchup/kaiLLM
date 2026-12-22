@@ -187,6 +187,78 @@ class Gemma4MetadataTests(unittest.TestCase):
             ],
         )
 
+    def test_low_smem_triton_unified_attn_patch(self):
+        import types
+        from unittest import mock
+
+        # Build a lightweight stub of vllm.v1.attention.ops.triton_unified_attention and test
+        # that _patch_triton_unified_attn_low_smem caps TILE_SIZE<=16 & num_stages=1 on 64 KiB GPUs
+        # when head_size > 256, while leaving >= 96 KiB GPUs untouched.
+        plugin_src = (Path(__file__).resolve().parents[1] / "runtime-source/vllm_gguf_plugin/plugin.py").read_text(encoding="utf-8")
+        # Extract and exec just _patch_triton_unified_attn_low_smem to avoid importing full vLLM.
+        start = plugin_src.index("def _patch_triton_unified_attn_low_smem")
+        end = plugin_src.index("def register(")
+        ns = {"wraps": __import__("functools").wraps}
+        exec(plugin_src[start:end], ns)
+        patch_fn = ns["_patch_triton_unified_attn_low_smem"]
+
+        launches: list[dict] = []
+
+        class _FakeKernel:
+            def __getitem__(self, grid):
+                def _run(*args, **kwargs):
+                    launches.append(dict(kwargs))
+                return _run
+
+        def _orig_tile(head_size, sw, elem_sz, is_prefill):
+            return 32 if is_prefill else 16
+
+        fake_tua = types.ModuleType("vllm.v1.attention.ops.triton_unified_attention")
+        fake_tua._get_tile_size = _orig_tile
+        fake_tua.kernel_unified_attention = _FakeKernel()
+
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                is_available=lambda: True,
+                current_device=lambda: 0,
+                get_device_properties=lambda idx: types.SimpleNamespace(
+                    shared_memory_per_block_optin=65536 if idx == 0 else 101376,
+                    shared_memory_per_block=49152,
+                ),
+            )
+        )
+        mods = {
+            "vllm": types.ModuleType("vllm"),
+            "vllm.v1": types.ModuleType("vllm.v1"),
+            "vllm.v1.attention": types.ModuleType("vllm.v1.attention"),
+            "vllm.v1.attention.ops": types.ModuleType("vllm.v1.attention.ops"),
+            "vllm.v1.attention.ops.triton_unified_attention": fake_tua,
+            "torch": fake_torch,
+        }
+        with mock.patch.dict(sys.modules, mods):
+            patch_fn()
+            # Device 0 (64 KiB, e.g. sm_75): head_size=512 prefill capped to 16 & num_stages=1
+            self.assertEqual(fake_tua._get_tile_size(512, 0, 2, True), 16)
+            self.assertEqual(fake_tua._get_tile_size(256, 0, 2, True), 32)
+            fake_tua.kernel_unified_attention[(1, 1)](
+                query_ptr=types.SimpleNamespace(device=types.SimpleNamespace(index=0)),
+                HEAD_SIZE=512,
+                HEAD_SIZE_PADDED=512,
+                TILE_SIZE=32,
+            )
+            self.assertEqual(launches[-1]["num_stages"], 1)
+            self.assertEqual(launches[-1]["TILE_SIZE"], 16)
+
+            # Device 1 (99 KiB, e.g. sm_80+): untouched!
+            fake_tua.kernel_unified_attention[(1, 1)](
+                query_ptr=types.SimpleNamespace(device=types.SimpleNamespace(index=1)),
+                HEAD_SIZE=512,
+                HEAD_SIZE_PADDED=512,
+                TILE_SIZE=32,
+            )
+            self.assertNotIn("num_stages", launches[-1])
+            self.assertEqual(launches[-1]["TILE_SIZE"], 32)
+
 
 if __name__ == "__main__":
     unittest.main()

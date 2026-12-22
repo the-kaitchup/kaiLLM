@@ -401,11 +401,13 @@ def _hy4_dondon(quant: str, gpu_gb: float, engram_gb: float = 35.64) -> Checkpoi
 # Curated catalog of verified Hugging Face checkpoints natively supported by kaiLLM.
 MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
     # ---------------- Qwen4-35B-A3B ----------------
-    # 1. Chimachima (promoted first)
+    # 1. Chimachima (promoted first; ITQ MoE requires all expert layers resident in VRAM,
+    #    so IQ2_XXS fits >= 12 GB GPUs directly while 6-8 GB GPUs fall through to Dondon IQ2_XXS
+    #    which supports host-RAM expert offload)
     _qwen4_chimachima("Q3_K_S", 17.85),
     _qwen4_chimachima("Q2_K_S", 13.85),
     _qwen4_chimachima("IQ2_XS", 11.85),
-    _qwen4_chimachima("IQ2_XXS", 9.93, cpu_offload=True),
+    _qwen4_chimachima("IQ2_XXS", 9.93, cpu_offload=False),
     # 2. Dondon (promoted second if no suitable Chimachima)
     _qwen4_dondon("Q5_K_S", 25.91),
     _qwen4_dondon("Q3_K_S", 17.92),

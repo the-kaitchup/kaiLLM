@@ -773,8 +773,10 @@ def _auto_kv_cache_bytes(
                 max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
                 spec_vram = estimate_dflash_vram_bytes(dflash_model_ref, max_num_seqs=max_seqs_est) * stages
 
-        if qwen4_cpu_offload:
+        if qwen4_cpu_offload or effective_per_gpu <= 10 * _GIB:
             overhead = int(1.1 * _GIB) * stages
+        elif effective_per_gpu <= 12.5 * _GIB and arch == "qwen4exp":
+            overhead = int(1.4 * _GIB) * stages
         elif effective_per_gpu <= 16 * _GIB:
             overhead = int(1.8 * _GIB) * stages
         elif arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram"):
@@ -785,7 +787,12 @@ def _auto_kv_cache_bytes(
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
         ) + spec_vram
-        weight_pad = 1.05 if (arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram")) else 1.08
+        if arch == "qwen4exp" and effective_per_gpu <= 12.5 * _GIB:
+            weight_pad = 1.04
+        elif arch == "qwen4exp" and active_spec_method in ("dflash", "ngram_gpu", "ngram"):
+            weight_pad = 1.05
+        else:
+            weight_pad = 1.08
         available_kv = _align_down(budget_bytes - int(raw_weights * weight_pad) - drafter_bytes - overhead, 64 * _MIB)
         if meta_out is not None:
             meta_out["raw_weights_bytes"] = raw_weights

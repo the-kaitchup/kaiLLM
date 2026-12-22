@@ -937,6 +937,44 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1][calls[1].index("--gpu-memory-utilization") + 1], "0.95")
 
+    def test_6gb_budget_gpu_promotes_dondon_cpu_offload_and_aligns_cli_overhead(self):
+        # On 6 GB GTX 1660 SUPER (sm_75), Qwen4 Chimachima IQ2_XXS has no ITQ CPU offload,
+        # so catalog must promote Qwen4 Dondon IQ2_XXS (real host-RAM expert offload), while
+        # 12 GB RTX 3060 still promotes Chimachima IQ2_XXS.
+        hw6 = self._hw("NVIDIA GeForce GTX 1660 SUPER", "7.5", 6144, ram_gib=64.0)
+        recs6 = {r.entry.family_id: r for r in catalog.recommend_models(hw6)}
+        self.assertIn("qwen4-35b-a3b", recs6)
+        q4_6 = recs6["qwen4-35b-a3b"]
+        self.assertEqual(q4_6.entry.id, "qwen4-dondon-iq2_xxs")
+        self.assertEqual(q4_6.entry.tier, "dondon")
+        self.assertTrue(q4_6.uses_cpu_offload)
+
+        # Verify cli._auto_kv_cache_bytes uses 1.1 GiB overhead on <= 10 GiB GPUs (matching catalog.py)
+        fake_md = {
+            "general.architecture": "gemma4",
+            "gemma4.block_count": 42,
+            "gemma4.attention.head_count": 8,
+            "gemma4.attention.head_count_kv": [2] * 42,
+            "gemma4.attention.key_length": 512,
+            "gemma4.attention.shared_kv_layers": 18,
+            "gemma4.context_length": 131072,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "gemma-4-E4B-it-Q3_K_S.gguf"
+            p.write_bytes(b"GGUF")
+            with mock.patch.object(cli, "_read_gguf_kv_header", return_value=fake_md), \
+                 mock.patch.object(cli, "_gguf_vram_weight_bytes", return_value=int(3.60 * 1024**3)):
+                kv_bytes, changed = cli._auto_kv_cache_bytes(
+                    str(p),
+                    8192,
+                    {"compute_capability": "7.5", "total_memory_MiB": 6144, "free_memory_MiB": 5754},
+                    1,
+                    [],
+                    256 * 1024**2,
+                )
+        self.assertTrue(changed)
+        self.assertGreaterEqual(kv_bytes, 448 * 1024**2)
+
 
 if __name__ == "__main__":
     unittest.main()
