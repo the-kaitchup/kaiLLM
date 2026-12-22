@@ -425,7 +425,7 @@
     "vllm_gguf_plugin/quantization/lfm3_dual_rms.py": "929b5e21bc3bda58cfb09238f52c02b0cee70b2610f455e6f9dd92cba72a3b4d",
     "vllm_gguf_plugin/quantization/lfm3_dual_rms_kernel.py": "d290fb975df9baa25d1c11a2ed91e39306e5c747cdffe36526674a98d1480b9e",
     "vllm_gguf_plugin/quantization/lfm3_norm.py": "8e2ca90679121c4dbcd4542695070835da6e9ada1a0132ae701c2071a6568745",
-    "vllm_gguf_plugin/quantization/linear.py": "85f199785e5bdf996e038e8faccd0d639e4d5c1fc2fff90637b6fab34361e8c4",
+    "vllm_gguf_plugin/quantization/linear.py": "1b1b73e2e59543c178d34b4f86f81f9a70389d360f42169585620ba319ee7e41",
     "vllm_gguf_plugin/quantization/native_bf16.py": "40db0e6019effa44808ab685ef32a9a1cf4e2c38a5da8aa7311c84be89a48ea3",
     "vllm_gguf_plugin/quantization/native_bf16_padding_cast.py": "92134382ebc2e8993a3ca7b2ef912edacdac881988dc0624fe181ca53e55cc9d",
     "vllm_gguf_plugin/quantization/native_bf16_q3.py": "28e72fe006761769a4dc7c1537cf5f4e7aeaf8fb1fd697366d4ad4463b5fb78c",

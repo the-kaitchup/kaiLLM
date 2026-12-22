@@ -428,6 +428,16 @@ class GGUFLinearMethod(LinearMethodBase):
                 )
                 return
             raise
+        except torch.OutOfMemoryError as err:
+            torch.cuda.empty_cache()
+            if all(t in (UNQUANTIZED_TYPES | DEQUANT_TYPES | _NEW_TYPES) for t in shard_types):
+                logger.warning_once(
+                    "Falling back to GGML CUDA kernels for layer %s due to tight VRAM (%s).",
+                    getattr(layer, "prefix", type(layer).__name__),
+                    err,
+                )
+                return
+            raise
         layer.gguf_humming = torch.nn.ModuleList(humming_parts)
         logger.info_once(
             "GGUF linear weights use Humming WNA16 kernels with FP32 accumulation."

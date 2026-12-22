@@ -388,11 +388,11 @@ def run_chaos_suite(
         subprocess.run(["pkill", "-9", "-f", "[V]LLM::EngineCore"], check=False)
         time.sleep(3)
 
-        # Allocate ~60% of GPU VRAM in a child torch process so KV headroom is genuinely reduced
+        # Allocate ~45% of GPU VRAM in a child torch process so model weights fit but full 40k BF16 KV OOMs
         hog_code = (
             "import time, torch\n"
             "free_b, total_b = torch.cuda.mem_get_info(0)\n"
-            "alloc_mb = max(2048, int((total_b / (1024**2)) * 0.58))\n"
+            "alloc_mb = max(2048, int((total_b / (1024**2)) * 0.45))\n"
             "buf = torch.empty((alloc_mb * 1024 * 256,), dtype=torch.float32, device='cuda:0')\n"
             "print(f'HOG_READY={alloc_mb}', flush=True)\n"
             "time.sleep(600)\n"
