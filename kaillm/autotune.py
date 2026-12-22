@@ -2238,6 +2238,8 @@ def _extract_log_root_error(log_text: str) -> str | None:
         "fatal error:",
         "outofmemoryerror",
         "cuda error:",
+        "validationerror:",
+        "value error,",
         "valueerror:",
         "runtimeerror:",
         "modulenotfounderror:",

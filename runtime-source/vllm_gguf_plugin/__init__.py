@@ -178,6 +178,12 @@ def register():
 
     register_dspine()
     try:
+        from .config_parser import _ensure_transformers_gguf_available
+
+        _ensure_transformers_gguf_available()
+    except Exception:
+        pass
+    try:
         _patch_qwen35_text_only_mtp()
     except Exception:
         pass

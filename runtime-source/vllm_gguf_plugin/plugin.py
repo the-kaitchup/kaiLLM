@@ -86,7 +86,7 @@ def _patch_engine_args() -> None:
                 if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
                     metadata_path = prepare_qwen4_metadata(gguf_model)
                     metadata_family = "Qwen4"
-                if metadata_path is None and arch in (None, "qwen35", "qwen35moe"):
+                if metadata_path is None and arch in (None, "qwen35"):
                     metadata_path = prepare_qwen35_metadata(gguf_model)
                     metadata_family = "Qwen3.5"
                 if metadata_path is None and arch in (None, "lfm3"):

@@ -24,11 +24,48 @@ from .qwen4_metadata import (
 )
 
 
+def _ensure_transformers_gguf_available() -> None:
+    """Allow transformers' GGUF loader to work with kaiLLM's vendored gguf-reader (no .dist-info metadata).
+
+    transformers>=5 checks `packaging.version.parse(gguf_version)` inside `is_gguf_available()`,
+    which raises `InvalidVersion('N/A')` when `gguf` is imported from kaiLLM's vendored directory
+    rather than a pip-installed wheel.
+    """
+    try:
+        import gguf  # noqa: F401
+        import transformers.utils.import_utils as iu
+    except Exception:
+        return
+    try:
+        if iu.is_gguf_available():
+            return
+    except Exception:
+        pass
+
+    def _always_available(min_version: str = "0.10.0") -> bool:
+        return True
+
+    iu.is_gguf_available = _always_available
+    for mod_name in (
+        "transformers.modeling_gguf_pytorch_utils",
+        "transformers.integrations.ggml",
+        "transformers.tokenization_utils_base",
+        "transformers.configuration_utils",
+    ):
+        try:
+            import sys
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "is_gguf_available"):
+                setattr(mod, "is_gguf_available", _always_available)
+        except Exception:
+            pass
+
+
 def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     """Materialize cached HF config + tokenizer directly from a standard standalone GGUF file.
 
-    Enables one-click serving of standard GGUF architectures (Llama, Qwen2/3, Gemma2/3,
-    Mistral, Phi3, etc.) even when only the `.gguf` file was downloaded (no adjacent config.json).
+    Enables one-click serving of standard GGUF architectures (Llama, Qwen2/3, Gemma2/3/4,
+    Mistral, Phi3, DeepSeek2, etc.) even when only the `.gguf` file was downloaded (no adjacent config.json).
     """
     import hashlib
     import json
@@ -39,7 +76,8 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     p = Path(model)
     if not p.is_file() or (p.parent / "config.json").is_file():
         return None
-    fingerprint = repr(("generic-gguf-v1", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
+    _ensure_transformers_gguf_available()
+    fingerprint = repr(("generic-gguf-v2", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     destination = root / "vllm-gguf-generic" / key
@@ -51,6 +89,10 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
         cfg = AutoConfig.from_pretrained(str(p.parent), gguf_file=p.name)
     except Exception:
         return None
+    if not getattr(cfg, "architectures", None):
+        mt = getattr(cfg, "model_type", None)
+        if mt and mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
+            cfg.architectures = [MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[mt]]
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(destination) + ".lock"):
         if (destination / "complete.json").is_file():
@@ -64,7 +106,7 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
             except Exception:
                 pass
             (tmp_path / "complete.json").write_text(
-                json.dumps({"source": str(p.resolve()), "version": 1}),
+                json.dumps({"source": str(p.resolve()), "version": 2}),
                 encoding="utf-8",
             )
             tmp_path.rename(destination)
@@ -157,7 +199,7 @@ class GGUFConfigParser(ConfigParserBase):
             if arch in (None, "qwen4exp", "qwen4moe", "qwen4"):
                 if metadata_path := prepare_qwen4_metadata(model):
                     return metadata_path
-            if arch in (None, "qwen35", "qwen35moe"):
+            if arch in (None, "qwen35"):
                 if metadata_path := prepare_qwen35_metadata(model):
                     return metadata_path
             if arch in (None, "lfm3"):
