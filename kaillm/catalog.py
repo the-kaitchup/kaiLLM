@@ -940,16 +940,17 @@ def evaluate_checkpoint_fit(
         )
 
     # Multi-GPU parallelism compatibility:
-    # - Packed YAQA / ITQ (`chimachima`) currently requires tensor_parallel_size=1.
-    # - Qwen4Exp N-gram PLE requires pipeline_parallel_size=1, and Inkling 2 Mini has no SupportsPP.
-    # Therefore on gpu_count > 1, Qwen4/Inkling Chimachima kaiPTQ cannot span multiple GPUs and
-    # naturally promote Dondon/public GGUFs running with --tensor-parallel-size N.
-    if hw.gpu_count > 1 and entry.tier == "chimachima" and entry.architecture in ("qwen4exp", "inkling2_loop"):
+    # - Packed YAQA / ITQ (`chimachima`) requires tensor_parallel_size=1 and scales across
+    #   multiple GPUs via --pipeline-parallel-size N (supported on Qwen4Exp, Qwen3.5/3.8, etc.).
+    # - Inkling 2 Mini is a looped transformer (cross-pass bank state) with no SupportsPP, so
+    #   on gpu_count > 1 Inkling Chimachima kaiPTQ stays single-GPU and promotes Dondon/public
+    #   GGUFs running with --tensor-parallel-size N.
+    if hw.gpu_count > 1 and entry.tier == "chimachima" and entry.architecture == "inkling2_loop":
         return FitEvaluation(
             entry=entry,
             fits=False,
             reason=(
-                f"{entry.family_name} Chimachima kaiPTQ requires single-GPU (TP=1, PP=1); "
+                f"{entry.family_name} Chimachima kaiPTQ requires single-GPU (TP=1, looped layers have no PP); "
                 "multi-GPU promotes Dondon/public GGUFs with --tensor-parallel-size."
             ),
             target_context=0,
@@ -1031,11 +1032,16 @@ def evaluate_checkpoint_fit(
     drafter_bytes = 0
     if entry.companion_drafter is not None and not uses_offload:
         if entry.companion_drafter.role == "dflash_repo" and budget_bytes >= int(14 * _GIB):
-            cand_df = int(0.65 * _GIB) * stages
-            cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
-            if budget_bytes - int(raw_weights * 1.05) - cand_oh - cand_df >= int(2.0 * _GIB):
-                use_dflash = True
-                drafter_bytes = cand_df
+            # Under PP>1 (Qwen4 Chimachima), DFlash2 runs on the last PP rank and taps layers
+            # (20,24,28,32,36), which all live on rank 1 when PP==2 (layers 20..39) but split
+            # across ranks when PP>=3. Under TP>1 (Dondon/public), DFlash2 runs on all ranks.
+            is_pp_mode = entry.tier == "chimachima" and stages > 1
+            if not (is_pp_mode and stages > 2):
+                cand_df = int(0.65 * _GIB) if is_pp_mode else int(0.65 * _GIB) * stages
+                cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(2.5 * _GIB), int(effective_per_gpu * 0.08)) * stages
+                if budget_bytes - int(raw_weights * 1.05) - cand_oh - cand_df >= int(2.0 * _GIB):
+                    use_dflash = True
+                    drafter_bytes = cand_df
         elif entry.companion_drafter.role == "dspark" and budget_bytes >= int(10 * _GIB) and stages == 1:
             cand_ds = int(600 * _MIB) * stages
             cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages

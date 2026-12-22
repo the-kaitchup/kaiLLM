@@ -1451,10 +1451,17 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     "Qwen4 residual-stream permutation detected: enabled standalone MTP hidden-state bridge (%d dims).",
                     inv_p4.numel(),
                 )
-            if any(
+            has_local_prefetch_ple = any(
                 isinstance(m, Qwen4GGUFHostNGramEmbedding) and m.supports_prefetch
                 for m in self.modules()
-            ):
+            )
+            pp_size = int(getattr(getattr(vllm_config, "parallel_config", None), "pipeline_parallel_size", 1) or 1)
+            engram_pin_off = (
+                pp_size > 1
+                and getattr(tcfg, "qwen4_engram_table", None) is not None
+                and os.environ.get("KAILLM_QWEN4_ENGRAM_PIN", "auto").strip().lower() in ("0", "false", "no", "off")
+            )
+            if has_local_prefetch_ple or engram_pin_off:
                 _downgrade_cudagraph_mode_for_eager_breaks(
                     vllm_config,
                     "demand-paged host-mmap Engram active (UVA unavailable/disabled)",
@@ -5356,8 +5363,29 @@ def _patch_qwen4_dflash2() -> None:
             for idx in layers_tuple:
                 if 0 <= idx < n_layers:
                     lyr = mod_layers[idx]
+                    hc_mod = getattr(lyr, "attn_hyper_connection", None)
+                    if hc_mod is None:
+                        pp_sz = int(
+                            getattr(
+                                getattr(
+                                    getattr(inner, "_kaillm_vllm_config", None)
+                                    or getattr(self, "_kaillm_vllm_config", None),
+                                    "parallel_config",
+                                    None,
+                                ),
+                                "pipeline_parallel_size",
+                                1,
+                            )
+                            or 1
+                        )
+                        raise ValueError(
+                            f"Qwen4Exp DFlash aux hidden state tap layer {idx} is not owned by this "
+                            f"pipeline-parallel rank (PP={pp_sz}, local layers "
+                            f"[{getattr(inner, 'start_layer', 0)}..{getattr(inner, 'end_layer', n_layers)})); "
+                            "use PP<=2 with DFlash2 or disable --dflash."
+                        )
                     lyr._kaillm_aux_tap_protected = True
-                    _wrap_hc_aux_tap(getattr(lyr, "attn_hyper_connection", None), inner, idx)
+                    _wrap_hc_aux_tap(hc_mod, inner, idx)
                 elif idx == n_layers:
                     _wrap_hc_aux_tap(getattr(inner, "hyper_connection_mixer", None), inner, idx)
             # Eagerly resolve & move qwen4.residual_perm inv_perm to target device BEFORE capture.
@@ -6256,6 +6284,77 @@ def _patch_dense_prefill_tc() -> None:
         pass
 
 
+def _patch_qwen4_pp_ple() -> None:
+    """Allow `pipeline_parallel_size > 1` on `Qwen4Exp` (needed for multi-GPU Chimachima kaiPTQ).
+
+    `Qwen4ExpForCausalLM.requires_raw_input_tokens = True` and vLLM's GPU model runner
+    already deliver raw `input_ids`, `query_start_loc`, and `ngram_context` to every PP
+    rank, and `Qwen4ExpModel` already implements `SupportsPP` (`make_layers` +
+    `IntermediateTensors`). Stock `Qwen4ExpModelState.__init__` only raises because of an
+    older assumption that non-first PP ranks dropped `input_ids`.
+    """
+    for mod_path in (
+        "vllm.models.qwen4_exp.nvidia.model_state",
+        "vllm.models.qwen4_exp.amd.model_state",
+    ):
+        try:
+            ms_mod = __import__(mod_path, fromlist=["Qwen4ExpModelState"])
+        except ImportError:
+            continue
+        cls = getattr(ms_mod, "Qwen4ExpModelState", None)
+        if cls is None or getattr(cls, "_kaillm_pp_ple_patched", False):
+            continue
+        orig_init = cls.__init__
+
+        def _make_pp_init(_cls, _orig):
+            @wraps(_orig)
+            def _pp_model_state_init(self, vllm_config, model, encoder_cache, device):
+                pp_size = int(
+                    getattr(getattr(vllm_config, "parallel_config", None), "pipeline_parallel_size", 1) or 1
+                )
+                if pp_size <= 1:
+                    return _orig(self, vllm_config, model, encoder_cache, device)
+                # Call MambaHybridModelState.__init__ with untouched vllm_config, then
+                # initialize PLE rollback-safe buffers identically to upstream without the PP=1 guard.
+                super(_cls, self).__init__(vllm_config, model, encoder_cache, device)
+                config = self.model_config.hf_text_config
+                self.uses_ngram_embedding = bool(getattr(config, "ple_layer_ids", None))
+                if not self.uses_ngram_embedding:
+                    self.ngram_context_len = 0
+                    self.ngram_eos_token_id = 0
+                    return
+                self.ngram_context_len = int(config.ngram_size) - 1
+                if self.ngram_context_len <= 0:
+                    raise ValueError("N-gram embedding requires context length >= 1.")
+                self.ngram_eos_token_id = int(config.eos_token_id)
+                self.ngram_context = torch.full(
+                    (self.max_num_reqs, self.ngram_context_len),
+                    self.ngram_eos_token_id,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self.ngram_context_offsets = torch.arange(
+                    -self.ngram_context_len,
+                    0,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                self.ple_query_start_loc = torch.zeros(
+                    self.max_num_reqs + 1,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                logger.info(
+                    "Qwen4ExpModelState: enabled pipeline_parallel_size=%d with raw input_ids PLE context.",
+                    pp_size,
+                )
+
+            return _pp_model_state_init
+
+        cls.__init__ = _make_pp_init(cls, orig_init)
+        cls._kaillm_pp_ple_patched = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -6263,6 +6362,7 @@ def install() -> None:
         return
     try:
         _patch_ngram_embedding()
+        _patch_qwen4_pp_ple()
         _patch_quant_embed_and_hc_dtype()
         _patch_qsa_sm75()
         _patch_qsa_kv_quant()

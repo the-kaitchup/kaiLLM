@@ -189,7 +189,10 @@ class YAQAMixedLinearMethod(LinearMethodBase):
     ):
         del input_size, output_size, extra_weight_attrs
         if getattr(layer, "tp_size", 1) != 1:
-            raise ValueError("Packed YAQA currently requires tensor_parallel_size=1")
+            raise ValueError(
+                "Packed YAQA/ITQ requires tensor_parallel_size=1; "
+                "use --pipeline-parallel-size N for multi-GPU Chimachima kaiPTQ serving."
+            )
         from .compact import PackedGGUFLinear
 
         device = torch.empty(0).device

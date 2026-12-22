@@ -756,16 +756,29 @@ class OneClickDeployTests(unittest.TestCase):
         )
         recs = catalog.recommend_models(hw2)
         q4 = recs[0]
-        # On multi-GPU, Qwen4 promotes Dondon GGUF (since Chimachima ITQ is TP=1 & Qwen4 PLE is PP=1) with --tensor-parallel-size 2.
+        # On multi-GPU, Qwen4 promotes Chimachima kaiPTQ using --pipeline-parallel-size 2 (TP=1 per stage).
         self.assertEqual(q4.entry.architecture, "qwen4exp")
-        self.assertEqual(q4.entry.tier, "dondon")
+        self.assertEqual(q4.entry.tier, "chimachima")
         paths = {"model_path": "/tmp/q4.gguf", "ple_path": None, "tokenizer_path": None, "dflash_path": None, "dspark_path": None}
         args, _env = deploy.build_serve_spec(q4, paths, device="0,1", hw=hw2)
-        self.assertIn("--tensor-parallel-size", args)
-        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "2")
-        self.assertNotIn("--pipeline-parallel-size", args)
+        self.assertIn("--pipeline-parallel-size", args)
+        self.assertEqual(args[args.index("--pipeline-parallel-size") + 1], "2")
+        self.assertNotIn("--tensor-parallel-size", args)
 
-        # Packed YAQA/ITQ non-Qwen4 models (e.g. Qwen3.8 Chimachima) still use --pipeline-parallel-size 2.
+        # Qwen4 Dondon GGUF & Inkling Dondon GGUF on multi-GPU still use --tensor-parallel-size 2.
+        q4_don = catalog.evaluate_checkpoint_fit(catalog.find_checkpoint_by_id("qwen4-dondon-q3_k_s"), hw2)
+        args_tp, _env_tp = deploy.build_serve_spec(q4_don, paths, device="0,1", hw=hw2)
+        self.assertIn("--tensor-parallel-size", args_tp)
+        self.assertEqual(args_tp[args_tp.index("--tensor-parallel-size") + 1], "2")
+        self.assertNotIn("--pipeline-parallel-size", args_tp)
+
+        ink = next(r for r in recs if r.entry.family_id == "inkling-2-mini")
+        self.assertEqual(ink.entry.tier, "dondon")
+        args_ink, _ = deploy.build_serve_spec(ink, paths, device="0,1", hw=hw2)
+        self.assertIn("--tensor-parallel-size", args_ink)
+        self.assertEqual(args_ink[args_ink.index("--tensor-parallel-size") + 1], "2")
+
+        # Packed YAQA/ITQ non-Qwen4 models (e.g. Qwen3.8 Chimachima) also use --pipeline-parallel-size 2.
         q38 = next(r for r in recs if r.entry.family_id == "qwen3.8-27b")
         args_pp, _env_pp = deploy.build_serve_spec(q38, paths, device="0,1", hw=hw2)
         self.assertIn("--pipeline-parallel-size", args_pp)

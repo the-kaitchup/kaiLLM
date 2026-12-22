@@ -845,6 +845,39 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             if self.is_mtp and name.startswith("model."):
                 self._parameter_dtypes["mtp." + name.removeprefix("model.")] = param.data.dtype
 
+        # Under pipeline parallelism (`PP > 1`), restrict GGUF weight streaming & transforms
+        # to layers owned by THIS PP rank (`[start_layer, end_layer)`) so each rank avoids
+        # reading/dequantizing remote layers and never feeds non-local tensors into PPMissingLayer.
+        text_inner = getattr(text_model, "model", None)
+        layers_list = getattr(text_inner, "layers", None)
+        if not self.is_mtp and layers_list is not None and len(layers_list) > 0:
+            start_layer = int(getattr(text_inner, "start_layer", 0) or 0)
+            end_layer = int(getattr(text_inner, "end_layer", len(layers_list)) or len(layers_list))
+            if start_layer > 0 or end_layer < len(layers_list):
+                def _is_local_gguf_key(gname: str) -> bool:
+                    if not gname.startswith("blk."):
+                        return True
+                    parts = gname.split(".", 2)
+                    if len(parts) >= 3 and parts[1].isdigit():
+                        return start_layer <= int(parts[1]) < end_layer
+                    return True
+
+                self.load_spec.gguf_to_hf_name_map = {
+                    k: v for k, v in self.load_spec.gguf_to_hf_name_map.items() if _is_local_gguf_key(k)
+                }
+                if self.load_spec.gguf_row_splits:
+                    self.load_spec.gguf_row_splits = {
+                        k: v for k, v in self.load_spec.gguf_row_splits.items() if _is_local_gguf_key(k)
+                    } or None
+                if self.load_spec.gguf_row_concats:
+                    self.load_spec.gguf_row_concats = {
+                        k: v for k, v in self.load_spec.gguf_row_concats.items() if _is_local_gguf_key(k)
+                    } or None
+                if self.load_spec.gguf_col_splits:
+                    self.load_spec.gguf_col_splits = {
+                        k: v for k, v in self.load_spec.gguf_col_splits.items() if _is_local_gguf_key(k)
+                    } or None
+
         # Auto CPU-RAM GGUF expert offload for tight-VRAM GPUs (e.g. 6 GB RTX 2060 / GTX 1660 Super).
         self._maybe_plan_cpu_expert_offload(model)
 
@@ -863,7 +896,14 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             tp_size = max(1, int(get_tensor_model_parallel_world_size()))
         except Exception:
             tp_size = 1
-        total_exp = sum(self._layer_expert_bytes.values()) // tp_size
+        local_layer_ids = {
+            idx for idx, layer in enumerate(layers_list)
+            if getattr(layer, "mlp", None) is not None
+        }
+        total_exp = sum(
+            b for idx, b in self._layer_expert_bytes.items()
+            if idx in local_layer_ids
+        ) // tp_size
         if total_exp <= 0:
             return
         free_bytes, total_bytes = torch.cuda.mem_get_info()

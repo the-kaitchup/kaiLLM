@@ -810,10 +810,10 @@ def download_checkpoint_bundle(
 def _multi_gpu_parallel_flag(architecture: str, *, tier: str = "", gpu_count: int = 2) -> str:
     """Choose the correct multi-GPU parallelism flag (`--tensor-parallel-size` vs `--pipeline-parallel-size`)."""
     arch = str(architecture or "").lower()
-    if arch in ("qwen4exp", "inkling2_loop"):
-        return "--tensor-parallel-size"
     if str(tier or "").lower() == "chimachima":
         return "--pipeline-parallel-size"
+    if arch in ("qwen4exp", "inkling2_loop"):
+        return "--tensor-parallel-size"
     if gpu_count > 0 and (gpu_count & (gpu_count - 1)) == 0:
         return "--tensor-parallel-size"
     return "--pipeline-parallel-size"

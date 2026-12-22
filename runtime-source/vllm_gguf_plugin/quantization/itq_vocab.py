@@ -201,7 +201,10 @@ class ITQVocabMethod(QuantizeMethodBase):
                        params_dtype, **extra_weight_attrs):
         del input_size, output_size, extra_weight_attrs
         if getattr(layer, "tp_size", 1) != 1:
-            raise ValueError("The ITQ vocabulary currently requires tensor_parallel_size=1")
+            raise ValueError(
+                "The ITQ vocabulary requires tensor_parallel_size=1; "
+                "use --pipeline-parallel-size N for multi-GPU Chimachima kaiPTQ serving."
+            )
         name, (path, tensor_name, descriptor) = self.part
         reader = self.quant_config.yaqa_readers[path]
         module = ITQVocab(descriptor, load_yaqa_components(reader, descriptor), params_dtype,

@@ -835,13 +835,17 @@ def load_qwen4_itq_and_comp(model: nn.Module, device: torch.device) -> tuple[int
                 layer_idx = int(m.group(1))
                 if layer_idx >= len(layers):
                     continue
-                part = m.group(2)
-                stage = ITQExpertStage(desc, load_yaqa_components(reader, desc), device)
-                ex = layers[layer_idx].mlp.experts
+                mlp_mod = getattr(layers[layer_idx], "mlp", None)
+                if mlp_mod is None or not hasattr(mlp_mod, "experts"):
+                    # Pipeline-parallel non-local rank (PPMissingLayer): skip without loading.
+                    continue
+                ex = mlp_mod.experts
                 if not isinstance(ex, Qwen4ITQExperts):
                     raise RuntimeError(
                         f"Layer {layer_idx} has itq-moe weights but mlp.experts is {type(ex).__name__}"
                     )
+                part = m.group(2)
+                stage = ITQExpertStage(desc, load_yaqa_components(reader, desc), device)
                 if part == "gate_up":
                     ex.itq_gate_up = stage
                 else:
@@ -863,7 +867,10 @@ def load_qwen4_itq_and_comp(model: nn.Module, device: torch.device) -> tuple[int
     if comp_parts:
         for il, parts in comp_parts.items():
             if il < len(layers):
-                _attach_routed_compensator(layers[il].mlp.experts, LayerCompensator(parts, device))
+                mlp_mod = getattr(layers[il], "mlp", None)
+                if mlp_mod is None or not hasattr(mlp_mod, "experts"):
+                    continue
+                _attach_routed_compensator(mlp_mod.experts, LayerCompensator(parts, device))
                 n_comp += 1
 
     return n_itq, n_comp
