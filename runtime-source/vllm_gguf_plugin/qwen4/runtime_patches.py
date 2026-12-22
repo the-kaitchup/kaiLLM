@@ -5336,19 +5336,42 @@ def _patch_qwen4_dflash2() -> None:
         def verify_and_update_config_with_dflash(vllm_config) -> None:
             spec_config = getattr(vllm_config, "speculative_config", None)
             is_dflash = spec_config is not None and getattr(spec_config, "method", None) == "dflash"
+            par_cfg = getattr(vllm_config, "parallel_config", None)
+            pp_size = int(getattr(par_cfg, "pipeline_parallel_size", 1) or 1)
+            text_cfg = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+            orig_ple = getattr(text_cfg, "ple_layer_ids", None) if text_cfg is not None else None
+            bypass_pp_ple = bool(orig_ple) and pp_size > 1
+            if bypass_pp_ple and (
+                getattr(par_cfg, "enable_dbo", False)
+                or int(getattr(par_cfg, "ubatch_size", 1) or 1) > 1
+            ):
+                raise NotImplementedError(
+                    "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+                )
             if is_dflash:
-                # Run full upstream Qwen3.5 + Qwen4Exp validation while permitting "dflash".
+                # Run full upstream Qwen3.5 + Qwen4Exp validation while permitting "dflash" and PP>1 PLE.
                 spec_config.method = "ngram_gpu"
+                if bypass_pp_ple:
+                    text_cfg.ple_layer_ids = ()
                 try:
                     orig_verify(vllm_config)
                 finally:
                     spec_config.method = "dflash"
+                    if bypass_pp_ple:
+                        text_cfg.ple_layer_ids = orig_ple
                 load_cfg = getattr(vllm_config, "load_config", None)
                 load_fmt = str(getattr(load_cfg, "load_format", "") or "").lower()
                 if getattr(spec_config, "draft_load_config", None) is None and "gguf" in load_fmt:
                     spec_config.draft_load_config = LoadConfig(load_format="auto")
                 if getattr(spec_config, "kv_cache_dtype", None) is None:
                     spec_config.kv_cache_dtype = "auto"
+                return
+            if bypass_pp_ple:
+                text_cfg.ple_layer_ids = ()
+                try:
+                    orig_verify(vllm_config)
+                finally:
+                    text_cfg.ple_layer_ids = orig_ple
                 return
             orig_verify(vllm_config)
 
@@ -5357,6 +5380,12 @@ def _patch_qwen4_dflash2() -> None:
 
     # 2. SupportsEagle3 + attn_in_next aux hidden state taps on Qwen4ExpModel + wrappers.
     if not getattr(model_mod, "_kaillm_dflash2_patched", False):
+
+        # Enable vLLM Eagle3/DFlash aux hidden state relay across PP ranks.
+        model_mod.Qwen4ExpModel.supports_aux_hidden_states_over_pp = True
+        model_mod.Qwen4ExpModel.AUX_HIDDEN_STATE_KEY = "aux_hidden_states_"
+        model_mod.Qwen4ExpModel._aux_slot_base_cached = 0
+        model_mod.Qwen4ExpModel._aux_upstream_total_cached = 0
 
         def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
             inner = _get_qwen4_inner_model(self)
@@ -5367,34 +5396,28 @@ def _patch_qwen4_dflash2() -> None:
                 if hasattr(lyr, "_kaillm_aux_tap_protected"):
                     lyr._kaillm_aux_tap_protected = False
             n_layers = len(mod_layers)
+            start_layer = int(getattr(inner, "start_layer", 0) or 0)
+            end_layer = int(getattr(inner, "end_layer", n_layers) or n_layers)
+            # Track how many requested aux taps live on earlier PP stages (strictly < start_layer)
+            # so vLLM's reserve_aux_intermediate_tensor_slots / relay protocol matches exact slots.
+            upstream_count = sum(1 for x in layers_tuple if x < start_layer)
+            inner._aux_slot_base_cached = upstream_count
+            inner._aux_upstream_total_cached = upstream_count
+            local_taps: list[int] = []
             for idx in layers_tuple:
-                if 0 <= idx < n_layers:
+                if start_layer <= idx < end_layer and 0 <= idx < n_layers:
                     lyr = mod_layers[idx]
                     hc_mod = getattr(lyr, "attn_hyper_connection", None)
-                    if hc_mod is None:
-                        pp_sz = int(
-                            getattr(
-                                getattr(
-                                    getattr(inner, "_kaillm_vllm_config", None)
-                                    or getattr(self, "_kaillm_vllm_config", None),
-                                    "parallel_config",
-                                    None,
-                                ),
-                                "pipeline_parallel_size",
-                                1,
-                            )
-                            or 1
-                        )
-                        raise ValueError(
-                            f"Qwen4Exp DFlash aux hidden state tap layer {idx} is not owned by this "
-                            f"pipeline-parallel rank (PP={pp_sz}, local layers "
-                            f"[{getattr(inner, 'start_layer', 0)}..{getattr(inner, 'end_layer', n_layers)})); "
-                            "use PP<=2 with DFlash2 or disable --dflash."
-                        )
-                    lyr._kaillm_aux_tap_protected = True
-                    _wrap_hc_aux_tap(hc_mod, inner, idx)
+                    if hc_mod is not None:
+                        lyr._kaillm_aux_tap_protected = True
+                        _wrap_hc_aux_tap(hc_mod, inner, idx)
+                        local_taps.append(idx)
                 elif idx == n_layers:
-                    _wrap_hc_aux_tap(getattr(inner, "hyper_connection_mixer", None), inner, idx)
+                    mixer = getattr(inner, "hyper_connection_mixer", None)
+                    if mixer is not None:
+                        _wrap_hc_aux_tap(mixer, inner, idx)
+                        local_taps.append(idx)
+            inner._kaillm_local_aux_layers = tuple(local_taps)
             # Eagerly resolve & move qwen4.residual_perm inv_perm to target device BEFORE capture.
             vcfg = getattr(inner, "_kaillm_vllm_config", None) or getattr(self, "_kaillm_vllm_config", None)
             if vcfg is not None and layers_tuple:
@@ -5408,8 +5431,10 @@ def _patch_qwen4_dflash2() -> None:
                         inv_perm = inv_perm.to(dev)
                     inner._kaillm_dflash_inv_perm = inv_perm
             logger.info(
-                "Qwen4Exp DFlash aux hidden state taps armed on layers %s (attn_in_next).",
+                "Qwen4Exp DFlash aux hidden state taps armed: all=%s local=%s upstream=%d (attn_in_next).",
                 layers_tuple,
+                tuple(local_taps),
+                upstream_count,
             )
 
         def _get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
@@ -5442,14 +5467,40 @@ def _patch_qwen4_dflash2() -> None:
                     out = orig_q4_forward(self, *args, **kwargs)
                 finally:
                     self._kaillm_aux_taps = None
+                # Collect any aux hidden states relayed from earlier PP stages.
+                inter = kwargs.get("intermediate_tensors")
+                if inter is None and len(args) >= 3:
+                    inter = args[2]
+                upstream_total = int(getattr(self, "_aux_upstream_total_cached", 0) or 0)
+                aux_key = getattr(self, "AUX_HIDDEN_STATE_KEY", "aux_hidden_states_")
+                local_layers = tuple(getattr(self, "_kaillm_local_aux_layers", aux_layers))
+                remote_taps: list[torch.Tensor] = []
+                if upstream_total > 0 and inter is not None:
+                    inter_map = getattr(inter, "tensors", inter)
+                    for slot_i in range(upstream_total):
+                        k = f"{aux_key}{slot_i}"
+                        if k not in inter_map:
+                            raise RuntimeError(
+                                f"Missing {k} in Qwen4Exp PP intermediate tensors: {sorted(inter_map)}"
+                            )
+                        remote_taps.append(inter_map[k])
+                local_ordered = [taps[idx] for idx in local_layers if idx in taps]
                 if isinstance(out, torch.Tensor):
-                    if len(taps) != len(aux_layers):
-                        missing = [idx for idx in aux_layers if idx not in taps]
+                    combined = remote_taps + local_ordered
+                    if len(combined) != len(aux_layers):
+                        missing = [idx for idx in local_layers if idx not in taps]
                         raise RuntimeError(
                             f"Qwen4Exp DFlash aux hidden state tap missing layers {missing} "
-                            f"(requested {aux_layers}, captured {sorted(taps)})."
+                            f"(requested {aux_layers}, remote={len(remote_taps)}, local={sorted(taps)})."
                         )
-                    return out, [taps[idx] for idx in aux_layers]
+                    return out, combined
+                # Non-last PP stage: pack relayed + locally captured aux taps into IntermediateTensors.
+                if hasattr(out, "tensors") and isinstance(out.tensors, dict):
+                    for slot_i, t in enumerate(remote_taps):
+                        out.tensors[f"{aux_key}{slot_i}"] = t
+                    base = int(getattr(self, "_aux_slot_base_cached", 0) or 0)
+                    for off_i, t in enumerate(local_ordered):
+                        out.tensors[f"{aux_key}{base + off_i}"] = t
                 return out
 
             model_mod.Qwen4ExpModel.forward = _q4_forward_with_aux_taps
