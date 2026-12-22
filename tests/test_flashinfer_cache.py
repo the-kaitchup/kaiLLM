@@ -81,7 +81,7 @@ class FlashInferCacheTests(unittest.TestCase):
             tdir = Path(tmp)
             whl = tdir / "pkg.whl"
             with zipfile.ZipFile(whl, "w") as zf:
-                zf.writestr("flashinfer_jit_cache/__init__.py", "OK = 1\n")
+                zf.writestr("flashinfer_jit_cache-0.7.2+cu130.data/platlib/flashinfer_jit_cache/__init__.py", "OK = 1\n")
                 zf.writestr("flashinfer_jit_cache-0.7.2+cu130.dist-info/METADATA", "Name: flashinfer-jit-cache\n")
             sp = tdir / "site-packages"
             sp.mkdir()

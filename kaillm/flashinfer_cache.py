@@ -256,7 +256,14 @@ def _extract_wheel_to_site_packages(wheel_path: Path, site_packages: Path) -> in
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            target = (dest_root / info.filename).resolve()
+            rel = info.filename
+            # PEP 427: unpack `<dist>-<ver>.data/{purelib,platlib}/...` directly into site-packages.
+            parts = rel.split("/", 2)
+            if len(parts) == 3 and parts[0].endswith(".data") and parts[1] in ("purelib", "platlib"):
+                rel = parts[2]
+            if not rel:
+                continue
+            target = (dest_root / rel).resolve()
             if dest_root not in target.parents:
                 raise ValueError(f"Unsafe path in wheel: {info.filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
