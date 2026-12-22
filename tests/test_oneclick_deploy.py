@@ -743,6 +743,40 @@ class OneClickDeployTests(unittest.TestCase):
                     st=deploy._Style(False), dry_run=False,
                 )
 
+    def test_multi_gpu_pipeline_parallel_flags_and_vram_scaling(self):
+        from kaillm import autotune, catalog, trust_me_bro
+
+        hw2 = catalog.HardwareProfile(
+            os_name="Linux", arch="x86_64",
+            gpu_name="NVIDIA GeForce RTX 3090, NVIDIA GeForce RTX 3090",
+            compute_capability="8.6",
+            total_vram_mib=24576, free_vram_mib=24200, gpu_count=2,
+            host_ram_gib=64.0, disk_free_gib=200.0,
+            matched_gpu_profile="RTX 3090", exact_gpu_match=True,
+        )
+        recs = catalog.recommend_models(hw2)
+        q4 = recs[0]
+        paths = {"model_path": "/tmp/q4.gguf", "ple_path": None, "tokenizer_path": None, "dflash_path": None, "dspark_path": None}
+        args, _env = deploy.build_serve_spec(q4, paths, device="0,1", hw=hw2)
+        self.assertIn("--pipeline-parallel-size", args)
+        self.assertEqual(args[args.index("--pipeline-parallel-size") + 1], "2")
+
+        gpu2 = autotune.detect_gpu_profile(
+            device="0,1",
+            gpu_override={"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24000, "name": "RTX 3090, RTX 3090"},
+        )
+        self.assertEqual(gpu2.gpu_count, 2)
+        self.assertTrue(gpu2.slug.startswith("2x_"))
+        big_mod = autotune.ModelProfile(
+            path="/tmp/big.gguf", name="big.gguf", slug="big",
+            architecture="hy_v4_flash", checkpoint_format="gguf",
+            vram_weight_bytes=int(36 * 1024**3), has_mtp=False, mtp_layers=0,
+            has_engram=False, ple_path=None, language_model_only=False,
+        )
+        spec0 = trust_me_bro.resolve_qwen4_level(0, capability="8.6")
+        feas2 = autotune.estimate_level_feasibility(spec0, gpu2, big_mod, max_model_len=32768, max_num_seqs=4)
+        self.assertTrue(feas2["feasible"], f"36 GiB model must be feasible on 2x24 GiB: {feas2}")
+
 
 if __name__ == "__main__":
     unittest.main()

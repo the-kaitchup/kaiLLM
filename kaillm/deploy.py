@@ -821,6 +821,7 @@ def build_serve_spec(
 ) -> tuple[list[str], dict[str, str]]:
     """Build deterministic `kaillm serve` CLI arguments and runtime environment."""
     entry = fit.entry
+    stages = max(1, len([d.strip() for d in str(device).split(",") if d.strip()]))
     args: list[str] = [
         "serve",
         str(paths["model_path"]),
@@ -830,6 +831,8 @@ def build_serve_spec(
         "--device", str(device),
         "--served-model-name", "kaillm",
     ]
+    if stages > 1:
+        args.extend(["--pipeline-parallel-size", str(stages)])
     if paths.get("ple_path"):
         args.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):
@@ -1483,6 +1486,9 @@ def _run_autotune_step(
         "--min-ear", str(min_ear),
         "--mode", str(mode),
     ]
+    stages = max(1, len([d.strip() for d in str(device).split(",") if d.strip()]))
+    if stages > 1:
+        cmd.extend(["--pipeline-parallel-size", str(stages)])
     if paths.get("ple_path"):
         cmd.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):

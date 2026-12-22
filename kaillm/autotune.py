@@ -166,6 +166,7 @@ class GPUProfile:
     supports_fp8: bool
     supports_int8_tc: bool
     slug: str
+    gpu_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -241,6 +242,11 @@ def detect_gpu_profile(
         bw = 1792.0
     elif bw is None and cap == "8.6":
         bw = 936.0
+    gpu_count = max(
+        1,
+        int(info.get("gpu_count") or len([d.strip() for d in str(device).split(",") if d.strip()]) or 1),
+    )
+    slug_base = f"{gpu_count}x_{name}_{cap_slug}" if gpu_count > 1 else f"{name}_{cap_slug}"
     return GPUProfile(
         name=name,
         compute_capability=cap,
@@ -249,7 +255,8 @@ def detect_gpu_profile(
         estimated_bandwidth_gbps=bw,
         supports_fp8=supports_fp8_capability(cap),
         supports_int8_tc=True,
-        slug=_slugify(f"{name}_{cap_slug}"),
+        slug=_slugify(slug_base),
+        gpu_count=gpu_count,
     )
 
 
@@ -395,10 +402,13 @@ def estimate_level_feasibility(
             "reason": None,
         }
 
-    total_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
+    stages = max(1, int(getattr(gpu, "gpu_count", 1) or 1))
+    per_gpu_bytes = (gpu.free_memory_mib or gpu.total_memory_mib) * _MIB
+    total_bytes = per_gpu_bytes * stages
     weights_bytes = int(model.vram_weight_bytes * 1.08)
-    # Runtime scratch + CUDA graphs + PyTorch allocator overhead
-    overhead_bytes = int(1.8 * _GIB) if total_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(total_bytes * 0.075))
+    # Runtime scratch + CUDA graphs + PyTorch allocator overhead (scaled per GPU stage)
+    per_gpu_overhead = int(1.8 * _GIB) if per_gpu_bytes <= 16 * _GIB else max(int(2.4 * _GIB), int(per_gpu_bytes * 0.075))
+    overhead_bytes = per_gpu_overhead * stages
 
     # GDN recurrent state per slot: 30 layers * 32 heads * 128 * 128 * (2 or 4 bytes).
     # vLLM allocates 1 committed slot (+1 speculative staging slot when speculation is active),
@@ -2402,6 +2412,14 @@ def run_autotune(
                 "--device", device,
                 "--served-model-name", "kaillm",
             ]
+            if gpu.gpu_count > 1 and not any(
+                a == "--pipeline-parallel-size"
+                or a.startswith("--pipeline-parallel-size=")
+                or a == "--tensor-parallel-size"
+                or a.startswith("--tensor-parallel-size=")
+                for a in (extra_serve_args or ())
+            ):
+                argv.extend(["--pipeline-parallel-size", str(gpu.gpu_count)])
             if model.architecture in ("qwen4exp", "qwen35", "qwen35moe") and not any(
                 a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
             ):
