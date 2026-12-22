@@ -822,10 +822,11 @@ def build_serve_spec(
     """Build deterministic `kaillm serve` CLI arguments and runtime environment."""
     entry = fit.entry
     stages = max(1, len([d.strip() for d in str(device).split(",") if d.strip()]))
+    safe_ctx = max(4096, int(fit.target_context or 0))
     args: list[str] = [
         "serve",
         str(paths["model_path"]),
-        "--max-model-len", str(fit.target_context),
+        "--max-model-len", str(safe_ctx),
         "--host", str(host),
         "--port", str(port),
         "--device", str(device),
@@ -1133,6 +1134,23 @@ def _render_custom_repo_table(
     print()
 
 
+def _ensure_safe_target_context(ev: FitEvaluation, max_context_cap: int) -> FitEvaluation:
+    """Guarantee target_context is never 0 even if a user overrides a VRAM warning interactively."""
+    if int(ev.target_context or 0) > 0:
+        return ev
+    native = int(ev.entry.native_context_len or 4096)
+    fallback_ctx = max(1024, min(native, int(max_context_cap or 4096), 4096))
+    return _dc_replace(ev, target_context=fallback_ctx)
+
+
+def _format_catalog_suggestions(hw: HardwareProfile, max_context_cap: int) -> str:
+    recs = recommend_models(hw, max_context_cap=max_context_cap, include_all_variants=False)
+    if not recs:
+        return "Run with `--check` to inspect compatible models for this GPU."
+    top = ", ".join(f"`--model {r.entry.id}` ({r.entry.family_name} {r.entry.variant_label})" for r in recs[:2])
+    return f"Recommended models that fit {hw.gpu_name}: {top}."
+
+
 def _prompt_custom_repo_choice(
     hw: HardwareProfile,
     st: _Style,
@@ -1161,7 +1179,16 @@ def _prompt_custom_repo_choice(
             if not ev.fits:
                 print(st.yellow(f"  Warning: {cand_path.name} may not fit this GPU ({ev.reason})."))
                 if non_interactive:
-                    raise ValueError(f"Local GGUF {cand_path.name} does not fit your GPU: {ev.reason}")
+                    sugg = _format_catalog_suggestions(hw, max_context_cap)
+                    raise ValueError(f"Local GGUF {cand_path.name} does not fit your GPU: {ev.reason}. {sugg}")
+                confirm = _prompt_input(
+                    st.yellow("  Continue anyway with minimum 4k context? [y/N]: "),
+                    "n",
+                )
+                if confirm.lower() not in ("y", "yes"):
+                    raw = None
+                    continue
+                ev = _ensure_safe_target_context(ev, max_context_cap)
             return ev
 
         repo_id = normalize_hf_repo_id(raw)
@@ -1184,17 +1211,64 @@ def _prompt_custom_repo_choice(
             raw = None
             continue
 
+        fitting = [c for c in candidates if c.fits]
+
         if requested_gguf:
             chosen = _select_gguf_from_candidates(candidates, requested_gguf)
             if not chosen.fits:
-                print(st.yellow(f"  Warning: {chosen.entry.variant_label} may exceed GPU VRAM ({chosen.reason})."))
-            return chosen
+                if fitting:
+                    alt = fitting[0]
+                    kv_s = "bf16" if alt.kv_mode == "auto" else alt.kv_mode
+                    if non_interactive:
+                        print(
+                            st.yellow(
+                                f"  [auto-adjust] {chosen.entry.variant_label} does not fit {hw.gpu_name} "
+                                f"({chosen.reason})."
+                            )
+                        )
+                        print(
+                            st.green(
+                                f"  [auto-adjust] Switched to largest fitting GGUF in {repo_id}: "
+                                f"{alt.entry.variant_label} ({_fmt_ctx(alt.target_context)} ctx, {kv_s}).\n"
+                            )
+                        )
+                        return alt
+                    print(st.yellow(f"  Warning: {chosen.entry.variant_label} exceeds GPU VRAM ({chosen.reason})."))
+                    use_alt = _prompt_input(
+                        f"  Switch to fitting GGUF {alt.entry.variant_label} ({_fmt_ctx(alt.target_context)} ctx, {kv_s})? [Y/n]: ",
+                        "y",
+                    )
+                    if use_alt.lower() not in ("n", "no"):
+                        return alt
+                    requested_gguf = None
+                else:
+                    sugg = _format_catalog_suggestions(hw, max_context_cap)
+                    if non_interactive:
+                        raise ValueError(
+                            f"{chosen.entry.variant_label} does not fit {hw.gpu_name} ({chosen.reason}), "
+                            f"and no smaller GGUF in {repo_id} fits. {sugg}"
+                        )
+                    print(st.red(f"  No GGUF in {repo_id} fits {hw.gpu_name} ({chosen.reason})."))
+                    print(st.yellow(f"  {sugg}"))
+                    raw = None
+                    requested_gguf = None
+                    continue
+            else:
+                return chosen
 
         _render_custom_repo_table(repo_id, candidates, hw, st)
         if non_interactive:
-            chosen = _select_gguf_from_candidates(candidates, None)
+            if not fitting:
+                reason = candidates[0].reason if candidates else "insufficient GPU VRAM"
+                sugg = _format_catalog_suggestions(hw, max_context_cap)
+                raise ValueError(f"No GGUF in {repo_id} fits {hw.gpu_name} ({reason}). {sugg}")
+            chosen = fitting[0]
             print(f"  Auto-selected #1: {st.bold(chosen.entry.family_name + ' — ' + chosen.entry.variant_label)}\n")
             return chosen
+
+        if not fitting:
+            sugg = _format_catalog_suggestions(hw, max_context_cap)
+            print(st.yellow(f"  Note: None of the GGUFs in {repo_id} fit {hw.gpu_name}. {sugg}"))
 
         while True:
             ans = _prompt_input(f"  Choose a GGUF number (1-{len(candidates)}, 'b' to go back) [1]: ", "1")
@@ -1202,24 +1276,27 @@ def _prompt_custom_repo_choice(
                 ans = "1"
             if ans.lower() in ("b", "back"):
                 return None
+            pick: FitEvaluation | None = None
             if ans.isdigit():
                 idx = int(ans)
                 if 1 <= idx <= len(candidates):
                     pick = candidates[idx - 1]
-                    if not pick.fits:
-                        confirm = _prompt_input(
-                            st.yellow(f"  Warning: {pick.reason}. Continue anyway? [y/N]: "),
-                            "n",
-                        )
-                        if confirm.lower() not in ("y", "yes"):
-                            continue
-                    return pick
-            # Also allow typing a quant substring like Q4_K_M directly
-            try:
-                pick = _select_gguf_from_candidates(candidates, ans)
-                return pick
-            except ValueError:
-                print(st.yellow(f"  Enter a number 1-{len(candidates)}, a quant name (e.g. Q4_K_M), or 'b' to go back."))
+            if pick is None:
+                # Also allow typing a quant substring like Q4_K_M directly
+                try:
+                    pick = _select_gguf_from_candidates(candidates, ans)
+                except ValueError:
+                    print(st.yellow(f"  Enter a number 1-{len(candidates)}, a quant name (e.g. Q4_K_M), or 'b' to go back."))
+                    continue
+            if not pick.fits:
+                confirm = _prompt_input(
+                    st.yellow(f"  Warning: {pick.reason}. Continue anyway with minimum 4k context? [y/N]: "),
+                    "n",
+                )
+                if confirm.lower() not in ("y", "yes"):
+                    continue
+                pick = _ensure_safe_target_context(pick, max_context_cap)
+            return pick
 
 
 def _prompt_model_choice(
@@ -1257,7 +1334,14 @@ def _prompt_model_choice(
     if requested_model:
         # Allow passing a local .gguf path or HF owner/repo directly to --model as well.
         if requested_model.lower().endswith(".gguf") and Path(requested_model).expanduser().is_file():
-            return build_local_gguf_fit(Path(requested_model), hw, max_context_cap=max_context_cap)
+            ev = build_local_gguf_fit(Path(requested_model), hw, max_context_cap=max_context_cap)
+            if not ev.fits:
+                if non_interactive:
+                    sugg = _format_catalog_suggestions(hw, max_context_cap)
+                    raise ValueError(f"Local GGUF {Path(requested_model).name} does not fit your GPU: {ev.reason}. {sugg}")
+                print(st.yellow(f"  Warning: {Path(requested_model).name} may not fit this GPU ({ev.reason})."))
+                ev = _ensure_safe_target_context(ev, max_context_cap)
+            return ev
         if normalize_hf_repo_id(requested_model) is not None and find_checkpoint_by_id(requested_model) is None:
             picked = _prompt_custom_repo_choice(
                 hw,
@@ -1468,7 +1552,8 @@ def _run_autotune_step(
     print(st.dim("  Press Ctrl+C to skip auto-tuning and fall back to default serving.\n"), flush=True)
 
     # Use 73728 (8k+64k) cap for autotune matrix if model context >= 73728, else model's target context.
-    tune_ctx = min(fit.target_context, 73_728) if fit.target_context >= 73_728 else fit.target_context
+    safe_ctx = max(4096, int(fit.target_context or 0))
+    tune_ctx = min(safe_ctx, 73_728) if safe_ctx >= 73_728 else safe_ctx
     if levels:
         eff_levels = levels
     elif fit.entry.architecture == "qwen4exp":
@@ -2584,4 +2669,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, RuntimeError) as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        raise SystemExit(1)

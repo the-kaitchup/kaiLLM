@@ -790,6 +790,58 @@ class OneClickDeployTests(unittest.TestCase):
             )
             self.assertEqual(prof["levels"][0]["spec"]["kv_mode"], "fp8")
 
+    def test_oversized_custom_repo_auto_adjusts_or_fails_fast_never_ctx_zero(self):
+        hw12 = catalog.HardwareProfile(
+            os_name="Linux", arch="x86_64",
+            gpu_name="NVIDIA GeForce RTX 3060", compute_capability="8.6",
+            total_vram_mib=12288, free_vram_mib=11800, gpu_count=1,
+            host_ram_gib=32.0, disk_free_gib=120.0,
+            matched_gpu_profile="RTX 3060", exact_gpu_match=True,
+        )
+        big_e = catalog.CheckpointEntry(
+            id="custom-big-q8", family_id="qwen3-30b", family_name="Qwen3-30B",
+            family_description="test", variant_label="Qwen3-30B-Q8_0.gguf",
+            tier="public", architecture="qwen3_moe", repo_id="unsloth/Qwen3-30B-A3B-GGUF",
+            primary_file="Qwen3-30B-Q8_0.gguf", vram_weight_bytes=int(30 * 10**9),
+            disk_bytes=int(30 * 10**9), native_context_len=32768,
+        )
+        small_e = catalog.CheckpointEntry(
+            id="custom-small-iq2", family_id="qwen3-30b", family_name="Qwen3-30B",
+            family_description="test", variant_label="Qwen3-30B-IQ2_XXS.gguf",
+            tier="public", architecture="qwen3_moe", repo_id="unsloth/Qwen3-30B-A3B-GGUF",
+            primary_file="Qwen3-30B-IQ2_XXS.gguf", vram_weight_bytes=int(8.5 * 10**9),
+            disk_bytes=int(8.5 * 10**9), native_context_len=32768,
+        )
+        ev_big = catalog.evaluate_checkpoint_fit(big_e, hw12)
+        ev_small = catalog.evaluate_checkpoint_fit(small_e, hw12)
+        self.assertFalse(ev_big.fits)
+        self.assertTrue(ev_small.fits)
+
+        # Case 1: requested --gguf Q8_0 doesn't fit, smaller IQ2_XXS in same repo fits -> auto-adjust!
+        with mock.patch.object(deploy, "discover_hf_gguf_candidates", return_value=[ev_small, ev_big]):
+            picked = deploy._prompt_custom_repo_choice(
+                hw12, deploy._Style(False),
+                max_context_cap=262144, non_interactive=True,
+                initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="Q8_0",
+            )
+            self.assertEqual(picked.entry.id, "custom-small-iq2")
+            self.assertGreater(picked.target_context, 0)
+
+        # Case 2: NO quant in repo fits 12GB -> fail fast with ValueError + catalog recommendation!
+        with mock.patch.object(deploy, "discover_hf_gguf_candidates", return_value=[ev_big]):
+            with self.assertRaises(ValueError) as ctx_err:
+                deploy._prompt_custom_repo_choice(
+                    hw12, deploy._Style(False),
+                    max_context_cap=262144, non_interactive=True,
+                    initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="Q8_0",
+                )
+            self.assertIn("Recommended models", str(ctx_err.exception))
+
+        # Case 3: Defensive guard ensures build_serve_spec never emits --max-model-len 0
+        paths = {"model_path": "/tmp/m.gguf", "ple_path": None, "tokenizer_path": None, "dflash_path": None, "dspark_path": None}
+        args, _env = deploy.build_serve_spec(ev_big, paths, hw=hw12)
+        self.assertGreaterEqual(int(args[args.index("--max-model-len") + 1]), 4096)
+
 
 if __name__ == "__main__":
     unittest.main()
