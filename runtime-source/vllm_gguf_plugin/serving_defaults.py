@@ -105,7 +105,6 @@ _STANDARD_GGUF_ARCHITECTURES = frozenset({
     "qwen3moe",
     "gemma2",
     "gemma3",
-    "gemma4",
     "phi3",
     "starcoder2",
     "deepseek2",
@@ -155,6 +154,12 @@ def inspect(model):
     if architecture == "inkling2" and "inkling2.num_loops" not in metadata:
         raise ValueError(f"{path.name} uses an unsupported Inkling GGUF layout. "
                          "Choose a fixed-loop Inkling 2 Mini GGUF.")
+    if architecture == "gemma4":
+        raise ValueError(
+            f"{path.name} uses GGUF architecture 'gemma4', whose per-layer KV head lists and fused "
+            "gate_up_exps tensors are not yet supported by transformers/vLLM's GGUF loader. "
+            "Use Qwen3/Qwen3.5/Qwen3.8/Qwen4, Inkling 2 Mini, Gemma 3, Llama, or Mistral GGUFs."
+        )
     if architecture not in _DEDICATED_GGUF_ARCHITECTURES and architecture not in _STANDARD_GGUF_ARCHITECTURES:
         raise ValueError(f"{path.name} declares unsupported GGUF architecture {architecture!r}. "
                          "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, fixed-loop Inkling 2 Mini, "
