@@ -15,15 +15,21 @@ local startup drops from ~15 minutes to under 2 minutes without bloating disk.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
+import urllib.parse
+import urllib.request
+import zipfile
 
 ARCH_PROVIDER_MAP: dict[tuple[int, int], str] = {
     (8, 0): "sm80",
@@ -211,6 +217,119 @@ def _find_installer_command(python: str | Path, index_url: str, specs: list[str]
     return None
 
 
+def _select_wheel_link(html: str, pkg_name: str, target_ver: str, machine: str) -> tuple[str, str | None] | None:
+    """Pick the matching PEP-503 wheel `(url, expected_sha256)` for `(pkg_name, target_ver, machine)`."""
+    norm_pkg = pkg_name.lower().replace("-", "_")
+    arch_suffix = f"_{machine.lower()}.whl"
+    base_ver, cu_tag = target_ver.split("+", 1) if "+" in target_ver else (target_ver, "")
+    exact_prefix = f"{norm_pkg}-{target_ver}-"
+    post_prefix = f"{norm_pkg}-{base_ver}.post"
+    hrefs = re.findall(r'href="([^"]+)"', html)
+    best: tuple[int, str, str | None] | None = None
+    for raw_href in hrefs:
+        url, _, frag = raw_href.partition("#")
+        fname = urllib.parse.unquote(url.rsplit("/", 1)[-1])
+        low_fname = fname.lower()
+        if not low_fname.endswith(".whl"):
+            continue
+        if not (low_fname.endswith(arch_suffix) or low_fname.endswith("-none-any.whl")):
+            continue
+        sha = None
+        if frag.startswith("sha256="):
+            sha = frag.split("=", 1)[1].strip().lower()
+        if low_fname.startswith(exact_prefix.lower()):
+            prio = 2
+        elif cu_tag and low_fname.startswith(post_prefix.lower()) and f"+{cu_tag}-" in low_fname:
+            prio = 1
+        else:
+            continue
+        if best is None or prio > best[0]:
+            best = (prio, url, sha)
+    return (best[1], best[2]) if best is not None else None
+
+
+def _extract_wheel_to_site_packages(wheel_path: Path, site_packages: Path) -> int:
+    """Extract a `.whl` archive directly into `site_packages`, preserving executable bits."""
+    dest_root = site_packages.resolve()
+    extracted = 0
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            target = (dest_root / info.filename).resolve()
+            if dest_root not in target.parents:
+                raise ValueError(f"Unsafe path in wheel: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            mode = (info.external_attr >> 16) & 0o777
+            if mode:
+                os.chmod(target, mode)
+            extracted += 1
+    return extracted
+
+
+def _install_wheels_direct(
+    index_url: str,
+    specs: list[str],
+    *,
+    site_packages: Path | None = None,
+    log_path: Path | None = None,
+) -> tuple[str, str]:
+    """Zero-dependency PEP-503 wheel installer when neither `uv` nor `pip` is installed."""
+    dest = Path(site_packages or sysconfig.get_paths()["purelib"])
+    machine = platform.machine()
+    log_lines: list[str] = [f"direct wheel install into {dest} (arch={machine})"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="kaillm-fi-whl-") as tmp:
+            tmp_dir = Path(tmp)
+            for spec in specs:
+                pkg_name, target_ver = spec.split("==", 1)
+                simple_url = f"{index_url.rstrip('/')}/{pkg_name}/"
+                req = urllib.request.Request(simple_url, headers={"User-Agent": "kaiLLM-flashinfer-cache/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    html = resp.read().decode("utf-8", errors="replace")
+                picked = _select_wheel_link(html, pkg_name, target_ver, machine)
+                if picked is None:
+                    raise RuntimeError(f"No matching wheel for {spec} ({machine}) at {simple_url}")
+                whl_url, expected_sha = picked
+                whl_url = urllib.parse.urljoin(simple_url, whl_url)
+                whl_name = urllib.parse.unquote(whl_url.rsplit("/", 1)[-1])
+                whl_file = tmp_dir / whl_name
+                log_lines.append(f"GET {whl_url}")
+                dl_req = urllib.request.Request(whl_url, headers={"User-Agent": "kaiLLM-flashinfer-cache/1.0"})
+                hasher = hashlib.sha256()
+                total_bytes = 0
+                with urllib.request.urlopen(dl_req, timeout=300) as resp, open(whl_file, "wb") as out:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        total_bytes += len(chunk)
+                actual_sha = hasher.hexdigest()
+                if expected_sha and actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {whl_name}: expected {expected_sha[:16]}, got {actual_sha[:16]}"
+                    )
+                n_files = _extract_wheel_to_site_packages(whl_file, dest)
+                log_lines.append(
+                    f"Extracted {whl_name} ({total_bytes / (1024 * 1024):.1f} MiB, {n_files} files, sha256={actual_sha[:16]})"
+                )
+    except Exception as exc:
+        log_lines.append(f"ERROR: {exc}")
+        if log_path is not None:
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        return (
+            "warned",
+            f"Warning: FlashInfer JIT cache install failed ({exc}); first startup may JIT-compile.",
+        )
+    if log_path is not None:
+        log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    return ("installed", f"FlashInfer JIT cache installed: {', '.join(specs)}.")
+
+
 def ensure_installed(log_path: Path | None = None) -> tuple[str, str]:
     """Ensure precompiled FlashInfer JIT cache wheels for local GPUs are installed.
 
@@ -238,18 +357,13 @@ def ensure_installed(log_path: Path | None = None) -> tuple[str, str]:
         return ("present", f"FlashInfer JIT cache: already installed for {','.join(providers)} ({fi_ver}+{cuda_tag}).")
 
     index_url = f"https://flashinfer.ai/whl/{cuda_tag}"
-    cmd = _find_installer_command(sys.executable, index_url, specs)
-    if cmd is None:
-        return (
-            "warned",
-            "Warning: neither `uv` nor `pip` was found to install precompiled FlashInfer kernels "
-            f"({', '.join(specs)}); first startup may JIT-compile FlashInfer ops.",
-        )
-
     print(
         f"Installing precompiled FlashInfer JIT cache ({', '.join(specs)}) to avoid cold-start nvcc compile...",
         flush=True,
     )
+    cmd = _find_installer_command(sys.executable, index_url, specs)
+    if cmd is None:
+        return _install_wheels_direct(index_url, specs, log_path=log_path)
     try:
         completed = subprocess.run(
             cmd,

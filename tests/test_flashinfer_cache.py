@@ -60,6 +60,35 @@ class FlashInferCacheTests(unittest.TestCase):
             state, _ = flashinfer_cache.ensure_installed()
             self.assertEqual(state, "skipped")
 
+    def test_select_wheel_link_and_direct_extract_without_uv_or_pip(self):
+        import tempfile
+        import zipfile
+        from pathlib import Path
+
+        html = (
+            '<a href="https://example.invalid/flashinfer_jit_cache_sm120f-0.7.2+cu130-cp39-abi3-manylinux_2_28_aarch64.whl#sha256=aaaa">a</a>\n'
+            '<a href="https://example.invalid/flashinfer_jit_cache_sm120f-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256=bbbb">x</a>\n'
+            '<a href="https://example.invalid/flashinfer_jit_cache_sm120f-0.7.2.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256=cccc">p</a>\n'
+        )
+        picked = flashinfer_cache._select_wheel_link(
+            html, "flashinfer-jit-cache-sm120f", "0.7.2+cu130", "x86_64"
+        )
+        self.assertIsNotNone(picked)
+        self.assertTrue(picked[0].endswith("0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"))
+        self.assertEqual(picked[1], "bbbb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            whl = tdir / "pkg.whl"
+            with zipfile.ZipFile(whl, "w") as zf:
+                zf.writestr("flashinfer_jit_cache/__init__.py", "OK = 1\n")
+                zf.writestr("flashinfer_jit_cache-0.7.2+cu130.dist-info/METADATA", "Name: flashinfer-jit-cache\n")
+            sp = tdir / "site-packages"
+            sp.mkdir()
+            n = flashinfer_cache._extract_wheel_to_site_packages(whl, sp)
+            self.assertEqual(n, 2)
+            self.assertTrue((sp / "flashinfer_jit_cache/__init__.py").is_file())
+
 
 class PairedTokenEfficiencyCITests(unittest.TestCase):
     def test_strict_penalty_semantics(self):
