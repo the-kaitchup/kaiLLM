@@ -5352,7 +5352,7 @@ def _patch_qwen4_dflash2() -> None:
                 # Run full upstream Qwen3.5 + Qwen4Exp validation while permitting "dflash" and PP>1 PLE.
                 spec_config.method = "ngram_gpu"
                 if bypass_pp_ple:
-                    text_cfg.ple_layer_ids = ()
+                    text_cfg.ple_layer_ids = []
                 try:
                     orig_verify(vllm_config)
                 finally:
@@ -5367,7 +5367,7 @@ def _patch_qwen4_dflash2() -> None:
                     spec_config.kv_cache_dtype = "auto"
                 return
             if bypass_pp_ple:
-                text_cfg.ple_layer_ids = ()
+                text_cfg.ple_layer_ids = []
                 try:
                     orig_verify(vllm_config)
                 finally:
