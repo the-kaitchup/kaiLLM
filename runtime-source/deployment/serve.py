@@ -48,7 +48,7 @@ def prepare(args, inherited, executable=sys.executable):
             "environment": {
                 **inherited,
                 "VLLM_GGUF_YAQA_CUDA_ARCH": architecture,
-                "VLLM_GGUF_BACKEND": "humming",
+                "VLLM_GGUF_BACKEND": "compact",
             },
             "conditional_adapter": None,
             "core_contract": {},
