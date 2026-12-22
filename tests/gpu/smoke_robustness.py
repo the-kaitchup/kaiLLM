@@ -97,7 +97,7 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
             {
                 "model": model,
                 "messages": [{"role": "user", "content": "Compute 17 * 23 and give only the final integer."}],
-                "max_tokens": 256,
+                "max_tokens": 1024,
                 "temperature": 0.0,
             },
             timeout=180.0,
@@ -106,7 +106,7 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
         content = str(msg.get("content") or "").strip()
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         ok = code == 200 and ("391" in content or "391" in reasoning)
-        _record(results, "math_sanity", ok, f"http={code} wall={time.monotonic()-t0:.2f}s content={content[:60]!r}")
+        _record(results, "math_sanity", ok, f"http={code} wall={time.monotonic()-t0:.2f}s content={content[:60]!r} reas={reasoning[:60]!r}")
     except Exception as exc:
         _record(results, "math_sanity", False, str(exc))
 

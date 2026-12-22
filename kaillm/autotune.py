@@ -43,6 +43,7 @@ from .trust_me_bro import (
     MIN_TRUST_ME_BRO_LEVEL,
     TrustMeBroLevelSpec,
     estimate_dflash_vram_bytes,
+    normalize_kv_mode,
     resolve_trust_me_bro,
     speculator_display_name,
     supports_fp8_capability,

@@ -777,6 +777,19 @@ class OneClickDeployTests(unittest.TestCase):
         feas2 = autotune.estimate_level_feasibility(spec0, gpu2, big_mod, max_model_len=32768, max_num_seqs=4)
         self.assertTrue(feas2["feasible"], f"36 GiB model must be feasible on 2x24 GiB: {feas2}")
 
+        # Verify run_autotune with --kv-cache-dtype fp8 override works cleanly (normalize_kv_mode imported)
+        with tempfile.TemporaryDirectory() as tmp:
+            prof, _ = autotune.run_autotune(
+                "unsloth/gemma-4-26B-A4B-it-GGUF:gemma-4-26B-A4B-it-UD-IQ4_NL.gguf",
+                capability="8.9",
+                levels=[0, 1],
+                extra_serve_args=["--kv-cache-dtype", "fp8"],
+                cache_dir=Path(tmp),
+                dry_run=True,
+                force=True,
+            )
+            self.assertEqual(prof["levels"][0]["spec"]["kv_mode"], "fp8")
+
 
 if __name__ == "__main__":
     unittest.main()
