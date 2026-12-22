@@ -224,6 +224,65 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("#include <dlfcn.h>", src)
         self.assertIn("KAI_OFFLOAD_EXPORT", src)
 
+    def test_windows_copy_runtime_payload_overlays_third_party_and_vllm_overrides(self):
+        spec = importlib.util.spec_from_file_location("install_windows_copy", PROJECT / "tools" / "install_windows.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site-packages"
+            (site / "vllm").mkdir(parents=True)
+            dst = mod.copy_runtime_payload(PROJECT, site)
+            self.assertTrue((dst / "deployment" / "serve.py").is_file())
+            self.assertTrue((dst / "third-party" / "humming").is_dir())
+            self.assertTrue((dst / "source-lock.json").is_file())
+            self.assertTrue((dst / "checkout-source.sha256").is_file())
+            self.assertTrue((site / "vllm" / "forward_context.py").is_file())
+            self.assertFalse((dst / "compatible-vllm" / "core" / "vllm").exists())
+
+    def test_windows_run_kaillm_bat_quotes_commas_spaces_and_sanitizes_title(self):
+        from kaillm.deploy import write_launch_script
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = write_launch_script(
+                Path(tmp),
+                r"C:\Users\John Doe (AI)\kaillm\bin\kaillm.cmd",
+                ["serve", r"C:\My Models\foo & bar (100%)\m.gguf", "--device", "0,1", "--port", "8000"],
+                {"KAILLM_TEST": "100% ok"},
+                model_label="Qwen & Gemma (100%)",
+                is_windows=True,
+            )
+            txt = bat.read_text(encoding="utf-8")
+            self.assertIn('title kaiLLM - Qwen Gemma (100 )', txt)
+            self.assertIn('set "KAILLM_TEST=100%% ok"', txt)
+            self.assertIn('"0,1"', txt)
+            self.assertIn(r'"C:\My Models\foo & bar (100%%)\m.gguf"', txt)
+
+    def test_windows_scripts_avoid_unquoted_localappdata_and_store_stub(self):
+        bat = (PROJECT / "START-HERE.bat").read_text(encoding="utf-8")
+        self.assertIn('set "PY_EXE=', bat)
+        self.assertNotIn('set "PY="%LOCALAPPDATA%', bat)
+        ps1 = (PROJECT / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn("Test-PythonCandidate", ps1)
+        self.assertIn("sys.version_info", ps1)
+
+    def test_windows_serve_prepare_uses_jit_fallback_without_linux_so(self):
+        from deployment import serve as deploy_serve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_gguf = Path(tmp) / "tiny.gguf"
+            fake_gguf.write_bytes(b"GGUF")
+            args = deploy_serve.serve.parser().parse_args([str(fake_gguf), "--compute-capability", "8.6", "--dry-run"])
+            args.catalog = RUNTIME_ROOT / "deployment" / "serving-catalog.json"
+            args.core_root = None
+            args.cuda_home = None
+            with mock.patch.object(deploy_serve, "IS_WINDOWS", True), \
+                 mock.patch.object(deploy_serve.serving_defaults, "inspect", return_value={
+                     "architecture": "qwen3", "tokenizer": None, "itq": False,
+                 }):
+                prep = deploy_serve.prepare(args, {}, executable=r"C:\venv\Scripts\python.exe")
+            self.assertEqual(prep["environment"]["VLLM_GGUF_YAQA_CUDA_ARCH"], "sm86")
+            self.assertNotIn("VLLM_GGUF_NATIVE_Q6_MMA_DEPENDENCY_DIR", prep["environment"])
+
 
 if __name__ == "__main__":
     unittest.main()

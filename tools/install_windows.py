@@ -128,18 +128,26 @@ def write_windows_launcher(launcher_path: Path, target_exe: Path) -> None:
 
 
 def copy_runtime_payload(project: Path, site_packages: Path) -> Path:
-    """Overlay checked-out `runtime-source/` into `kaillm/_runtime/` inside site-packages."""
+    """Overlay checked-out `runtime-source/` into `kaillm/_runtime/` and installed `vllm/`."""
     src = project / "runtime-source"
     dst = site_packages / "kaillm" / "_runtime"
     dst.mkdir(parents=True, exist_ok=True)
-    for rel in ("deployment", "gguf-reader", "vllm_gguf_plugin"):
+    for rel in ("deployment", "gguf-reader", "vllm_gguf_plugin", "third-party"):
         s = src / rel
         if s.is_dir():
             shutil.copytree(s, dst / rel, dirs_exist_ok=True)
-    # Write checkout source stamp
+    # Overlay kaiLLM's vLLM core overrides directly onto the installed Windows vllm package
+    # (do NOT create a partial compatible-vllm/core/vllm shadow package that would hide other vllm modules).
+    vllm_overrides = src / "vllm-overrides" / "vllm"
+    installed_vllm = site_packages / "vllm"
+    if vllm_overrides.is_dir() and installed_vllm.is_dir():
+        shutil.copytree(vllm_overrides, installed_vllm, dirs_exist_ok=True)
+    # Copy source-lock.json and write checkout source stamp
     lock = src / "source-lock.json"
     if lock.is_file():
-        stamp = hashlib.sha256(lock.read_bytes()).hexdigest()
+        lock_bytes = lock.read_bytes()
+        (dst / "source-lock.json").write_bytes(lock_bytes)
+        stamp = hashlib.sha256(lock_bytes).hexdigest()
         (dst / "checkout-source.sha256").write_text(stamp + "\n", encoding="utf-8")
     return dst
 

@@ -32,13 +32,17 @@ def prepare(args, inherited, executable=sys.executable):
     # The benchmark starts with the same closed GGUF environment.
     inherited = {k: v for k, v in inherited.items()
                  if not k.startswith("VLLM_GGUF_")}
-    # Catalog-pinned targets (7.5, 8.6, 12.0, 12.1) verify frozen native libraries;
-    # broader Ampere/Ada/Hopper/Blackwell datacenter targets (8.0, 8.9, 9.0, 10.0)
-    # run JIT/Triton + Humming kernels directly when no frozen catalog slot is present.
+    # Catalog-pinned Linux targets (7.5, 8.6, 12.0, 12.1) verify frozen native `.so` libraries;
+    # broader Ampere/Ada/Hopper/Blackwell targets (8.0, 8.9, 9.0, 10.0) — and native Windows
+    # builds where Linux frozen `.so` assets are absent — run JIT/Triton + Humming kernels directly.
     try:
+        if IS_WINDOWS:
+            raise FileNotFoundError("Windows native installs use JIT/Triton kernels rather than Linux frozen .so assets")
         selected = policy.load_target(args.catalog, capability, package, inherited)
-    except ValueError:
-        if capability not in ("8.0", "8.9", "9.0", "10.0"):
+    except (ValueError, FileNotFoundError):
+        if not IS_WINDOWS and capability not in ("8.0", "8.9", "9.0", "10.0"):
+            raise
+        if IS_WINDOWS and capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0"):
             raise
         selected = {
             "environment": {
@@ -48,8 +52,8 @@ def prepare(args, inherited, executable=sys.executable):
             },
             "conditional_adapter": None,
             "core_contract": {},
-            "catalog_scope": "portable-jit",
-            "target_scope": f"portable-{architecture}",
+            "catalog_scope": "windows-jit" if IS_WINDOWS else "portable-jit",
+            "target_scope": f"{'windows' if IS_WINDOWS else 'portable'}-{architecture}",
             "verified_native_assets": 0,
         }
     core_root = args.core_root or ROOT / "compatible-vllm/core"
@@ -93,13 +97,13 @@ def prepare(args, inherited, executable=sys.executable):
         spec = json.loads(command[index])
         spec.pop("ngram_gpu_single_active")
         spec.pop("ngram_gpu_single_active_adapter")
-        if args.max_num_seqs == 1:
+        if args.max_num_seqs == 1 and selected.get("conditional_adapter"):
             # The legacy adapter's admitted contract is a single declared slot.
             spec.update(ngram_gpu_match_only=True,
                         ngram_gpu_match_only_library=selected["conditional_adapter"]["path"],
                         ngram_gpu_match_only_piecewise_prefill=True)
         command[index] = json.dumps(spec)
-    if architecture == "sm86":
+    if architecture == "sm86" and not IS_WINDOWS:
         environment["VLLM_GGUF_NATIVE_Q6_MMA_DEPENDENCY_DIR"] = str(
             package / "native/libraries/sm86/ggml"
         )

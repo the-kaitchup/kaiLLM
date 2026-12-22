@@ -919,18 +919,25 @@ def write_launch_script(
     dest_dir.mkdir(parents=True, exist_ok=True)
     if win:
         script_path = dest_dir / "run-kaillm.bat"
+        safe_title = " ".join(re.sub(r'[&|<>^%"\r\n]+', " ", str(model_label)).split())
         lines = [
             "@echo off",
-            f"rem One-click kaiLLM launcher for {model_label}",
+            f"rem One-click kaiLLM launcher for {safe_title}",
             "setlocal",
             'set "PYTHONUTF8=1"',
-            f"title kaiLLM - {model_label}",
+            f"title kaiLLM - {safe_title}",
         ]
         for k, v in sorted(serve_env.items()):
             safe_v = str(v).replace("%", "%%")
             lines.append(f'set "{k}={safe_v}"')
-        quoted_args = " ".join(f'"{a}"' if (" " in a or ";" in a) else a for a in serve_args)
-        lines.append(f'"{kaillm_exe}" {quoted_args} %*')
+        _win_meta = frozenset(" ;,=&()^!%")
+        q_parts: list[str] = []
+        for raw_a in serve_args:
+            a = str(raw_a).replace("%", "%%")
+            q_parts.append(f'"{a}"' if (not a or any(ch in _win_meta for ch in a)) else a)
+        quoted_args = " ".join(q_parts)
+        safe_exe = str(kaillm_exe).replace("%", "%%")
+        lines.append(f'"{safe_exe}" {quoted_args} %*')
         lines.append("if errorlevel 1 pause")
         script_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
         return script_path
