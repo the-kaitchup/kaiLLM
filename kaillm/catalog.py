@@ -938,6 +938,32 @@ def evaluate_checkpoint_fit(
             uses_cpu_offload=False,
         )
 
+    # Multi-GPU parallelism compatibility:
+    # - Packed YAQA / ITQ (`chimachima`) currently requires tensor_parallel_size=1.
+    # - Qwen4Exp N-gram PLE requires pipeline_parallel_size=1, and Inkling 2 Mini has no SupportsPP.
+    # Therefore on gpu_count > 1, Qwen4/Inkling Chimachima kaiPTQ cannot span multiple GPUs and
+    # naturally promote Dondon/public GGUFs running with --tensor-parallel-size N.
+    if hw.gpu_count > 1 and entry.tier == "chimachima" and entry.architecture in ("qwen4exp", "inkling2_loop"):
+        return FitEvaluation(
+            entry=entry,
+            fits=False,
+            reason=(
+                f"{entry.family_name} Chimachima kaiPTQ requires single-GPU (TP=1, PP=1); "
+                "multi-GPU promotes Dondon/public GGUFs with --tensor-parallel-size."
+            ),
+            target_context=0,
+            kv_mode="auto",
+            kv_bytes=0,
+            vram_budget_bytes=0,
+            vram_used_bytes=0,
+            vram_utilization=0.0,
+            est_kv_tokens=0,
+            auto_consensus_n=1,
+            use_dflash=False,
+            use_dspark=False,
+            uses_cpu_offload=False,
+        )
+
     base_bpt = float(_ARCH_KV_BPT_BF16.get(entry.architecture, 32_768))
     fixed_kv = 384 * _MIB if entry.architecture in ("qwen4exp", "inkling2_loop") else 256 * _MIB
 
@@ -1009,7 +1035,7 @@ def evaluate_checkpoint_fit(
             if budget_bytes - int(raw_weights * 1.05) - cand_oh - cand_df >= int(2.0 * _GIB):
                 use_dflash = True
                 drafter_bytes = cand_df
-        elif entry.companion_drafter.role == "dspark" and budget_bytes >= int(10 * _GIB):
+        elif entry.companion_drafter.role == "dspark" and budget_bytes >= int(10 * _GIB) and stages == 1:
             cand_ds = int(600 * _MIB) * stages
             cand_oh = int(1.8 * _GIB) * stages if effective_per_gpu <= 16 * _GIB else max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
             if budget_bytes - int(raw_weights * 1.08) - cand_oh - cand_ds >= int(2.0 * _GIB):

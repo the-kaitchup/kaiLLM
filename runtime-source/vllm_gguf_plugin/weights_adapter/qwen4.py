@@ -684,13 +684,21 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         unquantized.extend(self._vision_modules)
 
         # GDN V-head grouped->tiled inverse permutation (matches llama.cpp qwen35/qwen4exp GDN export).
+        try:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+
+            _tp_world_size = int(get_tensor_model_parallel_world_size())
+        except Exception:
+            _tp_world_size = 1
         rows_perm: dict[str, torch.Tensor] = {}
         cols_perm: dict[str, torch.Tensor] = {}
         self._row_permutations: dict[str, torch.Tensor] = {}
         self._column_permutations: dict[str, torch.Tensor] = {}
+        self._dequant_col_perm_cols: dict[str, int] = {}
         if not self.is_mtp and os.environ.get("KAILLM_QWEN4_VHEAD_PERM", "1") != "0":
             perms = qwen35_v_head_permutations(text_config)
             if perms is not None:
+                dv = int(text_config.linear_value_head_dim)
                 for layer, kind in enumerate(text_config.layer_types):
                     if kind != "linear_attention":
                         continue
@@ -708,8 +716,28 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                         full_name = blk + name
                         if full_name not in logical_linear and full_name in mapping:
                             target_dict[full_name] = index
+                    # Under TP>1, RowParallelLinear shards ssm_out.weight columns across ranks.
+                    # Non-block-aligned quant blocks (e.g. Q3_K/Q4_K/Q6_K with qk=256 > dv=128)
+                    # cannot be column-permuted in quantized form or fixed via a local input gather,
+                    # because each rank's RowParallel slice mixes heads from different TP groups.
+                    # Dequantize those 30 small out_proj weights (~251 MiB/GPU at TP=2) and permute
+                    # columns to grouped order BEFORE RowParallelLinear shards them.
+                    if _tp_world_size > 1:
+                        out_name = blk + "ssm_out.weight"
+                        if out_name in cols_perm and out_name in virtual_types:
+                            qtype = virtual_types[out_name]
+                            if qtype.name not in SCALAR_GGUF_TYPES:
+                                qk, _ = gguf.GGML_QUANT_SIZES[qtype]
+                                if dv % qk != 0:
+                                    hf_name = mapping[out_name]
+                                    unquantized.append(hf_name.removesuffix(".weight"))
+                                    self._dequant_col_perm_cols[hf_name] = int(virtual_shapes[out_name][0])
                 self._row_permutations = {mapping[n]: idx for n, idx in rows_perm.items()}
                 self._column_permutations = {mapping[n]: idx for n, idx in cols_perm.items()}
+                # Exclude dequantized out_proj from quantized gguf_column_permutations.
+                for out_n in list(cols_perm):
+                    if mapping.get(out_n) in self._dequant_col_perm_cols:
+                        cols_perm.pop(out_n, None)
 
         # Track shapes of HC linears (for dequantization) and routed expert bytes (for 6 GB sm_75 offload).
         self._hc_linear_cols: dict[str, int] = {
@@ -971,14 +999,18 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 else (name.removesuffix(".qweight") + ".weight" if name.endswith(".qweight") else name)
             )
 
-            # 1. Hyper-Connection linears are always unquantized in GatedResidual (quant_config=None).
-            if base.endswith(QWEN4_HC_LINEAR_SUFFIXES):
+            # 1. Hyper-Connection linears (and TP>1 non-block-aligned GDN out_proj) are unquantized.
+            if base.endswith(QWEN4_HC_LINEAR_SUFFIXES) or base in getattr(self, "_dequant_col_perm_cols", {}):
                 if is_type:
                     pending_hc_types[base] = int(weight.item())
                     continue
                 if name.endswith(".qweight"):
                     qtype_id = pending_hc_types.pop(base)
-                    cols = self._hc_linear_cols[base]
+                    cols = (
+                        self._dequant_col_perm_cols[base]
+                        if base in getattr(self, "_dequant_col_perm_cols", {})
+                        else self._hc_linear_cols[base]
+                    )
                     dst_dtype = self._parameter_dtypes.get(base, target_default_dtype)
                     weight = _dequantize_linear_weight(weight, qtype_id, cols, dst_dtype)
                     name = base
@@ -986,6 +1018,9 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     dst_dtype = self._parameter_dtypes.get(base, target_default_dtype)
                     if weight.is_floating_point():
                         weight = weight.to(dtype=dst_dtype)
+                col_idx = getattr(self, "_column_permutations", {}).get(base)
+                if col_idx is not None:
+                    weight = weight[:, col_idx].contiguous()
                 yield name, weight
                 continue
 

@@ -2463,7 +2463,12 @@ def run_autotune(
                 or a.startswith("--tensor-parallel-size=")
                 for a in (extra_serve_args or ())
             ):
-                argv.extend(["--pipeline-parallel-size", str(gpu.gpu_count)])
+                if model.architecture in ("qwen4exp", "inkling2_loop") or (
+                    model.checkpoint_format != "itq" and (gpu.gpu_count & (gpu.gpu_count - 1)) == 0
+                ):
+                    argv.extend(["--tensor-parallel-size", str(gpu.gpu_count)])
+                else:
+                    argv.extend(["--pipeline-parallel-size", str(gpu.gpu_count)])
             if model.architecture in ("qwen4exp", "qwen35", "qwen35moe") and not any(
                 a in ("--enable-prefix-caching", "--no-enable-prefix-caching") for a in (extra_serve_args or ())
             ):

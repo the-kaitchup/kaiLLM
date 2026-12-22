@@ -807,6 +807,18 @@ def download_checkpoint_bundle(
     return result
 
 
+def _multi_gpu_parallel_flag(architecture: str, *, tier: str = "", gpu_count: int = 2) -> str:
+    """Choose the correct multi-GPU parallelism flag (`--tensor-parallel-size` vs `--pipeline-parallel-size`)."""
+    arch = str(architecture or "").lower()
+    if arch in ("qwen4exp", "inkling2_loop"):
+        return "--tensor-parallel-size"
+    if str(tier or "").lower() == "chimachima":
+        return "--pipeline-parallel-size"
+    if gpu_count > 0 and (gpu_count & (gpu_count - 1)) == 0:
+        return "--tensor-parallel-size"
+    return "--pipeline-parallel-size"
+
+
 def build_serve_spec(
     fit: FitEvaluation,
     paths: dict[str, str | None],
@@ -833,7 +845,8 @@ def build_serve_spec(
         "--served-model-name", "kaillm",
     ]
     if stages > 1:
-        args.extend(["--pipeline-parallel-size", str(stages)])
+        pflag = _multi_gpu_parallel_flag(entry.architecture, tier=entry.tier, gpu_count=stages)
+        args.extend([pflag, str(stages)])
     if paths.get("ple_path"):
         args.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):
@@ -1035,12 +1048,21 @@ def _render_banner(st: _Style) -> None:
 
 
 def _render_hardware(hw: HardwareProfile, st: _Style) -> None:
-    vram_txt = (
-        f"{hw.total_vram_mib / 1024:.1f} GiB total"
-        + (f" ({hw.free_vram_mib / 1024:.1f} GiB free)" if hw.free_vram_mib is not None else "")
-        if hw.total_vram_mib is not None
-        else "Unified memory"
-    )
+    if hw.total_vram_mib is not None:
+        per_gib = hw.total_vram_mib / 1024
+        if hw.gpu_count > 1:
+            tot_gib = per_gib * hw.gpu_count
+            vram_txt = (
+                f"{per_gib:.1f} GiB/GPU, {tot_gib:.1f} GiB total"
+                + (f" ({hw.free_vram_mib / 1024:.1f} GiB/GPU free)" if hw.free_vram_mib is not None else "")
+            )
+        else:
+            vram_txt = (
+                f"{per_gib:.1f} GiB total"
+                + (f" ({hw.free_vram_mib / 1024:.1f} GiB free)" if hw.free_vram_mib is not None else "")
+            )
+    else:
+        vram_txt = "Unified memory"
     match_txt = (
         f"{hw.matched_gpu_profile} (exact optimized profile)"
         if hw.exact_gpu_match
@@ -1576,7 +1598,8 @@ def _run_autotune_step(
     ]
     stages = max(1, len([d.strip() for d in str(device).split(",") if d.strip()]))
     if stages > 1:
-        cmd.extend(["--pipeline-parallel-size", str(stages)])
+        pflag = _multi_gpu_parallel_flag(fit.entry.architecture, tier=fit.entry.tier, gpu_count=stages)
+        cmd.extend([pflag, str(stages)])
     if paths.get("ple_path"):
         cmd.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):

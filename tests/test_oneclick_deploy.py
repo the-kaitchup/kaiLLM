@@ -756,10 +756,20 @@ class OneClickDeployTests(unittest.TestCase):
         )
         recs = catalog.recommend_models(hw2)
         q4 = recs[0]
+        # On multi-GPU, Qwen4 promotes Dondon GGUF (since Chimachima ITQ is TP=1 & Qwen4 PLE is PP=1) with --tensor-parallel-size 2.
+        self.assertEqual(q4.entry.architecture, "qwen4exp")
+        self.assertEqual(q4.entry.tier, "dondon")
         paths = {"model_path": "/tmp/q4.gguf", "ple_path": None, "tokenizer_path": None, "dflash_path": None, "dspark_path": None}
         args, _env = deploy.build_serve_spec(q4, paths, device="0,1", hw=hw2)
-        self.assertIn("--pipeline-parallel-size", args)
-        self.assertEqual(args[args.index("--pipeline-parallel-size") + 1], "2")
+        self.assertIn("--tensor-parallel-size", args)
+        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "2")
+        self.assertNotIn("--pipeline-parallel-size", args)
+
+        # Packed YAQA/ITQ non-Qwen4 models (e.g. Qwen3.8 Chimachima) still use --pipeline-parallel-size 2.
+        q38 = next(r for r in recs if r.entry.family_id == "qwen3.8-27b")
+        args_pp, _env_pp = deploy.build_serve_spec(q38, paths, device="0,1", hw=hw2)
+        self.assertIn("--pipeline-parallel-size", args_pp)
+        self.assertEqual(args_pp[args_pp.index("--pipeline-parallel-size") + 1], "2")
 
         gpu2 = autotune.detect_gpu_profile(
             device="0,1",
