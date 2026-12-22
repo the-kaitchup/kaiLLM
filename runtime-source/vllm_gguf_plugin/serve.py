@@ -219,8 +219,32 @@ def dspine_speculative_config(args):
     return spec, tokens
 
 
+_STD_TOOL_PARSERS = {
+    "qwen2": "hermes",
+    "qwen2moe": "hermes",
+    "qwen3": "hermes",
+    "qwen3moe": "hermes",
+    "gemma4": "gemma4",
+    "llama": "llama3_json",
+    "mistral": "mistral",
+    "deepseek2": "deepseek_v3",
+    "minimax-m2": "minimax_m2",
+    "lfm2": "lfm2",
+    "gpt-oss": "openai",
+    "gptoss": "openai",
+}
+_STD_REASONING_PARSERS = {
+    "qwen3": "qwen3",
+    "qwen3moe": "qwen3",
+    "gemma4": "gemma4",
+    "minimax-m2": "minimax_m2",
+    "gpt-oss": "openai_gptoss",
+    "gptoss": "openai_gptoss",
+}
+
+
 def chat_options(args, family, forwarded):
-    """Use the built-in tool and reasoning parsers with the standard LFM3 / Inkling chat templates."""
+    """Use the built-in tool and reasoning parsers with standard model chat templates."""
     overrides = {option.split("=", 1)[0] for option in forwarded}
     arch = family.get("architecture")
     lfm3_chat = (arch == "lfm3"
@@ -235,18 +259,23 @@ def chat_options(args, family, forwarded):
     nanbeige_chat = (arch == "nanbeige"
                      and args.tokenizer is None
                      and "--chat-template" not in overrides)
+    std_chat = (arch in _STD_TOOL_PARSERS
+                and args.tokenizer is None
+                and "--chat-template" not in overrides)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or std_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
         if lfm3_chat or qwen4_chat or nanbeige_chat:
             reasoning_parser = "qwen3"
         elif inkling_chat:
             reasoning_parser = "inkling"
+        elif std_chat and arch in _STD_REASONING_PARSERS:
+            reasoning_parser = _STD_REASONING_PARSERS[arch]
     elif reasoning_parser.lower() in ("none", "off"):
         reasoning_parser = None
 
@@ -261,6 +290,8 @@ def chat_options(args, family, forwarded):
             tool_parser = "qwen3_xml"
         elif inkling_chat:
             tool_parser = "inkling"
+        elif std_chat:
+            tool_parser = _STD_TOOL_PARSERS[arch]
     if tool_parser is not None and "--tool-call-parser" not in overrides:
         command.extend(["--tool-call-parser", tool_parser])
     if reasoning_parser is not None and "--reasoning-parser" not in overrides:

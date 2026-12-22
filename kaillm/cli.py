@@ -1084,12 +1084,19 @@ def prepare_serve(args, forwarded):
             kv_est, est_arch = _estimate_humming_kv_bytes(m_path, args.max_model_len)
             if kv_est is not None:
                 est_bpt = max(1.0, (kv_est[0] - 384 * _MIB) / max(args.max_model_len, 1))
-        if est_arch == "qwen4exp" and est_bpt is not None:
+        if est_bpt is not None:
             kv_dtype_c = (_flag_value(forwarded, "--kv-cache-dtype") or "auto").lower()
-            kv_mode_c = normalize_kv_mode(kv_dtype_c, capability=capability) if kv_dtype_c not in ("auto", "bf16", "bfloat16", "fp16", "float16", "half") else "bf16"
-            if kv_mode_c != "bf16":
-                cal_factors = {"k8v4": 0.40, "tq4": 0.26, "tq35": 0.23, "tq3": 0.20, "k4v2": 0.22, "tq25": 0.17}
-                est_bpt *= cal_factors.get(kv_mode_c, estimate_qwen4_kv_factor(kv_mode_c, capability=capability))
+            if est_arch == "qwen4exp":
+                kv_mode_c = normalize_kv_mode(kv_dtype_c, capability=capability) if kv_dtype_c not in ("auto", "bf16", "bfloat16", "fp16", "float16", "half") else "bf16"
+                if kv_mode_c != "bf16":
+                    cal_factors = {"k8v4": 0.40, "tq4": 0.26, "tq35": 0.23, "tq3": 0.20, "k4v2": 0.22, "tq25": 0.17}
+                    est_bpt *= cal_factors.get(kv_mode_c, estimate_qwen4_kv_factor(kv_mode_c, capability=capability))
+            else:
+                cap_t = tuple(int(p) for p in capability.split(".")) if "." in str(capability) else (0, 0)
+                tmb_c = getattr(args, "trust_me_bro", None)
+                fp8_implicit = (kv_dtype_c == "auto" and tmb_c is not None and int(tmb_c) >= 2 and cap_t >= (8, 9))
+                if kv_dtype_c.startswith("fp8") or fp8_implicit:
+                    est_bpt *= 0.50
         kv_for_consensus = (kv if kv is not None else est_kv_bytes) or (2 * _GIB)
         auto_n, est_kv_tok = compute_auto_consensus_n(
             kv_for_consensus * world_size, est_bpt, args.max_model_len, architecture=est_arch

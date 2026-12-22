@@ -849,6 +849,8 @@ def build_serve_spec(
         # GDN/Mamba hybrid attention models need prefix caching disabled to avoid Mamba align-mode
         # 1072-token pages and keep single-slot GDN CUDA graphs active (including under --consensus).
         args.append("--no-enable-prefix-caching")
+    if entry.architecture in ("qwen35", "qwen35moe"):
+        args.extend(["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_xml", "--reasoning-parser", "qwen3"])
     if trust_me_bro_level is not None and int(trust_me_bro_level) > 0:
         args.extend(["--trust-me-bro", str(int(trust_me_bro_level))])
 
