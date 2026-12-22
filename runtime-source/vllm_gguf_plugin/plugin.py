@@ -537,6 +537,46 @@ def _patch_triton_unified_attn_low_smem() -> None:
     tua._kaillm_low_smem_patched = True
 
 
+def _patch_pp_empty_uniform_kv_groups() -> None:
+    """Drop remote-stage KVCacheTensors emitted for empty UniformTypeKVCacheSpecs PP groups.
+
+    In upstream vLLM `kv_cache_planning.py`, `_project_kv_cache_groups_to_worker` leaves
+    `group.kv_cache_spec.kv_cache_specs` populated when a `UniformTypeKVCacheSpecs` group has
+    zero local layers (`group.layer_names == []`) on a pipeline-parallel worker. Then
+    `get_kv_cache_config_from_groups` iterates `group_spec.kv_cache_specs.items()` without
+    checking `group.layer_names`, emitting a `KVCacheTensor` for remote PP layers that crashes
+    `allocate_kv_cache` with `StopIteration`. Because every group aliases from `byte_offset=0`,
+    filtering out tensors whose layers are absent from `cfg.kv_cache_groups` is exact.
+    """
+    try:
+        from vllm.v1.core import kv_cache_planning as planning
+    except Exception:
+        return
+    if getattr(planning, "_kaillm_pp_uniform_kv_patched", False):
+        return
+    orig_get_cfg = getattr(planning, "get_kv_cache_config_from_groups", None)
+    if orig_get_cfg is None:
+        return
+
+    @wraps(orig_get_cfg)
+    def _patched_get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, available_memory):
+        cfg = orig_get_cfg(vllm_config, kv_cache_groups, available_memory)
+        valid_layers = {
+            layer_name
+            for group in (getattr(cfg, "kv_cache_groups", None) or ())
+            for layer_name in (getattr(group, "layer_names", None) or ())
+        }
+        tensors = getattr(cfg, "kv_cache_tensors", None)
+        if tensors:
+            filtered = [t for t in tensors if t.layers and t.layers[0] in valid_layers]
+            if len(filtered) != len(tensors):
+                cfg.kv_cache_tensors = filtered
+        return cfg
+
+    planning.get_kv_cache_config_from_groups = _patched_get_kv_cache_config_from_groups
+    planning._kaillm_pp_uniform_kv_patched = True
+
+
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
     from .hy4_registration import register_hy4
@@ -572,6 +612,7 @@ def register() -> None:
     _patch_mtp_draft_config()
     _patch_diffusers_loader()
     _patch_triton_unified_attn_low_smem()
+    _patch_pp_empty_uniform_kv_groups()
     from .spec_attention import install as install_spec_attention
 
     install_spec_attention()

@@ -405,7 +405,7 @@
     "vllm_gguf_plugin/native/serving-catalog.json": "2f95cd22e5a5fe648c6be00a70355d66fe9643f437fc164306f96b76f293f4f3",
     "vllm_gguf_plugin/native/spark.py": "e4480c757368653ebf1971f263affb0a158081d6cdd05d89227379ec1a165115",
     "vllm_gguf_plugin/ops.py": "85f3060f6bcc500cc97780840c43c9221d5ef2969948c78abced5c309979ef47",
-    "vllm_gguf_plugin/plugin.py": "9f2451d4dfbc4fea95c8da7dd0b3a80f5adddc0574c917c8c0aa02a7aae37b01",
+    "vllm_gguf_plugin/plugin.py": "621f6e63cdeeaa08ee64ae4c28a04cbf8bae808787d5add06be09c3a2ed71eeb",
     "vllm_gguf_plugin/quantization/__init__.py": "003c895a591f09dd9365713a4f3cc0a7da258d14c21d4847eb9f9466076504f4",
     "vllm_gguf_plugin/quantization/auto_head.py": "a6a9f896ef33ea68c3eef515b10dcbcd7046012ba0735e789a9d4e0edc188662",
     "vllm_gguf_plugin/quantization/canonical_q6_tile.cu": "c9e1db12578e408e12cbc078611b831bece71ec0d9a0abbc56ad3d456252cdb5",
