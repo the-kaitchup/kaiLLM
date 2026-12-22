@@ -875,7 +875,8 @@ def build_serve_spec(
             "KAILLM_QWEN4_QSA_FRESH_BF16_PREFILL": "1",
             "KAILLM_QWEN4_QSA_BUDGET": "2048",
         })
-        if hw is not None and hw.host_ram_gib is not None and hw.host_ram_gib >= 110.0:
+        engram_pin_thresh = 110.0 if entry.is_directory else 24.0
+        if hw is not None and hw.host_ram_gib is not None and hw.host_ram_gib >= engram_pin_thresh:
             env["KAILLM_QWEN4_ENGRAM_PIN"] = "1"
 
     eff_consensus_n = fit.auto_consensus_n if str(consensus_n).strip().lower() == "auto" else int(consensus_n)

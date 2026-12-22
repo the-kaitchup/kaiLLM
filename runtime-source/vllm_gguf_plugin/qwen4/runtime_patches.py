@@ -84,9 +84,27 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
     prev_name = getattr(mode, "name", str(mode))
     new_name = getattr(target, "name", str(target))
     comp.cudagraph_mode = target
+    trim_note = ""
+    if new_name == "PIECEWISE":
+        # PIECEWISE captures ~40 subgraphs per batch size; 20+ capture sizes eat ~0.95 GiB of VRAM
+        # on tight <=16 GiB consumer GPUs, starving KV cache. Keep only essential decode sizes.
+        try:
+            if torch.cuda.is_available():
+                _free_b, _total_b = torch.cuda.mem_get_info()
+                sizes = list(getattr(comp, "cudagraph_capture_sizes", None) or [])
+                if 0 < _total_b <= int(16.5 * (1 << 30)) and len(sizes) > 6:
+                    compact_sizes = sorted({s for s in sizes if s in (1, 2, 4, 8)} | {sizes[0]})
+                    if not compact_sizes:
+                        compact_sizes = sizes[:4]
+                    comp.cudagraph_capture_sizes = compact_sizes
+                    if hasattr(comp, "max_cudagraph_capture_size"):
+                        comp.max_cudagraph_capture_size = max(compact_sizes)
+                    trim_note = f" (trimmed capture sizes {len(sizes)} -> {len(compact_sizes)} for <=16 GiB VRAM)"
+        except Exception:
+            pass
     msg = (
         f"kaiLLM qwen4: {reason}; switching cudagraph_mode "
-        f"{prev_name} -> {new_name}"
+        f"{prev_name} -> {new_name}{trim_note}"
     )
     print(msg, file=sys.stderr, flush=True)
     logger.info("%s", msg)

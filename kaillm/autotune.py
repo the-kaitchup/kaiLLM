@@ -2318,7 +2318,8 @@ def run_autotune(
     gpu = detect_gpu_profile(device=device, capability=capability if dry_run else None, gpu_override=gpu_override)
     model = detect_model_profile(resolved_model, ple=resolved_ple)
     host_ram_gib = detect_available_host_ram_gib()
-    engram_pin_rec = recommended_engram_pin(host_ram_gib)
+    engram_pin_thresh = 110.0 if model.checkpoint_format == "humming" else 24.0
+    engram_pin_rec = recommended_engram_pin(host_ram_gib, threshold_gib=engram_pin_thresh)
     cpath = profile_cache_path(gpu, model, cache_dir=cache_dir)
 
     if levels is not None:

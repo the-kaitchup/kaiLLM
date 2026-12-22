@@ -510,7 +510,7 @@
     "vllm_gguf_plugin/qwen4/prefill_workspace.py": "0cb5ee3997a85a6419cb7b97a1432148bb8150982957a700f3a2c77488fc966c",
     "vllm_gguf_plugin/qwen4/qsa_kv_quant.py": "db88cdd81fd71c92bdde680d0eabed8b16d92db0be161d44030848019f6886e5",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "1c8eabb208a9291dbf6c6172f1614791482e76cff9785d5d54e6421347cd1d33",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "a7a746f2dcf7007d0682855fad6d170e37d57e6be0382714efa115fa1ad77502",
     "vllm_gguf_plugin/qwen4_metadata.py": "1a71686ad553dda4c0080062ee176278b6b40ee3fa1356bf638091e88b6336df",
     "vllm_gguf_plugin/qwen4_vision.py": "9a0ef726f5d4e7370abb61c6eeb1918a2313460b39959f81f85ada06b631a335",
     "vllm_gguf_plugin/serve.py": "af8bebe1d4f8b34347bc692ab92d0458ee78f841f0b467e31037c195538a6722",
