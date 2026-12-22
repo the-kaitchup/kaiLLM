@@ -30,9 +30,35 @@ Design invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import os
 from typing import Any
+
+logger = logging.getLogger(__name__)
+_LOW_SMEM_CACHE: dict[int, bool] = {}
+
+
+def _is_low_smem_cuda(device: Any) -> bool:
+    """True on CUDA GPUs with < 96 KiB opt-in shared memory per block (e.g. sm_75 Turing)."""
+    try:
+        import torch as _torch
+
+        if not _torch.cuda.is_available() or getattr(device, "type", None) != "cuda":
+            return False
+        idx = int(device.index if getattr(device, "index", None) is not None else _torch.cuda.current_device())
+        cached = _LOW_SMEM_CACHE.get(idx)
+        if cached is not None:
+            return cached
+        props = _torch.cuda.get_device_properties(idx)
+        optin = getattr(props, "shared_memory_per_block_optin", 0) or getattr(
+            props, "shared_memory_per_block", 0
+        )
+        res = 0 < int(optin) < 98_304
+        _LOW_SMEM_CACHE[idx] = res
+        return res
+    except Exception:
+        return False
 
 import torch
 
@@ -2319,7 +2345,7 @@ def _select_quant_launch_config(
     # split-K overhead at <=43 KB SMEM (2-6 CTAs/SM); keep BLOCK_N=32 for QJL/shadow/sm_86.
     block_n = 64 if (major >= 10 and not has_qjl and not use_shadow) else 32
     num_warps = 4
-    num_stages = 1 if (has_qjl or block_n >= 64) else 2
+    num_stages = 1 if (has_qjl or block_n >= 64 or _is_low_smem_cuda(device)) else 2
 
     num_tiles = (selection_width + block_n - 1) // block_n
     if base_programs > 1024 or num_tiles <= 6:
@@ -4112,6 +4138,7 @@ def qsa_bf16_grouped_fresh_prefill(
     gate_view = output_gate.view_as(output) if has_gate else output
 
     if HAS_TRITON and query.is_cuda and fresh_k.is_cuda:
+        low_smem = _is_low_smem_cuda(query.device)
         _qsa_bf16_grouped_prefill_kernel[(num_sub, num_q_heads)](
             query,
             fresh_k,
@@ -4139,14 +4166,14 @@ def qsa_bf16_grouped_fresh_prefill(
             k_far,
             num_sub,
             BLOCK_Q=16,
-            BLOCK_N=64,
+            BLOCK_N=32 if low_smem else 64,
             LOCAL_N=32,
             HEAD_DIM=head_dim,
             COMPRESS_RATIO=int(compress_ratio),
             GROUP_SIZE=group_size,
             HAS_GATE=has_gate,
             num_warps=4,
-            num_stages=2,
+            num_stages=1 if low_smem else 2,
         )
         return output
 
@@ -4208,6 +4235,7 @@ def qsa_bf16_exact_fresh_prefill(
     gate_view = output_gate.view_as(output) if has_gate else output
 
     if HAS_TRITON and query.is_cuda and fresh_k.is_cuda:
+        low_smem = _is_low_smem_cuda(query.device)
         block_m = max(16, triton.next_power_of_2(group_size))
         _qsa_bf16_exact_prefill_kernel[(num_exact, num_kv_heads)](
             query,
@@ -4234,12 +4262,12 @@ def qsa_bf16_exact_fresh_prefill(
             num_exact,
             selection_width,
             BLOCK_M=block_m,
-            BLOCK_N=64,
+            BLOCK_N=32 if low_smem else 64,
             HEAD_DIM=head_dim,
             GROUP_SIZE=group_size,
             HAS_GATE=has_gate,
             num_warps=4,
-            num_stages=2,
+            num_stages=1 if low_smem else 2,
         )
         return output
 
@@ -4306,6 +4334,7 @@ def qsa_paged_grouped_prefill(
     gate_view = output_gate.view_as(output) if has_gate else output
 
     if HAS_TRITON and query.is_cuda and key_cache.is_cuda:
+        low_smem = _is_low_smem_cuda(query.device)
         _qsa_paged_grouped_prefill_kernel[(num_sub, num_q_heads)](
             query,
             key_cache,
@@ -4342,14 +4371,14 @@ def qsa_paged_grouped_prefill(
             int(block_table.shape[1]),
             PAGE_SIZE=int(page_size),
             BLOCK_Q=16,
-            BLOCK_N=64,
+            BLOCK_N=32 if low_smem else 64,
             LOCAL_N=32,
             HEAD_DIM=head_dim,
             COMPRESS_RATIO=int(compress_ratio),
             GROUP_SIZE=group_size,
             HAS_GATE=has_gate,
             num_warps=4,
-            num_stages=2,
+            num_stages=1 if low_smem else 2,
         )
         return output
 
