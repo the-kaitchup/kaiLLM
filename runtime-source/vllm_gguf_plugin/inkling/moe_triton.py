@@ -202,7 +202,7 @@ def grouped_moe_cublas_fp16(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_kernel(
     X, W, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     SCALE_PTR, SCALAR_SCALE,
@@ -386,7 +386,7 @@ def _quant_fp8_rowwise_kernel(X, OUT, SCALE, K, stride_x, stride_o, BLOCK_K: tl.
         tl.store(OUT + row * stride_o + kk, q, mask=kk < K)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_fp8_kernel(
     X, X_SCALE, W, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     SCALE_PTR, TOPK_WEIGHTS, SCALAR_SCALE,
@@ -564,7 +564,7 @@ def _quant_i8_rowwise_kernel(X, OUT, SCALE, K, stride_x, stride_o, BLOCK_K: tl.c
         tl.store(OUT + row * stride_o + kk, q, mask=kk < K)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_i8_kernel(
     X, X_SCALE, W, W_INV_SCALE, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     SCALE_PTR, TOPK_WEIGHTS, SCALAR_SCALE,
@@ -778,7 +778,7 @@ def quantize_i8_blk128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return x_i8, x_scale
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_i8_blk128_kernel(
     X, X_SCALE, W, W_INV_SCALE, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     SCALE_PTR, TOPK_WEIGHTS, SCALAR_SCALE,
@@ -972,7 +972,7 @@ def quantize_fp8_blk128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return x_fp8, x_scale
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_fp8_blk128_kernel(
     X, X_SCALE, W, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     SCALE_PTR, TOPK_WEIGHTS, SCALAR_SCALE,
@@ -1353,7 +1353,7 @@ def swiglu_and_quant_mxfp4_gs32(h: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return quantize_mxfp4_gs32(v)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _grouped_moe_mxfp4_kernel(
     X_Q, X_SC, W_Q, W_SC, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
     TOPK_WEIGHTS, SCALAR_SCALE,

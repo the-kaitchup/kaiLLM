@@ -1907,11 +1907,61 @@ def _wait_for_vram_clear(device: str = "0", *, threshold_mib: float = 1500.0, ti
 
 
 _BUILTIN_VAL_PROMPTS: tuple[str, ...] = (
-    "Write a concise Python function `merge_intervals(intervals)` that merges overlapping [start, end] pairs and explain its time complexity in one sentence:\n",
-    "Solve step by step: A train travels 180 km at 60 km/h and returns along the same route at 90 km/h. What is its average speed for the round trip?\n",
-    "Briefly explain why quantized KV caches preserve recent tokens and initial attention sink tokens in higher precision:\n",
-    "Given an array of integers nums and target k, prove whether a two-pointer scan works when nums can contain negative integers:\n",
+    "Write a concise Python function `merge_intervals(intervals)` that merges overlapping [start, end] pairs and state its time complexity in one sentence.",
+    "Solve step by step and give the final numeric answer: A train travels 180 km at 60 km/h and returns along the same route at 90 km/h. What is its average speed for the round trip?",
+    "Briefly explain in 3 bullet points why quantized KV caches keep recent tokens and initial attention sink tokens in higher precision.",
+    "Given an array of integers nums and target k, explain concisely whether a two-pointer scan works when nums can contain negative integers.",
+    "Convert the decimal number 213 to binary and hexadecimal, showing one line of work for each.",
+    "Return a valid JSON object with keys `language`, `stable_sort`, and `worst_case_complexity` describing Python's `sorted()`.",
+    "Write a single SQL query that finds the top 3 customers by total order amount from tables `customers(id, name)` and `orders(id, customer_id, amount)`.",
+    "In two sentences, explain the difference between tensor parallelism and pipeline parallelism for multi-GPU LLM inference.",
 )
+
+
+def _paired_token_efficiency_ci(
+    base_counts: list[int],
+    cand_counts: list[int],
+    *,
+    n_boot: int = 1000,
+    seed: int = 1337,
+) -> dict[str, Any] | None:
+    """Paired bootstrap 95% CI on `sum(base_tokens) / sum(cand_tokens)` with strict penalty-only semantics."""
+    import random
+
+    pairs = [
+        (int(b), int(c))
+        for b, c in zip(base_counts, cand_counts)
+        if int(b) > 0 and int(c) > 0
+    ]
+    n = len(pairs)
+    if n < 2:
+        return None
+    sum_b = sum(b for b, _ in pairs)
+    sum_c = sum(c for _, c in pairs)
+    raw_eff = float(sum_b) / float(max(sum_c, 1))
+    rng = random.Random(seed)
+    boots: list[float] = []
+    for _ in range(n_boot):
+        sb = 0
+        sc = 0
+        for _j in range(n):
+            b_t, c_t = pairs[rng.randrange(n)]
+            sb += b_t
+            sc += c_t
+        boots.append(float(sb) / float(max(sc, 1)))
+    boots.sort()
+    lo = boots[int(0.025 * n_boot)]
+    hi = boots[int(0.975 * n_boot)]
+    sig_penalty = hi < 1.0
+    penalized = min(1.0, raw_eff) if (sig_penalty or raw_eff < 0.90) else 1.0
+    return {
+        "raw_tok_eff": round(raw_eff, 4),
+        "gated_tok_eff": round(penalized, 4),
+        "ci95_lo": round(lo, 4),
+        "ci95_hi": round(hi, 4),
+        "significant": sig_penalty,
+        "n": n,
+    }
 
 
 def _extract_top_logprobs_list(choice: dict[str, Any]) -> list[dict[str, float]]:
@@ -2021,7 +2071,7 @@ def _builtin_probe_benchmark(
         # Clamp probe lengths cleanly for short-context models (e.g. 4k/8k) so requests never HTTP 400.
         prompt_tokens = min(int(prompt_tokens), max(128, int(max_model_len * 0.55)))
         decode_tokens = min(int(decode_tokens), max(64, int(max_model_len) - prompt_tokens - 128))
-    val_max_tok = min(160, max(32, (int(max_model_len) // 4) if max_model_len else 160))
+    val_max_tok = min(256, max(48, (int(max_model_len) // 4) if max_model_len else 256))
 
     prompt_unit = "Explain sparse attention, KV cache compression, and speculative decoding carefully. "
     prompt = prompt_unit * max(1, prompt_tokens // 14)
@@ -2029,6 +2079,16 @@ def _builtin_probe_benchmark(
     def _post_completion(payload_dict: dict[str, Any], timeout_s: float = 300.0) -> dict[str, Any]:
         req = urllib.request.Request(
             f"{base_url}/v1/completions",
+            data=json.dumps(payload_dict).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _post_chat_completion(payload_dict: dict[str, Any], timeout_s: float = 300.0) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
             data=json.dumps(payload_dict).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -2109,21 +2169,25 @@ def _builtin_probe_benchmark(
     except (urllib.error.URLError, TimeoutError, OSError):
         pass
 
-    # 1) Prefill throughput probe (max_tokens=1 on long prompt)
+    # 1) Prefill throughput probe (max_tokens=1 on long uncached prompt, steady-state of 2 runs)
     pp_tok_s: float | None = None
-    try:
-        t0 = time.monotonic()
-        pp_body = _post_completion({
-            "model": served_model,
-            "prompt": f"[pp_probe] {prompt}",
-            "max_tokens": 1,
-            "temperature": 0.0,
-        })
-        dt = max(time.monotonic() - t0, 1e-6)
-        p_tok = int((pp_body.get("usage") or {}).get("prompt_tokens") or prompt_tokens)
-        pp_tok_s = round(p_tok / dt, 1)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        pp_tok_s = None
+    pp_samples: list[float] = []
+    for tag in ("pp_probe_a", "pp_probe_b"):
+        try:
+            t0 = time.monotonic()
+            pp_body = _post_completion({
+                "model": served_model,
+                "prompt": f"[{tag} {time.monotonic_ns()}] {prompt}",
+                "max_tokens": 1,
+                "temperature": 0.0,
+            })
+            dt = max(time.monotonic() - t0, 1e-6)
+            p_tok = int((pp_body.get("usage") or {}).get("prompt_tokens") or prompt_tokens)
+            pp_samples.append(round(p_tok / dt, 1))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+    if pp_samples:
+        pp_tok_s = max(pp_samples)
 
     # 2) Pure batched decode throughput probe across B in batches (TTFT excluded via SSE!)
     def _one_req(idx: int) -> tuple[int, float, float, float]:
@@ -2160,22 +2224,56 @@ def _builtin_probe_benchmark(
         except (urllib.error.URLError, TimeoutError, OSError):
             break
 
-    # 3) Paired quality probe (exact teacher-forced ΔKL@10, EAR@10, Token Efficiency, 8-gram coherence)
+    # 3) Paired quality probe (exact teacher-forced ΔKL@10, EAR@10, paired Token Efficiency CI, 8-gram)
+    # Prefer `/v1/chat/completions` so instruct models emit authentic EOS tokens instead of
+    # hitting raw-completion max_tokens caps; fall back cleanly to `/v1/completions` for base models.
     val_gen_texts: list[str] = []
+    val_prompt_tokens: list[int] = []
     val_total_tokens = 0
+    use_chat_val = True
     for p_txt in _BUILTIN_VAL_PROMPTS:
-        try:
-            body = _post_completion({
-                "model": served_model,
-                "prompt": p_txt,
-                "max_tokens": val_max_tok,
-                "temperature": 0.0,
-            })
-            ch = (body.get("choices") or [{}])[0]
-            val_gen_texts.append(str(ch.get("text") or ""))
-            val_total_tokens += int((body.get("usage") or {}).get("completion_tokens") or 0)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            val_gen_texts.append("")
+        gen_text = ""
+        comp_toks = 0
+        if use_chat_val:
+            try:
+                body = _post_chat_completion({
+                    "model": served_model,
+                    "messages": [{"role": "user", "content": p_txt}],
+                    "max_tokens": val_max_tok,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                ch = (body.get("choices") or [{}])[0]
+                msg = ch.get("message") or {}
+                gen_text = str(msg.get("content") or msg.get("reasoning_content") or "")
+                comp_toks = int((body.get("usage") or {}).get("completion_tokens") or 0)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                use_chat_val = False
+        if not use_chat_val:
+            try:
+                body = _post_completion({
+                    "model": served_model,
+                    "prompt": p_txt + "\n",
+                    "max_tokens": val_max_tok,
+                    "temperature": 0.0,
+                })
+                ch = (body.get("choices") or [{}])[0]
+                gen_text = str(ch.get("text") or "")
+                comp_toks = int((body.get("usage") or {}).get("completion_tokens") or 0)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                gen_text = ""
+                comp_toks = 0
+        val_gen_texts.append(gen_text)
+        val_prompt_tokens.append(comp_toks)
+        val_total_tokens += comp_toks
+
+    tok_eff_ci95: dict[str, Any] | None = None
+    raw_tok_eff: float | None = None
+    base_prompt_tokens = (baseline_val or {}).get("prompt_tokens")
+    if isinstance(base_prompt_tokens, list) and len(base_prompt_tokens) == len(val_prompt_tokens):
+        tok_eff_ci95 = _paired_token_efficiency_ci(base_prompt_tokens, val_prompt_tokens)
+        if tok_eff_ci95 is not None:
+            raw_tok_eff = tok_eff_ci95.get("raw_tok_eff")
 
     # Capture teacher-forced top-10 logprobs over baseline continuations (exact paired ΔKL@10 / EAR@10!)
     ref_continuations = (baseline_val or {}).get("continuations") or val_gen_texts
@@ -2186,7 +2284,7 @@ def _builtin_probe_benchmark(
         try:
             body = _post_completion({
                 "model": served_model,
-                "prompt": p_txt + c_txt,
+                "prompt": p_txt + "\n" + c_txt,
                 "max_tokens": 1,
                 "temperature": 0.0,
                 "echo": True,
@@ -2214,8 +2312,14 @@ def _builtin_probe_benchmark(
         "kld_short": kld_short,
         "ear_short": ear_short,
         "val_total_tokens": val_total_tokens if val_total_tokens > 0 else None,
+        "raw_token_efficiency": raw_tok_eff,
+        "token_efficiency_ci95": tok_eff_ci95,
         "unique_8gram_ratio": _unique_8gram_ratio(val_gen_texts),
-        "val_bundle": {"continuations": ref_continuations, "tf_positions": tf_positions},
+        "val_bundle": {
+            "continuations": ref_continuations,
+            "tf_positions": tf_positions,
+            "prompt_tokens": val_prompt_tokens,
+        },
     }
 
 
@@ -2604,6 +2708,10 @@ def run_autotune(
                         entry["kld_short"] = pdata.get("kld_short")
                         entry["ear_short"] = pdata.get("ear_short")
                         entry["val_total_tokens"] = pdata.get("val_total_tokens")
+                        if pdata.get("raw_token_efficiency") is not None:
+                            entry["raw_token_efficiency"] = pdata.get("raw_token_efficiency")
+                        if pdata.get("token_efficiency_ci95") is not None:
+                            entry["token_efficiency_ci95"] = pdata.get("token_efficiency_ci95")
                         entry["unique_8gram_ratio"] = pdata.get("unique_8gram_ratio")
                         if lvl == 0 and builtin_base_val is None and pdata.get("val_bundle"):
                             builtin_base_val = pdata["val_bundle"]

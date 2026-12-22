@@ -1266,6 +1266,23 @@ def run_iq_moe_pair_fused(
         return None
 
     E = w13.shape[0]
+    # Yield to the zero-dequant in-register BF16 Tensor Core MMA kernel (`gguf_mma_moe`)
+    # for small/medium prefills (`R <= KAILLM_GGUF_MMA_MAX_R`, default 8192, e.g. M <= 1024)
+    # when both w13 and w2 are MMA-eligible: avoids dequantizing all E<=256 experts to HBM
+    # when average active tokens/expert <= 32, eliminating TP=2 prefill slowdowns while still
+    # engaging the fused INT8/FP8/MXFP4 pair on long prefills (R > 8192).
+    if (
+        os.environ.get("KAILLM_GGUF_MMA_MOE", "1") != "0"
+        and os.environ.get("KAILLM_ACT_QUANT_MOE_OVERRIDE_MMA", "0") != "1"
+        and x.dtype == torch.bfloat16
+        and E <= 256
+        and qt13_i in _MMA_SUPPORTED_TYPES
+        and qt2_i in _MMA_SUPPORTED_TYPES
+        and (hidden & 255) == 0
+        and (inter & 255) == 0
+        and R <= int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "8192"))
+    ):
+        return None
     stream = torch.cuda.current_stream(dev).cuda_stream
     # Resolve effective mode across Ampere (sm_80/86 int4/int8), Ada/Hopper (sm_89/90 fp8/int4),
     # and Blackwell (sm_100/120 mxfp4/fp8).

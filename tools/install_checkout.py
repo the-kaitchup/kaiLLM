@@ -203,6 +203,25 @@ def build_gguf_extension(python, log):
     return status == 0
 
 
+def install_flashinfer_cache(python, log):
+    """Install the single architecture-matched FlashInfer precompiled JIT cache wheel (115-298 MB)
+    so fresh GPU boots skip the ~13 min `flashinfer.jit` `topk.so` compile. Best effort: never fails installation."""
+    warned = 3
+    try:
+        completed = subprocess.run(
+            [str(python), "-IBu", "-m", "kaillm.flashinfer_cache", "install", "--log", str(log)],
+            stdin=subprocess.DEVNULL,
+            timeout=900,
+        )
+        status = completed.returncode
+    except (OSError, subprocess.SubprocessError) as error:
+        status = error
+    if status not in (0, warned):
+        print(f"Warning: FlashInfer precompiled JIT cache was not installed ({status}); first startup may JIT-compile. "
+              f"Details: {log}", flush=True)
+    return status == 0
+
+
 def publish(python, launcher, target):
     command = (
         "from pathlib import Path; import sys; "
@@ -240,7 +259,8 @@ def install(project=PROJECT, archive=None, prefix=None):
         validate(python, package, revision)
         if not ready:
             atomic_write(destination / READY, (revision + "\n").encode())
-        # Every run checks it: a GPU added later, an interrupted build or new extension sources rebuild it.
+        # Every run checks both: a GPU added later, an interrupted build or new sources rebuild/fetch them.
+        install_flashinfer_cache(python, destination / "flashinfer-cache-install.log")
         build_gguf_extension(python, destination / "gguf-extension-build.log")
         publish(python, launcher, destination / "venv/bin/kaillm")
     return launcher, revision
