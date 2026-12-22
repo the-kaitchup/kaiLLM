@@ -1055,6 +1055,27 @@ def prepare_serve(args, forwarded):
     auto_sized_kv = False
     est_kv_bytes: int | None = explicit_kv
     kv_meta: dict = {}
+    # On <= 10 GiB GPUs running Qwen4 with automatic CPU-RAM expert offload, disable embedded MTP
+    # unless the user explicitly requested a speculator (MTP adds ~1.5 GiB dense weights + draft
+    # buffers on top of the ~3.6 GiB resident backbone, causing immediate OOM on 6-8 GiB GPUs).
+    if (
+        gpu is not None
+        and gpu.get("total_memory_MiB") is not None
+        and int(gpu["total_memory_MiB"]) * _MIB * max(world_size, 1) < 10 * _GIB
+        and Path(model).is_file()
+        and _read_gguf_kv_header(Path(model)).get("general.architecture") == "qwen4exp"
+        and not any(
+            _has_flag(forwarded, fl)
+            for fl in ("--spec-tokens", "--spec-method", "--dflash", "--speculative-config")
+        )
+    ):
+        forwarded = [*forwarded, "--spec-tokens", "0"]
+        if not args.dry_run:
+            print(
+                "kaiLLM: disabling embedded MTP on <=10 GiB CPU-offload GPU to preserve KV headroom",
+                file=sys.stderr,
+            )
+
     if kv is None:
         base_kv = 2**30 if small_dspine else (2 if capability in ("7.5", "8.6") else 4) * 2**30
         if small_dspine:

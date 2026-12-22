@@ -949,6 +949,16 @@ class OneClickDeployTests(unittest.TestCase):
         self.assertEqual(q4_6.entry.tier, "dondon")
         self.assertTrue(q4_6.uses_cpu_offload)
 
+        # build_serve_spec must emit --spec-tokens 0 for Qwen4 CPU-offload on 6 GB GPU so MTP does not OOM
+        s_args6, _ = deploy.build_serve_spec(
+            q4_6,
+            {"model_path": "/m/q4.gguf", "ple_path": None, "dflash_path": None, "dspark_path": None, "tokenizer_path": None},
+            enable_consensus=False,
+            hw=hw6,
+        )
+        self.assertIn("--spec-tokens", s_args6)
+        self.assertEqual(s_args6[s_args6.index("--spec-tokens") + 1], "0")
+
         # Verify cli._auto_kv_cache_bytes uses 1.1 GiB overhead on <= 10 GiB GPUs (matching catalog.py)
         fake_md = {
             "general.architecture": "gemma4",

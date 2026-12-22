@@ -859,6 +859,10 @@ def build_serve_spec(
             args.extend(["--spec-tokens", "3"])
     elif paths.get("dspark_path"):
         args.extend(["--dspark", str(paths["dspark_path"])])
+    elif fit.uses_cpu_offload and entry.architecture == "qwen4exp":
+        # Embedded MTP adds ~1.5 GiB dense weights + draft buffers on top of the ~3.6 GiB
+        # resident backbone, causing OOM on 6-8 GiB GPUs where MoE experts run offloaded.
+        args.extend(["--spec-tokens", "0"])
     if entry.architecture in ("qwen4exp", "qwen35", "qwen35moe"):
         # GDN/Mamba hybrid attention models need prefix caching disabled to avoid Mamba align-mode
         # 1072-token pages and keep single-slot GDN CUDA graphs active (including under --consensus).

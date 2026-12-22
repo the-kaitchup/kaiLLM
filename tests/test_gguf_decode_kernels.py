@@ -84,6 +84,11 @@ class TestGGUFDecodeKernels(unittest.TestCase):
         self.assertIn("gguf_dense_mma_kernel<Runner, 1>", cu)
         self.assertIn("if (M <= 16)", cu)
 
+    def test_cpu_offloaded_moe_sentinel_ids_guard(self):
+        src = (RUNTIME_SRC / "vllm_gguf_plugin/quantization/fused_moe.py").read_text(encoding="utf-8")
+        self.assertIn("valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)", src)
+        self.assertIn("safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))", src)
+
 
 if __name__ == "__main__":
     unittest.main()

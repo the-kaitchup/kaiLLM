@@ -436,15 +436,22 @@ def _apply_cpu_offloaded_gguf_moe(
     type13 = layer.w13_qweight_type.weight_type
     type2 = layer.w2_qweight_type.weight_type
     act_name = layer.activation.value
-    flat_ids = topk_ids.reshape(-1)
+    w13_host = layer.w13_qweight
+    w2_host = layer.w2_qweight
+    num_experts = int(w13_host.shape[0])
+    # Guard against sentinel/padded expert IDs (< 0 or >= num_experts) passed during
+    # CUDA-graph memory profiling or padded batches: zero their weight and clamp IDs to
+    # [0, num_experts - 1] so host torch.index_select never fails with IndexError.
+    valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)
+    topk_weights = torch.where(valid_mask, topk_weights, topk_weights.new_zeros(()))
+    safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))
+    flat_ids = safe_ids.reshape(-1)
     unique_e, inv = torch.unique(flat_ids, sorted=True, return_inverse=True)
-    inv_2d = inv.reshape_as(topk_ids).to(topk_ids.dtype)
+    inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
     unique_cpu = unique_e.to(device="cpu", dtype=torch.long)
     u = int(unique_cpu.numel())
     chunk_e = max(1, int(os.environ.get("KAILLM_GGUF_OFFLOAD_EXPERT_CHUNK", "64")))
 
-    w13_host = layer.w13_qweight
-    w2_host = layer.w2_qweight
     if u <= chunk_e:
         w13_sub = _stage_and_copy_experts(w13_host, unique_cpu, dev, "w13")
         w2_sub = _stage_and_copy_experts(w2_host, unique_cpu, dev, "w2")

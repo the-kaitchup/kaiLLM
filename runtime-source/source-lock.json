@@ -415,7 +415,7 @@
     "vllm_gguf_plugin/quantization/config.py": "96c189786529614008f9c41d42512b63c6e1c650028419bfddbf66d27f247ac2",
     "vllm_gguf_plugin/quantization/diffusion_config.py": "8859a890e3d9f6f9905fae5e8dc1913c5337559883707db484fefdca456a0531",
     "vllm_gguf_plugin/quantization/extra_repack.py": "66c33dd80340ee9797b6b74cd1a619c6cdd154a792ca6b364fac24039b87a4c7",
-    "vllm_gguf_plugin/quantization/fused_moe.py": "b2fa9017941a39b5fe3ff2779e3c3e86b10154fb63969618806cb1e16244ab75",
+    "vllm_gguf_plugin/quantization/fused_moe.py": "537694ef1ad967ec84af724e930a32a57c854c4a98162939b81d632a24d0c070",
     "vllm_gguf_plugin/quantization/gguf_repack.py": "73ed009a5dbaa1efad7e589c42871a9b2ef32f022ab10b837be4a843c2205973",
     "vllm_gguf_plugin/quantization/humming.py": "9e88e35d753ee01736bef52b4353f8b682535ffaca9563926f7434fb9e515a55",
     "vllm_gguf_plugin/quantization/inactive_padding.py": "f797d8b0e21fb6b323e05fd9177b40d24efedf0545f51e16a4c9c78bb171ee38",
