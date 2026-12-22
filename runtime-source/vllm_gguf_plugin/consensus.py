@@ -2676,6 +2676,8 @@ async def _graceful_conclude_candidate(
     """When a stream hits think_budget_tok mid-reasoning, conclude cleanly into a final solution."""
     if not is_chat or cand.finish_reason != "length":
         return cand
+    if getattr(orig_request, "tools", None) or getattr(orig_request, "response_format", None):
+        return cand
     if cand.has_code and cand.ast_ok:
         return cand
     if not cand.has_code and _has_final_output(cand) and len(cand.content) < 4000 and "</think>" not in (cand.content or ""):
@@ -2696,6 +2698,8 @@ async def _graceful_conclude_candidate(
             ),
         },
     ]
+    req_cap_c = int(getattr(orig_request, "max_completion_tokens", None) or getattr(orig_request, "max_tokens", None) or 0)
+    conclude_max_tok = min(2048, max(256, req_cap_c)) if (0 < req_cap_c < 2048) else 2048
     try:
         c_txt, c_reas, c_tok = await _run_artifact_judge_call(
             serving_self,
@@ -2704,7 +2708,7 @@ async def _graceful_conclude_candidate(
             raw_request,
             conclude_msgs,
             tag=f"conclude-c{cand.index}",
-            max_tokens=2048,
+            max_tokens=conclude_max_tok,
             reasoning_effort="none",
             timeout_s=180.0,
         )
@@ -3186,6 +3190,13 @@ async def _select_reasoning_self_judge(
 
     judge_effort = (cfg.code_judge_effort if cfg is not None else "high").strip().lower() or "high"
     judge_max_tok = int(cfg.code_judge_max_tok if cfg is not None else 16384)
+    # Respect short client max_tokens budgets so small chat/utility turns never stall
+    # behind a 16k-token reasoning judge (full GPQA/LCB budgets > 2048 remain untouched).
+    req_cap_j = int(getattr(request, "max_completion_tokens", None) or getattr(request, "max_tokens", None) or 0)
+    if 0 < req_cap_j <= 2048:
+        judge_max_tok = min(judge_max_tok, max(256, req_cap_j * 2))
+        if req_cap_j <= 512:
+            judge_effort = "none"
     prompt = (
         "You are an expert PhD-level scientific and mathematical reviewer. "
         "Multiple independent candidate solutions reached DIFFERENT answers to the problem below. "
@@ -3982,7 +3993,13 @@ async def _run_consensus_batch(
                 candidates.append(fixed_cand)
                 win_pos = len(candidates) - 1
                 early_stop_reason = "static_lint_repair"
-    elif no_majority_sel and is_chat and len(candidates) >= 2:
+    elif (
+        no_majority_sel
+        and is_chat
+        and len(candidates) >= 2
+        and not getattr(request, "tools", None)
+        and not getattr(request, "response_format", None)
+    ):
         # Strictly vote-free cross-critique reasoning judge for MCQ/math/general prompts (ZERO majority voting).
         clean_idxs = [i for i, c in enumerate(candidates) if _is_clean_candidate(c)]
         pool_idxs = clean_idxs if len(clean_idxs) >= 2 else list(range(len(candidates)))
