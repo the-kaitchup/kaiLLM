@@ -1098,7 +1098,9 @@ def prepare_serve(args, forwarded):
         if free_mib is not None and total_mib and total_mib > 0:
             free_ratio = float(free_mib) / float(total_mib)
             if free_ratio < 0.93:
-                native_gpu_util = max(0.15, round(free_ratio - 0.03, 2))
+                total_gib = float(total_mib) / 1024.0
+                margin = max(0.06, min(0.12, 1.3 / max(total_gib, 1.0)))
+                native_gpu_util = max(0.15, round(free_ratio - margin, 2))
     if use_vllm_native_profiling and not args.dry_run:
         util_disp = _flag_value(forwarded, "--gpu-memory-utilization") or f"{native_gpu_util:.2f}"
         print(
@@ -1283,6 +1285,30 @@ def _replace_max_model_len(command: list[str], new_ctx: int) -> tuple[list[str],
     return out, prev
 
 
+def _replace_gpu_mem_util(command: list[str], new_util: float) -> tuple[list[str], float | None]:
+    """Return `(updated_command, previous_util)` with `--gpu-memory-utilization` set to `new_util`."""
+    out = list(command)
+    prev: float | None = None
+    val_s = f"{new_util:.2f}"
+    for i, tok in enumerate(out):
+        if tok == "--gpu-memory-utilization" and i + 1 < len(out):
+            try:
+                prev = float(out[i + 1])
+            except ValueError:
+                prev = None
+            out[i + 1] = val_s
+            return out, prev
+        if tok.startswith("--gpu-memory-utilization="):
+            try:
+                prev = float(tok.split("=", 1)[1])
+            except ValueError:
+                prev = None
+            out[i] = f"--gpu-memory-utilization={val_s}"
+            return out, prev
+    out.extend(["--gpu-memory-utilization", val_s])
+    return out, prev
+
+
 def _serve_with_auto_adjust(command: list[str], environment: dict[str, str], *, max_retries: int = 2) -> int:
     """Run vLLM serve and transparently self-heal `--max-model-len` if live GPU profiling reports a tighter KV fit."""
     import signal
@@ -1353,21 +1379,47 @@ def _serve_with_auto_adjust(command: list[str], environment: dict[str, str], *, 
 
             tail = "".join(ring)
             m_est = _VLLM_EST_MAX_LEN_RE.search(tail)
-            if not m_est:
-                return rc
-            est_max = int(m_est.group(1))
-            safe_ctx = max(4096, min(est_max, (int(est_max * 0.95) // 4096) * 4096))
-            updated_cmd, prev_ctx = _replace_max_model_len(cur_cmd, safe_ctx)
-            if prev_ctx is not None and safe_ctx >= prev_ctx:
-                return rc
-            print(
-                f"kaiLLM: live vLLM GPU profiler reported max context {est_max:,}; "
-                f"auto-adjusting --max-model-len {prev_ctx or 'auto'} -> {safe_ctx} and restarting...",
-                file=sys.stderr,
-                flush=True,
-            )
-            cur_cmd = updated_cmd
-            time.sleep(2.0)
+            if m_est:
+                est_max = int(m_est.group(1))
+                safe_ctx = max(4096, min(est_max, (int(est_max * 0.95) // 4096) * 4096))
+                updated_cmd, prev_ctx = _replace_max_model_len(cur_cmd, safe_ctx)
+                if prev_ctx is not None and safe_ctx >= prev_ctx:
+                    return rc
+                print(
+                    f"kaiLLM: live vLLM GPU profiler reported max context {est_max:,}; "
+                    f"auto-adjusting --max-model-len {prev_ctx or 'auto'} -> {safe_ctx} and restarting...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                cur_cmd = updated_cmd
+                time.sleep(2.0)
+                continue
+
+            low_tail = tail.lower()
+            if any(tok in low_tail for tok in ("outofmemoryerror", "cuda out of memory", "free memory on device")):
+                prev_util_raw = _flag_value(cur_cmd, "--gpu-memory-utilization")
+                prev_util = float(prev_util_raw) if prev_util_raw else 0.90
+                new_util = max(0.15, round(prev_util - 0.05, 2))
+                prev_ctx_raw = _flag_value(cur_cmd, "--max-model-len")
+                prev_ctx = int(prev_ctx_raw) if (prev_ctx_raw and prev_ctx_raw.isdigit()) else None
+                new_ctx = max(4096, ((prev_ctx // 2) // 4096) * 4096) if (prev_ctx and prev_ctx > 4096) else prev_ctx
+                if new_util >= prev_util and (new_ctx is None or new_ctx == prev_ctx):
+                    return rc
+                updated_cmd, _ = _replace_gpu_mem_util(cur_cmd, new_util)
+                if new_ctx is not None and new_ctx != prev_ctx:
+                    updated_cmd, _ = _replace_max_model_len(updated_cmd, new_ctx)
+                print(
+                    f"kaiLLM: live startup hit CUDA OOM; auto-adjusting --gpu-memory-utilization "
+                    f"{prev_util:.2f} -> {new_util:.2f}"
+                    + (f", --max-model-len {prev_ctx} -> {new_ctx}" if (new_ctx and new_ctx != prev_ctx) else "")
+                    + " and restarting...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                cur_cmd = updated_cmd
+                time.sleep(2.0)
+                continue
+            return rc
         return 1
     finally:
         if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
