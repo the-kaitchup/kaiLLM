@@ -148,10 +148,14 @@ class GGUFConfigParser(ConfigParserBase):
             model_type = "Lfm3ForCausalLM"
         elif config.model_type == "hy_v4_flash":
             model_type = "HYV4FlashForCausalLM"
+        elif config.model_type in ("deepseek_v41", "deepseek_v41_text"):
+            model_type = "DeepseekV41ForCausalLM"
         elif config.model_type == "inkling2_loop":
             model_type = "Inkling2LoopForCausalLM"
         elif config.model_type == "nanbeige":
             model_type = "NanbeigeForCausalLM"
+        elif config.model_type in ("muse_glimmer", "muse_glimmer_text"):
+            model_type = "MuseGlimmerForCausalLM"
         elif config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
             # `qwen4_exp` is the multimodal metadata written when a projector sits
             # beside the checkpoint; a text-only checkpoint keeps `qwen4_exp_text`.
@@ -230,6 +234,11 @@ class GGUFConfigParser(ConfigParserBase):
 
                 if metadata_path := prepare_hy4_metadata(model):
                     return metadata_path
+            if arch in (None, "deepseek41"):
+                from .deepseek41_metadata import prepare_deepseek41_metadata
+
+                if metadata_path := prepare_deepseek41_metadata(model):
+                    return metadata_path
             if arch in (None, "inkling2_loop", "inkling2"):
                 from .inkling_metadata import prepare_inkling_metadata
 
@@ -239,6 +248,11 @@ class GGUFConfigParser(ConfigParserBase):
                 from .nanbeige_metadata import prepare_nanbeige_metadata
 
                 if metadata_path := prepare_nanbeige_metadata(model):
+                    return metadata_path
+            if arch in (None, "muse-glimmer"):
+                from .muse_glimmer_metadata import prepare_muse_glimmer_metadata
+
+                if metadata_path := prepare_muse_glimmer_metadata(model):
                     return metadata_path
             if generic_path := prepare_generic_gguf_metadata(model):
                 return generic_path

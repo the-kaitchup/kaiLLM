@@ -53,7 +53,7 @@ def parser():
     result.add_argument("--tensor-parallel-size", type=positive,
                         help="Shard model weights across this many CUDA devices")
     result.add_argument("--max-num-seqs", type=positive, default=8)
-    result.add_argument("--max-num-batched-tokens", type=positive, default=2048)
+    result.add_argument("--max-num-batched-tokens", type=positive, default=None)
     result.add_argument("--max-model-len", type=positive)
     result.add_argument("--kv-cache-memory-bytes", type=positive, default=None,
                         help="Explicit KV cache size in bytes (default: auto-sized from available GPU VRAM)")
@@ -268,15 +268,25 @@ def chat_options(args, family, forwarded):
                 and args.tokenizer is None
                 and "--chat-template" not in overrides)
     std_tool_chat = std_chat and (tool_parser_override is not False)
+    deepseek41_chat = (arch == "deepseek41"
+                       and args.tokenizer is None
+                       and "--chat-template" not in overrides)
+    muse_glimmer_chat = (arch == "muse-glimmer"
+                         and args.tokenizer is None
+                         and "--chat-template" not in overrides)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or std_tool_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or deepseek41_chat or muse_glimmer_chat or std_tool_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
-        if lfm3_chat or qwen4_chat or nanbeige_chat:
+        if deepseek41_chat:
+            reasoning_parser = "deepseek_v41"
+        elif muse_glimmer_chat:
+            reasoning_parser = "muse_glimmer"
+        elif lfm3_chat or qwen4_chat or nanbeige_chat:
             reasoning_parser = "qwen3"
         elif inkling_chat:
             reasoning_parser = "inkling"
@@ -292,7 +302,11 @@ def chat_options(args, family, forwarded):
     tools_enabled = ("--enable-auto-tool-choice" in overrides
                      or auto_tool_choice and "--no-enable-auto-tool-choice" not in overrides)
     if tools_enabled and tool_parser is None:
-        if lfm3_chat or qwen4_chat or nanbeige_chat:
+        if deepseek41_chat:
+            tool_parser = "deepseek_v41"
+        elif muse_glimmer_chat:
+            tool_parser = "muse_glimmer"
+        elif lfm3_chat or qwen4_chat or nanbeige_chat:
             tool_parser = "qwen3_xml"
         elif inkling_chat:
             tool_parser = "inkling"
@@ -390,13 +404,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     max_num_seqs = max(args.max_num_seqs, consensus_streams)
     family = family or {}
     arch = family.get("architecture")
+    if getattr(args, "max_num_batched_tokens", None) is None:
+        args.max_num_batched_tokens = int(family.get("max_num_batched_tokens") or 2048)
     speculation = family.get("speculation", "ngram")
     cap_hint = getattr(args, "compute_capability", None)
     if not cap_hint:
         arch_env = selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH", "")
         cap_hint = {
             "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
-            "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
+            "sm90": "9.0", "sm100": "10.0", "sm103": "10.3", "sm120": "12.0", "sm121": "12.1",
         }.get(arch_env)
     tmb_arg = getattr(args, "trust_me_bro", None)
     tmb_mod = _load_trust_me_bro()
@@ -410,39 +426,75 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if getattr(args, 'dspark', None):
         if getattr(args, 'dspine', None) or getattr(args, 'speculative_config', None):
             raise ValueError('Select one speculative decoding method')
-        if arch not in ('inkling2_loop', 'inkling2'):
-            raise ValueError('--dspark requires a fixed-loop Inkling GGUF target')
-        from .inkling.dspark_weights import prepare
-        directory, config = prepare(args.dspark, args.model, materialize=not getattr(args, 'dry_run', False))
-        tmb_level = min(3, int(tmb_arg)) if isinstance(tmb_arg, (bool, int)) else 0
-        default_lossy = '1' if tmb_level >= 2 else '0'
-        tmb_lossy_def = (
-            tmb_spec.environment.get('KAILLM_T2_LOSSY_SPEC', default_lossy)
-            if tmb_spec is not None
-            else default_lossy
-        )
-        t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', tmb_lossy_def) == '1'
-        default_tokens = min(6 if tmb_level >= 3 else 5, config['block_size'] - 1)
-        tokens = default_tokens if args.spec_tokens is None else args.spec_tokens
-        if not 1 <= tokens < config['block_size']:
-            raise ValueError(f"Inkling DSpark requires between 1 and {config['block_size'] - 1} draft tokens")
-        from .inkling import chima_verifier as _cv
-        adaptive_v = os.getenv('KAILLM_DSPARK_ADAPTIVE', '0') != '0' and not _cv.enabled()
-        draft_sm = 'greedy' if _cv.enabled() else os.getenv('KAILLM_DSPARK_SAMPLE', 'probabilistic')
-        spec = {'method': 'dflash', 'model': str(directory), 'num_speculative_tokens': tokens,
-                'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto',
-                'draft_sample_method': draft_sm,
-                'enable_adaptive_verification': adaptive_v}
-        rej_method = os.getenv('KAILLM_DSPARK_REJECTION_METHOD', 'block')
-        if rej_method and rej_method != 'default' and not t2_lossy:
-            spec['rejection_sample_method'] = rej_method
-        dspark_cg_mode = 'FULL_DECODE_ONLY' if (adaptive_v and args.max_num_batched_tokens > 512) else 'FULL'
-        dspark_env = {**family.get('environment', {}), 'KAILLM_INKLING_FULL_GRAPHS': '1'}
-        if adaptive_v:
-            dspark_env['VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN'] = os.getenv(
-                'VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN', '32768'
+        if arch == 'deepseek41':
+            from types import SimpleNamespace
+            from .deepseek41.dspark import parse_deepseek41_dspark_gguf
+            from .deepseek41_metadata import deepseek41_config_dict
+            from .qwen4_metadata import read_gguf_header_full
+
+            target_md, target_entries, _ = read_gguf_header_full(args.model)
+            target_cfg = SimpleNamespace(
+                **deepseek41_config_dict(
+                    target_md,
+                    {e["name"] for e in target_entries},
+                    {e["name"]: e["shape"] for e in target_entries},
+                )
             )
-        family = {**family, 'cudagraph_mode': dspark_cg_mode, 'environment': dspark_env}
+            config = parse_deepseek41_dspark_gguf(args.dspark, target_config=target_cfg)
+            default_tokens = min(7, int(config['block_size']) - 1)
+            tokens = default_tokens if args.spec_tokens is None else args.spec_tokens
+            if not 1 <= tokens < int(config['block_size']):
+                raise ValueError(
+                    f"DeepSeek-V4.1 DSpark requires between 1 and {int(config['block_size']) - 1} draft tokens"
+                )
+            dspark_path = Path(args.dspark).expanduser()
+            resolved_dspark = os.path.abspath(dspark_path) if dspark_path.is_file() else str(args.dspark)
+            spec = {
+                'method': 'dflash',
+                'model': resolved_dspark,
+                'num_speculative_tokens': tokens,
+                'dspark_architecture': 'deepseek41_dspark',
+                'target_layers': list(config['target_layers']),
+                'block_size': int(config['block_size']),
+                'mask_token_id': int(config['mask_token_id']),
+                'hyper_connection_single_pass': True,
+            }
+            dspark_env = {**family.get('environment', {}), 'KAILLM_DEEPSEEK41_DSPARK': resolved_dspark}
+            family = {**family, 'environment': dspark_env}
+        elif arch in ('inkling2_loop', 'inkling2'):
+            from .inkling.dspark_weights import prepare
+            directory, config = prepare(args.dspark, args.model, materialize=not getattr(args, 'dry_run', False))
+            tmb_level = min(3, int(tmb_arg)) if isinstance(tmb_arg, (bool, int)) else 0
+            default_lossy = '1' if tmb_level >= 2 else '0'
+            tmb_lossy_def = (
+                tmb_spec.environment.get('KAILLM_T2_LOSSY_SPEC', default_lossy)
+                if tmb_spec is not None
+                else default_lossy
+            )
+            t2_lossy = tmb_level >= 1 and os.getenv('KAILLM_T2_LOSSY_SPEC', tmb_lossy_def) == '1'
+            default_tokens = min(6 if tmb_level >= 3 else 5, config['block_size'] - 1)
+            tokens = default_tokens if args.spec_tokens is None else args.spec_tokens
+            if not 1 <= tokens < config['block_size']:
+                raise ValueError(f"Inkling DSpark requires between 1 and {config['block_size'] - 1} draft tokens")
+            from .inkling import chima_verifier as _cv
+            adaptive_v = os.getenv('KAILLM_DSPARK_ADAPTIVE', '0') != '0' and not _cv.enabled()
+            draft_sm = 'greedy' if _cv.enabled() else os.getenv('KAILLM_DSPARK_SAMPLE', 'probabilistic')
+            spec = {'method': 'dflash', 'model': str(directory), 'num_speculative_tokens': tokens,
+                    'attention_backend': 'TRITON_ATTN', 'draft_load_config': {'load_format': 'auto'}, 'kv_cache_dtype': 'auto',
+                    'draft_sample_method': draft_sm,
+                    'enable_adaptive_verification': adaptive_v}
+            rej_method = os.getenv('KAILLM_DSPARK_REJECTION_METHOD', 'block')
+            if rej_method and rej_method != 'default' and not t2_lossy:
+                spec['rejection_sample_method'] = rej_method
+            dspark_cg_mode = 'FULL_DECODE_ONLY' if (adaptive_v and args.max_num_batched_tokens > 512) else 'FULL'
+            dspark_env = {**family.get('environment', {}), 'KAILLM_INKLING_FULL_GRAPHS': '1'}
+            if adaptive_v:
+                dspark_env['VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN'] = os.getenv(
+                    'VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN', '32768'
+                )
+            family = {**family, 'cudagraph_mode': dspark_cg_mode, 'environment': dspark_env}
+        else:
+            raise ValueError('--dspark requires a fixed-loop Inkling or DeepSeek-V4.1 GGUF target')
     elif getattr(args, "dspine", None):
         spec, tokens = dspine_speculative_config(args)
     elif getattr(args, "dflash", None) or getattr(args, "spec_method", None) in ("dflash", "ngram_gpu", "ngram", "none"):
@@ -646,7 +698,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     forwarded = [str(x) for x in json.loads(getattr(args, "extra_vllm_args", None) or "[]")]
     overrides = {option.split("=", 1)[0] for option in forwarded}
     epc_flag = getattr(args, "enable_prefix_caching", None)
-    prefix_caching = (consensus_streams >= 2) if epc_flag is None else bool(epc_flag)
+    default_epc = bool(family.get("enable_prefix_caching", False)) or (consensus_streams >= 2)
+    prefix_caching = default_epc if epc_flag is None else bool(epc_flag)
     if "--enable-prefix-caching" in overrides:
         prefix_caching = True
     elif "--no-enable-prefix-caching" in overrides:
@@ -662,7 +715,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     dtype_flags = () if "--dtype" in overrides else ("--dtype", default_dtype)
     skip_triton_attn = (
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
-        or family.get("architecture") == "qwen4exp"
+        or family.get("architecture") in ("qwen4exp", "deepseek41", "muse-glimmer")
     )
     from .act_quant import resolve_serving_plan
     from .loop_breaker import resolve_loop_breaker
@@ -852,9 +905,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         environment["VLLM_GGUF_YAQA_PREFILL_CPU_CACHE_DIR"] = args.cpu_cache_dir
     if getattr(args, "ple", None):
         ple_path = Path(args.ple).expanduser()
-        environment["KAILLM_QWEN4_PLE"] = (
-            os.path.abspath(ple_path) if ple_path.is_file() else str(args.ple)
-        )
+        resolved_ple = os.path.abspath(ple_path) if ple_path.is_file() else str(args.ple)
+        environment["KAILLM_QWEN4_PLE"] = resolved_ple
+        if family.get("architecture") == "deepseek41":
+            environment["KAILLM_DEEPSEEK41_ENGRAM"] = resolved_ple
     if tmb_spec is not None:
         if tmb_spec.legacy_tmb_level >= 1:
             environment["KAILLM_TRUST_ME_BRO"] = str(tmb_spec.legacy_tmb_level)

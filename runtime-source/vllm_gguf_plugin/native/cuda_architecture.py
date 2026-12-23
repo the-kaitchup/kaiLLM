@@ -8,7 +8,13 @@ uses vLLM's platform capability query; workers validate the actual tensor device
 import os
 
 ENVIRONMENT = "VLLM_GGUF_YAQA_CUDA_ARCH"
-SUPPORTED = ((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1))
+SUPPORTED = ((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
+MIN_NVCC_VERSION = {
+    (10, 0): (12, 9),
+    (10, 3): (12, 9),
+    (12, 0): (13, 0),
+    (12, 1): (13, 0),
+}
 _LIBRARY_ARCHITECTURES = {}
 
 
@@ -22,6 +28,7 @@ def parse_architecture(value):
             "89": (8, 9), "8.9": (8, 9),
             "90": (9, 0), "9.0": (9, 0),
             "100": (10, 0), "10.0": (10, 0),
+            "103": (10, 3), "10.3": (10, 3),
             "120": (12, 0), "12.0": (12, 0),
             "121": (12, 1), "12.1": (12, 1),
         }
@@ -33,9 +40,14 @@ def parse_architecture(value):
     if result not in SUPPORTED:
         raise ValueError(
             "Native YAQA requires a supported CUDA target "
-            "(SM75, SM80, SM86, SM89, SM90, SM100, SM120, or SM121)"
+            "(SM75, SM80, SM86, SM89, SM90, SM100, SM103, SM120, or SM121)"
         )
     return result
+
+
+def min_nvcc_version(value):
+    """Return the minimum (major, minor) nvcc release required for a target, or None."""
+    return MIN_NVCC_VERSION.get(parse_architecture(value))
 
 
 def resolve_architecture(value=None):
@@ -51,7 +63,7 @@ def resolve_architecture(value=None):
     if capability is None:
         raise RuntimeError(
             "Cannot discover native YAQA CUDA target; set "
-            f"{ENVIRONMENT}=sm75, sm86, sm120 or sm121 for GPU-free build/configuration"
+            f"{ENVIRONMENT}=sm75, sm86, sm100, sm103, sm120 or sm121 for GPU-free build/configuration"
         )
     return parse_architecture(tuple(capability))
 

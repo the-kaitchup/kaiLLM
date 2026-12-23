@@ -136,10 +136,12 @@ _DEDICATED_GGUF_ARCHITECTURES = frozenset({
     "qwen35moe",
     "qwen4exp",
     "hy_v4_flash",
+    "deepseek41",
     "inkling2_loop",
     "inkling2",
     "nanbeige",
     "gemma4",
+    "muse-glimmer",
 })
 
 
@@ -167,8 +169,9 @@ def inspect(model):
                          "Choose a fixed-loop Inkling 2 Mini GGUF.")
     if architecture not in _DEDICATED_GGUF_ARCHITECTURES and architecture not in _STANDARD_GGUF_ARCHITECTURES:
         raise ValueError(f"{path.name} declares unsupported GGUF architecture {architecture!r}. "
-                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, fixed-loop Inkling 2 Mini, "
-                         "Nanbeige, Gemma 4, and standard GGUF architectures (Llama, Qwen2/3, Gemma2/3, Mistral, Phi3, DeepSeek2).")
+                         "Supported targets are LFM3, Qwen3.5/Qwen3.8, Qwen4, Hy4 Flash, DeepSeek-V4.1, "
+                         "fixed-loop Inkling 2 Mini, Nanbeige, Gemma 4, Muse-Glimmer, and standard GGUF "
+                         "architectures (Llama, Qwen2/3, Gemma2/3, Mistral, Phi3, GLM4, DeepSeek2).")
     for shard in _shards(path)[1:]:
         if shard.is_file():
             names += read_header(shard)[1]
@@ -226,6 +229,18 @@ def inspect(model):
         result["itq"] = any(name.startswith("itq.table.") for name in names)
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         result["cudagraph_mode"] = "FULL_DECODE_ONLY"
+    elif architecture == "deepseek41":
+        result["speculation"] = "none"
+        result["tokenizer"] = None
+        result["itq"] = any(name.startswith("itq.table.") for name in names) or ("yaqa.manifest" in metadata)
+        result["enable_prefix_caching"] = True
+        result["max_num_batched_tokens"] = 8192
+        # Keep original untouched BF16 token_embd.weight pinned on CPU by default (excluded from GPU VRAM).
+        result["environment"] = {**QWEN35_ENVIRONMENT, "KAILLM_HOST_EMBEDDING": "1"}
+        full = os.getenv("KAILLM_DEEPSEEK41_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
+        result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_DEEPSEEK41_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
+        if full:
+            result["environment"]["KAILLM_DEEPSEEK41_FULL_GRAPHS"] = "1"
     elif architecture in ("inkling2_loop", "inkling2"):
         # Enable the mixed-shape graph backend when a full prefill graph is requested.
         result["speculation"] = "none"
@@ -242,4 +257,18 @@ def inspect(model):
         result["environment"] = {**QWEN35_ENVIRONMENT, "OMP_NUM_THREADS": "1"}
         full = os.getenv("KAILLM_NANBEIGE_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
         result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_NANBEIGE_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
+    elif architecture == "muse-glimmer":
+        result["speculation"] = "none"
+        result["tokenizer"] = None
+        result["itq"] = any(name.startswith("itq.table.") for name in names) or ("yaqa.manifest" in metadata)
+        result["enable_prefix_caching"] = True
+        result["max_num_batched_tokens"] = 8192
+        result["environment"] = {
+            **QWEN35_ENVIRONMENT,
+            "VLLM_GGUF_BACKEND": os.getenv("VLLM_GGUF_BACKEND", "humming"),
+        }
+        full = os.getenv("KAILLM_MUSE_GLIMMER_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
+        result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_MUSE_GLIMMER_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
+        if full:
+            result["environment"]["KAILLM_MUSE_GLIMMER_FULL_GRAPHS"] = "1"
     return result

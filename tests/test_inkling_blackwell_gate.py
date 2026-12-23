@@ -28,17 +28,14 @@ class BlackwellGate(unittest.TestCase):
             return blackwell.enabled(cuda())
 
     def test_auto_is_compute_capability_7_5_8_6_12_0_and_12_1(self):
-        self.assertTrue(self.check((7, 5)))
-        self.assertTrue(self.check((8, 6)))
-        self.assertTrue(self.check((12, 0)))
-        self.assertTrue(self.check((12, 1)))
-        for capability in ((7, 0), (8, 9), (9, 0), (10, 0)):
+        for capability in ((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)):
+            with self.subTest(capability=capability, mode="default"):
+                self.assertTrue(self.check(capability))
+            with self.subTest(capability=capability, mode="auto"):
+                self.assertTrue(self.check(capability, {blackwell.ENV: "auto"}))
+        for capability in ((6, 1), (7, 0), (11, 0)):
             with self.subTest(capability=capability):
                 self.assertFalse(self.check(capability))
-        self.assertTrue(self.check((7, 5), {blackwell.ENV: "auto"}))
-        self.assertTrue(self.check((8, 6), {blackwell.ENV: "auto"}))
-        self.assertTrue(self.check((12, 0), {blackwell.ENV: "auto"}))
-        self.assertTrue(self.check((12, 1), {blackwell.ENV: "auto"}))
 
     def test_turing_and_tensor_core_detection(self):
         cases = (
@@ -67,7 +64,12 @@ class BlackwellGate(unittest.TestCase):
 
     def test_overrides(self):
         self.assertFalse(self.check((12, 0), {blackwell.ENV: "0"}))
-        for capability, expected in (((8, 6), True), ((12, 1), True), ((12, 0), True), ((8, 9), False), ((9, 0), False)):
+        self.assertFalse(self.check((10, 3), {blackwell.ENV: "0"}))
+        for capability, expected in (
+            ((8, 6), True), ((8, 9), True), ((9, 0), True),
+            ((10, 0), True), ((10, 3), True), ((12, 0), True), ((12, 1), True),
+            ((7, 0), False), ((11, 0), False),
+        ):
             with self.subTest(capability=capability):
                 self.assertEqual(self.check(capability, {blackwell.ENV: "1"}), expected)
 

@@ -110,6 +110,12 @@ def _patch_engine_args() -> None:
                     hy4_path = prepare_hy4_metadata(gguf_model)
                     metadata_path = str(hy4_path) if hy4_path is not None else None
                     metadata_family = "Hy4"
+                if metadata_path is None and arch in (None, "deepseek41"):
+                    from .deepseek41_metadata import prepare_deepseek41_metadata
+
+                    ds41_path = prepare_deepseek41_metadata(gguf_model)
+                    metadata_path = str(ds41_path) if ds41_path is not None else None
+                    metadata_family = "DeepSeek41"
                 if metadata_path is None and arch in (None, "inkling2_loop", "inkling2"):
                     from .inkling_metadata import prepare_inkling_metadata
 
@@ -121,6 +127,12 @@ def _patch_engine_args() -> None:
 
                     metadata_path = prepare_nanbeige_metadata(gguf_model)
                     metadata_family = "Nanbeige"
+                if metadata_path is None and arch == "muse-glimmer":
+                    from .muse_glimmer_metadata import prepare_muse_glimmer_metadata
+
+                    glimmer_path = prepare_muse_glimmer_metadata(gguf_model)
+                    metadata_path = str(glimmer_path) if glimmer_path is not None else None
+                    metadata_family = "MuseGlimmer"
                 if metadata_path is None:
                     from .config_parser import prepare_generic_gguf_metadata
 
@@ -584,6 +596,7 @@ def _patch_pp_empty_uniform_kv_groups() -> None:
 
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
+    from .deepseek41_registration import register_deepseek41
     from .hy4_registration import register_hy4
     from .inkling_registration import register_inkling
     from .lfm3_registration import register_lfm3
@@ -591,6 +604,7 @@ def register() -> None:
 
     register_lfm3()
     register_hy4()
+    register_deepseek41()
     register_inkling()
     register_nanbeige()
     register_quantization_config("gguf")(GGUFConfig)
@@ -644,6 +658,14 @@ def register() -> None:
     from .qwen4.runtime_patches import install as install_qwen4
 
     install_qwen4()
+
+    from .deepseek41.runtime_patches import install as install_deepseek41
+
+    install_deepseek41()
+
+    from .dflash_patch import install as install_dflash
+
+    install_dflash()
 
     from .consensus import install_consensus_hook
 

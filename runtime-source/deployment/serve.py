@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from vllm_gguf_plugin import serve, serving_defaults, serving_policy as policy
-from vllm_gguf_plugin.native.platform_compat import IS_WINDOWS, exec_or_run, find_nvcc
+from vllm_gguf_plugin.native.platform_compat import IS_WINDOWS, exec_or_run, find_cuda_lib_dir, find_nvcc
 
 
 def prepare(args, inherited, executable=sys.executable):
@@ -19,10 +19,10 @@ def prepare(args, inherited, executable=sys.executable):
     capability = args.compute_capability or policy.discover_capability()
     architecture = {
         "7.5": "sm75", "8.0": "sm80", "8.6": "sm86", "8.9": "sm89",
-        "9.0": "sm90", "10.0": "sm100", "12.0": "sm120", "12.1": "sm121",
+        "9.0": "sm90", "10.0": "sm100", "10.3": "sm103", "12.0": "sm120", "12.1": "sm121",
     }.get(capability)
     if architecture is None:
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1")
+        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 12.0 and 12.1")
     if architecture == "sm121":
         if family["architecture"] != "inkling2_loop":
             raise ValueError("The DGX Spark target currently supports fixed-loop Inkling GGUFs")
@@ -33,16 +33,16 @@ def prepare(args, inherited, executable=sys.executable):
     inherited = {k: v for k, v in inherited.items()
                  if not k.startswith("VLLM_GGUF_")}
     # Catalog-pinned Linux targets (7.5, 8.6, 12.0, 12.1) verify frozen native `.so` libraries;
-    # broader Ampere/Ada/Hopper/Blackwell targets (8.0, 8.9, 9.0, 10.0) — and native Windows
-    # builds where Linux frozen `.so` assets are absent — run JIT/Triton + Humming kernels directly.
+    # broader Ampere/Ada/Hopper/Blackwell datacenter targets (8.0, 8.9, 9.0, 10.0, 10.3) — and
+    # native Windows builds where Linux frozen `.so` assets are absent — run JIT/Triton + Humming kernels directly.
     try:
         if IS_WINDOWS:
             raise FileNotFoundError("Windows native installs use JIT/Triton kernels rather than Linux frozen .so assets")
         selected = policy.load_target(args.catalog, capability, package, inherited)
     except (ValueError, FileNotFoundError):
-        if not IS_WINDOWS and capability not in ("8.0", "8.9", "9.0", "10.0"):
+        if not IS_WINDOWS and capability not in ("8.0", "8.9", "9.0", "10.0", "10.3"):
             raise
-        if IS_WINDOWS and capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0"):
+        if IS_WINDOWS and capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "10.3", "12.0"):
             raise
         selected = {
             "environment": {
@@ -109,6 +109,8 @@ def prepare(args, inherited, executable=sys.executable):
         )
     # Do not inherit a temporary experiment's sitecustomize or package roots.
     # Third-party dependencies remain on the selected interpreter's normal path.
+    if "CUDA_VISIBLE_DEVICES" in inherited:
+        environment["CUDA_VISIBLE_DEVICES"] = inherited["CUDA_VISIBLE_DEVICES"]
     environment["PYTHONPATH"] = os.pathsep.join(map(str, (
         ROOT / "deployment", ROOT, core_root, ROOT / "gguf-reader", ROOT / "third-party"
     )))
@@ -141,8 +143,10 @@ def prepare(args, inherited, executable=sys.executable):
         if IS_WINDOWS:
             environment.setdefault("CUDA_PATH", cuda_home)
         else:
+            cuda_lib = find_cuda_lib_dir(Path(cuda_home))
+            lib_dir = str(cuda_lib) if cuda_lib is not None else cuda_home + "/lib"
             environment["LD_LIBRARY_PATH"] = os.pathsep.join(
-                filter(None, (environment.get("LD_LIBRARY_PATH"), cuda_home + "/lib"))
+                filter(None, (environment.get("LD_LIBRARY_PATH"), lib_dir))
             )
     return {**prepared, "core_contract": core,
             "compute_capability": capability,

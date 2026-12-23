@@ -18,6 +18,14 @@ MXFP4, NVFP4, Q1_0, Q2_0, F8_E4M3 = 39, 40, 41, 42, 43
 BLOCK = {MXFP4: (32, 17), NVFP4: (64, 36), Q1_0: (128, 18), Q2_0: (64, 18), F8_E4M3: (1, 1)}
 NEW_TYPES = frozenset(BLOCK)
 KVALUES_FP4 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
+_KV: dict = {}                       # KVALUES_FP4 per device: no host-to-device copy per call (CUDA graph capture)
+
+
+def _kvalues(device) -> torch.Tensor:
+    kv = _KV.get(device)
+    if kv is None:
+        kv = _KV[device] = torch.tensor(KVALUES_FP4, dtype=torch.float32, device=device)
+    return kv
 
 
 def _f16(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
@@ -27,7 +35,7 @@ def _f16(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
 def _e8m0_half(e: torch.Tensor) -> torch.Tensor:
     """ggml_e8m0_to_fp32_half: 2^(e - 128) (denormal patterns for e < 2)."""
     e = e.to(torch.int32)
-    bits = torch.where(e < 2, torch.tensor(0x00200000, dtype=torch.int32, device=e.device) << e, (e - 1) << 23)
+    bits = torch.where(e < 2, torch.full_like(e, 0x00200000) << e, (e - 1) << 23)
     return bits.view(torch.float32)
 
 
@@ -62,10 +70,10 @@ def dequantize(raw: torch.Tensor, ggml_type: int, n_values: int | None = None) -
         out = torch.where(bits.reshape(-1, qk).bool(), d[:, None], -d[:, None])
     elif ggml_type == Q2_0:
         d = _f16(b[:, 0], b[:, 1])
-        q = (b[:, 2:, None] >> torch.tensor([0, 2, 4, 6], device=b.device, dtype=torch.uint8)) & 3   # [nb, 16, 4]
+        q = (b[:, 2:, None] >> torch.arange(0, 8, 2, device=b.device, dtype=torch.uint8)) & 3       # [nb, 16, 4]
         out = (q.reshape(-1, qk).float() - 1.0) * d[:, None]
     else:
-        kv = torch.tensor(KVALUES_FP4, dtype=torch.float32, device=b.device)
+        kv = _kvalues(b.device)
         if ggml_type == MXFP4:
             d = _e8m0_half(b[:, 0])
             qs = b[:, 1:]                                                    # [nb, 16]

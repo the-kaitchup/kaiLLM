@@ -199,6 +199,54 @@ def _find_qwen4_mmproj(model_path: Path, hidden_size: int | None = None) -> Path
     return None
 
 
+def _gguf_token_embd_bytes(path: Path) -> int:
+    """Return raw byte size of `token_embd.weight` from GGUF header (0 if absent)."""
+    try:
+        with open(path, "rb", buffering=1 << 18) as stream:
+            if stream.read(4) != b"GGUF" or struct.unpack("<I", stream.read(4))[0] not in (2, 3):
+                return 0
+            ntensors, nkv = struct.unpack("<QQ", stream.read(16))
+
+            def read_u64():
+                return struct.unpack("<Q", stream.read(8))[0]
+
+            for _ in range(nkv):
+                stream.seek(read_u64(), 1)
+                kind = struct.unpack("<I", stream.read(4))[0]
+                if kind == 8:
+                    stream.seek(read_u64(), 1)
+                elif kind == 9:
+                    item, length = struct.unpack("<IQ", stream.read(12))
+                    if item == 8:
+                        for _ in range(length):
+                            stream.seek(read_u64(), 1)
+                    elif item in _GGUF_SCALARS:
+                        stream.seek(length * struct.calcsize("<" + _GGUF_SCALARS[item]), 1)
+                    else:
+                        return 0
+                elif kind in _GGUF_SCALARS:
+                    stream.seek(struct.calcsize("<" + _GGUF_SCALARS[kind]), 1)
+                else:
+                    return 0
+            for _ in range(ntensors):
+                name = stream.read(read_u64()).decode("utf-8", "replace")
+                ndims = struct.unpack("<I", stream.read(4))[0]
+                dims = struct.unpack(f"<{ndims}Q", stream.read(8 * ndims))
+                qtype_id, _rel = struct.unpack("<IQ", stream.read(12))
+                if name == "token_embd.weight":
+                    # BF16=30, F16=1 -> 2 bytes/elem; F32=0 -> 4 bytes/elem
+                    elem_bytes = 2 if qtype_id in (1, 30) else (4 if qtype_id == 0 else 0)
+                    if elem_bytes:
+                        n = 1
+                        for d in dims:
+                            n *= int(d)
+                        return n * elem_bytes
+                    return 0
+    except (OSError, struct.error, ValueError):
+        return 0
+    return 0
+
+
 def _gguf_vram_weight_bytes(
     model_path: Path,
     arch: str | None,
@@ -210,9 +258,13 @@ def _gguf_vram_weight_bytes(
     for shard in _gguf_shards(model_path):
         if not shard.is_file():
             continue
-        if arch == "qwen4exp" and _is_host_engram_only_shard(shard):
+        if arch in ("qwen4exp", "deepseek41") and _is_host_engram_only_shard(shard):
             continue
-        total += shard.stat().st_size
+        shard_bytes = shard.stat().st_size
+        if arch == "deepseek41":
+            # DeepSeek-V4.1 pins original BF16 token_embd.weight on CPU (excluded from GPU VRAM).
+            shard_bytes = max(0, shard_bytes - _gguf_token_embd_bytes(shard))
+        total += shard_bytes
     if arch == "qwen4exp" and not language_model_only:
         mmproj = _find_qwen4_mmproj(model_path, hidden_size=hidden_size)
         if mmproj is not None and mmproj.is_file():
@@ -438,6 +490,35 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
         hkv = _first_int(md, "nanbeige.attention.head_count_kv", 8)
         hd = _first_int(md, "nanbeige.attention.key_length", 128)
         per_token = int(n_layers * 2 * hkv * hd * 2 * 1.05)
+    elif arch == "muse-glimmer":
+        # Hybrid 3:1 SWA-2048 / full-attention iRoPE (13 full-attn layers, 2 KV heads, 128 head_dim).
+        n_layers = _first_int(md, "muse-glimmer.block_count", 52)
+        pattern = md.get("muse-glimmer.attention.sliding_window_pattern")
+        if isinstance(pattern, list) and len(pattern) == n_layers:
+            n_full = sum(1 for x in pattern if not bool(x))
+        else:
+            n_full = max(1, n_layers // 4)
+        hkv = _first_int(md, "muse-glimmer.attention.head_count_kv", 2)
+        hd = _first_int(md, "muse-glimmer.attention.key_length", 128)
+        per_token = int(n_full * 2 * hkv * hd * 2 * 1.35)
+    elif arch == "deepseek41":
+        # CSA2 shared compressed KV cache: only kv_source_layers allocate long-context compressed
+        # KV + indexer K rows (`(head_dim + index_head_dim) * 2` bytes / ratio); raw sliding window
+        # is bounded by `window_size` tokens.
+        hd = _first_int(md, "deepseek41.attention.key_length", 512)
+        idx_hd = _first_int(md, "deepseek41.attention.indexer.key_length", 128)
+        kv_srcs = md.get("deepseek41.attention.kv_source_layers")
+        ratios = md.get("deepseek41.attention.compress_ratios")
+        if isinstance(kv_srcs, list) and kv_srcs and isinstance(ratios, list):
+            comp_bytes_per_tok = sum(
+                (hd + idx_hd) * 2.0 / max(int(ratios[int(il)]), 1)
+                for il in kv_srcs
+                if 0 <= int(il) < len(ratios)
+            )
+        else:
+            comp_bytes_per_tok = 4 * (hd + idx_hd) * 2.0 / 2.0
+        per_token = max(1, int(comp_bytes_per_tok * 1.25))
+        fixed = max(fixed, 512 * _MIB)
     else:
         n_layers = _first_int(md, f"{arch}.block_count", 0)
         hc = _first_int(md, f"{arch}.attention.head_count", 0)
@@ -769,9 +850,32 @@ def _auto_kv_cache_bytes(
             if active_spec_method == "mtp":
                 spec_vram = 1792 * _MIB * stages
             elif active_spec_method == "dflash":
-                max_seqs_raw = _flag_value(forwarded, "--max-num-seqs")
-                max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
-                spec_vram = estimate_dflash_vram_bytes(dflash_model_ref, max_num_seqs=max_seqs_est) * stages
+                ext_sz = 0
+                if isinstance(dflash_model_ref, str):
+                    sp = Path(dflash_model_ref).expanduser()
+                    if sp.is_dir():
+                        ext_sz = sum(f.stat().st_size for f in sp.glob("*.safetensors") if f.is_file())
+                    elif sp.is_file():
+                        ext_sz = sp.stat().st_size
+                if ext_sz > 0 and arch != "qwen4exp":
+                    spec_vram = (int(ext_sz * 1.15) + 2 * _GIB) * stages
+                elif arch != "qwen4exp" and spec_cfg_obj is not None:
+                    spec_vram = int(7.5 * _GIB) * stages
+                else:
+                    max_seqs_raw = _flag_value(forwarded, "--max-num-seqs")
+                    max_seqs_est = int(max_seqs_raw) if (max_seqs_raw and max_seqs_raw.isdigit()) else 8
+                    spec_vram = estimate_dflash_vram_bytes(dflash_model_ref, max_num_seqs=max_seqs_est) * stages
+            elif spec_cfg_obj is not None:
+                spec_model = spec_cfg_obj.get("model")
+                ext_sz = 0
+                if isinstance(spec_model, str):
+                    sp = Path(spec_model).expanduser()
+                    if sp.is_dir():
+                        ext_sz = sum(f.stat().st_size for f in sp.glob("*.safetensors") if f.is_file())
+                    elif sp.is_file():
+                        ext_sz = sp.stat().st_size
+                if ext_sz > 0:
+                    spec_vram = (int(ext_sz * 1.15) + 2 * _GIB) * stages
 
         if qwen4_cpu_offload or effective_per_gpu <= 10 * _GIB:
             overhead = int(1.1 * _GIB) * stages
@@ -952,7 +1056,7 @@ def parser():
     serve.add_argument("--tensor-parallel-size", type=int, default=1,
                        help="Number of GPUs to shard model weights across")
     serve.add_argument("--dry-run", action="store_true", help="Prepare a command without starting the runtime")
-    serve.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
+    serve.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "10.3", "12.0", "12.1"), help=argparse.SUPPRESS)
 
     tune = commands.add_parser(
         "autotune",
@@ -986,7 +1090,7 @@ def parser():
     tune.add_argument("--cache-dir", default=None, help="Override autotune profile cache directory")
     tune.add_argument("--render-only", action="store_true", help="Render cached profile tables without benchmarking")
     tune.add_argument("--dry-run", action="store_true", help="Inspect hardware/model + candidate ladder without running GPU benchmarks")
-    tune.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
+    tune.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "10.3", "12.0", "12.1"), help=argparse.SUPPRESS)
 
     deploy = commands.add_parser(
         "deploy",
@@ -1013,7 +1117,8 @@ def prepare_serve(args, forwarded):
     if args.device is not None:
         device = args.device
     elif world_size == 1:
-        device = "0"
+        available = os.environ.get("CUDA_VISIBLE_DEVICES")
+        device = available.split(",")[0].strip() if available and available.strip() else "0"
     else:
         available = os.environ.get("CUDA_VISIBLE_DEVICES")
         ids = available.split(",") if available is not None else list(map(str, range(world_size)))
@@ -1023,8 +1128,8 @@ def prepare_serve(args, forwarded):
         raise ValueError("Select at least one distinct CUDA device per parallel worker")
     gpu = None if args.compute_capability else query_gpu(device)
     capability = args.compute_capability or gpu["compute_capability"]
-    if capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"):
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1")
+    if capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "10.3", "12.0", "12.1"):
+        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 12.0 and 12.1")
     # DSpine adds a 1.5 GB drafter. On GPUs with 16 GB or less, a 1 GiB KV cache (8,192 tokens for one sequence) and
     # 512-token prefill chunks keep the server within the GPU's memory: beyond it, decoding gets about 4x slower.
     small_dspine = any(a == "--dspine" or a.startswith("--dspine=") for a in forwarded) and (
@@ -1273,6 +1378,8 @@ def prepare_serve(args, forwarded):
     environment.setdefault("OMP_NUM_THREADS", "8")
     if ple is not None:
         environment["KAILLM_QWEN4_PLE"] = ple
+        if Path(model).is_file() and _read_gguf_kv_header(Path(model)).get("general.architecture") == "deepseek41":
+            environment["KAILLM_DEEPSEEK41_ENGRAM"] = ple
     assets = root / "runtime-native-cache/native-assets.json"
     if assets.is_file():
         environment["KAILLM_NATIVE_ASSETS"] = str(assets)

@@ -13,12 +13,34 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 22, 2026 · One-click deployment, native Gemma 4 GGUF, multi-GPU Chimachima (`PP>1` + DFlash2), preinstalled FlashInfer JIT cache, and general GGUF decode kernels.**
+- **December 23, 2026 · Muse Glimmer 1.5 30B (`muse-glimmer`) GGUF, `kaiPTQ` ITQ, and DFlash-2.**
+  Added native serving for [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+  across [Dondon](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF) (`Q3_K_S`),
+  [Chimachima](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ) (`IQ2_M` ITQ `V=2, t=10`),
+  and public GGUFs (Unsloth, `ggml-org`, `bartowski`, `ISTA-DASLab` GSQ-RCO),
+  with standalone GGUF metadata/tokenizer reconstruction, CPU-pinned BF16 `token_embd` (UVA, `0 B` VRAM),
+  fused ITQ dense MLP decode, `3:1` SWA/full-attention KV estimation, and non-GGUF DFlash-2 speculative decoding
+  (`meta-models/Muse-Glimmer-1.5-30B-assistant`, validated on RTX PRO 6000 at `262k` context).
+  [Glimmer guide](docs/glimmer.md) · [Serving settings](#muse-glimmer-15-30b-gguf-kaiptq-itq-and-dflash-2)
+- **December 22, 2026 · One-click deployment, native Gemma 4 & GLM-4 GGUF, multi-GPU Chimachima (`PP>1` + DFlash2), preinstalled FlashInfer JIT cache, and general GGUF decode kernels.**
   - **One-click deploy (`./setup.sh` / `START-HERE.bat` / `kaillm deploy`):** GPU-aware catalog (`Chimachima → Dondon → Public`) sized to maximize VRAM at `262k` context, custom `--repo owner/repo [--gguf Q4_K_M]` Hugging Face GGUF/Humming browsing, automatic multi-GPU parallelism (`--device 0,1`: `--pipeline-parallel-size N` for packed Chimachima kaiPTQ including DFlash2 aux-state PP relay, `--tensor-parallel-size N` for standard GGUFs), and `Auto-tune` + `--consensus auto` checked by default.
-  - **Native Gemma 4 GGUF (`gemma4`):** Full support for Gemma 4 E2B/E4B (PLE + KV-shared layers), 26B-A4B MoE (`ffn_gate_up_exps`, `gelu_tanh`, `attention_k_eq_v`, per-layer `head_dim=512`), and 31B dense with automatic `gemma4` reasoning and tool-calling parsers — including Turing `sm_75` (64 KiB SMEM) GPUs. Live verified **7/7** on `GTX 1660 SUPER` 6 GB (`E4B Q3_K_S`) and `2× RTX 5060 Ti 16 GB` (`26B-A4B UD-Q3_K_XL`, `TP=2`, `557k` KV tokens, `106.9 tok/s` B=1).
+  - **Native Gemma 4 & standard HF GGUF (`gemma4`, `glm4`, `llama`, `phi3`, `mistral`):** Full support for Gemma 4 E2B/E4B/26B-A4B/31B (including Turing `sm_75`), native GLM-4 GGUF metadata, interleaved `LLAMA_ROPE_TYPE_NORM` + `rope_freqs.weight` / `partial_rotary_factor` / LongRoPE support, and exact BF16 KV defaults for public HF GGUFs.
   - **Multi-GPU `Qwen4-35B-A3B Chimachima kaiPTQ` (`PP=2` + `DFlash2`):** Live verified **7/7** on `2× RTX 5060 Ti 16 GB` (`Q3_K_S`, `262k` context, `712k` KV tokens, `140.5 tok/s` exact B=1, `194.2 tok/s` B=1 at `L1` `ΔKL=0.0087` and `393.3 tok/s` B=8 at `L2` `ΔKL=0.0083`, `0` preemptions).
-  - **Zero-dependency arch-matched FlashInfer JIT cache:** `install.sh` automatically installs only `flashinfer-jit-cache` + the matching arch provider wheel (e.g. `sm120f`, 566 modules including `topk`), eliminating the ~13 min cold `nvcc` compile even on bare containers without `uv` or `pip`.
-  - **Model-agnostic GGUF decode kernels & 6 GB `sm_75` hardening:** Added `BM=16` (`M <= 16`, 4 CTAs/SM) dense MMA across all 18 GGML formats, enabled INT8 `dp4a` MoE decode across all Ampere (`sm_80/86`) and Ada (`sm_89`) GPUs, fused Triton SiLU/GELU-tanh and weighted-sum MoE epilogues (160 fewer launches/tok on 40-layer MoE), fixed `L1–L3` prefill scaling + 8-prompt paired bootstrap `tok_eff` CIs, and verified zero-flag 6 GB `GTX 1660 SUPER` Qwen4 CPU-RAM expert offload (**7/7**, `122k` KV tokens).
+  - **Zero-dependency arch-matched FlashInfer JIT cache & RTX 40xx/50xx kernels:** `install.sh` installs only `flashinfer-jit-cache` + matching arch provider wheel, auto-prunes stale checkout venvs, prebuilds relocation-safe GGUF MMA kernels, enables `_C_gguf` `dp4a` + dense CUDA fast paths on `sm_89`/`sm_80`, and adds `BM=16` dense MMA + fused Triton MoE epilogues.
+- **December 21, 2026 · Mistral 5 Nano Preview (`mistral5` / `nemochonk`).**
+  Added serving for `mistralai/NemoChonk-Nano-95B-A7B-Preview` on Mistral's vLLM fork across
+  the official checkpoint, Chimachima/Dondon, and public GGUFs (validated on RTX PRO 6000 and
+  GH200), plus experimental multi-GPU (`tp > 1`), Ampere, B200/B300, and DGX Spark support
+  (CPU-tested only). [Mistral 5 guide](docs/mistral5.md) · [Serving settings](#mistral-5-nano-preview-mistral-vllm-fork)
+- **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`).**
+  Added TP4 serving for `DeepSeek-V4.1-Flash-1214` across Chimachima `ITQ-MoE`,
+  Dondon GGUFs, and Unsloth `UD-IQ1_S`/`UD-IQ1_M` with rank-local expert
+  sharding, zero-VRAM host Engram (`--ple`), CPU BF16 embeddings (UVA), numeric
+  `reasoning_effort`, and `deepseek_v41` reasoning/tool parsers. On
+  [4× RTX PRO 6000](speed.md#gpu-pro-6000-4), `UD-IQ1_S` reaches `71.5 tok/s`
+  at `c=1`, `725.3 tok/s` at `c=64`, and `1.82×` higher aggregate
+  generated-token throughput (`1.77×` wall-time speedup) than `llama-server` at
+  `c=32`. [Serving settings](#deepseek-v41-flash-1214-tp4-and-external-engram)
 - **December 14, 2026 · Serving plans (`--plan`), activation quantization (`--act`), unified `--consensus`, and native Windows support.**
   Added `--plan exact|balanced|fast|max-speed`, `--act auto|i8|fp8|none`,
   lossless MTP draft quantization, and automatic free-VRAM KV sizing across
@@ -50,6 +72,10 @@ inference, and exposes an OpenAI-compatible API.
   `1.6–3.1×` latency.
   [Consensus guide & results](consensus.md) ·
   [Release notes](docs/release-notes.md#december-6-2026)
+
+<details>
+<summary>Older updates (December 5, 2026 and earlier)</summary>
+
 - **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, native MTP, and Turing `sm_75`.**
   Added full `Qwen4-35B-A3B` (`qwen4exp`) serving across Blackwell (`sm_120`),
   Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable CPU
@@ -95,10 +121,6 @@ inference, and exposes an OpenAI-compatible API.
   `Q1_0_XS` keeps `84.8%` of layer visits in VRAM and reaches `25.5 / 26.7 tok/s`
   exact B=1 (`28.2 tok/s` coding with lossless `--dspark K=5`).
   [RTX 3050 results](speed.md#gpu-3050-1-model-inkling)
-
-<details>
-<summary>Older updates (December 2, 2026 and earlier)</summary>
-
 - **December 2, 2026 · Available on `main`.** Faster Inkling 2 Mini serving on
   Blackwell with CUDA MoE kernels for 21 formats, fused ITQ and NVFP4 experts,
   and faster dense projections, routing, and attention at higher batch sizes.
@@ -181,6 +203,8 @@ The GPU links open the corresponding results in the speed report.
 | **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · 2× RTX 5060 Ti (`PP=2`) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
 | **Gemma 4** | [unsloth/gemma-4-E4B-it-GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) (E2B/E4B PLE + KV-sharing) · [unsloth/gemma-4-26B-A4B-it-GGUF](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF) (MoE, UD-Q3_K_XL) · [unsloth/gemma-4-31B-it-GGUF](https://huggingface.co/unsloth/gemma-4-31B-it-GGUF) (31B dense) | GTX 1660 SUPER (`sm_75`, 6 GB) · 2× RTX 5060 Ti (`TP=2`, `sm_120`) |
 | **Nanbeige4.3-3B** | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (BF16, Q4_K_M) | [RTX 5090](speed.md#nanbeige43-3b) |
+| **DeepSeek-V4.1-Flash-1214** | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) (UD-IQ1_S, UD-IQ1_M) · Chimachima `ITQ-MoE` · Dondon GGUF | [4× RTX PRO 6000](speed.md#gpu-pro-6000-4) |
+| **Muse Glimmer 1.5 30B** | [kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF) (`Q3_K_S`) · [kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ) (`IQ2_M`) · Unsloth / `ggml-org` / `bartowski` / `ISTA-DASLab` GGUFs | RTX PRO 6000 (`262k`, DFlash-2) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
@@ -309,6 +333,68 @@ the box without `--ple`, and `--ple` / `KAILLM_QWEN4_PLE` overrides shard 2 if
 set. Reasoning (`--reasoning-parser qwen3`) and tool calling
 (`--enable-auto-tool-choice --tool-call-parser qwen3_xml`) are enabled by
 default for the GGUF's Qwen4 chat template.
+
+### DeepSeek-V4.1-Flash-1214 (TP4 and external Engram)
+
+`deepseek41` defaults to `--enable-prefix-caching` and
+`--max-num-batched-tokens 8192`. Pass `--ple` for split checkpoints that store
+the host-mmap `IQ4_NL` Engram table separately (omit `--ple` for Unsloth GGUFs
+that bundle `per_layer_token_embd.weight` in their final shard):
+
+```bash
+kaillm serve /path/to/model-00001-of-00003.gguf \
+  --ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+  --tensor-parallel-size 4 --max-model-len 393216 --max-num-seqs 64 \
+  --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41
+```
+
+Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
+`top_k=-1`, `min_p=0.0`.
+
+### Muse Glimmer 1.5 30B (GGUF, kaiPTQ ITQ, and DFlash-2)
+
+`muse-glimmer` checkpoints (`dondon` GGUF, `chimachima` `kaiPTQ` ITQ `V=2, t=10`,
+and public GGUFs) automatically keep `token_embd.weight` pinned in host RAM
+(`0 B` VRAM) and support optional BF16 DFlash-2 speculative decoding with
+[`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant):
+
+```bash
+kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
+  --tokenizer meta-models/Muse-Glimmer-1.5-30B \
+  --served-model-name meta-models/Muse-Glimmer-1.5-30B \
+  --max-model-len 262144 --kv-cache-dtype auto \
+  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+  --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15}' \
+  --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
+```
+
+See [docs/glimmer.md](docs/glimmer.md) for Dondon/Chimachima commands and sampling notes.
+
+### Mistral 5 Nano Preview (Mistral vLLM fork)
+
+Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs on
+Mistral's vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`) with
+`KAILLM_RUNTIME_FAMILY=mistral5` for the official checkpoint, or add
+`KAILLM_MISTRAL5_GGUF=1` (`--load-format mistral5_gguf --quantization mistral5_gguf`)
+for Chimachima/Dondon and public single/split `nemochonk` GGUFs:
+
+```bash
+export KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 PYTHONPATH=/path/to/kaillm-runtime
+python -m vllm.entrypoints.cli.main serve /path/to/serve-dir \
+  --served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --tokenizer-mode mistral --config-format mistral \
+  --load-format mistral5_gguf --quantization mistral5_gguf \
+  --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
+  --max-model-len 262144
+```
+
+**Validation status:** The official checkpoint on RTX PRO 6000 (`sm_120`, 262k
+context) and GGUF kernels on RTX PRO 6000 and GH200 (`sm_90`) are GPU-validated.
+Multi-GPU (`--tensor-parallel-size` / `--enable-expert-parallel`), Ampere
+(`sm_80`/`sm_86`), datacenter Blackwell (`sm_100`/`sm_103`), DGX Spark
+(`sm_121`), and full-size public `nemochonk` GGUF serving are **CPU-tested only
+and not yet GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for full
+setup, `make_serve_dir`, and architecture notes.
 
 ### Serving plans and dynamic activation quantization (`--plan`, `--act`)
 
