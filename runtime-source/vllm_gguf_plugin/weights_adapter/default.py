@@ -29,6 +29,37 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Architectures whose llama.cpp GGUF converter stores attn_q/attn_k in interleaved
+# (LLAMA_ROPE_TYPE_NORM, is_neox_style=False) order rather than HF NeoX half-split order.
+# Matches llama.cpp `llama_model_rope_type()` verbatim so vLLM's LlamaForCausalLM (and other
+# HF models that default to is_neox_style=True) apply the exact matching RoPE pairing.
+_GGUF_NORM_ROPE_ARCHS = frozenset({
+    "llama",
+    "llama4",
+    "mistral",
+    "mistral3",
+    "granite",
+    "granitemoe",
+    "granitemoehybrid",
+    "deepseek",
+    "deepseek2",
+    "command-r",
+    "cohere",
+    "cohere2",
+    "baichuan",
+    "internlm2",
+    "minicpm",
+    "olmo",
+    "arctic",
+    "smollm3",
+    "arcee",
+    "ernie4_5",
+    "ernie4_5_moe",
+    "bailingmoe",
+    "glm4",
+    "chatglm",
+})
+
 
 class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
     """Default adapter for GGUF models."""
@@ -319,6 +350,82 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             unquantized_modules=self.get_unquantized_modules(weight_type_map),
         )
         return self.load_spec
+
+    def prepare_model(self, model: torch.nn.Module) -> None:
+        """Match llama.cpp RoPE pairing (NORM vs NeoX) and `rope_freqs.weight` scaling."""
+        if not self.load_spec or not self.load_spec.weights_source:
+            return
+        first_shard = self.load_spec.weights_source[0]
+        try:
+            reader = gguf.GGUFReader(str(first_shard))
+        except Exception:
+            return
+        arch_field = reader.get_field("general.architecture")
+        arch = str(arch_field.contents()) if arch_field is not None else ""
+
+        rope_freqs = None
+        for tensor in reader.tensors:
+            if tensor.name == "rope_freqs.weight":
+                import numpy as np
+
+                arr = np.asarray(tensor.data, dtype=np.float32).reshape(-1)
+                if arr.size > 0 and not np.allclose(arr, 1.0):
+                    rope_freqs = torch.from_numpy(arr.copy()).to(dtype=torch.float64)
+                break
+
+        use_norm_rope = arch in _GGUF_NORM_ROPE_ARCHS
+        if not use_norm_rope and rope_freqs is None:
+            return
+
+        patched_neox: set[int] = set()
+        patched_cache: set[int] = set()
+        for mod in model.modules():
+            if not hasattr(mod, "cos_sin_cache"):
+                continue
+            mid = id(mod)
+            if use_norm_rope and hasattr(mod, "is_neox_style") and mid not in patched_neox:
+                mod.is_neox_style = False
+                patched_neox.add(mid)
+            if (
+                rope_freqs is not None
+                and mid not in patched_cache
+                and hasattr(mod, "base")
+                and hasattr(mod, "rotary_dim")
+                and not hasattr(mod, "short_factor")
+                and int(mod.rotary_dim) // 2 == int(rope_freqs.numel())
+                and mod.cos_sin_cache.ndim == 2
+                and int(mod.cos_sin_cache.shape[1]) == int(mod.rotary_dim)
+            ):
+                n_pos = int(mod.cos_sin_cache.shape[0])
+                inv_freq = 1.0 / (
+                    float(mod.base)
+                    ** (
+                        torch.arange(0, int(mod.rotary_dim), 2, dtype=torch.float64)
+                        / float(mod.rotary_dim)
+                    )
+                )
+                inv_freq = (inv_freq / rope_freqs).to(torch.float32)
+                t_pos = torch.arange(n_pos, dtype=torch.float32)
+                freqs = torch.einsum("i,j->ij", t_pos, inv_freq)
+                cache = torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(
+                    dtype=mod.cos_sin_cache.dtype,
+                    device=mod.cos_sin_cache.device,
+                )
+                mod.cos_sin_cache.copy_(cache)
+                patched_cache.add(mid)
+        if patched_neox:
+            logger.info(
+                "GGUF %s: switched %d RotaryEmbedding module(s) to interleaved RoPE (is_neox_style=False).",
+                arch,
+                len(patched_neox),
+            )
+        if patched_cache:
+            logger.info(
+                "GGUF %s: applied rope_freqs.weight (%d dims) to %d RotaryEmbedding cache(s).",
+                arch,
+                int(rope_freqs.numel()),
+                len(patched_cache),
+            )
 
     def prepare_weights(
         self,

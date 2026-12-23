@@ -535,12 +535,11 @@ class PackedGGUFLinear(torch.nn.Module):
                 return output if bias is None else output + bias
         # Universal native CUDA fallback for sm_80+ targets without a frozen catalog native_fused
         # library (e.g. RTX 40xx sm_89, A100 sm_80, H100 sm_90, Windows): avoids slow Triton
-        # _compact_gemv / _compact_gemm by dispatching to _C_gguf dp4a MMVQ (M<=2), in-register
+        # _compact_gemv / _compact_gemm by dispatching to _C_gguf dp4a MMVQ (M<=2..4), in-register
         # BF16 Tensor Core MMA (3<=M<deq_min), and chunked _C_gguf CUDA dequant + cuBLAS (M>=deq_min).
         if (
             rows > 0
             and self.shape[0] > 0
-            and not self.canonical_rounding
             and self.native_wire_padding.get("extra_resident_quant_bytes", 0) == 0
             and output_dtype in (self.dtype, torch.float32)
             and inputs.is_cuda
@@ -602,6 +601,35 @@ class PackedGGUFLinear(torch.nn.Module):
                 if y.dtype != output_dtype:
                     y = y.to(output_dtype)
                 output = y.reshape(*x.shape[:-1], self.shape[0])
+                return output if bias is None else output + bias
+            if (
+                rows > 8
+                and inputs.dtype in (torch.bfloat16, torch.float16)
+                and _ops._cuda_kernel_available("ggml_dequantize", self.weight_type)
+            ):
+                n_out, k_in = self.shape
+                if n_out >= 16384:
+                    y = torch.empty((rows, n_out), dtype=output_dtype, device=x.device)
+                    chunk = 8192
+                    for row0 in range(0, n_out, chunk):
+                        row1 = min(row0 + chunk, n_out)
+                        w_chunk = _ops.ggml_dequantize(
+                            self.weight[row0:row1].contiguous(),
+                            self.weight_type,
+                            row1 - row0,
+                            k_in,
+                            inputs.dtype,
+                        )
+                        part = torch.mm(inputs, w_chunk.T)
+                        y[:, row0:row1] = part if part.dtype == output_dtype else part.to(output_dtype)
+                else:
+                    w_deq = _ops.ggml_dequantize(
+                        self.weight, self.weight_type, n_out, k_in, inputs.dtype
+                    )
+                    y = torch.mm(inputs, w_deq.T)
+                    if y.dtype != output_dtype:
+                        y = y.to(output_dtype)
+                output = y.reshape(*x.shape[:-1], n_out)
                 return output if bias is None else output + bias
         output = torch.empty((rows, self.shape[0]), dtype=output_dtype, device=x.device)
         if rows and self.shape[0]:

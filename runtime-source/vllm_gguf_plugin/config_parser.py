@@ -77,7 +77,7 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     if not p.is_file() or (p.parent / "config.json").is_file():
         return None
     _ensure_transformers_gguf_available()
-    fingerprint = repr(("generic-gguf-v2", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
+    fingerprint = repr(("generic-gguf-v3", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     destination = root / "vllm-gguf-generic" / key
@@ -93,6 +93,10 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
         mt = getattr(cfg, "model_type", None)
         if mt and mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
             cfg.architectures = [MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[mt]]
+    try:
+        cfg = maybe_patch_hf_config_from_gguf(str(p), cfg)
+    except Exception:
+        pass
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(destination) + ".lock"):
         if (destination / "complete.json").is_file():

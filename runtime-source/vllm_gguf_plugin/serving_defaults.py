@@ -180,8 +180,20 @@ def inspect(model):
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         result["cudagraph_mode"] = "FULL_DECODE_ONLY"
         tpl = metadata.get("tokenizer.chat_template")
-        if isinstance(tpl, str) and "[TOOL_CALLS]" in tpl:
+        tpl_str = tpl if isinstance(tpl, str) else ""
+        model_name_low = str(metadata.get("general.name") or "").lower()
+        if "[TOOL_CALLS]" in tpl_str or (architecture == "llama" and "mistral" in model_name_low):
             result["mistral_tool_template"] = True
+        if architecture == "llama":
+            if result.get("mistral_tool_template"):
+                result["tool_parser_override"] = "mistral"
+            elif "<|python_tag|>" in tpl_str:
+                result["tool_parser_override"] = "llama3_json"
+            else:
+                # Llama3JsonToolParser requires '<|python_tag|>' in the tokenizer and
+                # raises TypeError during vLLM startup otherwise (e.g. non-Llama3 models
+                # that export general.architecture='llama').
+                result["tool_parser_override"] = False
         return result
     if architecture in ("qwen35", "qwen35moe"):
         layers = int(metadata.get(f"{architecture}.nextn_predict_layers", 0) or 0)

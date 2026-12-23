@@ -1105,11 +1105,13 @@ def evaluate_checkpoint_fit(
         )
 
     # Choose KV mode maximizing context up to desired_ctx (262k), preferring highest-precision KV that reaches it.
+    # Public / custom general HF GGUFs stay on exact BF16/FP16 KV ("auto") by default because uncalibrated
+    # fp8 KV (without per-head scaling factors) can degrade accuracy on arbitrary architectures.
     kv_candidates: list[tuple[str, float]] = [("auto", 1.0)]
     if entry.architecture == "qwen4exp":
         # Prefer BF16 if plenty of VRAM (>=11 GiB free for 262k+consensus), else k8v4, else tq4.
         kv_candidates = [("auto", 1.0), ("k8v4", _QWEN4_KV_FACTORS["k8v4"]), ("tq4", _QWEN4_KV_FACTORS["tq4"])]
-    elif hw.compute_capability in ("8.9", "9.0", "10.0", "12.0"):
+    elif entry.tier != "public" and hw.compute_capability in ("8.9", "9.0", "10.0", "12.0"):
         kv_candidates = [("auto", 1.0), ("fp8", 0.54)]
 
     chosen_mode = "auto"

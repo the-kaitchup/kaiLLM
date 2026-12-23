@@ -361,6 +361,71 @@ def maybe_patch_hf_config_from_gguf(
         text_config = hf_config.get_text_config()
         text_config.update({"tie_word_embeddings": not has_lm_head})
 
+    # Patch partial_rotary_factor and LongRoPE factors from GGUF metadata/tensors when
+    # transformers' generic GGUF config loader leaves them at defaults (e.g. Phi-4-mini
+    # needs partial_rotary_factor=0.75 and longrope short_factor/long_factor).
+    if check_gguf_file(model):
+        try:
+            import numpy as np
+
+            reader = gguf.GGUFReader(str(model))
+            arch_field = reader.get_field("general.architecture")
+            arch = str(arch_field.contents()) if arch_field is not None else ""
+            text_config = hf_config.get_text_config()
+            if arch:
+                rope_dim_f = reader.get_field(f"{arch}.rope.dimension_count")
+                key_len_f = reader.get_field(f"{arch}.attention.key_length")
+                head_dim = int(key_len_f.contents()) if key_len_f is not None else (
+                    getattr(text_config, "head_dim", None)
+                    or (
+                        getattr(text_config, "hidden_size", 0)
+                        // max(int(getattr(text_config, "num_attention_heads", 1) or 1), 1)
+                    )
+                )
+                rope_params = dict(getattr(text_config, "rope_parameters", None) or {})
+                changed_rope = False
+                if rope_dim_f is not None and head_dim and head_dim > 0:
+                    rope_dim = int(rope_dim_f.contents())
+                    if 0 < rope_dim < head_dim:
+                        prf = round(rope_dim / float(head_dim), 6)
+                        if getattr(text_config, "partial_rotary_factor", 1.0) != prf or rope_params.get("partial_rotary_factor") != prf:
+                            text_config.update({"partial_rotary_factor": prf})
+                            rope_params["partial_rotary_factor"] = prf
+                            changed_rope = True
+
+                long_t = None
+                short_t = None
+                for t in reader.tensors:
+                    if t.name == "rope_factors_long.weight":
+                        long_t = t
+                    elif t.name == "rope_factors_short.weight":
+                        short_t = t
+                if long_t is not None and rope_params.get("rope_type", "default") in ("default", None):
+                    long_f = np.asarray(long_t.data, dtype=np.float32).reshape(-1).tolist()
+                    short_f = (
+                        np.asarray(short_t.data, dtype=np.float32).reshape(-1).tolist()
+                        if short_t is not None
+                        else [1.0] * len(long_f)
+                    )
+                    orig_ctx_f = reader.get_field(f"{arch}.rope.scaling.original_context_length")
+                    orig_ctx = int(orig_ctx_f.contents()) if orig_ctx_f is not None else int(
+                        getattr(text_config, "original_max_position_embeddings", 4096) or 4096
+                    )
+                    rope_theta_f = reader.get_field(f"{arch}.rope.freq_base")
+                    if rope_theta_f is not None and "rope_theta" not in rope_params:
+                        rope_params["rope_theta"] = float(rope_theta_f.contents())
+                    rope_params["rope_type"] = "longrope"
+                    rope_params["short_factor"] = short_f
+                    rope_params["long_factor"] = long_f
+                    rope_params["original_max_position_embeddings"] = orig_ctx
+                    text_config.update({"original_max_position_embeddings": orig_ctx})
+                    changed_rope = True
+
+                if changed_rope:
+                    text_config.update({"rope_parameters": rope_params})
+        except Exception as exc:
+            logger.debug("Optional GGUF RoPE config patch skipped for %s: %s", model, exc)
+
     # Patch multimodal config for Gemma3 if mmproj.gguf exists (Qwen4-VL builds
     # its multimodal config directly in `qwen4_metadata.prepare_qwen4_metadata`).
     if hf_config.model_type in ("gemma3", "gemma3_text"):

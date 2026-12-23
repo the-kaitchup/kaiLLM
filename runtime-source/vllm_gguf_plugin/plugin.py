@@ -94,6 +94,11 @@ def _patch_engine_args() -> None:
 
                     metadata_path = prepare_gemma4_metadata(gguf_model)
                     metadata_family = "Gemma4"
+                if metadata_path is None and arch in (None, "glm4"):
+                    from .glm4_metadata import prepare_glm4_metadata
+
+                    metadata_path = prepare_glm4_metadata(gguf_model)
+                    metadata_family = "GLM4"
                 if metadata_path is None and arch in (None, "lfm3"):
                     from .lfm3_metadata import prepare_lfm3_metadata
 

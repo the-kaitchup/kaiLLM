@@ -263,15 +263,17 @@ def chat_options(args, family, forwarded):
     nanbeige_chat = (arch == "nanbeige"
                      and args.tokenizer is None
                      and "--chat-template" not in overrides)
+    tool_parser_override = family.get("tool_parser_override")
     std_chat = (arch in _STD_TOOL_PARSERS
                 and args.tokenizer is None
                 and "--chat-template" not in overrides)
+    std_tool_chat = std_chat and (tool_parser_override is not False)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or std_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or std_tool_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
         if lfm3_chat or qwen4_chat or nanbeige_chat:
@@ -294,8 +296,10 @@ def chat_options(args, family, forwarded):
             tool_parser = "qwen3_xml"
         elif inkling_chat:
             tool_parser = "inkling"
-        elif std_chat:
-            if arch == "llama" and family.get("mistral_tool_template"):
+        elif std_tool_chat:
+            if isinstance(tool_parser_override, str):
+                tool_parser = tool_parser_override
+            elif arch == "llama" and family.get("mistral_tool_template"):
                 tool_parser = "mistral"
             else:
                 tool_parser = _STD_TOOL_PARSERS[arch]
