@@ -42,6 +42,16 @@ class CheckoutInstallTests(unittest.TestCase):
                                  side_effect=lambda python, log: self.extension_builds.append((python, log)))
         extension.start()
         self.addCleanup(extension.stop)
+        self.mma_prebuilds = []
+        mma = patch.object(install_checkout, "prebuild_gguf_mma",
+                           side_effect=lambda python, log: self.mma_prebuilds.append((python, log)))
+        mma.start()
+        self.addCleanup(mma.stop)
+        self.fi_installs = []
+        fi = patch.object(install_checkout, "install_flashinfer_cache",
+                          side_effect=lambda python, log: self.fi_installs.append((python, log)))
+        fi.start()
+        self.addCleanup(fi.stop)
 
     def pinned_dependencies(self, *, archive, prefix, bin_dir):
         """Create an offline, standard-library substitute for the pinned venv."""
@@ -87,6 +97,49 @@ class CheckoutInstallTests(unittest.TestCase):
         self.assertTrue(version.endswith(f"(checkout {revision[:12]})"), version)
         # once per run, with the installed interpreter, also when the prefix is already complete
         self.assertEqual(self.extension_builds, [(interpreter, self.calls[0] / "gguf-extension-build.log")] * 2)
+        self.assertEqual(self.mma_prebuilds, [(interpreter, self.calls[0] / "gguf-mma-prebuild.log")] * 2)
+
+    def test_prunes_owned_stale_checkouts_only_after_publish_and_respects_opt_out(self):
+        old_owned = self.base / ("a" * 64)
+        (old_owned / "venv").mkdir(parents=True)
+        (old_owned / install_checkout.OWNER).write_text("a" * 64 + "\n")
+        (old_owned / "venv/dummy.bin").write_bytes(b"x" * 2048)
+
+        unmanaged_hex = self.base / ("b" * 64)
+        unmanaged_hex.mkdir(parents=True)
+        (unmanaged_hex / "keep.txt").write_text("not owned\n")
+
+        wrong_marker = self.base / ("c" * 64)
+        wrong_marker.mkdir(parents=True)
+        (wrong_marker / install_checkout.OWNER).write_text("d" * 64 + "\n")
+
+        non_hex = self.base / "custom-dir"
+        non_hex.mkdir(parents=True)
+
+        # Failed validate() must NOT prune old owned checkouts.
+        with patch.object(install_checkout, "install_release", self.pinned_dependencies):
+            with patch.object(install_checkout, "validate", side_effect=OSError("boom")):
+                with self.assertRaisesRegex(OSError, "boom"):
+                    self.install()
+        self.assertTrue(old_owned.is_dir())
+
+        # Opt-out env var preserves old owned checkouts even after successful publish.
+        with (
+            patch.dict(os.environ, {"KAILLM_KEEP_OLD_CHECKOUTS": "1"}),
+            patch.object(install_checkout, "install_release", self.pinned_dependencies),
+        ):
+            _, revision = self.install()
+        self.assertTrue(old_owned.is_dir())
+        self.assertTrue((self.base / revision).is_dir())
+
+        # Default successful install prunes ONLY old owned 64-hex checkouts.
+        with patch.object(install_checkout, "install_release", self.pinned_dependencies):
+            _, revision = self.install()
+        self.assertFalse(old_owned.exists())
+        self.assertTrue((self.base / revision).is_dir())
+        self.assertTrue(unmanaged_hex.is_dir())
+        self.assertTrue(wrong_marker.is_dir())
+        self.assertTrue(non_hex.is_dir())
 
     def test_failed_smoke_keeps_previous_launcher_and_retries_in_place(self):
         with patch.object(install_checkout, "install_release", self.pinned_dependencies):
@@ -135,6 +188,44 @@ class CheckoutInstallTests(unittest.TestCase):
             install_release.install(archive=archive, prefix=self.base, bin_dir=self.root / "private-bin")
         self.assertTrue(extract.call_args.args[1].is_relative_to(cache / "kaillm"))
         self.assertEqual(run.call_args.kwargs["env"]["KAILLM_BIN_DIR"], str(self.root / "private-bin"))
+
+
+class PruneStalePrefixesTests(unittest.TestCase):
+    """Cross-architecture unit tests for `prune_stale_prefixes` (runs on both x86_64 and aarch64)."""
+
+    def test_prunes_only_owned_superseded_revisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            keep = "1" * 64
+            stale = "2" * 64
+            unmanaged = "3" * 64
+            mismatch = "4" * 64
+            for rev, marker in ((keep, keep), (stale, stale), (mismatch, "9" * 64)):
+                d = base / rev
+                d.mkdir()
+                (d / install_checkout.OWNER).write_text(marker + "\n")
+                (d / "payload.bin").write_bytes(b"0" * 4096)
+            (base / unmanaged).mkdir()
+            (base / "unrelated").mkdir()
+            sym = base / ("5" * 64)
+            sym.symlink_to(base / "unrelated")
+
+            lines = []
+            with patch.dict(os.environ, {"KAILLM_KEEP_OLD_CHECKOUTS": "1"}):
+                self.assertEqual(install_checkout.prune_stale_prefixes(base, keep, out=lines.append), [])
+            self.assertTrue((base / stale).is_dir())
+
+            env = {k: v for k, v in os.environ.items() if k != "KAILLM_KEEP_OLD_CHECKOUTS"}
+            with patch.dict(os.environ, env, clear=True):
+                removed = install_checkout.prune_stale_prefixes(base, keep, out=lines.append)
+            self.assertEqual(removed, [base / stale])
+            self.assertFalse((base / stale).exists())
+            self.assertTrue((base / keep).is_dir())
+            self.assertTrue((base / unmanaged).is_dir())
+            self.assertTrue((base / mismatch).is_dir())
+            self.assertTrue((base / "unrelated").is_dir())
+            self.assertTrue(sym.is_symlink())
+            self.assertTrue(any("Pruned 1 old checkout environment" in ln for ln in lines), lines)
 
 
 if __name__ == "__main__":

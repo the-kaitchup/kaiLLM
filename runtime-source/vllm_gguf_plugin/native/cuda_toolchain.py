@@ -108,7 +108,15 @@ def dependency_identity(nvcc, include, work):
     )
     if not files:
         raise RuntimeError("CUDA dependency probe returned no readable headers")
-    identities = {path: digest(path) for path in files}
+    include_root = Path(include).resolve()
+    identities = {}
+    for path in files:
+        resolved = Path(path)
+        if resolved.is_relative_to(include_root):
+            key_path = "$CUDA_INCLUDE/" + resolved.relative_to(include_root).as_posix()
+        else:
+            key_path = path
+        identities[key_path] = digest(path)
     aggregate = hashlib.sha256(
         json.dumps(identities, sort_keys=True).encode()
     ).hexdigest()

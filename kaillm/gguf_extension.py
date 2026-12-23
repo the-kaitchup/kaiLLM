@@ -16,6 +16,7 @@ Any failure leaves the Triton paths in place and never fails the installation.
 """
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -91,6 +92,27 @@ import vllm_gguf_plugin._C_gguf as extension
 namespace = torch.ops._C_gguf
 print(json.dumps({"module": extension.__file__, "ops": {op: hasattr(namespace, op) for op in sys.argv[2:]}}))
 """
+
+PREBUILD_MMA_WORKER = """\
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from vllm_gguf_plugin.quantization.yaqa_cuda import build_cuda_library
+
+source = Path(sys.argv[2])
+contract = sys.argv[3]
+stem = sys.argv[4]
+arch = sys.argv[5]
+t0 = time.monotonic()
+ident = build_cuda_library(source, contract, stem, architecture=arch)
+elapsed = round(time.monotonic() - t0, 2)
+print(json.dumps({"library": ident["library"], "library_sha256": ident.get("library_sha256", ""), "seconds": elapsed}))
+"""
+
+MMA_SUPPORTED_CAPS = frozenset(((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)))
 
 
 def payload_root():
@@ -443,6 +465,163 @@ def build(*, payload=None, log=None, force=False, device="0", capability=None, o
             stream.close()
 
 
+def gpu_capabilities():
+    """Return sorted unique compute capabilities across all host NVIDIA GPUs without initializing CUDA."""
+    override = os.environ.get("KAILLM_CUDA_CAPABILITY", "").strip()
+    if override:
+        return sorted({c.strip() for c in override.split(",") if c.strip()})
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({line.strip() for line in completed.stdout.splitlines() if line.strip()})
+
+
+def mma_source_and_contract(payload=None):
+    """Read `(SOURCE_MMA, BUILD_CONTRACT_MMA)` from `iq_cuda.py` via AST (no torch/triton import)."""
+    plugin = plugin_directory(payload)
+    source = plugin / "native/kernels/gguf_mma_moe.cu"
+    iq_cuda = plugin / "inkling/iq_cuda.py"
+    if not source.is_file() or not iq_cuda.is_file():
+        return None, None
+    tree = ast.parse(iq_cuda.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "BUILD_CONTRACT_MMA":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return source, node.value.value
+    return None, None
+
+
+def _parse_cap_tuple(capability):
+    parts = str(capability or "").strip().split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError:
+        return None
+
+
+def prebuild_mma(*, payload=None, log=None, capability=None, out=print):
+    """Precompile `gguf_mma_moe.cu` into the persistent CUDA library cache for local sm_80+ GPUs.
+
+    Matches the exact `CUDA_HOME` and host-compiler selection used by `kaillm serve` so the first
+    server launch hits the persistent cache in <1 s instead of stalling 2-3 minutes on nvcc.
+    Best effort: returns 0 on success/skip, WARNED on failure (warning already printed).
+    """
+    if os.environ.get("KAILLM_SKIP_KERNEL_PREBUILD", "").strip().lower() in ("1", "true", "yes", "on"):
+        out("GGUF MMA kernels: skipped (KAILLM_SKIP_KERNEL_PREBUILD=1).")
+        return 0
+    payload = Path(payload or payload_root())
+    raw_caps = [capability] if capability else gpu_capabilities()
+    targets = sorted({
+        cap_t for cap in raw_caps
+        if (cap_t := _parse_cap_tuple(cap)) is not None and cap_t in MMA_SUPPORTED_CAPS
+    })
+    if not targets:
+        if raw_caps:
+            out(f"GGUF MMA kernels: not used on compute capability {','.join(raw_caps)}.")
+        else:
+            out("GGUF MMA kernels: skipped (no NVIDIA GPU detected).")
+        return 0
+    source, contract = mma_source_and_contract(payload)
+    if source is None or contract is None:
+        out("GGUF MMA kernels: source not present in runtime payload; skipping prebuild.")
+        return 0
+    configured_home = os.environ.get("CUDA_HOME") or (os.environ.get("CUDA_PATH") if IS_WINDOWS else None)
+    nvcc_exe = "nvcc.exe" if IS_WINDOWS else "nvcc"
+    cuda_home = None
+    if configured_home and (Path(configured_home) / "bin" / nvcc_exe).is_file():
+        cuda_home = Path(configured_home).absolute()
+    if cuda_home is None:
+        cuda_home = venv_cuda_home()
+    if cuda_home is None:
+        found = find_nvcc()
+        if found:
+            cuda_home = Path(found).resolve().parents[1]
+    if cuda_home is None:
+        out("Warning: nvcc not found; skipping GGUF MMA kernel prebuild (first startup will compile on demand).")
+        return WARNED
+
+    logfile = Path(log) if log else None
+    stream = logfile.open("a", encoding="utf-8") if logfile else None
+
+    def record(text):
+        out(text)
+        if stream:
+            stream.write(text + "\n")
+            stream.flush()
+
+    try:
+        environment = dict(os.environ)
+        environment.pop("PYTHONPATH", None)
+        from .cuda_host_compiler import check_host_compiler
+
+        compiler = check_host_compiler(environment, cuda_home=str(cuda_home))
+        if compiler is not None:
+            if compiler["status"] in ("needs_compatible_gcc", "needs_msvc"):
+                raise BuildError(compiler["message"])
+            environment.update(compiler["environment"])
+        cuda_home_str = str(cuda_home.absolute())
+        environment["CUDA_HOME"] = cuda_home_str
+        environment["PATH"] = os.pathsep.join((
+            str(cuda_home / "bin"),
+            str(Path(sys.executable).parent),
+            environment.get("PATH", os.defpath),
+        ))
+        if IS_WINDOWS:
+            environment.setdefault("CUDA_PATH", cuda_home_str)
+        else:
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+                filter(None, (environment.get("LD_LIBRARY_PATH"), str(cuda_home / "lib")))
+            )
+        assets = payload / "runtime-native-cache/native-assets.json"
+        if assets.is_file():
+            environment["KAILLM_NATIVE_ASSETS"] = str(assets)
+
+        for major, minor in targets:
+            arch_label = f"sm_{major}{minor}"
+            arch_arg = f"{major}.{minor}"
+            record(f"GGUF MMA kernels ({arch_label}): checking/prebuilding {source.name}...")
+            completed = subprocess.run(
+                [sys.executable, "-I", "-c", PREBUILD_MMA_WORKER, str(payload), str(source), contract, "gguf_mma_moe", arch_arg],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=1800,
+            )
+            if completed.returncode != 0:
+                for line in (completed.stdout + "\n" + completed.stderr).splitlines()[-25:]:
+                    if line.strip():
+                        record("    " + line)
+                raise BuildError(f"prebuild exited with status {completed.returncode} for {arch_label}")
+            lines = [ln.strip() for ln in completed.stdout.splitlines() if ln.strip()]
+            report = json.loads(lines[-1])
+            secs = float(report.get("seconds", 0.0))
+            lib_path = report.get("library", "")
+            if secs < 2.0:
+                record(f"GGUF MMA kernels ({arch_label}): cached ({Path(lib_path).name}, {secs:.1f}s).")
+            else:
+                record(f"GGUF MMA kernels ({arch_label}): prebuilt in {secs:.0f}s ({lib_path}).")
+        return 0
+    except (BuildError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        record(
+            f"Warning: GGUF MMA kernel prebuild failed ({error}); first startup will compile on demand."
+            + (f" Details: {logfile}" if logfile else "")
+        )
+        return WARNED
+    finally:
+        if stream:
+            stream.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m kaillm.gguf_extension", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -451,12 +630,17 @@ def main(argv=None):
     make.add_argument("--force", action="store_true", help="Rebuild even when the installed extension is current")
     make.add_argument("--device", default="0")
     make.add_argument("--compute-capability", help="Target CUDA compute capability for GPU-less builds (e.g. 8.6)")
+    mma = commands.add_parser("prebuild-mma", help="Precompile gguf_mma_moe.cu into the persistent CUDA cache for sm_80+ GPUs")
+    mma.add_argument("--log", type=Path, help="Append prebuild output to this file")
+    mma.add_argument("--compute-capability", help="Target CUDA compute capability override (e.g. 12.0)")
     show = commands.add_parser("status", help="Print the extension status for this GPU")
     show.add_argument("--device", default="0")
     show.add_argument("--compute-capability", help="Target CUDA compute capability override (e.g. 8.6)")
     args = parser.parse_args(argv)
     if args.command == "build":
         return build(log=args.log, force=args.force, device=args.device, capability=args.compute_capability)
+    if args.command == "prebuild-mma":
+        return prebuild_mma(log=args.log, capability=args.compute_capability)
     print(json.dumps(status(args.compute_capability or gpu_capability(args.device)), indent=2))
     return 0
 

@@ -27,6 +27,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 OWNER = ".kaillm-checkout"
 READY = ".kaillm-checkout-ready"
 STAMP = "checkout-source.sha256"
+REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def sha256(content):
@@ -222,6 +223,94 @@ def install_flashinfer_cache(python, log):
     return status == 0
 
 
+def prebuild_gguf_mma(python, log):
+    """Precompile the shared sm_80+ GGUF Tensor Core MMA kernel library (`gguf_mma_moe.cu`)
+    into the persistent user cache during installation so the first `kaillm serve` does not stall
+    for 2-3 minutes on nvcc. Best effort: any failure falls back to on-demand compilation."""
+    warned = 3
+    try:
+        completed = subprocess.run(
+            [str(python), "-IBu", "-m", "kaillm.gguf_extension", "prebuild-mma", "--log", str(log)],
+            stdin=subprocess.DEVNULL,
+            timeout=1800,
+        )
+        status = completed.returncode
+    except (OSError, subprocess.SubprocessError) as error:
+        status = error
+    if status not in (0, warned):
+        print(f"Warning: GGUF MMA kernel prebuild was skipped ({status}); first startup will compile on demand. "
+              f"Details: {log}", flush=True)
+    return status == 0
+
+
+def _dir_size_bytes(path):
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _format_bytes(nbytes):
+    gib = 1024 ** 3
+    mib = 1024 ** 2
+    if nbytes >= gib // 10:
+        return f"{nbytes / gib:.1f} GiB"
+    if nbytes >= mib // 10:
+        return f"{nbytes / mib:.1f} MiB"
+    return f"{max(1, nbytes // 1024)} KiB"
+
+
+def prune_stale_prefixes(base, keep_revision, *, out=print):
+    """Remove superseded kaiLLM checkout environments under `base` after the new launcher is published.
+
+    Only directories whose name is a 64-hex checkout revision AND whose `.kaillm-checkout` ownership
+    marker matches that exact revision are touched. Set `KAILLM_KEEP_OLD_CHECKOUTS=1` to disable.
+    """
+    if os.environ.get("KAILLM_KEEP_OLD_CHECKOUTS", "").strip().lower() in ("1", "true", "yes", "on"):
+        return []
+    removed = []
+    freed_bytes = 0
+    try:
+        entries = sorted(Path(base).iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if name == keep_revision or not REVISION_RE.fullmatch(name):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            if not owns_prefix(entry, OWNER, name):
+                continue
+        except OSError:
+            continue
+        size = _dir_size_bytes(entry)
+        shutil.rmtree(entry, ignore_errors=True)
+        if not entry.exists():
+            removed.append(entry)
+            freed_bytes += size
+    if removed:
+        noun = "environment" if len(removed) == 1 else "environments"
+        out(f"Pruned {len(removed)} old checkout {noun} (~{_format_bytes(freed_bytes)} freed).")
+    return removed
+
+
 def publish(python, launcher, target):
     command = (
         "from pathlib import Path; import sys; "
@@ -259,10 +348,12 @@ def install(project=PROJECT, archive=None, prefix=None):
         validate(python, package, revision)
         if not ready:
             atomic_write(destination / READY, (revision + "\n").encode())
-        # Every run checks both: a GPU added later, an interrupted build or new sources rebuild/fetch them.
+        # Every run checks all three: a GPU added later, an interrupted build or new sources rebuild/fetch them.
         install_flashinfer_cache(python, destination / "flashinfer-cache-install.log")
         build_gguf_extension(python, destination / "gguf-extension-build.log")
+        prebuild_gguf_mma(python, destination / "gguf-mma-prebuild.log")
         publish(python, launcher, destination / "venv/bin/kaillm")
+        prune_stale_prefixes(base, revision)
     return launcher, revision
 
 

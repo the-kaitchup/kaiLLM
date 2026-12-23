@@ -73,16 +73,37 @@ def build_cuda_library(source, contract, stem, architecture=None):
 
     compatibility = select_cuda_headers(str(nvcc), str(cuda_home))
     version = subprocess.check_output([nvcc, "--version"], text=True).strip()
-    identity = dict(
-        contract=contract.replace("sm86-", target["target"].replace("_", "") + "-", 1),
+    compiler_sha256 = _sha256(nvcc)
+    effective_contract = contract.replace("sm86-", target["target"].replace("_", "") + "-", 1)
+    comp_inputs = compatibility.get("inputs", {}).get("compiler", {})
+    portable_compat = {
+        "contract": compatibility["identity"].get("contract"),
+        "strategy": compatibility["identity"].get("strategy"),
+        "headers_sha256": compatibility["identity"].get("headers_sha256"),
+        "patched_math_sha256": compatibility["identity"].get("patched_math_sha256"),
+        "host_compilers": comp_inputs.get("host_compilers"),
+        "flags_environment": comp_inputs.get("flags_environment"),
+    }
+    cache_identity = dict(
+        contract=effective_contract,
         architecture=target,
         source_sha256=_sha256(source),
-        compiler=str(Path(nvcc).resolve()),
+        compiler_sha256=compiler_sha256,
         compiler_version=version,
-        host_header_compatibility=compatibility["identity"],
+        host_header_compatibility=portable_compat,
         platform="win32" if IS_WINDOWS else "linux",
     )
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps(cache_identity, sort_keys=True).encode()).hexdigest()
+    identity = dict(
+        contract=effective_contract,
+        architecture=target,
+        source_sha256=cache_identity["source_sha256"],
+        compiler=str(Path(nvcc).resolve()),
+        compiler_sha256=compiler_sha256,
+        compiler_version=version,
+        host_header_compatibility=compatibility["identity"],
+        platform=cache_identity["platform"],
+    )
     root = _cache_root()
     cache = root / "vllm_gguf_plugin/yaqa_cuda" / key
     cache.mkdir(parents=True, exist_ok=True)
@@ -136,10 +157,11 @@ def build_cuda_library(source, contract, stem, architecture=None):
                     if runtime is None:
                         raise RuntimeError("CUDA runtime library was not found")
                     link = cache / "libcudart.so"
-                    if not link.exists():
-                        # Keep the valid SDK pathname: executable-backed mounts can
-                        # resolve a readable library to a non-addressable /memfd name.
-                        link.symlink_to(runtime.absolute())
+                    if link.is_symlink() or link.exists():
+                        link.unlink(missing_ok=True)
+                    # Keep the valid SDK pathname: executable-backed mounts can
+                    # resolve a readable library to a non-addressable /memfd name.
+                    link.symlink_to(runtime.absolute())
                     temporary = cache / f".library-{os.getpid()}.so"
                     command = [
                         nvcc,
