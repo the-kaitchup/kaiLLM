@@ -108,18 +108,13 @@ def _fused_moe_gguf(
                 from ..inkling.moe_triton import fused_moe_weighted_sum_f32
                 fused_moe_weighted_sum_f32(
                     y2, topk_weights, topk_ids, out_hidden_states,
-                    check_negative_ids=has_dynamic_prune,
+                    check_negative_ids=True,
                 )
                 return out_hidden_states
             out = y2.to(x.dtype) if y2.dtype != x.dtype else y2
             out_3d = out.reshape(num_tokens, top_k, w2.shape[1])
             w_3d = topk_weights.view(num_tokens, top_k, 1).to(x.dtype)
-            if has_dynamic_prune:
-                # Skipped experts (id < 0) leave uninitialized rows in `out`; mask before mul
-                # so IEEE NaN * 0.0 can never poison `moe_sum`.
-                out_3d = torch.where(topk_ids.view(num_tokens, top_k, 1) >= 0, out_3d * w_3d, 0)
-            else:
-                out_3d = out_3d.mul_(w_3d)
+            out_3d = torch.where(topk_ids.view(num_tokens, top_k, 1) >= 0, out_3d * w_3d, 0)
             ops.moe_sum(out_3d, out_hidden_states)
             return out_hidden_states
     if (

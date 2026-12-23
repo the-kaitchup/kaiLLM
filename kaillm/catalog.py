@@ -226,7 +226,7 @@ def _qwen4_chimachima(
         disk_bytes=int((gpu_gb + engram_gb) * _GB),
         native_context_len=262_144,
         supported_capabilities=_QWEN4_CAPS,
-        optimized_gpus=("GTX 1660 SUPER", "RTX 2060", "RTX 3090", "RTX 5090", "RTX PRO 6000"),
+        optimized_gpus=("GTX 1660 SUPER", "RTX 2060", "RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
         has_embedded_mtp=False,
         supports_cpu_expert_offload=cpu_offload,
         cpu_offload_resident_bytes=int(3.5 * _GIB) if cpu_offload else 0,
@@ -258,7 +258,7 @@ def _qwen4_dondon(quant: str, gpu_gb: float, engram_gb: float = 11.52, *, cpu_of
         disk_bytes=int((gpu_gb + engram_gb) * _GB),
         native_context_len=262_144,
         supported_capabilities=_QWEN4_CAPS,
-        optimized_gpus=("GTX 1660 SUPER", "RTX 2060", "RTX 3090", "RTX 5090", "RTX PRO 6000"),
+        optimized_gpus=("GTX 1660 SUPER", "RTX 2060", "RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
         has_embedded_mtp=False,
         supports_cpu_expert_offload=cpu_offload,
         cpu_offload_resident_bytes=int(3.5 * _GIB) if cpu_offload else 0,
@@ -289,7 +289,7 @@ def _qwen4_gsqrco(quant: str, gpu_gb: float) -> CheckpointEntry:
         disk_bytes=int((gpu_gb + engram_gb) * _GB),
         native_context_len=262_144,
         supported_capabilities=_QWEN4_CAPS,
-        optimized_gpus=("RTX 3090", "RTX 5090", "RTX PRO 6000"),
+        optimized_gpus=("RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
         has_embedded_mtp=True,
         companion_ple=CompanionFile(
             repo_id="unsloth/Qwen4-35B-A3B-GGUF",
@@ -325,7 +325,7 @@ def _qwen4_unsloth(quant: str, gpu_gb: float, engram_gb: float = 11.52) -> Check
         disk_bytes=int((gpu_gb + engram_gb) * _GB),
         native_context_len=262_144,
         supported_capabilities=_QWEN4_CAPS,
-        optimized_gpus=("RTX 3090", "RTX 5090", "RTX PRO 6000"),
+        optimized_gpus=("RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
         has_embedded_mtp=True,
         companion_drafter=CompanionFile(
             repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
@@ -572,7 +572,7 @@ MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
         disk_bytes=int(8.65 * _GB),
         native_context_len=262_144,
         supported_capabilities=_QWEN35_ITQ_CAPS,
-        optimized_gpus=("RTX 3090", "RTX 5090", "RTX PRO 6000"),
+        optimized_gpus=("RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
     ),
     CheckpointEntry(
         id="daisyrose-chimachima-q2_k_xxs",
@@ -1306,5 +1306,5 @@ def gpu_match_badge(entry: CheckpointEntry, hw: HardwareProfile) -> str:
             return f"Optimized for {hw.matched_gpu_profile}"
         return f"Nearest optimized: {hw.matched_gpu_profile}"
     if entry.optimized_gpus:
-        return f"Compatible (nearest: {entry.optimized_gpus[0]})"
+        return f"Compatible (nearest: {hw.matched_gpu_profile})"
     return "Compatible"

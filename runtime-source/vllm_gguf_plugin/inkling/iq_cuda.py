@@ -889,7 +889,10 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         ):
             from .. import ops
             if ops._cuda_kernel_available("ggml_moe_a8_vec", qt):
-                ids_dp = (ids if shared else ids.reshape(-1, 1)).to(torch.int32).contiguous()
+                # vLLM CUDA-graph profiling / dummy runs can pass topk_ids=-1 (masked tokens).
+                # Clamp into [0, E-1] without host sync so _C_gguf never reads before w.data_ptr();
+                # fused_moe_weighted_sum_f32 masks negative topk_ids to 0.0.
+                ids_dp = (ids if shared else ids.reshape(-1, 1)).to(torch.int32).clamp(0, max(E - 1, 0)).contiguous()
                 return ops.ggml_moe_a8_vec(xin, w, ids_dp, k if shared else 1, qt, rows, T if shared else R)
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         y = out if out is not None else torch.empty((R, rows), dtype=torch.float32, device=dev)

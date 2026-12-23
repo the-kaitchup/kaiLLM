@@ -41,7 +41,7 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
 
-  if (row >= nrows) {
+  if (row >= nrows || expert < 0) {
     return;
   }
 
@@ -51,7 +51,8 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   // partial sum for each thread
   float tmp = 0.0f;
 
-  const block_q_t* x = ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
+  const block_q_t* x = ((const block_q_t*)vx) +
+      (size_t)expert * (size_t)nrows * (size_t)blocks_per_row;
   const block_q8_1* y =
       (const block_q8_1*)(((const int*)vy) + token * token_stride);
 
@@ -96,7 +97,7 @@ static __global__ void moe_vec_q_multi(const void* __restrict__ vx,
   const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * ROWS;
   const auto token = blockIdx.z / topk;
   const auto expert = (topk_ids)[blockIdx.z];
-  if (row0 >= nrows) {
+  if (row0 >= nrows || expert < 0) {
     return;
   }
   const int blocks_per_row = ncols / qk;
@@ -104,7 +105,8 @@ static __global__ void moe_vec_q_multi(const void* __restrict__ vx,
   float tmp[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) tmp[r] = 0.0f;
-  const block_q_t* x = ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
+  const block_q_t* x = ((const block_q_t*)vx) +
+      (size_t)expert * (size_t)nrows * (size_t)blocks_per_row;
   const block_q8_1* y = (const block_q8_1*)(((const int*)vy) + token * token_stride);
   for (auto i = threadIdx.x / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
     const int iby = i * (qk / QK8_1);

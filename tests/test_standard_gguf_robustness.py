@@ -216,6 +216,15 @@ class StandardGGUFRobustnessTests(unittest.TestCase):
         snippet = compact_src[idx : idx + 600]
         self.assertNotIn("not self.canonical_rounding", snippet)
 
+    def test_dp4a_moe_guards_negative_dummy_expert_ids(self) -> None:
+        moe_vec = (RUNTIME_ROOT / "vllm_gguf_plugin" / "csrc" / "gguf" / "moe_vec.cuh").read_text(encoding="utf-8")
+        self.assertIn("expert < 0", moe_vec)
+        self.assertIn("(size_t)expert", moe_vec)
+        iq_cuda = (RUNTIME_ROOT / "vllm_gguf_plugin" / "inkling" / "iq_cuda.py").read_text(encoding="utf-8")
+        self.assertIn("clamp(0, max(E - 1, 0))", iq_cuda)
+        fused_moe = (RUNTIME_ROOT / "vllm_gguf_plugin" / "quantization" / "fused_moe.py").read_text(encoding="utf-8")
+        self.assertIn("check_negative_ids=True", fused_moe)
+
 
 if __name__ == "__main__":
     unittest.main()
