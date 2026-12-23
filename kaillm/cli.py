@@ -341,6 +341,17 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
         hkv = _first_int(md, "nanbeige.attention.head_count_kv", 8)
         hd = _first_int(md, "nanbeige.attention.key_length", 128)
         per_token = int(n_layers * 2 * hkv * hd * 2 * 1.05)
+    elif arch == "muse-glimmer":
+        # Hybrid 3:1 SWA-2048 / full-attention iRoPE (13 full-attn layers, 2 KV heads, 128 head_dim).
+        n_layers = _first_int(md, "muse-glimmer.block_count", 52)
+        pattern = md.get("muse-glimmer.attention.sliding_window_pattern")
+        if isinstance(pattern, list) and len(pattern) == n_layers:
+            n_full = sum(1 for x in pattern if not bool(x))
+        else:
+            n_full = max(1, n_layers // 4)
+        hkv = _first_int(md, "muse-glimmer.attention.head_count_kv", 2)
+        hd = _first_int(md, "muse-glimmer.attention.key_length", 128)
+        per_token = int(n_full * 2 * hkv * hd * 2 * 1.35)
     elif arch == "deepseek41":
         # CSA2 shared compressed KV cache: only kv_source_layers allocate long-context compressed
         # KV + indexer K rows (`(head_dim + index_head_dim) * 2` bytes / ratio); raw sliding window
@@ -559,6 +570,25 @@ def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stage
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
         )
+        spec_raw = _flag_value(forwarded, "--speculative-config")
+        if spec_raw:
+            try:
+                spec_cfg = json.loads(spec_raw)
+                if isinstance(spec_cfg, dict):
+                    spec_model = spec_cfg.get("model")
+                    spec_sz = 0
+                    if isinstance(spec_model, str):
+                        sp = Path(spec_model).expanduser()
+                        if sp.is_dir():
+                            spec_sz = sum(f.stat().st_size for f in sp.glob("*.safetensors") if f.is_file())
+                        elif sp.is_file():
+                            spec_sz = sp.stat().st_size
+                    if spec_sz > 0:
+                        drafter_bytes += int(spec_sz * 1.15) + 2 * _GIB
+                    elif str(spec_cfg.get("method", "")).lower() == "dflash":
+                        drafter_bytes += int(7.5 * _GIB)
+            except Exception:
+                pass
         available_kv = _align_down(budget_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
 
         if not compressed and estimate is not None:
@@ -705,7 +735,8 @@ def prepare_serve(args, forwarded):
     if args.device is not None:
         device = args.device
     elif world_size == 1:
-        device = "0"
+        available = os.environ.get("CUDA_VISIBLE_DEVICES")
+        device = available.split(",")[0].strip() if available and available.strip() else "0"
     else:
         available = os.environ.get("CUDA_VISIBLE_DEVICES")
         ids = available.split(",") if available is not None else list(map(str, range(world_size)))

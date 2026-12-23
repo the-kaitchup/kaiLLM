@@ -97,6 +97,8 @@ def prepare(args, inherited, executable=sys.executable):
         )
     # Do not inherit a temporary experiment's sitecustomize or package roots.
     # Third-party dependencies remain on the selected interpreter's normal path.
+    if "CUDA_VISIBLE_DEVICES" in inherited:
+        environment["CUDA_VISIBLE_DEVICES"] = inherited["CUDA_VISIBLE_DEVICES"]
     environment["PYTHONPATH"] = os.pathsep.join(map(str, (
         ROOT / "deployment", ROOT, core_root, ROOT / "gguf-reader", ROOT / "third-party"
     )))
