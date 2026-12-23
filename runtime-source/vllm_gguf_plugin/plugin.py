@@ -117,6 +117,12 @@ def _patch_engine_args() -> None:
 
                     metadata_path = prepare_nanbeige_metadata(gguf_model)
                     metadata_family = "Nanbeige"
+                if metadata_path is None and arch == "muse-glimmer":
+                    from .muse_glimmer_metadata import prepare_muse_glimmer_metadata
+
+                    glimmer_path = prepare_muse_glimmer_metadata(gguf_model)
+                    metadata_path = str(glimmer_path) if glimmer_path is not None else None
+                    metadata_family = "MuseGlimmer"
             if metadata_path is not None:
                 from .qwen35_defaults import configure_local_qwen35_defaults
 
@@ -513,6 +519,10 @@ def register() -> None:
     from .deepseek41.runtime_patches import install as install_deepseek41
 
     install_deepseek41()
+
+    from .dflash_patch import install as install_dflash
+
+    install_dflash()
 
     from .consensus import install_consensus_hook
 

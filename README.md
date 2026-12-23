@@ -13,6 +13,15 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 23, 2026 · Muse Glimmer 1.5 30B (`muse-glimmer`) GGUF, `kaiPTQ` ITQ, and DFlash-2.**
+  Added native serving for [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+  across [Dondon](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF) (`Q3_K_S`),
+  [Chimachima](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ) (`IQ2_M` ITQ `V=2, t=10`),
+  and public GGUFs (Unsloth, `ggml-org`, `bartowski`, `ISTA-DASLab` GSQ-RCO),
+  with standalone GGUF metadata/tokenizer reconstruction, CPU-pinned BF16 `token_embd` (UVA, `0 B` VRAM),
+  fused ITQ dense MLP decode, `3:1` SWA/full-attention KV estimation, and non-GGUF DFlash-2 speculative decoding
+  (`meta-models/Muse-Glimmer-1.5-30B-assistant`, validated on RTX PRO 6000 at `262k` context).
+  [Glimmer guide](docs/glimmer.md) · [Serving settings](#muse-glimmer-15-30b-gguf-kaiptq-itq-and-dflash-2)
 - **December 21, 2026 · Mistral 5 Nano Preview (`mistral5` / `nemochonk`).**
   Added serving for `mistralai/NemoChonk-Nano-95B-A7B-Preview` on Mistral's vLLM fork across
   the official checkpoint, Chimachima/Dondon, and public GGUFs (validated on RTX PRO 6000 and
@@ -58,6 +67,10 @@ inference, and exposes an OpenAI-compatible API.
   `1.6–3.1×` latency.
   [Consensus guide & results](consensus.md) ·
   [Release notes](docs/release-notes.md#december-6-2026)
+
+<details>
+<summary>Older updates (December 5, 2026 and earlier)</summary>
+
 - **December 5, 2026 · Qwen4-35B-A3B (`chimachima` & `dondon`), `--ple`, native MTP, and Turing `sm_75`.**
   Added full `Qwen4-35B-A3B` (`qwen4exp`) serving across Blackwell (`sm_120`),
   Ampere (`sm_86`), and Turing (`sm_75`, including 6 GB GPUs with pageable CPU
@@ -73,10 +86,6 @@ inference, and exposes an OpenAI-compatible API.
   [RTX 3090](speed.md#gpu-3090-1-model-qwen4) ·
   [RTX 2060](speed.md#gpu-2060-1-model-qwen4) ·
   [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4)
-
-<details>
-<summary>Older updates (December 3, 2026 and earlier)</summary>
-
 - **December 3, 2026 · RTX 3090 3-track optimizations & Inkling serving UX.**
   Added 82-SM RTX 3090 (`sm_86`) exact BF16 KV kernels (`+45%–54%` B1,
   `+24%–62%` prefill, `<0.1%` 16k PPL), native Ampere INT8 Tensor Core
@@ -189,6 +198,7 @@ The GPU links open the corresponding results in the speed report.
 | **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
 | **Nanbeige4.3-3B** | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (BF16, Q4_K_M) | [RTX 5090](speed.md#nanbeige43-3b) |
 | **DeepSeek-V4.1-Flash-1214** | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) (UD-IQ1_S, UD-IQ1_M) · Chimachima `ITQ-MoE` · Dondon GGUF | [4× RTX PRO 6000](speed.md#gpu-pro-6000-4) |
+| **Muse Glimmer 1.5 30B** | [kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF) (`Q3_K_S`) · [kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ) (`IQ2_M`) · Unsloth / `ggml-org` / `bartowski` / `ISTA-DASLab` GGUFs | RTX PRO 6000 (`262k`, DFlash-2) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
@@ -313,6 +323,25 @@ kaillm serve /path/to/model-00001-of-00003.gguf \
 
 Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
 `top_k=-1`, `min_p=0.0`.
+
+### Muse Glimmer 1.5 30B (GGUF, kaiPTQ ITQ, and DFlash-2)
+
+`muse-glimmer` checkpoints (`dondon` GGUF, `chimachima` `kaiPTQ` ITQ `V=2, t=10`,
+and public GGUFs) automatically keep `token_embd.weight` pinned in host RAM
+(`0 B` VRAM) and support optional BF16 DFlash-2 speculative decoding with
+[`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant):
+
+```bash
+kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
+  --tokenizer meta-models/Muse-Glimmer-1.5-30B \
+  --served-model-name meta-models/Muse-Glimmer-1.5-30B \
+  --max-model-len 262144 --kv-cache-dtype auto \
+  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+  --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15}' \
+  --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
+```
+
+See [docs/glimmer.md](docs/glimmer.md) for Dondon/Chimachima commands and sampling notes.
 
 ### Mistral 5 Nano Preview (Mistral vLLM fork)
 

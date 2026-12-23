@@ -61,6 +61,8 @@ class GGUFConfigParser(ConfigParserBase):
             model_type = "Inkling2LoopForCausalLM"
         elif config.model_type == "nanbeige":
             model_type = "NanbeigeForCausalLM"
+        elif config.model_type in ("muse_glimmer", "muse_glimmer_text"):
+            model_type = "MuseGlimmerForCausalLM"
         elif config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
             # `qwen4_exp` is the multimodal metadata written when a projector sits
             # beside the checkpoint; a text-only checkpoint keeps `qwen4_exp_text`.
@@ -139,6 +141,11 @@ class GGUFConfigParser(ConfigParserBase):
                 from .nanbeige_metadata import prepare_nanbeige_metadata
 
                 if metadata_path := prepare_nanbeige_metadata(model):
+                    return metadata_path
+            if arch in (None, "muse-glimmer"):
+                from .muse_glimmer_metadata import prepare_muse_glimmer_metadata
+
+                if metadata_path := prepare_muse_glimmer_metadata(model):
                     return metadata_path
             return Path(model).parent
         if is_remote_gguf(model):

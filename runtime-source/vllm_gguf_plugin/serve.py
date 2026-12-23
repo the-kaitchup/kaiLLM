@@ -203,16 +203,21 @@ def chat_options(args, family, forwarded):
     deepseek41_chat = (arch == "deepseek41"
                        and args.tokenizer is None
                        and "--chat-template" not in overrides)
+    muse_glimmer_chat = (arch == "muse-glimmer"
+                         and args.tokenizer is None
+                         and "--chat-template" not in overrides)
     command = []
 
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or deepseek41_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or deepseek41_chat or muse_glimmer_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
         if deepseek41_chat:
             reasoning_parser = "deepseek_v41"
+        elif muse_glimmer_chat:
+            reasoning_parser = "muse_glimmer"
         elif lfm3_chat or qwen4_chat or nanbeige_chat:
             reasoning_parser = "qwen3"
         elif inkling_chat:
@@ -229,6 +234,8 @@ def chat_options(args, family, forwarded):
     if tools_enabled and tool_parser is None:
         if deepseek41_chat:
             tool_parser = "deepseek_v41"
+        elif muse_glimmer_chat:
+            tool_parser = "muse_glimmer"
         elif lfm3_chat or qwen4_chat or nanbeige_chat:
             tool_parser = "qwen3_xml"
         elif inkling_chat:
@@ -430,7 +437,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     dtype_flags = () if "--dtype" in overrides else ("--dtype", default_dtype)
     skip_triton_attn = (
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
-        or family.get("architecture") in ("qwen4exp", "deepseek41")
+        or family.get("architecture") in ("qwen4exp", "deepseek41", "muse-glimmer")
     )
     from .act_quant import resolve_serving_plan
     from .loop_breaker import resolve_loop_breaker

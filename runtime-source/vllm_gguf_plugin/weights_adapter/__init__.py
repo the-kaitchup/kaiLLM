@@ -14,11 +14,12 @@ def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
     from .hy4 import Hy4GGUFAdapter
     from .inkling import InklingGGUFAdapter
     from .lfm3 import Lfm3GGUFAdapter
+    from .muse_glimmer import MuseGlimmerGGUFAdapter
     from .nanbeige import NanbeigeGGUFAdapter
     from .qwen35 import Qwen35GGUFAdapter
     from .qwen4 import Qwen4GGUFAdapter
 
-    for cls in (Deepseek41GGUFAdapter, Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma3GGUFAdapter):
+    for cls in (Deepseek41GGUFAdapter, Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, MuseGlimmerGGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma3GGUFAdapter):
         if cls.matches(config):
             return cls(config)
     return GGUFWeightsAdapter(config)
@@ -29,6 +30,7 @@ def __getattr__(name):
         "GGUFWeightsAdapter": ".default",
         "Deepseek41GGUFAdapter": ".deepseek41",
         "Gemma3GGUFAdapter": ".gemma3",
+        "MuseGlimmerGGUFAdapter": ".muse_glimmer",
         "NanbeigeGGUFAdapter": ".nanbeige",
         "Qwen35GGUFAdapter": ".qwen35",
         "Qwen4GGUFAdapter": ".qwen4",
@@ -50,6 +52,7 @@ __all__ = [
     "Flux2KleinDiffusionGGUFAdapter",
     "GGUFWeightsAdapter",
     "Gemma3GGUFAdapter",
+    "MuseGlimmerGGUFAdapter",
     "NanbeigeGGUFAdapter",
     "QwenImageDiffusionGGUFAdapter",
     "Qwen35GGUFAdapter",
