@@ -54,9 +54,11 @@ def pad_rows(rows: int) -> int:
 # Prefill (> 16 rows): "int8" = per-token int8 activations after the input rotation, the weight decoded to
 # its raw int8 table values (bounded per-matrix workspace), int8 tensor-core GEMM, scales applied after;
 # "bf16" = rotated BF16 activations x weight decoded to BF16, cuBLAS.
-# "auto" (default): int8 on sm_8x, bf16 elsewhere.  GeForce Ampere runs BF16 tensor-core GEMMs with FP32 accumulation at
-# half rate but int8 at full rate: RTX 3060, Qwen3.8 27B 7.0 GB, 8000-token prompt in 256-token chunks, time to first
-# token 28.8 -> 18.9 s (EAR-equivalent path, validated on the RTX PRO 6000, where int8 was 8 % slower than bf16).
+# "auto" (default): int8 on sm_8x and consumer GeForce Blackwell (sm_120), bf16 elsewhere (e.g. RTX PRO 6000 /
+# Hopper / GB10).  GeForce Ampere and GeForce Blackwell (RTX 5060 Ti / 5070 / 5080 / 5090) run BF16 tensor-core
+# GEMMs with FP32 accumulation at half the INT8 tensor-core rate: RTX 3060, Qwen3.8 27B 7.0 GB TTFT 28.8 -> 18.9 s;
+# RTX 5060 Ti 16 GB, Muse Glimmer 1.5 chimachima prefill 610 -> 1,145 tok/s (~1.88x) with -234 MiB peak VRAM
+# (whereas workstation RTX PRO 6000 Blackwell has full-rate BF16 FP32-accum, where int8 was 8 % slower than bf16).
 PREFILL_MODE = os.getenv("ITQ_PREFILL", "auto")
 if PREFILL_MODE not in ("int8", "bf16", "fp16", "auto"):
     raise ValueError("ITQ_PREFILL must be int8, bf16, fp16 or auto")
@@ -71,8 +73,12 @@ def prefill_mode(device) -> str:
         cap = torch.cuda.get_device_capability(device)
         if cap[0] == 7 and cap[1] == 5:
             _PREFILL_BY_DEVICE[key] = "fp16"
+        elif cap[0] < 9:
+            _PREFILL_BY_DEVICE[key] = "int8"
+        elif cap[0] == 12 and "geforce" in (torch.cuda.get_device_name(device) or "").lower():
+            _PREFILL_BY_DEVICE[key] = "int8"
         else:
-            _PREFILL_BY_DEVICE[key] = "int8" if cap[0] < 9 else "bf16"
+            _PREFILL_BY_DEVICE[key] = "bf16"
     return _PREFILL_BY_DEVICE[key]
 
 
@@ -561,6 +567,7 @@ def forward_group(parts, x, raw=False):
             x8 = torch.empty((rows, n), dtype=torch.int8, device=x2.device)
             scale = torch.empty((rows, 1), dtype=torch.float32, device=x2.device)
             _check(lib.itq_quant_rows(xr.data_ptr(), x8.data_ptr(), scale.data_ptr(), rows, n, stream), "quant_rows")
+            del xr
             for p in parts:
                 m = p.shape[0]
                 w8 = torch.empty((m, n), dtype=torch.int8, device=x2.device)
@@ -581,6 +588,7 @@ def forward_group(parts, x, raw=False):
             _check(lib.itq_decode(p.words.data_ptr(), p.table.data_ptr(), w.data_ptr(), m, n, p.bps, p.table_bits,
                                   p.wscale, stream), "decode")
             y = torch.matmul(xr, w.t()).float()
+            del w
             _check(lib.itq_post(y.data_ptr(), p.sv.data_ptr(), _ptr(p.post_output_scale), _ptr(p.bias),
                                 out[:, col:].data_ptr(), rows, m, total, m, p.block_out, stream), "post")
             col += m
