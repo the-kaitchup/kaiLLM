@@ -13,6 +13,13 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 23, 2026 · Pass 3: EXL3 v4.1b Tensor-Core MMA, native EXL3-KFC (`spiritbuun`) + `ng8` PLE + built-in `c93e56` MTP (`322.1 tok/s` B=1), generic frictionless CPU+VRAM offloading, multi-GPU EXL3/Mistral 5 (`TP=2`), and unified Quality-vs-Speed Pareto sweep.**
+  - **Native EXL3-KFC (`spiritbuun`) support (`Qwen4-35B-A3B` & `Muse-Glimmer-1.5-30B`):** Added zero-VRAM host-mmap `exl3_ngram_trellis` (`ng2`–`ng8`) PLE / Engram decoding (`exl3/ngram_trellis.py`, bit-exact vs `buun-llama-cpp` with per-head `head_bias` folding), per-expert mixed fractional `K ∈ {2.0..5.0}` MoE dispatch, 4-part QSA `qkv_proj` + 2-spec→4-partition GDN `in_proj_qkvz`, mixed EXL3+BF16 fused projections, non-mutating `qwen4_moe`/`muse_glimmer_text` config bridges, and **automatic built-in `c93e56` EXL3 MTP speculative decoding**. Live verified on RTX 5090 (32 GB): `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` loads in `13.5s` (`16.5 GiB` VRAM, `20.8 GB` `ng8` PLE at `0 MiB` VRAM), reaching **`322.1 tok/s` B=1** (`200.2 tok/s` code, `+2.02×` over `159.6 tok/s` base) & **`336.9 agg tok/s` B=4**; `spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw` (30B dense) loads in `2.49s` (`16.7 GiB` VRAM), `41.5` B=1 / `154.9` B=4. [EXL3 & EXL3-KFC serving + credits](#native-exl3-exllamav3--qtip--exl3-kfc-safetensors)
+  - **EXL3 v4.1b in-register Tensor-Core MMA (`exl3_cuda.cu` v4.1b, `sm_80+`, Linux & Windows):** Replaced dequant-to-HBM GEMM with zero-`W_hat` in-register `mma.sync.m16n8k16` kernels (`exl3_mma_kw8`, `exl3_mma_multi`, `exl3_moe_mma_grouped`, CUDA-graph-safe `exl3_moe_mma_decode_grouped`), verified live on Ampere (`RTX 3090`, `sm_86`) and Blackwell (`RTX 5090`, `sm_120`), including `EXL3 TP=2` and `Mistral 5 Nano TP=2` on `2× RTX 5090`.
+  - **Generic frictionless CPU+VRAM offloading (`cpu_offload.py`):** kaiLLM now treats total memory as **`GPU VRAM + usable host RAM`** across standard GGUF MoEs, EXL3 MoEs, EXL3 Dense models, and generic HF/safetensors checkpoints (`--cpu-offload-gb`), automatically spilling excess layers to CPU RAM with a light `"slower than full-VRAM"` warning and preferring full-VRAM models in `kaillm deploy`. Live verified on RTX 5090 (`Qwen3-30B-A3B-exl3` auto-offloaded 27/48 MoE layers → `5.62 GiB` VRAM; `Qwen3-8B-exl3` auto-offloaded 25/36 dense layers → `2.60 GiB` VRAM).
+  - **Unified 6-Config Quality-vs-Speed Pareto Sweep (`Qwen3-8B` on RTX 5090, `GPQA-50` + `LCB-48` + `B=1/B=4/B=8` + `4k` prefill):** `GGUF Q4_K_M` (`233.3` B=1, `1,287.5` B=8, `50.0%` GPQA-50, `20.83%` LCB-48) strictly dominates `HF FP8` (`151.5` B=1, `1,172.2` B=8, `48.0%` GPQA-50, `14.58%` LCB-48) on every axis; `EXL3 4.0bpw` hits `56.0%` GPQA-50 / `20.83%` LCB-48 in a `26s` cold boot; and `EXL3 4.0bpw + --consensus 4` (vote-free, verifier-free `critique`) peaks at **`56.0%` GPQA-50** and **`25.00%` LCB-48** (`+10.42 pts` over HF FP8).
+  - **Broadened `FastGGUFReader` & Issue #10 Muse Glimmer 16 GB fixes:** Rolled `FastGGUFReader` out across all ~25 bespoke adapters/metadata paths and merged Issue #10 (`-2.5 GiB` `token_embd` spike fix, deferred DFlash-2 `embed_tokens`/`lm_head`, ModelOpt `exclude_modules` bridge, and GeForce Blackwell INT8 ITQ prefill).
+
 - **December 23, 2026 · Pass 2: vLLM-native HF safetensors pass-through, 3× faster generic GGUF cold boot, EXL3 v3 MoE (`+81%` B=1 / `+42%` B=8), adaptive `MMQ_X` on RTX 40xx (`643 tok/s` B=8), `hf_xet` deploy + auto prefix caching, and one-click Mistral 5 Nano.**
   - **vLLM-native HF safetensors pass-through (`FP8`, `AWQ`, `GPTQ`/Marlin, `compressed-tensors`, `modelopt` NVFP4, `BF16`):** `kaillm serve` and `kaillm deploy` now auto-detect standard Hugging Face safetensors repos and delegate directly to vLLM's native loaders/kernels (`--load-format auto`, no forced `--quantization gguf` or `TRITON_ATTN`) with automatic prefix caching. Live verified on RTX PRO 6000 (`Qwen/Qwen3-8B-FP8`: **7/7**, `128.8` B=1, `926.2` B=8, `15,743` cold / `21,290` cached 4k prefill) and RTX 4090 (`Qwen/Qwen3-8B-AWQ`: `141.9` B=1, `1,047.4` B=8, `8,055` cold / `34,005` cached 4k prefill, `4.22×` TTFT speedup).
   - **~3× faster generic HF GGUF cold startup (`167s → 57s` on RTX 4090 `Llama-3.1-8B-Instruct Q4_K_M`):** Added `read_gguf_header_fast(..., include_tokenizer_arrays=False)` + `FastGGUFReader` (eliminating redundant `gguf.GGUFReader` full-vocab parses across metadata/YAQA/adapter/weight paths) and direct native BPE/config synthesis (`llama`/`llama3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `granite`, `cohere2`, `deepseek2`). Cold config+tokenizer resolution dropped `16s → 2s`, model loading dropped `28.3s → 10.4s`, passing **7/7** live.
@@ -381,9 +388,9 @@ kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30
 
 See [docs/glimmer.md](docs/glimmer.md) for Dondon/Chimachima commands and sampling notes.
 
-### Native EXL3 (ExLlamaV3 / QTIP trellis safetensors)
+### Native EXL3 (ExLlamaV3 / QTIP / EXL3-KFC safetensors)
 
-kaiLLM natively detects and serves [ExLlamaV3](https://github.com/turboderp/exllamav3) trellis-quantized safetensors checkpoints (`--quantization exl3 --load-format exl3`) using self-contained CUDA kernels (`exl3_cuda.cu`) with **no `exllamav3` Python dependency**. Supported features include dense and MoE architectures, integer (`1–8`) and half-integer (`1.5–7.5`) bitrates, mixed per-layer bitrates, all three procedural codebooks (`3inst`, `mcg`, `mul1`), `suh`/`svh` and legacy packed `su`/`sv` Hadamard sign vectors, tensor-parallel slicing (including non-128-multiple vocabularies), and `FULL_DECODE_ONLY` CUDA graphs.
+kaiLLM natively detects and serves [ExLlamaV3](https://github.com/turboderp/exllamav3) and **`spiritbuun` EXL3-KFC** trellis-quantized safetensors checkpoints (`--quantization exl3 --load-format exl3`) using self-contained CUDA kernels (`exl3_cuda.cu` v4.1b, in-register `sm_80+` Tensor-Core `mma.sync.m16n8k16` GEMM) with **no `exllamav3` Python dependency**. Supported features include dense and MoE architectures, integer (`1–8`) and half-integer (`1.5–7.5`) bitrates, per-expert mixed fractional bitrates (`K ∈ {2.0..5.0}`), all three procedural codebooks (`3inst`, `mcg`, `mul1`), `suh`/`svh` and legacy packed `su`/`sv` Hadamard sign vectors, zero-VRAM host-mmap `exl3_ngram_trellis` (`ng2`–`ng8`) Qwen4 PLE tables (`ngram_embedding.safetensors`), built-in on-policy distilled `c93e56` EXL3 MTP speculative decoding, tensor-parallel slicing (`TP=2+`), automatic CPU+VRAM offloading, and `FULL_DECODE_ONLY` CUDA graphs.
 
 ```bash
 # Serve a local EXL3 checkpoint directory (auto-detects EXL3 from config.json / *.trellis)
@@ -391,17 +398,24 @@ kaillm serve /path/to/Qwen3-8B-exl3 --max-model-len 32768
 
 # Or deploy directly from a Hugging Face EXL3 repo branch (e.g. 4.0bpw / 3.0bpw)
 kaillm deploy --repo turboderp/Qwen3-8B-exl3 --revision 4.0bpw --no-autotune
+
+# One-command EXL3-KFC (spiritbuun): auto-enables zero-VRAM ng8 PLE + built-in c93e56 MTP
+kaillm serve spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw --max-model-len 32768
+kaillm serve spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw --max-model-len 32768
 ```
 
-Verified live with `smoke_robustness.py` (EXL3 v3 kernels + auto prefix caching):
+Verified live with `smoke_robustness.py` and EXL3-KFC live checks (EXL3 v4.1b MMA kernels):
 
-| GPU | Checkpoint | Boot | B=1 (tok/s) | B=8 agg (tok/s) | 4k Prefill Cold / Cached (tok/s) |
-|---|---|---|---:|---:|---:|
-| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense, v2) | 85s / 42s | 101.6 | 445.3 | 9,345 / — |
-| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-30B-A3B-exl3 @ 3.0bpw` (128-expert MoE, **v3**) | 137s (incl. DL) | **132.2** *(+81%)* | **470.7** *(+42%)* | **3,697** *(+69%)* / — |
-| RTX 4090 (`sm_89`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense, **v3**) | 49s | **121.5** *(+6.4%)* | **483.2** *(+3.0%)* | **6,126** / **29,781** *(4.86×)* |
+| GPU | Checkpoint | Load / Boot | VRAM | B=1 (tok/s) | B=4 / B=8 agg (tok/s) | Prefill Cold / Cached (tok/s) |
+|---|---|---|---:|---:|---:|---:|
+| RTX 5090 (`sm_120`) | `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` (base, `ng8` PLE) | 12.1s / 30s | 16.1 GiB | 159.6 | 313.6 *(B=4)* | 6,733 / — |
+| RTX 5090 (`sm_120`) | `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` (**auto `c93e56` MTP**) | 13.5s / 35s | 16.5 GiB | **322.1** *(200.2 code)* | **336.9** *(B=4)* | — |
+| RTX 5090 (`sm_120`) | `spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw` (30B dense) | 2.49s / 10s | 16.7 GiB | 41.5 | 154.9 *(B=4)* | 1,576 / — |
+| RTX 5090 (`sm_120`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense, v4.1b) | 26s | 5.2 GiB | 110.5 | 428.6 / 823.6 | 8,428 / **40,648** *(4.82×)* |
+| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-30B-A3B-exl3 @ 3.0bpw` (128-expert MoE) | 137s (incl. DL) | 12.6 GiB | **132.2** | 470.7 *(B=8)* | 3,697 / — |
+| RTX 4090 (`sm_89`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense) | 49s | 5.2 GiB | **121.5** | 483.2 *(B=8)* | 6,126 / **29,781** *(4.86×)* |
 
-**EXL3 format & algorithm credits:** Native EXL3 support in kaiLLM is made possible by the format, bitshift trellis packing layout, and procedural codebook specifications (`3inst`, `mcg`, `mul1`) defined by **[ExLlamaV3](https://github.com/turboderp/exllamav3)** (`turboderp/exllamav3`, MIT License) and the trellis-coded quantization + 128-point Sylvester Hadamard incoherence framework introduced by **[QTIP](https://github.com/Cornell-RelaxML/qtip)** (Tseng et al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*).
+**EXL3 & EXL3-KFC format & algorithm credits:** Native EXL3 and EXL3-KFC support in kaiLLM is made possible by the format, bitshift trellis packing layout, and procedural codebook specifications (`3inst`, `mcg`, `mul1`) defined by **[ExLlamaV3](https://github.com/turboderp/exllamav3)** (`turboderp/exllamav3`, MIT License), the trellis-coded quantization + 128-point Sylvester Hadamard incoherence framework introduced by **[QTIP](https://github.com/Cornell-RelaxML/qtip)** (Tseng et al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*), and the **EXL3-KFC** mixed-`K` / `exl3_ngram_trellis` (`ng2`–`ng8`) specification and reference layout documented by **[`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp)** (MIT License).
 
 ### Mistral 5 Nano Preview (Mistral vLLM fork)
 
@@ -482,6 +496,8 @@ zero-copy host memory to free an extra VRAM layer. Unified-memory systems such
 as DGX Spark skip automatic CPU offloading unless explicitly forced.
 [RTX 3050 results](speed.md#gpu-3050-1-model-inkling) ·
 [RTX 3080 results](speed.md#gpu-3080-1-model-inkling)
+
+**Generic frictionless CPU+VRAM offloading (`KAILLM_CPU_OFFLOAD=auto`):** Beyond Inkling and Qwen4, kaiLLM treats total available memory as **`GPU VRAM + usable host RAM`** across standard GGUF MoEs, EXL3 MoEs, EXL3 Dense models, and native HF/safetensors checkpoints (`--cpu-offload-gb`). Whenever a checkpoint exceeds GPU VRAM, kaiLLM automatically offloads only the excess layers/experts to CPU RAM (keeping attention, routers, and KV cache on GPU) and prints a brief notice that generation will be slower than full-VRAM execution; `kaillm deploy` still ranks full-VRAM checkpoints ahead of CPU-offloaded ones. Override with `KAILLM_CPU_OFFLOAD=0` (disable) or `KAILLM_CPU_OFFLOAD=1` (force).
 
 ### Opt-in approximate optimizations (`--trust-me-bro`)
 
@@ -598,5 +614,7 @@ Thanks to the [vLLM](https://github.com/vllm-project/vllm),
 [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp),
 [ExLlamaV3](https://github.com/turboderp/exllamav3) (MIT — EXL3 trellis format
 & procedural codebooks), [QTIP](https://github.com/Cornell-RelaxML/qtip) (Tseng
-et al., 2024 — trellis quantization & Hadamard incoherence processing), PyTorch,
+et al., 2024 — trellis quantization & Hadamard incoherence processing),
+[`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp) (MIT —
+EXL3-KFC mixed-`K` & `exl3_ngram_trellis` `ng2`–`ng8` specification), PyTorch,
 Humming, and model-author communities.
