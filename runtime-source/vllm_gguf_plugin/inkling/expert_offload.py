@@ -563,9 +563,11 @@ def _inspect_gguf_sizes(model) -> tuple[int, int, dict[int, int]]:
 
     embed_bytes = 0
     non_expert_bytes = 0
+    from ..weight_utils import open_fast_gguf_reader
+
     layer_exp: dict[int, int] = {}
     for path in getattr(model, "gguf_paths", []):
-        reader = gguf.GGUFReader(str(path))
+        reader = open_fast_gguf_reader(path)
         for t in reader.tensors:
             nb = int(t.n_bytes)
             nm = t.name

@@ -283,7 +283,9 @@ def prepare_nanbeige_metadata(
     if (destination / "complete.json").is_file():
         return str(destination)
 
-    reader = gguf.GGUFReader(str(shards[0]))
+    from .weight_utils import open_fast_gguf_reader
+
+    reader = open_fast_gguf_reader(shards[0], include_tokenizer_arrays=True)
     arch = reader.get_field("general.architecture")
     if arch is None or arch.contents() != ARCH:
         return None
@@ -295,7 +297,7 @@ def prepare_nanbeige_metadata(
     if has_profile:
         tensor_names.update(profile["tensors"].keys())
     for shard in shards[1:]:
-        shard_reader = gguf.GGUFReader(str(shard))
+        shard_reader = open_fast_gguf_reader(shard)
         shard_profile = read_yaqa_profile(shard_reader)
         has_profile |= shard_profile is not None
         tensor_names.update(t.name for t in shard_reader.tensors)

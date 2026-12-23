@@ -47,12 +47,20 @@ def _mistral5_data_root() -> Path:
     env_dir = os.environ.get("KAILLM_MISTRAL5_HOME")
     if env_dir:
         return Path(env_dir).expanduser()
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local).expanduser() if local else (Path.home() / "AppData" / "Local")
+        return base / "kaillm" / "mistral5"
     xdg = os.environ.get("XDG_DATA_HOME")
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
     return base / "kaillm" / "mistral5"
 
 
 def _mistral5_cache_root() -> Path:
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local).expanduser() if local else (Path.home() / "AppData" / "Local")
+        return base / "kaillm" / "cache" / "mistral5"
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
     return base / "kaillm" / "mistral5"
@@ -169,11 +177,13 @@ def wire_mistral5_plugin_dir(payload_root: Path) -> Path:
 
     plugin_src = payload_root / "vllm_gguf_plugin"
     plugin_dst = rt_dir / "vllm_gguf_plugin"
-    if plugin_dst.is_symlink() or plugin_dst.exists():
-        if plugin_dst.is_symlink() or plugin_dst.is_file():
-            plugin_dst.unlink()
+    if plugin_dst.is_symlink() or plugin_dst.is_file():
+        plugin_dst.unlink()
     if not plugin_dst.exists():
-        os.symlink(str(plugin_src.resolve()), str(plugin_dst))
+        try:
+            os.symlink(str(plugin_src.resolve()), str(plugin_dst))
+        except OSError:
+            shutil.copytree(plugin_src.resolve(), plugin_dst, dirs_exist_ok=True)
 
     gguf_src = payload_root / "gguf-reader" / "gguf"
     gguf_dst = rt_dir / "gguf"
@@ -181,7 +191,10 @@ def wire_mistral5_plugin_dir(payload_root: Path) -> Path:
         if gguf_dst.is_symlink() or gguf_dst.is_file():
             gguf_dst.unlink()
         if not gguf_dst.exists():
-            os.symlink(str(gguf_src.resolve()), str(gguf_dst))
+            try:
+                os.symlink(str(gguf_src.resolve()), str(gguf_dst))
+            except OSError:
+                shutil.copytree(gguf_src.resolve(), gguf_dst, dirs_exist_ok=True)
     return rt_dir
 
 
@@ -305,7 +318,7 @@ def prepare_mistral5_serve(
     cmd.extend(extra_vllm)
 
     existing_pp = os.environ.get("PYTHONPATH", "")
-    new_pp = f"{plugin_rt_dir}:{existing_pp}" if existing_pp else str(plugin_rt_dir)
+    new_pp = f"{plugin_rt_dir}{os.pathsep}{existing_pp}" if existing_pp else str(plugin_rt_dir)
     env = {
         **os.environ,
         "KAILLM_RUNTIME_FAMILY": "mistral5",

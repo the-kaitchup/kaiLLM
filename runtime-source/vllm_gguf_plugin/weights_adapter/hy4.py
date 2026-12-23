@@ -81,8 +81,9 @@ def iter_dequantized(paths, names: dict[str, str]):
     import numpy as np
     import torch
     from gguf.quants import dequantize
+    from ..weight_utils import open_fast_gguf_reader
     for path in paths:
-        for t in gguf.GGUFReader(str(path)).tensors:
+        for t in open_fast_gguf_reader(path).tensors:
             if t.name in names:
                 arr = dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
                 yield names[t.name], torch.from_numpy(np.ascontiguousarray(arr))
@@ -134,8 +135,10 @@ class Hy4GGUFAdapter(BaseGGUFWeightsAdapter):
         return config.get_text_config().model_type == "hy_v4_flash"
 
     def prepare_loading(self, model_path, model_config):
+        from ..weight_utils import open_fast_gguf_reader
+
         paths = resolve_gguf_shards(model_path)
-        readers = [gguf.GGUFReader(str(p)) for p in paths]
+        readers = [open_fast_gguf_reader(p) for p in paths]
         tensors, where = {}, {}
         for path, r in zip(paths, readers):
             for t in r.tensors:

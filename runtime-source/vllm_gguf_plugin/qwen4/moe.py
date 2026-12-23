@@ -821,9 +821,11 @@ def load_qwen4_itq_and_comp(model: nn.Module, device: torch.device) -> tuple[int
         return 0, 0
 
     layers = model.model.layers
+    from ..weight_utils import open_fast_gguf_reader
+
     n_itq = 0
     for path in paths:
-        reader = gguf.GGUFReader(str(path))
+        reader = open_fast_gguf_reader(path)
         try:
             manifest = read_yaqa_manifest(reader)
             for name, desc in manifest.items():

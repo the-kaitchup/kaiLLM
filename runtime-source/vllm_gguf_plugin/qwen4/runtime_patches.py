@@ -125,6 +125,13 @@ def _is_gguf_quant_config(quant_config) -> bool:
     return callable(get_name) and get_name() == "gguf"
 
 
+def _is_exl3_quant_config(quant_config) -> bool:
+    if quant_config is None:
+        return False
+    get_name = getattr(quant_config, "get_name", None)
+    return callable(get_name) and get_name() == "exl3"
+
+
 def _patch_ngram_embedding() -> None:
     from vllm.models.qwen4_exp.nvidia import ngram_embedding as mod
 
@@ -332,7 +339,9 @@ def _load_qwen4_residual_perm_tensors(
 
                     shards = resolve_gguf_shards(tmodel)
                     if shards:
-                        r = gguf.GGUFReader(str(shards[0]), "r")
+                        from ..weight_utils import open_fast_gguf_reader
+
+                        r = open_fast_gguf_reader(shards[0])
                         if "qwen4.residual_perm" in r.fields:
                             md = read_gguf_metadata(r)
                             rp = md.get("qwen4.residual_perm")
@@ -1496,11 +1505,11 @@ def _patch_quant_embed_and_hc_dtype() -> None:
         def causal_init(self, *, vllm_config, prefix=""):
             quant_config = vllm_config.quant_config
             orig_lm = model_mod.ParallelLMHead
-            if _is_gguf_quant_config(quant_config):
-                def _gguf_lm(*a, **kw):
+            if _is_gguf_quant_config(quant_config) or _is_exl3_quant_config(quant_config):
+                def _quant_lm(*a, **kw):
                     kw.setdefault("quant_config", quant_config)
                     return orig_lm(*a, **kw)
-                model_mod.ParallelLMHead = _gguf_lm
+                model_mod.ParallelLMHead = _quant_lm
             try:
                 result = orig_causal_init(self, vllm_config=vllm_config, prefix=prefix)
             finally:
@@ -1552,14 +1561,17 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             # (`yaqa_sources`, `unquantized_modules`, `compact_gguf`) and records
             # `_qwen4_mtp_layer_offset` for `mtp.layers.<num_layers+idx>` prefix lookup
             # when the MTP draft itself is loaded from GGUF.
-            if _is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config):
-                def _gguf_make_draft(vcfg, mtp_start_layer_idx):
+            if (
+                (_is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config))
+                or _is_exl3_quant_config(quant_config)
+            ):
+                def _quant_make_draft(vcfg, mtp_start_layer_idx):
                     draft_vcfg = orig_make_draft(vcfg, mtp_start_layer_idx)
                     mtp_mod.configure_quant_config(quant_config, mtp_mod.Qwen4ExpMTP)
                     quant_config._qwen4_mtp_layer_offset = int(mtp_start_layer_idx)
                     draft_vcfg.quant_config = quant_config
                     return draft_vcfg
-                mtp_mod._make_draft_vllm_config = _gguf_make_draft
+                mtp_mod._make_draft_vllm_config = _quant_make_draft
             if dtype != torch.bfloat16:
                 def _hc_cfg(*a, **kw):
                     kw["params_dtype"] = dtype
@@ -1600,11 +1612,14 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             vllm_config = _resolve_standalone_mtp_vllm_config(vllm_config)
             quant_config = vllm_config.quant_config
             orig_lm = mtp_mod.ParallelLMHead
-            if _is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config):
-                def _gguf_lm(*a, **kw):
+            if (
+                (_is_gguf_quant_config(quant_config) and _is_gguf_draft_load(vllm_config))
+                or _is_exl3_quant_config(quant_config)
+            ):
+                def _quant_lm(*a, **kw):
                     kw.setdefault("quant_config", quant_config)
                     return orig_lm(*a, **kw)
-                mtp_mod.ParallelLMHead = _gguf_lm
+                mtp_mod.ParallelLMHead = _quant_lm
             try:
                 res = orig_mtp_init(self, vllm_config=vllm_config, prefix=prefix)
             finally:

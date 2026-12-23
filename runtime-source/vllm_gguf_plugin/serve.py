@@ -769,6 +769,17 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if act_quant_info.get("fallback_reason") and not getattr(args, "dry_run", False):
         print(f"kaiLLM: {act_quant_info['fallback_reason']}", file=sys.stderr)
     effective_model = act_quant_info["model_override"] or args.model
+    if is_exl3:
+        from .exl3.format import prepare_exl3_compat_dir
+
+        exl3_lmo = "--no-language-model-only" not in overrides
+        effective_model = str(
+            prepare_exl3_compat_dir(
+                effective_model,
+                language_model_only=exl3_lmo,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        )
     if is_humming:
         format_flags = ("--quantization", "humming", "--load-format", "auto")
     elif is_exl3:

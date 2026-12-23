@@ -35,9 +35,11 @@ def from_gguf(model, stages):
 
     block_bytes = {}
     embed = head = 0
+    from ..weight_utils import open_fast_gguf_reader
+
     layers = None
     for shard in _shards(Path(model)):
-        reader = gguf.GGUFReader(str(shard))
+        reader = open_fast_gguf_reader(shard)
         if layers is None:
             layers = int(reader.get_field("hy_v4_flash.block_count").contents())
         for tensor in reader.tensors:

@@ -93,19 +93,43 @@ def _read_safetensors_header(path: Path) -> dict[str, Any]:
     return data
 
 
+def _is_exl3_ngram_sidecar(path: Path) -> bool:
+    name = path.name.lower()
+    if name == "ngram_embedding.safetensors":
+        return True
+    if "ngram" in name:
+        try:
+            with open(path, "rb") as fh:
+                raw_len = fh.read(8)
+                if len(raw_len) == 8:
+                    hdr_len = struct.unpack("<Q", raw_len)[0]
+                    if 2 <= hdr_len <= 64 * 1024 * 1024:
+                        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+                        meta = hdr.get("__metadata__") or {}
+                        if meta.get("format") == "exl3_ngram_trellis":
+                            return True
+        except (OSError, ValueError, struct.error):
+            pass
+    return False
+
+
 def _list_safetensors_files(model_dir: Path) -> list[Path]:
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.is_file():
         try:
             wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
-            files = sorted({model_dir / fname for fname in wmap.values() if (model_dir / fname).is_file()})
+            files = sorted({
+                model_dir / fname
+                for fname in wmap.values()
+                if (model_dir / fname).is_file() and not _is_exl3_ngram_sidecar(model_dir / fname)
+            })
             if files:
                 return files
         except (OSError, ValueError):
             pass
     return sorted(
         p for p in model_dir.glob("*.safetensors")
-        if p.is_file() and not p.name.startswith("cal_trace")
+        if p.is_file() and not p.name.startswith("cal_trace") and not _is_exl3_ngram_sidecar(p)
     )
 
 
@@ -254,7 +278,9 @@ _MODEL_TYPE_TO_SERVE_ARCH = {
     "qwen3_5": "qwen35",
     "qwen3_5_text": "qwen35",
     "qwen4_exp": "qwen4exp",
+    "qwen4_exp_text": "qwen4exp",
     "qwen4_moe": "qwen4exp",
+    "qwen4_moe_text": "qwen4exp",
     "muse_glimmer": "muse-glimmer",
     "muse_glimmer_text": "muse-glimmer",
     "granite": "granite",
@@ -282,23 +308,217 @@ def inspect_exl3_dir(path: str | Path) -> dict[str, Any] | None:
         for name in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "tiktoken.model")
     )
     is_vl = "vision_config" in cfg and "text_config" in cfg
+    # Muse-Glimmer EXL3-KFC ships EXL3 vision weights that vLLM's unquantized MuseGlimmerVisionEncoder
+    # does not consume; prepare_exl3_compat_dir flattens it to text-only `muse_glimmer_text`.
+    has_exl3_vision_only_lm = (
+        arch == "muse-glimmer"
+        and is_vl
+        and ((root / "model-vision-exl3.safetensors").is_file() or _has_exl3_vision_keys(root))
+    )
+    has_exl3_ngram = (root / "ngram_embedding.safetensors").is_file()
+    mtp_layers = 0
+    if arch == "qwen4exp" and _has_exl3_mtp_weights(root, text_cfg):
+        mtp_layers = int(text_cfg.get("mtp_num_hidden_layers") or text_cfg.get("num_nextn_predict_layers") or 1)
     recurrent_archs = {"lfm2", "lfm3", "qwen35", "qwen35moe", "qwen4exp", "nemotron"}
     return {
         "architecture": arch,
         "format": "exl3",
         "exl3": True,
         "humming": False,
-        "mtp_layers": 0,
-        "speculation": "none",
+        "mtp_layers": mtp_layers,
+        "speculation": "mtp" if mtp_layers > 0 else "none",
         "tokenizer": None if has_tokenizer else None,
         "environment": {},
         "itq": False,
         "cudagraph_mode": "FULL_DECODE_ONLY",
         "enable_prefix_caching": arch not in recurrent_archs,
-        "language_model_only": is_vl,
-        "exl3_bits": qcfg.get("bits") or qcfg.get("avg_bits"),
+        "language_model_only": is_vl and not has_exl3_vision_only_lm,
+        "has_exl3_ngram": has_exl3_ngram,
+        "exl3_bits": qcfg.get("bits") or qcfg.get("avg_bits") or qcfg.get("bpw"),
         "exl3_codebook": qcfg.get("codebook"),
     }
+
+
+def _has_exl3_mtp_weights(root: Path, text_cfg: dict[str, Any]) -> bool:
+    if int(text_cfg.get("mtp_num_hidden_layers") or text_cfg.get("num_nextn_predict_layers") or 0) <= 0:
+        return False
+    idx_path = root / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return False
+    try:
+        wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+        return any(k.startswith("mtp.layers.0.") for k in wmap)
+    except (OSError, ValueError):
+        return False
+
+
+def _has_exl3_vision_keys(root: Path) -> bool:
+    idx_path = root / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return False
+    try:
+        wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+        return any(
+            k.endswith(".trellis") and ("vision_tower" in k or "vision_encoder" in k or "visual." in k)
+            for k in wmap
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _normalize_exl3_compat_config(
+    cfg: dict[str, Any],
+    root: Path,
+    *,
+    language_model_only: bool = True,
+) -> dict[str, Any] | None:
+    """Return a vLLM-compatible normalized config dict if needed, else None.
+
+    Handles two EXL3-KFC (`spiritbuun`) compatibility bridges without mutating HF cache:
+      1. `qwen4_moe` / `Qwen4MoeForConditionalGeneration` -> `qwen4_exp` / `Qwen4ExpForConditionalGeneration`
+         (transformers/vLLM registers the Qwen4 MoE+QSA+PLE architecture under `qwen4_exp`).
+      2. `muse_glimmer` with EXL3-quantized vision tower when serving language-model-only ->
+         flatten `text_config` to `model_type: "muse_glimmer_text"` (`MuseGlimmerForCausalLM`),
+         because vLLM's `MuseGlimmerVisionEncoder` uses unquantized `nn.Linear` layers and
+         auto-instantiates vision whenever `MuseGlimmerConfig` (instead of `MuseGlimmerTextConfig`) is used.
+    """
+    model_type = str(cfg.get("model_type") or "").lower()
+    archs = [str(a) for a in (cfg.get("architectures") or [])]
+
+    # Bridge 1: qwen4_moe -> qwen4_exp (only when qwen4_moe isn't already registered in transformers)
+    is_qwen4_moe = (
+        model_type in ("qwen4_moe", "qwen4_moe_text")
+        or any(a in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM") for a in archs)
+    )
+    if is_qwen4_moe:
+        # Always normalize `qwen4_moe` -> `qwen4_exp` when vLLM exposes `Qwen4ExpForConditionalGeneration`
+        # (ensures compatibility with both compatible-vllm and kaiLLM's zero-VRAM ng8 PLE + EXL3 lm_head hooks).
+        needs_qwen4_bridge = True
+        try:
+            from vllm.model_executor.models.registry import ModelRegistry
+
+            supported = set(ModelRegistry.get_supported_archs())
+            if "Qwen4ExpForConditionalGeneration" not in supported and all(a in supported for a in archs if a):
+                needs_qwen4_bridge = False
+        except Exception:
+            pass
+        if needs_qwen4_bridge:
+            out = json.loads(json.dumps(cfg))
+            if str(out.get("model_type") or "").lower() == "qwen4_moe":
+                out["model_type"] = "qwen4_exp"
+            elif str(out.get("model_type") or "").lower() == "qwen4_moe_text":
+                out["model_type"] = "qwen4_exp_text"
+            if isinstance(out.get("text_config"), dict):
+                if str(out["text_config"].get("model_type") or "").lower() == "qwen4_moe_text":
+                    out["text_config"]["model_type"] = "qwen4_exp_text"
+            if isinstance(out.get("vision_config"), dict):
+                if str(out["vision_config"].get("model_type") or "").lower() == "qwen4_moe_vision":
+                    out["vision_config"]["model_type"] = "qwen4_exp_vision"
+            new_archs = []
+            for a in (out.get("architectures") or []):
+                if a == "Qwen4MoeForConditionalGeneration":
+                    new_archs.append("Qwen4ExpForConditionalGeneration")
+                elif a == "Qwen4MoeForCausalLM":
+                    new_archs.append("Qwen4ExpForCausalLM")
+                else:
+                    new_archs.append(a)
+            if new_archs:
+                out["architectures"] = new_archs
+            return out
+
+    # Bridge 2: muse_glimmer VLM with EXL3 vision -> text-only muse_glimmer_text
+    if (
+        language_model_only
+        and model_type == "muse_glimmer"
+        and isinstance(cfg.get("text_config"), dict)
+        and isinstance(cfg.get("vision_config"), dict)
+        and ((root / "model-vision-exl3.safetensors").is_file() or _has_exl3_vision_keys(root))
+    ):
+        out = json.loads(json.dumps(cfg["text_config"]))
+        out["model_type"] = "muse_glimmer_text"
+        out["architectures"] = ["MuseGlimmerForCausalLM"]
+        for top_key in (
+            "quantization_config",
+            "tie_word_embeddings",
+            "eos_token_id",
+            "bos_token_id",
+            "pad_token_id",
+            "torch_dtype",
+            "dtype",
+            "transformers_version",
+        ):
+            if top_key in cfg and top_key not in out:
+                out[top_key] = json.loads(json.dumps(cfg[top_key]))
+        return out
+
+    return None
+
+
+def prepare_exl3_compat_dir(
+    model_dir: str | Path,
+    *,
+    language_model_only: bool = True,
+    dry_run: bool = False,
+) -> Path:
+    """Materialize a lightweight symlink overlay directory with normalized `config.json` when needed.
+
+    Leaves the source checkpoint directory (e.g. HF cache) 100% untouched. Returns `model_dir`
+    unchanged if no config bridge is required (or when `dry_run=True`).
+    """
+    import hashlib
+    import os
+
+    root = Path(model_dir).expanduser()
+    if not root.is_dir():
+        return root
+    cfg_path = root / "config.json"
+    if not cfg_path.is_file():
+        return root
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return root
+    normalized = _normalize_exl3_compat_config(cfg, root, language_model_only=language_model_only)
+    if normalized is None or dry_run:
+        return root
+
+    resolved = root.resolve()
+    payload = json.dumps(normalized, sort_keys=True, indent=2)
+    digest = hashlib.sha256(f"{resolved}\n{payload}".encode("utf-8")).hexdigest()[:16]
+    cache_base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "exl3_compat"
+    overlay = cache_base / f"{resolved.name}-{digest}"
+    overlay.mkdir(parents=True, exist_ok=True)
+
+    # Write normalized config.json atomically if changed
+    dst_cfg = overlay / "config.json"
+    if not dst_cfg.is_file() or dst_cfg.read_text(encoding="utf-8") != payload:
+        tmp = overlay / ".config.json.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(dst_cfg)
+
+    # Symlink every sibling entry except config.json (skipping stale symlinks if source moved)
+    for entry in resolved.iterdir():
+        if entry.name == "config.json":
+            continue
+        link = overlay / entry.name
+        if link.is_symlink():
+            try:
+                if link.resolve() == entry.resolve():
+                    continue
+            except OSError:
+                pass
+            link.unlink()
+        elif link.exists():
+            continue
+        try:
+            link.symlink_to(entry)
+        except OSError:
+            # Windows fallback without symlink privilege: copy small metadata files only
+            import shutil
+
+            if entry.is_file() and entry.stat().st_size <= 64 * 1024 * 1024:
+                shutil.copy2(entry, link)
+    return overlay
 
 
 def unpack_bitfield_signs(bitfield: torch.Tensor) -> torch.Tensor:

@@ -87,9 +87,11 @@ def load_itq_experts(model, device) -> int:
     from . import expert_offload
     from .itq_moe import SplitGateUp
 
+    from ..weight_utils import open_fast_gguf_reader
+
     found: dict = {}
     for path in getattr(model, "gguf_paths", []):
-        reader = gguf.GGUFReader(str(path))
+        reader = open_fast_gguf_reader(path)
         for name, desc in read_yaqa_manifest(reader).items():
             if desc.get("codec") != "itq-moe":
                 continue

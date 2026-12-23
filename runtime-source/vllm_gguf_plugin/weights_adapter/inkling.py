@@ -120,9 +120,11 @@ class InklingGGUFAdapter(BaseGGUFWeightsAdapter):
         from ..yaqa_gguf import read_yaqa_manifest
         paths = resolve_gguf_shards(model_path)
         tensors, manifest = {}, {}
+        from ..weight_utils import open_fast_gguf_reader
+
         legacy_config = None
         for p in paths:
-            reader = gguf.GGUFReader(str(p))
+            reader = open_fast_gguf_reader(p)
             if p == paths[0] and reader.fields["general.architecture"].contents() == "inkling2":
                 legacy_config = inkling_config_dict({k: v.contents() for k, v in reader.fields.items()
                                                      if k == "general.architecture" or k.startswith("inkling2.")})
@@ -166,8 +168,9 @@ class InklingGGUFAdapter(BaseGGUFWeightsAdapter):
         from ..inkling.ggml_types import NEW_TYPES, dequantize as dq_new
         for name, data in self.message_queries.items():
             yield name, torch.from_numpy(data)
+        from ..weight_utils import open_fast_gguf_reader
         for path in self.load_spec.weights_source:
-            for t in gguf.GGUFReader(str(path)).tensors:
+            for t in open_fast_gguf_reader(path).tensors:
                 if t.name in self.dequant_names:
                     if int(t.tensor_type) in NEW_TYPES:
                         arr = dq_new(torch.from_numpy(np.array(t.data, copy=True)), int(t.tensor_type)).numpy()

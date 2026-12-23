@@ -66,7 +66,9 @@ def prepare(source, target_path, *, materialize=True):
     if target.get('general.architecture') == 'inkling2' and 'inkling2.num_loops' in target:
         # The lightweight header reader skips arrays. Check the full fixed-loop
         # schedule before mapping logical visits and vocabulary dimensions.
-        reader = gguf.GGUFReader(str(target_path))
+        from ..weight_utils import open_fast_gguf_reader
+
+        reader = open_fast_gguf_reader(target_path)
         target = legacy_loop_metadata({k: v.contents() for k, v in reader.fields.items()
                                        if k == 'general.architecture' or k.startswith('inkling2.')})
     if target.get('general.architecture') != 'inkling2_loop':
@@ -76,7 +78,9 @@ def prepare(source, target_path, *, materialize=True):
     with source.open('rb') as stream:
         for block in iter(lambda: stream.read(4 << 20), b''):
             fingerprint.update(block)
-    reader = gguf.GGUFReader(str(source))
+    from ..weight_utils import open_fast_gguf_reader
+
+    reader = open_fast_gguf_reader(source)
     config = configuration(reader, target)
     dest = root / (fingerprint.hexdigest() + '-' + str(config['vocab_size']) + '-v2')
     if not materialize:

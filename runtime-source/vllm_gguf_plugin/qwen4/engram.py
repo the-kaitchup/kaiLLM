@@ -298,7 +298,7 @@ class Qwen4HostEngramTable:
             info = getattr(text_cfg, "qwen4_engram_table", None) if text_cfg is not None else None
         if not info:
             return None
-        if isinstance(info, cls):
+        if isinstance(info, cls) or (hasattr(info, "gather") and hasattr(info, "maybe_register_uva")):
             return info
         return cls(**info)
 
@@ -612,22 +612,33 @@ class Qwen4GGUFHostNGramEmbedding(nn.Module):
             )
         n_rows = num_tokens * self._num_ngram_heads
         flat_cpu = ngram_ids.reshape(-1).to(device="cpu", dtype=torch.long)
+        gather_fn = getattr(self.table, "gather_packed_cpu", None)
         if self._prefetch_pinned_staging is not None:
             if self._staging_done_event is not None:
                 self._staging_done_event.synchronize()
             staging = self._prefetch_pinned_staging[:n_rows]
-            torch.index_select(self.table.packed, 0, flat_cpu, out=staging)
+            if callable(gather_fn):
+                gather_fn(flat_cpu, out=staging)
+            else:
+                torch.index_select(self.table.packed, 0, flat_cpu, out=staging)
         else:
-            staging = self.table.packed.index_select(0, flat_cpu)
+            if callable(gather_fn):
+                staging = gather_fn(flat_cpu)
+            else:
+                staging = self.table.packed.index_select(0, flat_cpu)
         prefetch_stream = self._prefetch_stream
         prefetch_stream.wait_stream(torch.cuda.current_stream())
+        deq_fn = getattr(self.table, "dequantize_packed_rows", None)
         with torch.cuda.stream(prefetch_stream):
             packed_dev = staging.to(device, non_blocking=staging.is_pinned())
             if self._staging_done_event is not None:
                 self._staging_done_event.record(prefetch_stream)
-            deq = dequantize_engram_rows(
-                packed_dev, self.table.type, self.embedding_dim, self.params_dtype
-            )
+            if callable(deq_fn):
+                deq = deq_fn(packed_dev, self.params_dtype)
+            else:
+                deq = dequantize_engram_rows(
+                    packed_dev, self.table.type, self.embedding_dim, self.params_dtype
+                )
             self._prefetch_buffer[:num_tokens].copy_(
                 deq.reshape(num_tokens, self._output_dim)
             )

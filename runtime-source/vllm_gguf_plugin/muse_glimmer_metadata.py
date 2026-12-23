@@ -287,8 +287,10 @@ def prepare_muse_glimmer_metadata(
     model: str | Path, cache_dir: str | Path | None = None
 ) -> Path | None:
     """Write standalone HF config + tokenizer cache directory for a Muse-Glimmer GGUF."""
+    from .weight_utils import open_fast_gguf_reader
+
     shards = resolve_gguf_shards(model)
-    readers = [gguf.GGUFReader(str(p)) for p in shards]
+    readers = [open_fast_gguf_reader(p, include_tokenizer_arrays=(i == 0)) for i, p in enumerate(shards)]
     md = read_gguf_metadata(readers[0])
     if md.get("general.architecture") != ARCH:
         return None

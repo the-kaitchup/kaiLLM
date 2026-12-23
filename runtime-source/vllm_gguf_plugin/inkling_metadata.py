@@ -164,8 +164,10 @@ def inkling_generation_config(md: dict) -> dict:
 
 def prepare_inkling_metadata(model, cache_dir=None):
     """Write config and tokenizer files for a supported fixed-loop Inkling GGUF."""
+    from .weight_utils import open_fast_gguf_reader
+
     shards = resolve_gguf_shards(model)
-    reader = gguf.GGUFReader(str(shards[0]))
+    reader = open_fast_gguf_reader(shards[0], include_tokenizer_arrays=True)
     md = read_gguf_metadata(reader)
     if md.get("general.architecture") == "inkling2" and "inkling2.num_loops" in md:
         md = legacy_loop_metadata(md)

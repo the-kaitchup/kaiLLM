@@ -492,8 +492,10 @@ class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
         # parser. This still runs before initialize_model creates AOT wrappers.
         self.is_mtp = is_qwen35_mtp(model_config.hf_config)
         configure_qwen35_gguf_norm(model_config.hf_config)
+        from ..weight_utils import open_fast_gguf_reader
+
         paths = resolve_gguf_shards(model_path)
-        readers = [gguf.GGUFReader(str(path)) for path in paths]
+        readers = [open_fast_gguf_reader(path) for path in paths]
         tensors = {}
         for reader in readers:
             for tensor in reader.tensors:

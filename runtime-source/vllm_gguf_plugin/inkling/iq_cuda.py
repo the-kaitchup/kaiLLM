@@ -55,7 +55,7 @@ BUILD_CONTRACT = "sm86-gguf-iq-core-moe-v4"
 BUILD_CONTRACT_NEW = "sm86-gguf-new-moe-v7"
 BUILD_CONTRACT_IQ_EXT = "sm86-gguf-iq-ext-moe-v5"
 BUILD_CONTRACT_KQUANT = "sm86-gguf-kquant-moe-v4"
-BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v5"
+BUILD_CONTRACT_MMA = "sm80-gguf-mma-moe-v6"
 
 _MMA_SIMPLE_NAMES = {
     2: "q4_0",

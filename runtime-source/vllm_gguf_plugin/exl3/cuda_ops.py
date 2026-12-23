@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Relocation-safe CUDA shared-library builder & runtime dispatch for native EXL3 v3 kernels."""
+"""Relocation-safe CUDA shared-library builder & runtime dispatch for native EXL3 v4 kernels."""
 
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 import threading
 
@@ -14,14 +15,32 @@ from .format import exl3_linear_cpu
 _LIB = None
 _LIB_ERR: Exception | None = None
 _LIB_LOCK = threading.Lock()
+_MMA_CAP_CACHE: dict[int, bool] = {}
 
 _KERNEL_SRC = Path(__file__).resolve().parents[1] / "native" / "kernels" / "exl3_cuda.cu"
-_CONTRACT = "kaillm-exl3-cuda-v3"
+_CONTRACT = "kaillm-exl3-cuda-v4b"
 _STEM = "kaillm_exl3_cuda"
 
 
+def _can_use_mma(device: torch.device) -> bool:
+    if os.getenv("KAILLM_EXL3_DISABLE_MMA", "0") == "1":
+        return False
+    idx = int(device.index or 0)
+    cached = _MMA_CAP_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        ok = torch.cuda.get_device_capability(device) >= (8, 0)
+    except Exception:
+        ok = False
+    _MMA_CAP_CACHE[idx] = ok
+    return ok
+
+
 def _bind_lib(path: str) -> ctypes.CDLL:
-    lib = ctypes.CDLL(path)
+    from ..native.platform_compat import load_shared_library
+
+    lib = load_shared_library(path)
     c_vp = ctypes.c_void_p
     c_i = ctypes.c_int
 
@@ -69,6 +88,38 @@ def _bind_lib(path: str) -> ctypes.CDLL:
         c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_vp,
     ]
     lib.exl3_moe_proj_c.restype = c_i
+
+    lib.exl3_mma_c.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_vp,
+    ]
+    lib.exl3_mma_c.restype = c_i
+
+    lib.exl3_mma_multi_c.argtypes = [
+        c_vp, c_vp, c_vp, c_i,
+        c_vp, c_vp, c_i, c_i, c_i, c_i, c_i,
+        c_vp, c_vp, c_i, c_i, c_i, c_i, c_i,
+        c_vp, c_vp, c_i, c_i, c_i, c_i, c_i,
+        c_i, c_i, c_i, c_i, c_vp,
+    ]
+    lib.exl3_mma_multi_c.restype = c_i
+
+    lib.exl3_moe_mma_grouped_c.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i, c_i, c_i, c_i, c_i, c_vp,
+    ]
+    lib.exl3_moe_mma_grouped_c.restype = c_i
+
+    lib.exl3_moe_build_groups_c.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_vp,
+    ]
+    lib.exl3_moe_build_groups_c.restype = c_i
+
+    lib.exl3_moe_mma_decode_grouped_c.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_i, c_i, c_i, c_i, c_i, c_vp,
+    ]
+    lib.exl3_moe_mma_decode_grouped_c.restype = c_i
     return lib
 
 
@@ -155,6 +206,30 @@ def _exl3_linear_into(
             raise RuntimeError(f"exl3_had_128_c (in) failed with CUDA error {err}")
 
     y_ptr = y_dst.data_ptr() + int(out_col_offset) * elem_bytes
+
+    mma_min_m = int(os.getenv("KAILLM_EXL3_MMA_MIN_M", "1"))
+    mma_max_m = int(os.getenv("KAILLM_EXL3_MMA_MAX_M", "64"))
+    if mma_min_m <= rows <= mma_max_m and _can_use_mma(x2_work.device):
+        # Decode / mid-batch regime (M=1..64): zero-barrier BN=16, KW=8 L1-__ldg Tensor-Core MMA!
+        # Auto split_k (split_k=0) fills all SMs even on narrow o_proj/k_proj/v_proj.
+        # For M > 64 (long prefill), falls through to reconstruct + cuBLAS for full BF16 Tensor-Core TFLOPS.
+        y_f32 = torch.empty((rows, n_pad), dtype=torch.float32, device=x2_work.device)
+        err = lib.exl3_mma_c(
+            x_h.data_ptr(), trellis.data_ptr(), y_f32.data_ptr(),
+            0, 0,
+            rows, tk_count, tn_total, int(k_half2), int(codebook),
+            out_dim, n_pad, 0, 0, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_mma_c (kw8) failed with CUDA error {err}")
+        err = lib.exl3_had_128_f32_out_c(
+            y_f32.data_ptr(), y_ptr,
+            svh.data_ptr(), bias_work.data_ptr() if bias_work is not None else 0,
+            rows, n_pad, out_dim, out_stride, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_had_128_f32_out_c (after mma kw8) failed with CUDA error {err}")
+        return x_h
 
     if rows <= gemv_max_m:
         y_f32 = torch.empty((rows, n_pad), dtype=torch.float32, device=x2_work.device)
@@ -329,6 +404,54 @@ def _exl3_linear_multi_eager(
         x2_work = x2
 
     y = torch.empty((rows, total_out), dtype=work_dtype, device=x.device)
+    mma_min_m = int(os.getenv("KAILLM_EXL3_MMA_MIN_M", "1"))
+    mma_max_m = int(os.getenv("KAILLM_EXL3_MMA_MAX_M", "64"))
+    num_parts = len(trellises)
+    if (
+        mma_min_m <= rows <= mma_max_m
+        and shared_suh
+        and 2 <= num_parts <= 3
+        and _can_use_mma(x2_work.device)
+        and all((int(t.shape[1]) & 7) == 0 and int(t.shape[0]) == int(trellises[0].shape[0]) for t in trellises)
+    ):
+        tk_count = int(trellises[0].shape[0])
+        k_pad = tk_count * 16
+        is_bf16 = 1 if work_dtype == torch.bfloat16 else 0
+        stream = _cuda_stream_ptr(x2_work.device)
+        x_h = torch.empty((rows, k_pad), dtype=work_dtype, device=x2_work.device)
+        err = lib.exl3_had_128_c(
+            x2_work.data_ptr(), x_h.data_ptr(),
+            suhs[0].data_ptr(), 0, 0,
+            rows, in_dim, k_pad, k_pad, k_pad, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_had_128_c (multi in) failed with CUDA error {err}")
+        total_n_pad = sum(int(t.shape[1]) * 16 for t in trellises)
+        y_f32_multi = torch.empty((rows, total_n_pad), dtype=torch.float32, device=x2_work.device)
+        c0 = 0
+        c1 = int(out_dims[0])
+        c2 = c1 + int(out_dims[1])
+        err = lib.exl3_mma_multi_c(
+            x_h.data_ptr(), y.data_ptr(),
+            y_f32_multi.data_ptr(),
+            num_parts,
+            trellises[0].data_ptr(), svhs[0].data_ptr(), int(k_half2s[0]), int(codebooks[0]), int(trellises[0].shape[1]), int(out_dims[0]), c0,
+            trellises[1].data_ptr(), svhs[1].data_ptr(), int(k_half2s[1]), int(codebooks[1]), int(trellises[1].shape[1]), int(out_dims[1]), c1,
+            trellises[2].data_ptr() if num_parts > 2 else 0,
+            svhs[2].data_ptr() if num_parts > 2 else 0,
+            int(k_half2s[2]) if num_parts > 2 else 0,
+            int(codebooks[2]) if num_parts > 2 else 0,
+            int(trellises[2].shape[1]) if num_parts > 2 else 0,
+            int(out_dims[2]) if num_parts > 2 else 0,
+            c2,
+            rows, tk_count, total_out, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_mma_multi_c failed with CUDA error {err}")
+        if y.dtype != x.dtype:
+            y = y.to(x.dtype)
+        return y.reshape(*orig_shape[:-1], total_out)
+
     cached_xh: torch.Tensor | None = None
     col_off = 0
     for t, su, sv, kh, cb, od in zip(trellises, suhs, svhs, k_half2s, codebooks, out_dims):
@@ -480,7 +603,23 @@ def exl3_moe_decode_fused(
     is_bf16 = 1 if work_dtype == torch.bfloat16 else 0
     stream = _cuda_stream_ptr(x.device)
 
-    # 1. Gate & Up input Hadamard + templated GEMV -> FP32 [num_pairs, inter_pad]
+    use_grouped_mma = (
+        num_tokens >= int(os.getenv("KAILLM_EXL3_MOE_MMA_MIN_M", "2"))
+        and num_pairs <= 128
+        and _can_use_mma(x.device)
+    )
+    if use_grouped_mma:
+        grp_expert = torch.empty((num_pairs,), dtype=torch.int32, device=x.device)
+        grp_count = torch.empty((num_pairs,), dtype=torch.int32, device=x.device)
+        grp_pairs = torch.empty((num_pairs, 16), dtype=torch.int32, device=x.device)
+        err = lib.exl3_moe_build_groups_c(
+            ids_c.data_ptr(), grp_expert.data_ptr(), grp_count.data_ptr(), grp_pairs.data_ptr(),
+            num_pairs, num_experts, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_build_groups_c failed: {err}")
+
+    # 1. Gate & Up input Hadamard + grouped Tensor-Core MMA (M>=3) or templated GEMV (M<=2) -> FP32
     x_hg = torch.empty((num_pairs, k_pad), dtype=work_dtype, device=x.device)
     err = lib.exl3_moe_had_in_c(
         xc.data_ptr(), x_hg.data_ptr(), g_suh_ptrs.data_ptr(), ids_c.data_ptr(),
@@ -489,13 +628,22 @@ def exl3_moe_decode_fused(
     if err != 0:
         raise RuntimeError(f"exl3_moe_had_in_c (gate) failed: {err}")
     g_f32 = torch.empty((num_pairs, inter_pad), dtype=torch.float32, device=x.device)
-    err = lib.exl3_moe_gemv_f32_c(
-        x_hg.data_ptr(), g_trellis_ptrs.data_ptr(), g_k_half2.data_ptr(), g_cb.data_ptr(),
-        ids_c.data_ptr(), g_f32.data_ptr(),
-        num_pairs, num_experts, gu_tk, gu_tn, uniform_cb_g, is_bf16, stream,
-    )
-    if err != 0:
-        raise RuntimeError(f"exl3_moe_gemv_f32_c (gate) failed: {err}")
+    if use_grouped_mma:
+        err = lib.exl3_moe_mma_decode_grouped_c(
+            x_hg.data_ptr(), g_trellis_ptrs.data_ptr(), g_k_half2.data_ptr(), g_cb.data_ptr(),
+            grp_expert.data_ptr(), grp_count.data_ptr(), grp_pairs.data_ptr(), g_f32.data_ptr(),
+            num_pairs, gu_tk, gu_tn, uniform_cb_g, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_mma_decode_grouped_c (gate) failed: {err}")
+    else:
+        err = lib.exl3_moe_gemv_f32_c(
+            x_hg.data_ptr(), g_trellis_ptrs.data_ptr(), g_k_half2.data_ptr(), g_cb.data_ptr(),
+            ids_c.data_ptr(), g_f32.data_ptr(),
+            num_pairs, num_experts, gu_tk, gu_tn, uniform_cb_g, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_gemv_f32_c (gate) failed: {err}")
 
     # Reuse x_hg buffer for x_hu (saves allocation!)
     err = lib.exl3_moe_had_in_c(
@@ -505,13 +653,22 @@ def exl3_moe_decode_fused(
     if err != 0:
         raise RuntimeError(f"exl3_moe_had_in_c (up) failed: {err}")
     u_f32 = torch.empty((num_pairs, inter_pad), dtype=torch.float32, device=x.device)
-    err = lib.exl3_moe_gemv_f32_c(
-        x_hg.data_ptr(), u_trellis_ptrs.data_ptr(), u_k_half2.data_ptr(), u_cb.data_ptr(),
-        ids_c.data_ptr(), u_f32.data_ptr(),
-        num_pairs, num_experts, gu_tk, gu_tn, uniform_cb_u, is_bf16, stream,
-    )
-    if err != 0:
-        raise RuntimeError(f"exl3_moe_gemv_f32_c (up) failed: {err}")
+    if use_grouped_mma:
+        err = lib.exl3_moe_mma_decode_grouped_c(
+            x_hg.data_ptr(), u_trellis_ptrs.data_ptr(), u_k_half2.data_ptr(), u_cb.data_ptr(),
+            grp_expert.data_ptr(), grp_count.data_ptr(), grp_pairs.data_ptr(), u_f32.data_ptr(),
+            num_pairs, gu_tk, gu_tn, uniform_cb_u, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_mma_decode_grouped_c (up) failed: {err}")
+    else:
+        err = lib.exl3_moe_gemv_f32_c(
+            x_hg.data_ptr(), u_trellis_ptrs.data_ptr(), u_k_half2.data_ptr(), u_cb.data_ptr(),
+            ids_c.data_ptr(), u_f32.data_ptr(),
+            num_pairs, num_experts, gu_tk, gu_tn, uniform_cb_u, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_gemv_f32_c (up) failed: {err}")
 
     # 2. SINGLE fused mid-stage kernel: HadOut(g)*svh_g, HadOut(u)*svh_u, Act(g,u), *suh_d, HadIn -> mid_h
     mid_h = torch.empty((num_pairs, d_tk * 16), dtype=work_dtype, device=x.device)
@@ -523,15 +680,24 @@ def exl3_moe_decode_fused(
     if err != 0:
         raise RuntimeError(f"exl3_moe_mid_act_had_c failed: {err}")
 
-    # 3. Down GEMV + fused weighted HadOut (masks invalid e < 0 to 0 directly in kernel)
+    # 3. Down grouped MMA / GEMV + fused weighted HadOut (masks invalid e < 0 to 0 directly in kernel)
     d_f32 = torch.empty((num_pairs, d_n_pad), dtype=torch.float32, device=x.device)
-    err = lib.exl3_moe_gemv_f32_c(
-        mid_h.data_ptr(), d_trellis_ptrs.data_ptr(), d_k_half2.data_ptr(), d_cb.data_ptr(),
-        ids_c.data_ptr(), d_f32.data_ptr(),
-        num_pairs, num_experts, d_tk, d_tn, uniform_cb_d, is_bf16, stream,
-    )
-    if err != 0:
-        raise RuntimeError(f"exl3_moe_gemv_f32_c (down) failed: {err}")
+    if use_grouped_mma:
+        err = lib.exl3_moe_mma_decode_grouped_c(
+            mid_h.data_ptr(), d_trellis_ptrs.data_ptr(), d_k_half2.data_ptr(), d_cb.data_ptr(),
+            grp_expert.data_ptr(), grp_count.data_ptr(), grp_pairs.data_ptr(), d_f32.data_ptr(),
+            num_pairs, d_tk, d_tn, uniform_cb_d, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_mma_decode_grouped_c (down) failed: {err}")
+    else:
+        err = lib.exl3_moe_gemv_f32_c(
+            mid_h.data_ptr(), d_trellis_ptrs.data_ptr(), d_k_half2.data_ptr(), d_cb.data_ptr(),
+            ids_c.data_ptr(), d_f32.data_ptr(),
+            num_pairs, num_experts, d_tk, d_tn, uniform_cb_d, is_bf16, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_moe_gemv_f32_c (down) failed: {err}")
 
     d_weighted = torch.empty((num_pairs, hidden_dim), dtype=work_dtype, device=x.device)
     err = lib.exl3_moe_had_out_c(
@@ -627,7 +793,94 @@ def exl3_moe_prefill_batched(
     x_sorted = x_sorted.contiguous()
 
     total_pairs = int(s_ids.numel())
-    # Reusable expert weight chunk buffers (bounded VRAM: ~16 * 2048 * 768 * 2B = 48 MiB)
+
+    # EXL3 v4.1 fast path (sm_80+): zero-barrier BN=16, KW=8, BM=32 grouped MoE MMA!
+    if _can_use_mma(x.device):
+        uniq_cpu = uniq.tolist()
+        chunk_e = num_active if total_pairs <= 32768 else max(1, min(32, num_active))
+        for c0 in range(0, num_active, chunk_e):
+            c1 = min(c0 + chunk_e, num_active)
+            p0 = offsets[c0]
+            p1 = offsets[c1]
+            n_p = p1 - p0
+            if n_p <= 0:
+                continue
+            ids_chunk = s_ids[p0:p1].contiguous()
+            x_chunk = x_sorted[p0:p1].contiguous()
+            tok_chunk = s_tok[p0:p1]
+            w_chunk = None if apply_router_weight_on_input else s_w[p0:p1].contiguous()
+
+            tiles_flat: list[int] = []
+            for slot_i in range(c0, c1):
+                e_id = int(uniq_cpu[slot_i])
+                lo = offsets[slot_i] - p0
+                hi = offsets[slot_i + 1] - p0
+                for r0 in range(lo, hi, 32):
+                    tiles_flat.extend((e_id, r0, min(hi, r0 + 32)))
+            tile_meta = torch.tensor(tiles_flat, dtype=torch.int32, device=x.device).view(-1, 3)
+            num_m_tiles = int(tile_meta.shape[0])
+
+            x_h_chunk = torch.empty((n_p, k_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_had_in_c(
+                x_chunk.data_ptr(), x_h_chunk.data_ptr(), g_suh_ptrs.data_ptr(), ids_chunk.data_ptr(),
+                n_p, 1, num_experts, in_dim, k_pad, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_had_in_c (mma prefill gate) failed: {err}")
+            g_h = torch.empty((n_p, inter_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_mma_grouped_c(
+                x_h_chunk.data_ptr(), g_trellis_ptrs.data_ptr(), g_k_half2.data_ptr(), g_cb.data_ptr(),
+                tile_meta.data_ptr(), g_h.data_ptr(),
+                num_m_tiles, gu_tk, gu_tn, uniform_cb_g, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_mma_grouped_c (gate) failed: {err}")
+
+            err = lib.exl3_moe_had_in_c(
+                x_chunk.data_ptr(), x_h_chunk.data_ptr(), u_suh_ptrs.data_ptr(), ids_chunk.data_ptr(),
+                n_p, 1, num_experts, in_dim, k_pad, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_had_in_c (mma prefill up) failed: {err}")
+            u_h = torch.empty((n_p, inter_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_mma_grouped_c(
+                x_h_chunk.data_ptr(), u_trellis_ptrs.data_ptr(), u_k_half2.data_ptr(), u_cb.data_ptr(),
+                tile_meta.data_ptr(), u_h.data_ptr(),
+                num_m_tiles, gu_tk, gu_tn, uniform_cb_u, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_mma_grouped_c (up) failed: {err}")
+
+            mid_h = torch.empty((n_p, d_k_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_mid_act_had_c(
+                g_h.data_ptr(), u_h.data_ptr(), mid_h.data_ptr(),
+                g_svh_ptrs.data_ptr(), u_svh_ptrs.data_ptr(), d_suh_ptrs.data_ptr(),
+                ids_chunk.data_ptr(), n_p, num_experts, inter_pad, inter_dim, act_kind, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_mid_act_had_c (mma prefill) failed: {err}")
+
+            d_h = torch.empty((n_p, d_n_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_mma_grouped_c(
+                mid_h.data_ptr(), d_trellis_ptrs.data_ptr(), d_k_half2.data_ptr(), d_cb.data_ptr(),
+                tile_meta.data_ptr(), d_h.data_ptr(),
+                num_m_tiles, d_tk, d_tn, uniform_cb_d, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_mma_grouped_c (down) failed: {err}")
+
+            d_out = torch.empty((n_p, hidden_dim), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_had_out_c(
+                d_h.data_ptr(), d_out.data_ptr(),
+                d_svh_ptrs.data_ptr(), w_chunk.data_ptr() if w_chunk is not None else 0,
+                ids_chunk.data_ptr(), n_p, num_experts, d_n_pad, hidden_dim, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_had_out_c (mma prefill down) failed: {err}")
+            out.index_add_(0, tok_chunk, d_out)
+        return out if out.dtype == x.dtype else out.to(x.dtype)
+
+    # Fallback (sm_75 or non-128-aligned): chunked batch-reconstruct + cuBLAS GEMM
     eff_chunk = max(1, min(int(expert_chunk), num_active))
     w_gu_buf = torch.empty((eff_chunk, k_pad, inter_pad), dtype=work_dtype, device=x.device)
     w_d_buf = torch.empty((eff_chunk, d_k_pad, d_n_pad), dtype=work_dtype, device=x.device)

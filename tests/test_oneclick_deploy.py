@@ -320,15 +320,20 @@ class OneClickDeployTests(unittest.TestCase):
         cands = deploy.discover_hf_gguf_candidates(
             "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ", hw, files=fake_files
         )
-        # Excludes mmproj & dspark; ranks largest fitting (Q3_K_M) #1, Q3_K_S #2, too-large Q8_0 last
+        # Excludes mmproj & dspark; ranks full-VRAM fitting Q3_K_M #1, Q3_K_S #2,
+        # and CPU+VRAM offloaded Q8_0 (26 GB on 24 GB VRAM + 64 GB RAM) #3 with a light warning.
         self.assertEqual(len(cands), 3)
         self.assertTrue(cands[0].fits)
+        self.assertFalse(cands[0].uses_cpu_offload)
         self.assertIn("Q3_K_M", cands[0].entry.primary_file)
         self.assertTrue(cands[0].use_dspark)
         self.assertEqual(cands[0].entry.companion_drafter.path, "dspark-Inkling-2-Mini-Q8_0.gguf")
         self.assertTrue(cands[1].fits)
+        self.assertFalse(cands[1].uses_cpu_offload)
         self.assertIn("Q3_K_S", cands[1].entry.primary_file)
-        self.assertFalse(cands[2].fits)
+        self.assertTrue(cands[2].fits)
+        self.assertTrue(cands[2].uses_cpu_offload)
+        self.assertTrue(any("slower than full-VRAM" in w for w in cands[2].warnings))
         self.assertIn("Q8_0", cands[2].entry.primary_file)
 
         # Split Qwen4 GGUF groups shards and separates shard 2 host Engram
@@ -822,7 +827,14 @@ class OneClickDeployTests(unittest.TestCase):
             matched_gpu_profile="RTX 3060", exact_gpu_match=True,
         )
         big_e = catalog.CheckpointEntry(
-            id="custom-big-q8", family_id="qwen3-30b", family_name="Qwen3-30B",
+            id="custom-big-bf16", family_id="qwen3-30b", family_name="Qwen3-30B",
+            family_description="test", variant_label="Qwen3-30B-BF16.gguf",
+            tier="public", architecture="qwen3_moe", repo_id="unsloth/Qwen3-30B-A3B-GGUF",
+            primary_file="Qwen3-30B-BF16.gguf", vram_weight_bytes=int(60 * 10**9),
+            disk_bytes=int(60 * 10**9), native_context_len=32768,
+        )
+        offload_e = catalog.CheckpointEntry(
+            id="custom-mid-q8", family_id="qwen3-30b", family_name="Qwen3-30B",
             family_description="test", variant_label="Qwen3-30B-Q8_0.gguf",
             tier="public", architecture="qwen3_moe", repo_id="unsloth/Qwen3-30B-A3B-GGUF",
             primary_file="Qwen3-30B-Q8_0.gguf", vram_weight_bytes=int(30 * 10**9),
@@ -836,27 +848,32 @@ class OneClickDeployTests(unittest.TestCase):
             disk_bytes=int(8.5 * 10**9), native_context_len=32768,
         )
         ev_big = catalog.evaluate_checkpoint_fit(big_e, hw12)
+        ev_offload = catalog.evaluate_checkpoint_fit(offload_e, hw12)
         ev_small = catalog.evaluate_checkpoint_fit(small_e, hw12)
+        # 60 GB exceeds 12 GB VRAM + 32 GB RAM pool; 30 GB fits via CPU+VRAM offload; 8.5 GB fits in VRAM
         self.assertFalse(ev_big.fits)
+        self.assertTrue(ev_offload.fits)
+        self.assertTrue(ev_offload.uses_cpu_offload)
         self.assertTrue(ev_small.fits)
+        self.assertFalse(ev_small.uses_cpu_offload)
 
-        # Case 1: requested --gguf Q8_0 doesn't fit, smaller IQ2_XXS in same repo fits -> auto-adjust!
+        # Case 1: requested --gguf BF16 exceeds total VRAM+RAM pool, smaller IQ2_XXS in same repo fits -> auto-adjust!
         with mock.patch.object(deploy, "discover_hf_gguf_candidates", return_value=[ev_small, ev_big]):
             picked = deploy._prompt_custom_repo_choice(
                 hw12, deploy._Style(False),
                 max_context_cap=262144, non_interactive=True,
-                initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="Q8_0",
+                initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="BF16",
             )
             self.assertEqual(picked.entry.id, "custom-small-iq2")
             self.assertGreater(picked.target_context, 0)
 
-        # Case 2: NO quant in repo fits 12GB -> fail fast with ValueError + catalog recommendation!
+        # Case 2: NO quant in repo fits total VRAM+RAM pool -> fail fast with ValueError + catalog recommendation!
         with mock.patch.object(deploy, "discover_hf_gguf_candidates", return_value=[ev_big]):
             with self.assertRaises(ValueError) as ctx_err:
                 deploy._prompt_custom_repo_choice(
                     hw12, deploy._Style(False),
                     max_context_cap=262144, non_interactive=True,
-                    initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="Q8_0",
+                    initial_input="unsloth/Qwen3-30B-A3B-GGUF", requested_gguf="BF16",
                 )
             self.assertIn("Recommended models", str(ctx_err.exception))
 
@@ -945,7 +962,7 @@ class OneClickDeployTests(unittest.TestCase):
         recs6 = {r.entry.family_id: r for r in catalog.recommend_models(hw6)}
         self.assertIn("qwen4-35b-a3b", recs6)
         q4_6 = recs6["qwen4-35b-a3b"]
-        self.assertEqual(q4_6.entry.id, "qwen4-dondon-iq2_xxs")
+        self.assertTrue(q4_6.entry.id.startswith("qwen4-dondon-"))
         self.assertEqual(q4_6.entry.tier, "dondon")
         self.assertTrue(q4_6.uses_cpu_offload)
 

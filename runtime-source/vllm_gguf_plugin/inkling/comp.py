@@ -91,7 +91,9 @@ def read_compensators(paths, hidden: int, n_layer: int, loop_start: int, loop_en
     import gguf
     import numpy as np
 
-    readers = [gguf.GGUFReader(str(p)) for p in paths]
+    from ..weight_utils import open_fast_gguf_reader
+
+    readers = [open_fast_gguf_reader(p) for p in paths]
     found = {t.name: t for r in readers for t in r.tensors if is_comp_tensor(t.name)}
     version = next((v for v in (_u32(r, KEY_VERSION) for r in readers) if v is not None), None)
     if version is None:

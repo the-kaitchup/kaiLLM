@@ -365,8 +365,10 @@ def prepare_gemma4_metadata(model: str | Path) -> str | None:
     path = Path(model)
     if not path.is_file():
         return None
+    from .weight_utils import open_fast_gguf_reader
+
     paths = resolve_gguf_shards(path)
-    readers = [gguf.GGUFReader(shard) for shard in paths]
+    readers = [open_fast_gguf_reader(shard, include_tokenizer_arrays=(i == 0)) for i, shard in enumerate(paths)]
     metadata = read_gguf_metadata(readers[0])
     if metadata.get("general.architecture") != "gemma4":
         return None

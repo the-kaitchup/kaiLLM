@@ -514,8 +514,10 @@ def install_native_order_gdn():
             prepare_norm()
             # Read only the tiny original decay vectors, avoiding the lossy
             # log/exp roundtrip expected by upstream HF parameter conventions.
+            from ...weight_utils import open_fast_gguf_reader
+
             for path in self.load_spec.weights_source:
-                reader = gguf.GGUFReader(path)
+                reader = open_fast_gguf_reader(path)
                 for tensor in reader.tensors:
                     if tensor.name.endswith(".ssm_a"):
                         index = int(tensor.name.split(".")[1])

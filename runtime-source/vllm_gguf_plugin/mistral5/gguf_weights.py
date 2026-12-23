@@ -234,10 +234,10 @@ class SplitReader:
     part)."""
 
     def __init__(self, paths):
-        from gguf import GGUFReader
+        from ..weight_utils import open_fast_gguf_reader
 
         self.paths = [str(p) for p in paths]
-        self.parts = [GGUFReader(p) for p in self.paths]
+        self.parts = [open_fast_gguf_reader(p) for p in self.paths]
         check_split([{k: r.fields[k].contents() for k in SPLIT_KEYS if k in r.fields} for r in self.parts],
                     [[t.name for t in r.tensors] for r in self.parts])
         self.fields = self.parts[0].fields
@@ -256,10 +256,10 @@ def open_gguf(path_or_reader):
     read), or an open reader (returned as it is)."""
     if hasattr(path_or_reader, "tensors"):
         return path_or_reader
-    from gguf import GGUFReader
+    from ..weight_utils import open_fast_gguf_reader
 
     parts = gguf_parts(path_or_reader)
-    return GGUFReader(parts[0]) if len(parts) == 1 else SplitReader(parts)
+    return open_fast_gguf_reader(parts[0]) if len(parts) == 1 else SplitReader(parts)
 
 
 def open_release(path_or_reader, *, max_forget: float | None = None):

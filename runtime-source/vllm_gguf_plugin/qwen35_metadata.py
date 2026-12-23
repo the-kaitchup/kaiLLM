@@ -273,14 +273,16 @@ def prepare_qwen35_metadata(
     destination = root / "vllm-gguf" / key
     if (destination / "complete.json").is_file():
         return str(destination)
-    reader = gguf.GGUFReader(str(shards[0]))
+    from .weight_utils import open_fast_gguf_reader
+
+    reader = open_fast_gguf_reader(shards[0], include_tokenizer_arrays=True)
     architecture = reader.get_field("general.architecture")
     if architecture is None or architecture.contents() not in ("qwen35", "qwen35moe"):
         return None
     metadata = read_gguf_metadata(reader)
     tensor_names = {tensor.name for tensor in reader.tensors}
     for shard in shards[1:]:
-        shard_reader = gguf.GGUFReader(str(shard))
+        shard_reader = open_fast_gguf_reader(shard)
         names = {tensor.name for tensor in shard_reader.tensors}
         if tensor_names & names:
             raise ValueError(f"Duplicate tensors in GGUF shard {shard}")

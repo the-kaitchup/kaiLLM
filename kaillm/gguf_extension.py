@@ -623,7 +623,7 @@ def prebuild_mma(*, payload=None, log=None, capability=None, out=print):
             exl3_src = plugin_directory(payload) / "native" / "kernels" / "exl3_cuda.cu"
             if exl3_src.is_file():
                 exl3_done = subprocess.run(
-                    [sys.executable, "-I", "-c", PREBUILD_MMA_WORKER, str(payload), str(exl3_src), "kaillm-exl3-cuda-v1", "kaillm_exl3_cuda", arch_arg],
+                    [sys.executable, "-I", "-c", PREBUILD_MMA_WORKER, str(payload), str(exl3_src), "kaillm-exl3-cuda-v4b", "kaillm_exl3_cuda", arch_arg],
                     env=environment,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,

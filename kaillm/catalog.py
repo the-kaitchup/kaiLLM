@@ -1095,9 +1095,20 @@ def evaluate_checkpoint_fit(
     stages = max(1, hw.gpu_count)
     budget_bytes = effective_per_gpu * stages
 
-    # Check whether automatic CPU-RAM expert offload applies on tight-VRAM GPUs (<= 10.5 GiB).
+    # Check whether automatic CPU-RAM offloading applies when model weights exceed GPU VRAM.
+    # Total usable memory is treated as GPU VRAM + usable host RAM (with a light warning that
+    # offloading is slower than full-VRAM execution).
     uses_offload = False
     raw_weights = entry.vram_weight_bytes
+    host_avail_bytes = int((hw.host_ram_gib or 0.0) * _GIB) if hw.host_ram_gib else 0
+    if host_avail_bytes > 8 * _GIB:
+        usable_ram_bytes = max(0, host_avail_bytes - max(4 * _GIB, int(host_avail_bytes * 0.12)))
+    else:
+        usable_ram_bytes = max(0, host_avail_bytes - int(host_avail_bytes * 0.20))
+
+    offload_env_enabled = os.environ.get("KAILLM_CPU_OFFLOAD", "auto").strip().lower() not in (
+        "0", "false", "no", "off", "disable", "disabled",
+    )
     if (
         entry.supports_cpu_expert_offload
         and entry.cpu_offload_resident_bytes > 0
@@ -1106,7 +1117,50 @@ def evaluate_checkpoint_fit(
     ):
         uses_offload = True
         raw_weights = entry.cpu_offload_resident_bytes
-        warnings.append("Uses automatic CPU-RAM expert offloading to fit on <=10 GiB GPU.")
+        warnings.append("Uses automatic CPU-RAM expert offloading to fit on <=10 GiB GPU (slower than full-VRAM).")
+    elif offload_env_enabled and usable_ram_bytes > 0 and raw_weights > int(budget_bytes * 0.72):
+        arch_low = (entry.architecture or "").lower()
+        is_itq_qwen4 = arch_low == "qwen4exp" and entry.tier == "chimachima" and not entry.supports_cpu_expert_offload
+        is_moe_arch = (
+            not is_itq_qwen4
+            and (
+                entry.supports_cpu_expert_offload
+                or "moe" in arch_low
+                or arch_low in ("qwen4exp", "inkling2_loop", "qwen35moe", "qwen3moe", "mixtral", "deepseek", "deepseek2", "deepseek41", "llama4")
+            )
+        )
+        is_generic_offloadable = bool(entry.is_directory) and not is_itq_qwen4
+        if is_moe_arch or is_generic_offloadable:
+            if entry.cpu_offload_resident_bytes > 0:
+                min_res = entry.cpu_offload_resident_bytes
+            elif arch_low == "qwen4exp":
+                min_res = min(raw_weights, int(3.5 * _GIB))
+            elif arch_low == "inkling2_loop":
+                min_res = min(raw_weights, int(3.6 * _GIB))
+            elif is_moe_arch:
+                min_res = min(raw_weights, max(int(2.2 * _GIB), int(raw_weights * 0.22)))
+            else:
+                min_res = min(raw_weights, max(int(1.5 * _GIB), int(raw_weights * 0.18)))
+            # Keep as many weights in VRAM as fit comfortably alongside overhead + KV headroom.
+            if effective_per_gpu <= 10 * _GIB:
+                est_oh = int(1.1 * _GIB) * stages
+                kv_floor = int(0.85 * _GIB)
+            elif effective_per_gpu <= 16 * _GIB:
+                est_oh = int(1.8 * _GIB) * stages
+                kv_floor = int(1.5 * _GIB)
+            else:
+                est_oh = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+                kv_floor = int(1.5 * _GIB)
+            target_vram_weights = max(min_res, int((budget_bytes - est_oh - kv_floor) / 1.08))
+            spill_bytes = max(0, raw_weights - target_vram_weights)
+            if spill_bytes > 0 and spill_bytes <= usable_ram_bytes and min_res <= target_vram_weights:
+                uses_offload = True
+                raw_weights = target_vram_weights
+                pool_gib = (budget_bytes + usable_ram_bytes) / float(_GIB)
+                warnings.append(
+                    f"Exceeds GPU VRAM ({entry.vram_weight_bytes / _GIB:.1f} GiB > {total_per_gpu * stages / _GIB:.1f} GiB); "
+                    f"offloads ~{spill_bytes / _GIB:.1f} GiB to CPU RAM (VRAM+RAM pool: {pool_gib:.1f} GiB) — slower than full-VRAM."
+                )
 
     # Decide drafter (DFlash2 for Qwen4 when VRAM fits; DSpark for Inkling when VRAM fits).
     use_dflash = False
@@ -1299,20 +1353,22 @@ def evaluate_checkpoint_fit(
     )
 
 
-def _variant_rank_key(ev: FitEvaluation) -> tuple[int, int, int, int, int]:
+def _variant_rank_key(ev: FitEvaluation) -> tuple[int, int, int, int, int, int]:
     """Rank suitable variants within the SAME tier:
-    1. Prefer >=2-bit checkpoints (avoid downgrading to 1-bit Q1_0/IQ1 when a >=2-bit checkpoint fits >=64k).
-    2. Reaches target 262k (or model's max native context) first.
-    3. Highest achievable context below 262k if 262k cannot be reached.
-    4. Largest GPU weight footprint (maximizes memory consumption & quality at that context).
-    5. Higher-precision KV cache (bf16 > k8v4 > fp8 > tq4).
+    1. Prefer full-VRAM models over CPU-RAM offloaded models whenever a full-VRAM fit exists.
+    2. Prefer >=2-bit checkpoints (avoid downgrading to 1-bit Q1_0/IQ1 when a >=2-bit checkpoint fits >=64k).
+    3. Reaches target 262k (or model's max native context) first.
+    4. Highest achievable context below 262k if 262k cannot be reached.
+    5. Largest GPU weight footprint (maximizes memory consumption & quality at that context).
+    6. Higher-precision KV cache (bf16 > k8v4 > fp8 > tq4).
     """
+    prefer_full_vram = 0 if ev.uses_cpu_offload else 1
     low_id = f"{ev.entry.id} {ev.entry.variant_label}".lower()
     is_1bit = any(tok in low_id for tok in ("q1_0", "iq1_", "iq1-"))
     prefer_non_1bit = 0 if is_1bit else (1 if ev.target_context >= 65_536 else 0)
     reaches_full = 1 if ev.target_context >= min(TARGET_CONTEXT_TOKENS, ev.entry.native_context_len) else 0
     kv_prec = {"auto": 3, "k8v4": 2, "fp8": 2, "tq4": 1}.get(ev.kv_mode, 0)
-    return (prefer_non_1bit, reaches_full, ev.target_context, ev.entry.vram_weight_bytes, kv_prec)
+    return (prefer_full_vram, prefer_non_1bit, reaches_full, ev.target_context, ev.entry.vram_weight_bytes, kv_prec)
 
 
 rank_fit_evaluation = _variant_rank_key

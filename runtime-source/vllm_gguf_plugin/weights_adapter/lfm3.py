@@ -78,8 +78,10 @@ class Lfm3GGUFAdapter(BaseGGUFWeightsAdapter):
         return config.get_text_config().model_type == "lfm3"
 
     def prepare_loading(self, model_path, model_config):
+        from ..weight_utils import open_fast_gguf_reader
+
         paths = resolve_gguf_shards(model_path)
-        readers = [gguf.GGUFReader(str(p)) for p in paths]
+        readers = [open_fast_gguf_reader(p) for p in paths]
         tensors, logical, components = {}, {}, set()
         has_profile = False
         for reader in readers:

@@ -184,14 +184,16 @@ def prepare_hy4_metadata(model, cache_dir=None):
     """Write config.json, tokenizer files and the Engram vocabulary map for a hy_v4_flash GGUF.
 
     Returns the directory, or None when `model` is not a hy_v4_flash GGUF."""
+    from .weight_utils import open_fast_gguf_reader
+
     shards = resolve_gguf_shards(model)
-    reader = gguf.GGUFReader(str(shards[0]))
+    reader = open_fast_gguf_reader(shards[0], include_tokenizer_arrays=True)
     md = read_gguf_metadata(reader)
     if md.get("general.architecture") != ARCH:
         return None
     names = {t.name for t in reader.tensors}
     for s in shards[1:]:
-        names.update(t.name for t in gguf.GGUFReader(str(s)).tensors)
+        names.update(t.name for t in open_fast_gguf_reader(s).tensors)
     key = hashlib.sha256(json.dumps([str(Path(shards[0]).resolve()), os.path.getsize(shards[0]),
                                      HY4_METADATA_VERSION]).encode()).hexdigest()[:20]
     root = Path(cache_dir or os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kaillm" / "hy4-metadata" / key

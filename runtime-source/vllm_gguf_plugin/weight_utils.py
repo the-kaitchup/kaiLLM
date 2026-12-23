@@ -357,14 +357,18 @@ class FastGGUFReader:
     """Drop-in fast subset of ``gguf.GGUFReader`` skipping slow vocab array decoding.
 
     Exposes ``.fields``, ``.get_field(key)``, ``.tensors`` (``gguf.ReaderTensor`` views),
-    and ``.data`` (underlying ``np.memmap``). Takes ~2-10 ms on 128k+ vocab GGUFs where
-    ``gguf.GGUFReader`` spends ~10-15 s materializing every token/merge string.
+    ``.data`` (underlying ``np.memmap``), and ``.byte_order``. Takes ~2-10 ms on 128k+
+    vocab GGUFs where ``gguf.GGUFReader`` spends ~10-15 s materializing every token/merge string.
     """
 
-    def __init__(self, path: str | Path):
+    byte_order = "I"
+
+    def __init__(self, path: str | Path, *, include_tokenizer_arrays: bool = False):
         from .qwen4_metadata import read_gguf_header_fast
 
-        md, _, _ = read_gguf_header_fast(path, include_tokenizer_arrays=False)
+        md, _, _ = read_gguf_header_fast(
+            path, include_tokenizer_arrays=include_tokenizer_arrays
+        )
         mm, tensors = _fast_open_gguf_tensors(path)
         self.data = mm
         self.tensors = tensors
@@ -372,6 +376,14 @@ class FastGGUFReader:
 
     def get_field(self, key: str):
         return self.fields.get(key)
+
+
+def open_fast_gguf_reader(path: str | Path, *, include_tokenizer_arrays: bool = False):
+    """Open a ``FastGGUFReader`` with automatic fallback to ``gguf.GGUFReader``."""
+    try:
+        return FastGGUFReader(path, include_tokenizer_arrays=include_tokenizer_arrays)
+    except Exception:
+        return gguf.GGUFReader(str(path))
 
 
 def gguf_quant_weights_iterator_multi(

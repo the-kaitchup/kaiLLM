@@ -283,6 +283,68 @@ class WindowsCompatTests(unittest.TestCase):
             self.assertEqual(prep["environment"]["VLLM_GGUF_YAQA_CUDA_ARCH"], "sm86")
             self.assertNotIn("VLLM_GGUF_NATIVE_Q6_MMA_DEPENDENCY_DIR", prep["environment"])
 
+    def test_windows_exl3_v4_mmq_hf_xet_and_mistral5_compat(self):
+        # 1. EXL3 v4 CUDA source exports EXL3_API (__declspec(dllexport)) & guards sm_80+ PTX
+        exl3_src = (PLUGIN_ROOT / "native/kernels/exl3_cuda.cu").read_text(encoding="utf-8")
+        self.assertIn("#ifdef _WIN32", exl3_src)
+        self.assertIn("#define EXL3_API __declspec(dllexport)", exl3_src)
+        self.assertIn("EXL3_API int exl3_mma_c(", exl3_src)
+        self.assertIn("EXL3_API int exl3_mma_multi_c(", exl3_src)
+        self.assertIn("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800", exl3_src)
+        for gcc_tok in ("__attribute__", "__builtin_", "__int128"):
+            self.assertNotIn(gcc_tok, exl3_src)
+
+        # 2. exl3/cuda_ops.py uses load_shared_library (os.add_dll_directory on Windows)
+        exl3_ops_src = (PLUGIN_ROOT / "exl3/cuda_ops.py").read_text(encoding="utf-8")
+        self.assertIn("load_shared_library", exl3_ops_src)
+        self.assertNotIn("ctypes.CDLL(", exl3_ops_src)
+
+        # 3. mmq.cuh adaptive MMQ_X has no GCC-only extensions
+        mmq_src = (PLUGIN_ROOT / "csrc/gguf/mmq.cuh").read_text(encoding="utf-8")
+        for gcc_tok in ("__attribute__", "__builtin_", "__int128"):
+            self.assertNotIn(gcc_tok, mmq_src)
+
+        # 4. deploy._try_hf_hub_download falls back to shutil.copy2 when link & symlink fail (Windows cross-drive)
+        from kaillm import deploy as _deploy
+        with tempfile.TemporaryDirectory() as tmp:
+            src_f = Path(tmp) / "cached.gguf"
+            src_f.write_bytes(b"WIN-CROSS-DRIVE")
+            dst_f = Path(tmp) / "sub" / "model.gguf"
+            fake_hub = mock.MagicMock(hf_hub_download=lambda **kw: str(src_f))
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}), \
+                 mock.patch.object(_deploy.os, "link", side_effect=OSError("EXDEV")), \
+                 mock.patch.object(_deploy.os, "symlink", side_effect=OSError("WinError 1314")):
+                ok = _deploy._try_hf_hub_download("org/repo", "model.gguf", dst_f)
+            self.assertTrue(ok)
+            self.assertEqual(dst_f.read_bytes(), b"WIN-CROSS-DRIVE")
+
+        # 5. mistral5_launcher handles Windows LOCALAPPDATA and non-symlink plugin wiring
+        from kaillm import mistral5_launcher as _m5
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_local = Path(tmp) / "LocalAppData"
+            fake_payload = Path(tmp) / "payload"
+            (fake_payload / "vllm_gguf_plugin").mkdir(parents=True)
+            (fake_payload / "vllm_gguf_plugin" / "__init__.py").write_text("", encoding="utf-8")
+            with mock.patch.object(_m5, "IS_WINDOWS", True), \
+                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}, clear=False), \
+                 mock.patch.object(_m5.os, "symlink", side_effect=OSError("WinError 1314")):
+                rt_dir = _m5.wire_mistral5_plugin_dir(fake_payload)
+                self.assertIn("LocalAppData", str(rt_dir))
+                self.assertTrue((rt_dir / "vllm_gguf_plugin" / "__init__.py").is_file())
+
+        # 6. gguf_mma_moe.cu uses warp-uniform warp_valid (no N%8!=0 mma.sync deadlock) & no GCC __attribute__
+        mma_src = (PLUGIN_ROOT / "native/kernels/gguf_mma_moe.cu").read_text(encoding="utf-8")
+        self.assertIn("const bool warp_valid = (r_base + warp * 8 < N);", mma_src)
+        self.assertIn("const bool warp_valid = (r_base + warp * 8 < rows);", mma_src)
+        self.assertNotIn("if (row_valid) {", mma_src)
+        self.assertNotIn("__attribute__", mma_src)
+
+        # 7. mistral5/serve.py guards non-P2P/PCIe symmetric-memory all-reduce & handles Windows copy fallback
+        m5_serve_src = (PLUGIN_ROOT / "mistral5/serve.py").read_text(encoding="utf-8")
+        self.assertIn("_patch_fused_ar_wide_residual", m5_serve_src)
+        self.assertIn("cuMemSetAccess", m5_serve_src)
+        self.assertIn("shutil.copy2(release / \"tekken.json\", tok)", m5_serve_src)
+
 
 if __name__ == "__main__":
     unittest.main()

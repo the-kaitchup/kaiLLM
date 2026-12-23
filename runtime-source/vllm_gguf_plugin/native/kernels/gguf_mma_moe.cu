@@ -871,13 +871,14 @@ gguf_moe_mma_m16n64_kernel(
   const size_t row_bytes = size_t(n_sb) * Runner::SB_BYTES;
   const int r_glob = r_base + warp * 8 + gid;
   const bool row_valid = (r_glob < rows);
+  const bool warp_valid = (r_base + warp * 8 < rows);
   const uint8_t* wrow = w + (size_t(e) * rows + (row_valid ? r_glob : 0)) * row_bytes;
 
   const int a_col_u4 = tid & 31;   // 0..31
   const int a_row_lo = tid >> 5;   // 0..7
   const bool has_hi8 = (cnt > 8);
 
-  auto emit = [&](int kk, uint32_t b0, uint32_t b1) __attribute__((always_inline)) {
+  auto emit = [&](int kk, uint32_t b0, uint32_t b1) {
     const int base_u32 = kk * 8;
     const uint32_t a0 = sm_A[gid][base_u32 + tid_g];
     const uint32_t a1 = has_hi8 ? sm_A[gid + 8][base_u32 + tid_g] : 0u;
@@ -899,7 +900,7 @@ gguf_moe_mma_m16n64_kernel(
     }
     __syncthreads();
 
-    if (row_valid) {
+    if (warp_valid) {
       runner.run_sb(wrow + size_t(sb) * Runner::SB_BYTES, tid_g, sm_grid, sm_ksigns, emit);
     }
     __syncthreads();
@@ -971,12 +972,13 @@ gguf_dense_mma_kernel(
   const size_t row_bytes = size_t(n_sb) * Runner::SB_BYTES;
   const int r_glob = r_base + warp * 8 + gid;
   const bool row_valid = (r_glob < N);
+  const bool warp_valid = (r_base + warp * 8 < N);
   const uint8_t* wrow = w + size_t(row_valid ? r_glob : 0) * row_bytes;
 
   const int a_col_u4 = tid & 31;   // 0..31 (8 bf16 per uint4 -> 256 bf16)
   const int a_row_lo = tid >> 5;   // 0..7
 
-  auto emit = [&](int kk, uint32_t b0, uint32_t b1) __attribute__((always_inline)) {
+  auto emit = [&](int kk, uint32_t b0, uint32_t b1) {
     const int base_u32 = kk * 8;
 #pragma unroll
     for (int t = 0; t < BM_TILES; ++t) {
@@ -1001,7 +1003,7 @@ gguf_dense_mma_kernel(
     }
     __syncthreads();
 
-    if (row_valid) {
+    if (warp_valid) {
       runner.run_sb(wrow + size_t(sb) * Runner::SB_BYTES, tid_g, sm_grid, sm_ksigns, emit);
     }
     __syncthreads();

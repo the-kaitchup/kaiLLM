@@ -940,8 +940,10 @@ def load_deepseek41_itq_stages_from_gguf(
     path_list = [str(p) for p in paths if not _is_engram_only_gguf(Path(p))]
     raw_stages: dict[tuple[int, str], tuple[ITQExpertStage, int, int, int]] = {}
 
+    from ..weight_utils import open_fast_gguf_reader
+
     for path in path_list:
-        reader = gguf.GGUFReader(path)
+        reader = open_fast_gguf_reader(path)
         try:
             manifest = read_yaqa_manifest(reader)
             for name, desc in manifest.items():
@@ -1189,8 +1191,10 @@ def load_deepseek41_gguf_stages_from_gguf(
     down_stages: dict[int, tuple[GGUF3DExpertStage, int, int, int]] = {}
     seen_keys: set[tuple[int, str]] = set()
 
+    from ..weight_utils import open_fast_gguf_reader
+
     for path in path_list:
-        reader = gguf.GGUFReader(path)
+        reader = open_fast_gguf_reader(path)
         try:
             itq_manifest = read_yaqa_manifest(reader)
             for tensor in reader.tensors:

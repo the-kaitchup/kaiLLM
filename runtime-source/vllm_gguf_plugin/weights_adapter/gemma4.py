@@ -154,8 +154,10 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
         model_config: ModelConfig,
     ) -> GGUFLoadSpec:
         text_config = model_config.hf_config.get_text_config()
+        from ..weight_utils import open_fast_gguf_reader
+
         paths = resolve_gguf_shards(model_path)
-        readers = [gguf.GGUFReader(shard) for shard in paths]
+        readers = [open_fast_gguf_reader(shard) for shard in paths]
         tensors = {t.name: t for reader in readers for t in reader.tensors}
 
         num_layers = int(text_config.num_hidden_layers)

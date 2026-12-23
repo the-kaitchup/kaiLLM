@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import subprocess
 import sys
 
 from . import __version__
-from ._platform import IS_WINDOWS, exec_or_run
+from ._platform import IS_WINDOWS, available_host_ram_gib, exec_or_run
 from .cuda_host_compiler import check_host_compiler
 from .models import resolve_model, resolve_ple
 from .trust_me_bro import (
@@ -552,13 +553,23 @@ def _is_engram_tensor_name(name: str) -> bool:
     return "ple_embedding" in name or "ngram_embedding" in name or ".engram." in name
 
 
-def _safetensors_vram_weight_bytes(model_dir: Path) -> int:
-    """Sum on-GPU weight bytes in a Humming/safetensors directory, excluding CPU-offloaded Engram tables."""
+def _is_vision_tensor_name(name: str) -> bool:
+    return (
+        name.startswith(("model.visual.", "visual.", "model.vision_", "vision_"))
+        or ".vision_tower." in name
+        or ".vision_encoder." in name
+        or ".vision_adapter." in name
+        or ".vision_projection." in name
+    )
+
+
+def _safetensors_vram_weight_bytes(model_dir: Path, *, skip_vision: bool = True) -> int:
+    """Sum on-GPU weight bytes in a Humming/EXL3/safetensors directory, excluding host Engram (and optional vision) tables."""
     shards = sorted(model_dir.glob("*.safetensors"))
     if not shards:
         return 0
     index_path = model_dir / "model.safetensors.index.json"
-    engram_only_shards: set[str] = set()
+    skipped_shards: set[str] = set()
     if index_path.is_file():
         try:
             wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
@@ -566,14 +577,19 @@ def _safetensors_vram_weight_bytes(model_dir: Path) -> int:
             for k, fname in wmap.items():
                 by_shard.setdefault(str(fname), []).append(str(k))
             for fname, keys in by_shard.items():
-                if keys and all(_is_engram_tensor_name(k) for k in keys):
-                    engram_only_shards.add(fname)
+                if keys and all(
+                    _is_engram_tensor_name(k) or (skip_vision and _is_vision_tensor_name(k))
+                    for k in keys
+                ):
+                    skipped_shards.add(fname)
         except (OSError, ValueError):
             pass
 
     total = 0
     for shard in shards:
-        if shard.name in engram_only_shards:
+        if shard.name in skipped_shards or shard.name.lower() == "ngram_embedding.safetensors":
+            continue
+        if skip_vision and "vision" in shard.name.lower() and shard.name.lower().endswith(".safetensors"):
             continue
         parsed = False
         try:
@@ -589,7 +605,7 @@ def _safetensors_vram_weight_bytes(model_dir: Path) -> int:
                             for k, meta in hdr.items():
                                 if k == "__metadata__" or not isinstance(meta, dict):
                                     continue
-                                if _is_engram_tensor_name(k):
+                                if _is_engram_tensor_name(k) or (skip_vision and _is_vision_tensor_name(k)):
                                     continue
                                 offs = meta.get("data_offsets")
                                 if isinstance(offs, list) and len(offs) == 2:
@@ -607,7 +623,7 @@ def _safetensors_vram_weight_bytes(model_dir: Path) -> int:
 
 
 def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tuple[int, int] | None, str | None]:
-    """Estimate (minimum, target) BF16 KV cache bytes and arch from a Humming checkpoint's config.json."""
+    """Estimate (minimum, target) BF16 KV cache bytes and arch from a safetensors checkpoint's config.json."""
     cfg_path = model_dir / "config.json"
     if not cfg_path.is_file():
         return None, None
@@ -616,19 +632,23 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
     except (OSError, ValueError):
         return None, None
     qcfg = cfg.get("quantization_config") or {}
-    qm = str(qcfg.get("quant_method") or "").lower()
-    if qm not in ("humming", "exl3") and "exl3_dense" not in qcfg:
-        return None, None
+    qm = str(qcfg.get("quant_method") or "").lower() if isinstance(qcfg, dict) else ""
 
     tc = cfg.get("text_config") or cfg
     model_type = str(cfg.get("model_type") or tc.get("model_type") or "").lower()
     archs = [str(a) for a in (cfg.get("architectures") or [])]
-    if "qwen4_exp" in model_type or any("Qwen4Exp" in a for a in archs):
+    if (
+        "qwen4_exp" in model_type
+        or "qwen4_moe" in model_type
+        or any("Qwen4Exp" in a or "Qwen4Moe" in a for a in archs)
+    ):
         arch = "qwen4exp"
+    elif "muse_glimmer" in model_type or any("MuseGlimmer" in a for a in archs):
+        arch = "muse-glimmer"
     elif "qwen3_5" in model_type or "qwen35" in model_type:
         arch = "qwen35"
     else:
-        arch = model_type or "humming"
+        arch = model_type or qm or "hf"
 
     n_layers = int(tc.get("num_hidden_layers", 0) or 0)
     hkv = int(tc.get("num_key_value_heads", 0) or tc.get("num_attention_heads", 0) or 0)
@@ -660,13 +680,28 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
             except (OSError, ValueError):
                 nextn = 0
         n_qsa += max(0, nextn)
-        idx_hkv = int(tc.get("indexer_n_kv_heads", 1) or 1)
+        idx_hkv = int(tc.get("indexer_n_kv_heads") or tc.get("indexer_kv_heads") or 1)
         idx_hd = int(tc.get("indexer_head_dim", 128) or 128)
         ratios = tc.get("compress_ratios")
-        ratio = next((int(r) for r in ratios if int(r) > 0), 4) if isinstance(ratios, list) else 4
+        if isinstance(ratios, list):
+            ratio = next((int(r) for r in ratios if int(r) > 0), 4)
+        else:
+            ratio = max(int(tc.get("indexer_compress_ratio") or 4), 1)
         per_layer = 2 * hkv * hd * 2 + idx_hkv * idx_hd * 2 * (1.0 + 1.0 / max(ratio, 1))
         per_token = int(n_qsa * per_layer * 1.35)
         fixed = max(fixed, 384 * _MIB)
+    elif arch == "muse-glimmer":
+        layer_types = tc.get("layer_types")
+        if isinstance(layer_types, list) and len(layer_types) >= n_layers:
+            n_full = sum(1 for lt in layer_types[:n_layers] if str(lt) == "full_attention")
+            n_sw = n_layers - n_full
+        else:
+            n_full = max(1, n_layers // 4)
+            n_sw = n_layers - n_full
+        sw_len = int(tc.get("sliding_window") or 1024)
+        per_full_tok = 2 * hkv * hd * 2
+        per_token = int(n_full * per_full_tok * 1.15)
+        fixed = max(fixed, int(n_sw * min(max_model_len, sw_len) * per_full_tok * 1.15) + 256 * _MIB)
     elif arch == "qwen35":
         interval = max(int(tc.get("full_attention_interval", 4) or 4), 1)
         n_full = max(1, n_layers // interval)
@@ -678,6 +713,101 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
     min_kv = _align_up(max_model_len * per_token + fixed, 64 * _MIB)
     target_kv = _align_up(int(min_kv * 1.20), 64 * _MIB)
     return (min_kv, target_kv), arch
+
+
+def _usable_host_ram_bytes() -> int:
+    """Host RAM safely available for CPU weight offloading (preserving OS headroom)."""
+    avail_gib = available_host_ram_gib()
+    if avail_gib is None or avail_gib <= 0:
+        return 0
+    avail_bytes = int(avail_gib * _GIB)
+    if avail_bytes > 8 * _GIB:
+        reserve = max(4 * _GIB, int(avail_bytes * 0.12))
+    else:
+        reserve = int(avail_bytes * 0.20)
+    return max(0, avail_bytes - reserve)
+
+
+def _detect_checkpoint_offload_profile(
+    model_path: Path,
+    md: dict,
+    arch: str | None,
+    raw_weights: int,
+) -> tuple[str | None, int, int]:
+    """Return ``(offload_kind, min_resident_bytes, max_offloadable_bytes)`` for a checkpoint.
+
+    ``offload_kind`` is:
+      - ``"moe_native"``: GGUF MoE or EXL3 MoE (native per-layer CPU-RAM expert offload)
+      - ``"exl3_native"``: EXL3 dense model (native per-layer CPU-RAM offload)
+      - ``"vllm_uva"``: HF / safetensors checkpoint (vLLM UVA ``--cpu-offload-gb``)
+      - ``None``: no automatic offload (e.g. dense GGUF without expert routing)
+    """
+    if raw_weights <= 0:
+        return None, raw_weights, 0
+    if model_path.is_file():
+        # GGUF checkpoint: offloadable natively whenever it declares routed MoE experts.
+        expert_count = 0
+        if arch:
+            expert_count = _first_int(md, f"{arch}.expert_count", 0)
+        if expert_count <= 0:
+            expert_count = _first_int(md, "expert_count", 0)
+        if expert_count > 1:
+            if arch == "qwen4exp":
+                min_res = min(raw_weights, int(3.5 * _GIB))
+            else:
+                min_res = min(raw_weights, max(int(2.0 * _GIB), int(raw_weights * 0.22)))
+            return "moe_native", min_res, max(0, raw_weights - min_res)
+        return None, raw_weights, 0
+    if model_path.is_dir() and (model_path / "config.json").is_file():
+        try:
+            cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, raw_weights, 0
+        tc = cfg.get("text_config") or cfg
+        qcfg = cfg.get("quantization_config") or {}
+        qm = str(qcfg.get("quant_method") or "").lower() if isinstance(qcfg, dict) else ""
+        is_exl3 = qm == "exl3" or (isinstance(qcfg, dict) and "exl3_dense" in qcfg)
+        n_exp = 0
+        for key in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
+            val = tc.get(key) or cfg.get(key) or 0
+            try:
+                n_exp = max(n_exp, int(val))
+            except (TypeError, ValueError):
+                pass
+        if is_exl3:
+            if n_exp > 1:
+                min_res = min(raw_weights, max(int(2.0 * _GIB), int(raw_weights * 0.20)))
+                return "moe_native", min_res, max(0, raw_weights - min_res)
+            min_res = min(raw_weights, max(int(1.5 * _GIB), int(raw_weights * 0.15)))
+            return "exl3_native", min_res, max(0, raw_weights - min_res)
+        # Generic HF / safetensors / FP8 / AWQ / BF16 models use vLLM's UVA --cpu-offload-gb.
+        min_res = min(raw_weights, max(int(1.5 * _GIB), int(raw_weights * 0.15)))
+        return "vllm_uva", min_res, max(0, raw_weights - min_res)
+    return None, raw_weights, 0
+
+
+def _merge_extra_vllm_args(forwarded: list[str], extra_flags: list[str]) -> list[str]:
+    """Append flags into `--extra-vllm-args` JSON array without clobbering existing args."""
+    out = list(forwarded)
+    for i, tok in enumerate(out):
+        if tok == "--extra-vllm-args" and i + 1 < len(out):
+            try:
+                existing = json.loads(out[i + 1])
+                if isinstance(existing, list):
+                    out[i + 1] = json.dumps([*existing, *extra_flags])
+                    return out
+            except (ValueError, TypeError):
+                pass
+        elif tok.startswith("--extra-vllm-args="):
+            try:
+                existing = json.loads(tok.split("=", 1)[1])
+                if isinstance(existing, list):
+                    out[i] = "--extra-vllm-args=" + json.dumps([*existing, *extra_flags])
+                    return out
+            except (ValueError, TypeError):
+                pass
+    out.extend(["--extra-vllm-args", json.dumps(extra_flags)])
+    return out
 
 
 def _auto_kv_cache_bytes(
@@ -908,6 +1038,69 @@ def _auto_kv_cache_bytes(
             meta_out["raw_weights_bytes"] = raw_weights
             meta_out["available_kv_bytes"] = available_kv
             meta_out["budget_bytes"] = budget_bytes
+
+        # Generic CPU+VRAM offloading when GPU VRAM alone is insufficient (KAILLM_CPU_OFFLOAD != 0):
+        # treat total memory as GPU VRAM + usable host RAM, automatically spilling overflow MoE
+        # experts (GGUF/EXL3 native) or layers (EXL3 dense / HF vLLM UVA --cpu-offload-gb) with a
+        # light warning that execution will be slower than full-VRAM.
+        cpu_offload_enabled = os.environ.get("KAILLM_CPU_OFFLOAD", "auto").strip().lower() not in (
+            "0", "false", "no", "off", "disable", "disabled",
+        )
+        req_kv = estimate[0] if (not compressed and estimate is not None) else int(1.0 * _GIB)
+        if cpu_offload_enabled and not qwen4_cpu_offload and available_kv < req_kv:
+            offload_kind, min_res, max_offload = _detect_checkpoint_offload_profile(
+                model_path, md, arch, raw_weights
+            )
+            usable_ram = _usable_host_ram_bytes()
+            extra_vllm_raw = _flag_value(forwarded, "--extra-vllm-args") or ""
+            already_uva = "--cpu-offload-gb" in extra_vllm_raw or _has_flag(forwarded, "--cpu-offload-gb")
+            needed_spill = (int(raw_weights * weight_pad) + drafter_bytes + overhead + req_kv) - budget_bytes
+            if (
+                offload_kind is not None
+                and not (offload_kind == "vllm_uva" and already_uva)
+                and 0 < needed_spill <= max_offload
+                and usable_ram > 0
+                and needed_spill <= usable_ram
+            ):
+                pool_gib = (budget_bytes + usable_ram) / _GIB
+                if offload_kind == "vllm_uva":
+                    offload_gb = max(1, int(math.ceil(needed_spill / float(max(stages, 1) * _GIB))))
+                    spilled_bytes = min(max_offload, offload_gb * max(stages, 1) * _GIB)
+                    resident_after = max(min_res, raw_weights - spilled_bytes)
+                    available_kv = _align_down(
+                        budget_bytes - int(resident_after * weight_pad) - drafter_bytes - overhead,
+                        64 * _MIB,
+                    )
+                    warn_msg = (
+                        f"kaiLLM: model weights ({raw_weights / _GIB:.1f} GiB) exceed GPU VRAM "
+                        f"({budget_bytes / _GIB:.1f} GiB); automatically enabling --cpu-offload-gb {offload_gb} "
+                        f"(VRAM + CPU RAM pool: {pool_gib:.1f} GiB) — generation will be slower than full-VRAM."
+                    )
+                    if meta_out is not None:
+                        meta_out["cpu_offload_mode"] = "vllm_uva"
+                        meta_out["cpu_offload_gb"] = offload_gb
+                        meta_out["cpu_offload_spill_bytes"] = spilled_bytes
+                        meta_out["cpu_offload_warning"] = warn_msg
+                        meta_out["available_kv_bytes"] = available_kv
+                else:
+                    spilled_bytes = min(max_offload, int(math.ceil(needed_spill / weight_pad)))
+                    resident_after = max(min_res, raw_weights - spilled_bytes)
+                    available_kv = _align_down(
+                        budget_bytes - int(resident_after * weight_pad) - drafter_bytes - overhead,
+                        64 * _MIB,
+                    )
+                    label = "MoE experts" if offload_kind == "moe_native" else "decoder layers"
+                    warn_msg = (
+                        f"kaiLLM: model weights ({raw_weights / _GIB:.1f} GiB) exceed GPU VRAM "
+                        f"({budget_bytes / _GIB:.1f} GiB); automatically offloading ~{spilled_bytes / _GIB:.1f} GiB "
+                        f"of overflow {label} to CPU RAM (VRAM + CPU RAM pool: {pool_gib:.1f} GiB) "
+                        f"— generation will be slower than full-VRAM."
+                    )
+                    if meta_out is not None:
+                        meta_out["cpu_offload_mode"] = offload_kind
+                        meta_out["cpu_offload_spill_bytes"] = spilled_bytes
+                        meta_out["cpu_offload_warning"] = warn_msg
+                        meta_out["available_kv_bytes"] = available_kv
 
         if not compressed and estimate is not None:
             min_kv, _target_kv = estimate
@@ -1248,6 +1441,12 @@ def prepare_serve(args, forwarded):
                 )
             if not use_vllm_native_profiling:
                 kv = est_kv_bytes
+    if kv_meta.get("cpu_offload_mode") == "vllm_uva" and kv_meta.get("cpu_offload_gb"):
+        forwarded = _merge_extra_vllm_args(
+            forwarded, ["--cpu-offload-gb", str(int(kv_meta["cpu_offload_gb"]))]
+        )
+    if kv_meta.get("cpu_offload_warning") and not args.dry_run:
+        print(kv_meta["cpu_offload_warning"], file=sys.stderr)
     native_gpu_util: float | None = None
     if use_vllm_native_profiling and not _has_flag(forwarded, "--gpu-memory-utilization"):
         total_mib = gpu["total_memory_MiB"]

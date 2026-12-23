@@ -547,7 +547,11 @@ def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None
     (out / "params.json").write_text(json.dumps(p, indent=1))
     tok = out / "tekken.json"
     if not tok.exists() and (release / "tekken.json").exists():
-        tok.symlink_to(release / "tekken.json")
+        try:
+            tok.symlink_to(release / "tekken.json")
+        except OSError:
+            import shutil
+            shutil.copy2(release / "tekken.json", tok)
     if record is not None and old is None:
         (out / SERVE_RECORD).write_text(json.dumps(record, indent=1))
     return out
@@ -564,6 +568,57 @@ def _unfuse_gdp(mods: dict) -> int:
     return n
 
 
+def _patch_fused_ar_wide_residual() -> None:
+    """Guard Mistral's CuTe DSL symmetric-memory all-reduce against non-P2P/PCIe
+    multi-GPU setups (e.g. 2x RTX 5090) where `symm_mem.rendezvous` raises
+    `RuntimeError: CUDA driver error: invalid device ordinal` (`cuMemSetAccess`)
+    instead of `MnnvlUnavailableError`."""
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia import (
+            all_reduce_wide_residual as ar_mod,
+        )
+    except Exception:
+        return
+    orig = getattr(ar_mod, "_get_or_create_workspace", None)
+    if orig is None or getattr(orig, "_kaillm_pcie_guarded", False):
+        return
+
+    def _safe_get_or_create_workspace(hidden_size: int, num_streams: int):
+        try:
+            return orig(hidden_size, num_streams)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if any(
+                k in msg
+                for k in (
+                    "cuMemSetAccess",
+                    "INVALID_DEVICE",
+                    "invalid device",
+                    "peer",
+                    "symmetric",
+                    "P2P",
+                    "nvlink",
+                )
+            ):
+                ar_mod.logger.warning(
+                    "kaiLLM: fused symmetric-memory all-reduce unavailable on PCIe/non-P2P "
+                    "topology (%s); falling back to standard TP all-reduce + Triton.",
+                    msg.splitlines()[0],
+                )
+                try:
+                    device_group = ar_mod.get_tp_group().device_group
+                    ar_mod._WORKSPACE_CACHE[
+                        (id(device_group), hidden_size, num_streams)
+                    ] = None
+                except Exception:
+                    pass
+                return None
+            raise
+
+    _safe_get_or_create_workspace._kaillm_pcie_guarded = True
+    ar_mod._get_or_create_workspace = _safe_get_or_create_workspace
+
+
 class M5Loader(BaseModelLoader):
     """`load_format="mistral5_gguf"`: the fork model's float parameters from the GGUF through its `load_weights`;
     linears, head, router and routed experts are given their GGUF tensors (rows) to load on the GPU in
@@ -571,6 +626,10 @@ class M5Loader(BaseModelLoader):
 
     VIEW = None
     CLAMP = None
+
+    def create_model(self, *args, **kwargs):
+        _patch_fused_ar_wide_residual()
+        return super().create_model(*args, **kwargs)
 
     def download_model(self, model_config) -> None:
         pass

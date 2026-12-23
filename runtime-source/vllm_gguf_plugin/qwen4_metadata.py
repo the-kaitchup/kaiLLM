@@ -128,7 +128,13 @@ def read_gguf_header_fast(
     p = Path(path)
     try:
         st = p.stat()
-        cache_key = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns), bool(include_tokenizer_arrays))
+        # Only cache headers for real checkpoints (>64 KiB); tiny test GGUFs parse in <0.2ms
+        # and may be patched in-place within the same filesystem mtime tick.
+        cache_key = (
+            (str(p.resolve()), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), bool(include_tokenizer_arrays))
+            if st.st_size > 65536
+            else None
+        )
     except OSError:
         cache_key = None
     if cache_key is not None and cache_key in _HEADER_FAST_CACHE:

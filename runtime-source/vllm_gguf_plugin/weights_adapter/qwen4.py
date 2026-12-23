@@ -525,9 +525,11 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         logical_linear: dict[str, dict] = {}
         itq_moe_descriptors: dict[str, dict] = {}
         components: set[str] = set()
+        from ..weight_utils import open_fast_gguf_reader
+
         has_linear_yaqa = False
         for shard in active_shards:
-            reader = gguf.GGUFReader(str(shard))
+            reader = open_fast_gguf_reader(shard)
             try:
                 profile = read_yaqa_profile(reader)
                 if profile is not None:

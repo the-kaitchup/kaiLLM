@@ -206,8 +206,10 @@ def iter_dequantized(paths: list[str], names: dict[str, str]):
     import numpy as np
     from gguf.quants import dequantize
 
+    from ..weight_utils import open_fast_gguf_reader
+
     for path in paths:
-        reader = gguf.GGUFReader(str(path))
+        reader = open_fast_gguf_reader(path)
         try:
             for t in reader.tensors:
                 if t.name in names:
@@ -233,8 +235,10 @@ def iter_dequantized_bf16(
     import numpy as np
     from gguf.quants import dequantize
 
+    from ..weight_utils import open_fast_gguf_reader
+
     for path in paths:
-        reader = gguf.GGUFReader(str(path))
+        reader = open_fast_gguf_reader(path)
         try:
             for t in reader.tensors:
                 if t.name not in names:
@@ -511,9 +515,11 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
             shard for shard in paths if shard_tensor_names[shard] - {TABLE}
         ]
         itq_moe_descriptors: dict[str, dict[str, Any]] = {}
+        from ..weight_utils import open_fast_gguf_reader
+
         components: set[str] = set()
         for shard in active_shards:
-            reader = gguf.GGUFReader(str(shard))
+            reader = open_fast_gguf_reader(shard)
             try:
                 profile = read_yaqa_profile(reader)
                 if profile is not None:

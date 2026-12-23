@@ -20,6 +20,12 @@ components retain their existing copyright and license terms.
   al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*).
   Provides the trellis-coded quantization and 128-point Sylvester Hadamard
   incoherence formulation underlying EXL3 checkpoints.
+- **EXL3-KFC & `buun-llama-cpp` (`exl3_ngram_trellis` / mixed-`K` EXL3 specification):**
+  MIT ([`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp)).
+  kaiLLM's clean-room `exl3_ngram_trellis` (`ng2`–`ng8`) zero-VRAM host-mmap PLE
+  decoder (`exl3/ngram_trellis.py`) and per-expert mixed fractional bitrate
+  compatibility follow the EXL3-KFC checkpoint format and row-trellis
+  specification documented by `spiritbuun`. `buun-llama-cpp` is not bundled.
 - **PyTorch, Triton, NVIDIA CUDA and other installed dependencies:** their own
   licenses apply. The installer retrieves pinned upstream distributions.
 - **GNU C/C++ runtime libraries:** their original notices are retained with the

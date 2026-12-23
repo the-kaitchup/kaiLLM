@@ -505,19 +505,31 @@ def run_workload_suite(
 
     # 5. Structured JSON + OpenAI tool-calling compatibility
     try:
+        json_payload = _build_chat_payload(
+            model=model,
+            messages=[{"role": "user", "content": 'Return strictly valid JSON with keys "status" ("ok") and "answer" (42).'}],
+            max_tokens=1024,
+            profile=eff_profile,
+            reasoning_effort=reasoning_effort,
+        )
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            _build_chat_payload(
-                model=model,
-                messages=[{"role": "user", "content": 'Return strictly valid JSON with keys "status" ("ok") and "answer" (42).'}],
-                max_tokens=1024 if eff_profile in ("glimmer", "mistral5", "qwen3", "qwen4") else 256,
-                profile=eff_profile,
-                reasoning_effort=reasoning_effort,
-            ),
+            json_payload,
             timeout=180.0,
         )
         msg = (body.get("choices") or [{}])[0].get("message") or {}
         raw_txt = str(msg.get("content") or "").strip()
+        reas_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+        # If a reasoning model served under a generic alias spent its thinking budget inside <think>,
+        # re-verify JSON output with thinking disabled so we test structured JSON cleanly.
+        if code == 200 and not raw_txt and reas_txt:
+            retry_payload = dict(json_payload)
+            ctk = dict(retry_payload.get("chat_template_kwargs") or {}) if isinstance(retry_payload.get("chat_template_kwargs"), dict) else {}
+            ctk["enable_thinking"] = False
+            retry_payload["chat_template_kwargs"] = ctk
+            code, body = _http_json(f"{base_url}/v1/chat/completions", retry_payload, timeout=180.0)
+            msg = (body.get("choices") or [{}])[0].get("message") or {}
+            raw_txt = str(msg.get("content") or "").strip()
         # Strip markdown fences if present
         if "```" in raw_txt:
             parts = raw_txt.split("```")

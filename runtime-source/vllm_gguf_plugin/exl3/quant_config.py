@@ -3,12 +3,29 @@
 
 from __future__ import annotations
 
+import os
+import re
 from typing import TYPE_CHECKING, Any
 import weakref
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture as _exl3_eager_break
+except ImportError:
+    def _exl3_eager_break(fn):
+        return fn
+
+_EXL3_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _extract_exl3_layer_idx(prefix: str | None) -> int | None:
+    if not prefix:
+        return None
+    m = _EXL3_LAYER_RE.search(prefix)
+    return int(m.group(1)) if m is not None else None
 
 from .cuda_ops import (
     exl3_linear,
@@ -71,29 +88,38 @@ class PackedEXL3Part(nn.Module):
         inp = x
         if self.in_pad_offset > 0:
             inp = F.pad(inp, (self.in_pad_offset, 0))
-        n_pad = int(self.trellis.shape[1]) * 16
+        dev = inp.device
+        trellis = self.trellis.to(dev, non_blocking=self.trellis.is_pinned()) if self.trellis.device != dev else self.trellis
+        suh = self.suh.to(dev, non_blocking=self.suh.is_pinned()) if self.suh.device != dev else self.suh
+        svh = self.svh.to(dev, non_blocking=self.svh.is_pinned()) if self.svh.device != dev else self.svh
+        local_bias = (
+            self.bias.to(dev, non_blocking=self.bias.is_pinned())
+            if (self.bias is not None and self.bias.device != dev)
+            else self.bias
+        )
+        n_pad = int(trellis.shape[1]) * 16
         need_cols = self.out_trim_offset + self.out_features
         valid_cols = min(need_cols, n_pad)
         y = exl3_linear(
             inp,
-            self.trellis,
-            self.suh,
-            self.svh,
+            trellis,
+            suh,
+            svh,
             self.k_half2,
             self.codebook,
             out_features=valid_cols,
-            bias=self.bias if (self.out_trim_offset == 0 and valid_cols == need_cols) else None,
+            bias=local_bias if (self.out_trim_offset == 0 and valid_cols == need_cols) else None,
         )
         if valid_cols < need_cols:
             y = F.pad(y, (0, need_cols - valid_cols))
         if self.out_trim_offset > 0 or valid_cols < need_cols:
             y = y[..., self.out_trim_offset : self.out_trim_offset + self.out_features].contiguous()
-            if self.bias is not None:
-                b_len = int(self.bias.shape[0])
+            if local_bias is not None:
+                b_len = int(local_bias.shape[0])
                 if b_len == y.shape[-1]:
-                    y = y + self.bias.to(y.dtype)
+                    y = y + local_bias.to(y.dtype)
                 else:
-                    y[..., :b_len] = y[..., :b_len] + self.bias.to(y.dtype)
+                    y[..., :b_len] = y[..., :b_len] + local_bias.to(y.dtype)
         if extra_bias is not None:
             y = y + extra_bias.to(y.dtype)
         return y
@@ -162,24 +188,146 @@ def _load_exl3_part_from_handles(
     )
 
 
+class UnquantizedEXL3Part(nn.Module):
+    """Unquantized dense sub-projection inside a mixed EXL3 + BF16 fused linear
+    (e.g. EXL3-KFC Qwen4 MTP `qkv_proj` where `q/k/v_proj` are EXL3 and `indexer.index_qk_proj` is BF16)."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("weight", weight.contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.contiguous())
+        else:
+            self.bias = None
+        self.out_features = int(weight.shape[0])
+        self.in_features = int(weight.shape[1])
+
+    def forward(self, x: torch.Tensor, extra_bias: torch.Tensor | None = None) -> torch.Tensor:
+        dev = x.device
+        w = self.weight.to(dev, non_blocking=self.weight.is_pinned()) if self.weight.device != dev else self.weight
+        if w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        b = self.bias
+        if b is not None:
+            if b.device != dev:
+                b = b.to(dev, non_blocking=b.is_pinned())
+            if b.dtype != x.dtype:
+                b = b.to(x.dtype)
+        y = F.linear(x, w, b)
+        if extra_bias is not None:
+            y = y + extra_bias.to(y.dtype)
+        return y
+
+
+class _UnquantizedPartSpec:
+    """Lightweight reference to a BF16/FP16 sub-projection paired with EXL3 sub-projections."""
+
+    __slots__ = ("prefix", "weight_key", "weight_file", "bias_key", "bias_file")
+
+    def __init__(
+        self,
+        prefix: str,
+        weight_key: str,
+        weight_file: str,
+        bias_key: str | None = None,
+        bias_file: str | None = None,
+    ) -> None:
+        self.prefix = prefix
+        self.weight_key = weight_key
+        self.weight_file = weight_file
+        self.bias_key = bias_key
+        self.bias_file = bias_file
+
+
+def _load_unquantized_part_from_handles(
+    handles: dict[str, Any],
+    spec: _UnquantizedPartSpec,
+    device: torch.device,
+    *,
+    in_start: int = 0,
+    in_size: int | None = None,
+    out_start: int = 0,
+    out_size: int | None = None,
+) -> UnquantizedEXL3Part:
+    w_full = handles[spec.weight_file].get_tensor(spec.weight_key)
+    in_end = w_full.shape[1] if in_size is None else min(w_full.shape[1], in_start + int(in_size))
+    out_end = w_full.shape[0] if out_size is None else min(w_full.shape[0], out_start + int(out_size))
+    w = w_full[out_start:out_end, in_start:in_end].contiguous().to(device=device)
+    del w_full
+    bias = None
+    if spec.bias_key and spec.bias_file:
+        b_full = handles[spec.bias_file].get_tensor(spec.bias_key)
+        b_end = min(b_full.shape[0], out_end)
+        if out_start < b_end:
+            bias = b_full[out_start:b_end].contiguous().to(device=device)
+        del b_full
+    return UnquantizedEXL3Part(w, bias=bias)
+
+
+def _rewrite_mtp_layer_prefix(prefix: str, mtp_layer_offset: int) -> list[str]:
+    """Generate candidate checkpoint prefixes for MTP draft layers indexed at `num_layers + i`."""
+    cands = [prefix]
+    if mtp_layer_offset > 0:
+        m = _EXL3_LAYER_RE.search(prefix)
+        if m is not None:
+            idx = int(m.group(1))
+            if idx >= mtp_layer_offset:
+                local_idx = idx - mtp_layer_offset
+                rewritten = prefix[: m.start(1)] + str(local_idx) + prefix[m.end(1) :]
+                if rewritten not in cands:
+                    cands.append(rewritten)
+                # vLLM Qwen4ExpMTP uses `mtp.layers.<40+i>` while checkpoint uses `mtp.layers.<i>`
+                if not rewritten.startswith("mtp.") and ".layers." in rewritten:
+                    mtp_alt = "mtp." + rewritten.split(".", 1)[1]
+                    if mtp_alt not in cands:
+                        cands.append(mtp_alt)
+    return cands
+
+
 def _resolve_packed_subprefixes(
     prefix: str,
     index: EXL3ModelIndex,
     packed_mapping: dict[str, list[str]],
-) -> list[EXL3LayerSpec] | None:
+    *,
+    mtp_layer_offset: int = 0,
+) -> list[EXL3LayerSpec | _UnquantizedPartSpec] | None:
     """Resolve a vLLM layer prefix (e.g. `...qkv_proj` or `...o_proj`) to EXL3LayerSpecs."""
-    if prefix in index.layers:
-        return [index.layers[prefix]]
-    # Check fused projection suffixes (qkv_proj -> q/k/v_proj, gate_up_proj -> gate/up_proj)
     mapping = dict(packed_mapping or {})
     mapping.setdefault("qkv_proj", ["q_proj", "k_proj", "v_proj"])
     mapping.setdefault("gate_up_proj", ["gate_proj", "up_proj"])
-    for fused_name, sub_names in mapping.items():
-        if prefix.endswith(f".{fused_name}") or prefix == fused_name:
-            base = prefix[: -len(fused_name)]
-            specs = [index.layers.get(f"{base}{sub}") for sub in sub_names]
-            if all(s is not None for s in specs):
-                return [s for s in specs if s is not None]
+
+    for cand_prefix in _rewrite_mtp_layer_prefix(prefix, mtp_layer_offset):
+        if cand_prefix in index.layers:
+            return [index.layers[cand_prefix]]
+        for fused_name, sub_names in mapping.items():
+            if cand_prefix.endswith(f".{fused_name}") or cand_prefix == fused_name:
+                base = cand_prefix[: -len(fused_name)]
+                resolved: list[EXL3LayerSpec | _UnquantizedPartSpec] = []
+                has_exl3 = False
+                ok = True
+                for sub in sub_names:
+                    sub_prefix = f"{base}{sub}"
+                    spec = index.layers.get(sub_prefix)
+                    if spec is not None:
+                        resolved.append(spec)
+                        has_exl3 = True
+                    else:
+                        w_key = f"{sub_prefix}.weight"
+                        w_file = index.non_exl3_keys.get(w_key)
+                        if w_file is not None:
+                            b_key = f"{sub_prefix}.bias" if f"{sub_prefix}.bias" in index.non_exl3_keys else None
+                            b_file = index.non_exl3_keys.get(b_key) if b_key else None
+                            resolved.append(_UnquantizedPartSpec(sub_prefix, w_key, w_file, b_key, b_file))
+                        else:
+                            ok = False
+                            break
+                if ok and has_exl3 and len(resolved) == len(sub_names):
+                    return resolved
     return None
 
 
@@ -187,16 +335,20 @@ def _resolve_moe_expert_specs(
     prefix: str,
     num_experts: int,
     index: EXL3ModelIndex,
+    *,
+    mtp_layer_offset: int = 0,
 ) -> tuple[list[EXL3LayerSpec], list[EXL3LayerSpec], list[EXL3LayerSpec]] | None:
     """Resolve `RoutedExperts` prefix to per-expert (gate, up, down) EXL3LayerSpec lists."""
     # Common vLLM MoE prefixes:
     #   model.layers.0.mlp.experts  -> model.layers.0.mlp.experts.{e}.{gate,up,down}_proj
     #   model.layers.0.mlp          -> model.layers.0.mlp.experts.{e}.{gate,up,down}_proj
-    candidates = [prefix]
-    if not prefix.endswith(".experts"):
-        candidates.append(f"{prefix}.experts")
-    if prefix.endswith(".experts.experts"):
-        candidates.append(prefix[: -len(".experts")])
+    candidates: list[str] = []
+    for p in _rewrite_mtp_layer_prefix(prefix, mtp_layer_offset):
+        candidates.append(p)
+        if not p.endswith(".experts"):
+            candidates.append(f"{p}.experts")
+        if p.endswith(".experts.experts"):
+            candidates.append(p[: -len(".experts")])
 
     for base in candidates:
         gates: list[EXL3LayerSpec] = []
@@ -255,9 +407,10 @@ except ImportError:
 class EXL3LinearMethod(LinearMethodBase):
     """Linear method executing native EXL3 projections (single or fused QKV/gate_up)."""
 
-    def __init__(self, quant_config: "EXL3Config", specs: list[EXL3LayerSpec]) -> None:
+    def __init__(self, quant_config: "EXL3Config", specs: list[EXL3LayerSpec], prefix: str = "") -> None:
         self.quant_config = quant_config
         self.specs = specs
+        self.prefix = prefix
 
     def create_weights(
         self,
@@ -276,6 +429,10 @@ class EXL3LinearMethod(LinearMethodBase):
             raise RuntimeError("EXL3 safetensors handles not initialized; use --load-format exl3")
 
         device = torch.device(self.quant_config.exl3_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        layer_idx = _extract_exl3_layer_idx(self.prefix)
+        offload_dense = getattr(self.quant_config, "exl3_offload_dense_layers", None) or ()
+        cpu_offload = layer_idx is not None and layer_idx in offload_dense
+        load_device = torch.device("cpu") if cpu_offload else device
         tp_rank = int(getattr(layer, "tp_rank", 0) or 0)
         tp_size = int(getattr(layer, "tp_size", 1) or 1)
         is_row_parallel = _HAS_VLLM and isinstance(layer, RowParallelLinear)
@@ -287,48 +444,121 @@ class EXL3LinearMethod(LinearMethodBase):
             if is_row_parallel and tp_size > 1:
                 in_start = tp_rank * input_size_per_partition
                 part = _load_exl3_part_from_handles(
-                    handles, spec, device,
+                    handles, spec, load_device,
                     in_start=in_start, in_size=input_size_per_partition,
                     out_start=0, out_size=out_part,
                 )
+                if tp_rank > 0 and part.bias is not None:
+                    part.bias = None
             elif tp_size > 1 and out_part < output_size:
                 out_start = tp_rank * out_part
                 part = _load_exl3_part_from_handles(
-                    handles, spec, device,
+                    handles, spec, load_device,
                     in_start=0, in_size=input_size_per_partition,
                     out_start=out_start, out_size=out_part,
                 )
             else:
                 part = _load_exl3_part_from_handles(
-                    handles, spec, device,
+                    handles, spec, load_device,
                     in_start=0, in_size=input_size_per_partition,
                     out_start=0, out_size=out_part,
                 )
             parts.append(part)
         else:
-            if len(self.specs) != len(output_partition_sizes):
-                raise ValueError(
-                    f"EXL3 fused shard count ({len(self.specs)}) != output_partition_sizes ({output_partition_sizes})"
-                )
-            kv_replicas = int(getattr(layer, "num_kv_head_replicas", 1) or 1)
-            for idx_s, (spec, out_part) in enumerate(zip(self.specs, output_partition_sizes)):
-                # QKVParallelLinear replicates K/V heads when total_num_kv_heads < tp_size.
-                if tp_size > 1:
-                    eff_rank = (tp_rank // kv_replicas) if (kv_replicas > 1 and len(self.specs) == 3 and idx_s >= 1) else tp_rank
-                    out_start = eff_rank * out_part
+            eff_specs = list(self.specs)
+            # Qwen4ExpQSAAttention first creates a 3-partition QKVParallelLinear before
+            # replacing it with 4-partition Qwen4ExpQSAQKVIndexerLinear (same prefix).
+            if len(eff_specs) == 4 and len(output_partition_sizes) == 3:
+                eff_specs = eff_specs[:3]
+
+            # GatedDeltaNet `in_proj_qkvz`: 2 checkpoint specs (`in_proj_qkv`, `in_proj_z`)
+            # backing 4 logical partitions `[q, k, v, z]`.
+            if (
+                len(eff_specs) == 2
+                and len(output_partition_sizes) == 4
+                and self.prefix.endswith("in_proj_qkvz")
+            ):
+                p0, p1, p2, p3 = (int(v) for v in output_partition_sizes)
+                if tp_size <= 1:
+                    parts.append(
+                        _load_exl3_part_from_handles(
+                            handles, eff_specs[0], load_device,
+                            in_start=0, in_size=input_size_per_partition,
+                            out_start=0, out_size=p0 + p1 + p2,
+                        )
+                    )
+                    parts.append(
+                        _load_exl3_part_from_handles(
+                            handles, eff_specs[1], load_device,
+                            in_start=0, in_size=input_size_per_partition,
+                            out_start=0, out_size=p3,
+                        )
+                    )
                 else:
-                    out_start = 0
-                part = _load_exl3_part_from_handles(
-                    handles, spec, device,
-                    in_start=0, in_size=input_size_per_partition,
-                    out_start=out_start, out_size=out_part,
-                )
-                parts.append(part)
+                    # Each of Q, K, V lives contiguously inside `in_proj_qkv` (`[Q_all; K_all; V_all]`).
+                    full_q = p0 * tp_size
+                    full_k = p1 * tp_size
+                    for sub_base, sub_part in ((0, p0), (full_q, p1), (full_q + full_k, p2)):
+                        parts.append(
+                            _load_exl3_part_from_handles(
+                                handles, eff_specs[0], load_device,
+                                in_start=0, in_size=input_size_per_partition,
+                                out_start=sub_base + tp_rank * sub_part, out_size=sub_part,
+                            )
+                        )
+                    parts.append(
+                        _load_exl3_part_from_handles(
+                            handles, eff_specs[1], load_device,
+                            in_start=0, in_size=input_size_per_partition,
+                            out_start=tp_rank * p3, out_size=p3,
+                        )
+                    )
+            else:
+                if len(eff_specs) != len(output_partition_sizes):
+                    raise ValueError(
+                        f"EXL3 fused shard count ({len(eff_specs)}) != output_partition_sizes ({output_partition_sizes})"
+                    )
+                kv_replicas = int(getattr(layer, "num_kv_head_replicas", 1) or 1)
+                is_qsa_qkv_idx = len(eff_specs) == 4 and self.prefix.endswith("qkv_proj")
+                for idx_s, (spec, out_part) in enumerate(zip(eff_specs, output_partition_sizes)):
+                    # QKVParallelLinear replicates K/V heads when total_num_kv_heads < tp_size;
+                    # Qwen4ExpQSAQKVIndexerLinear replicates shard 3 (index_qk_proj) across all TP ranks.
+                    if tp_size > 1:
+                        if is_qsa_qkv_idx and idx_s == 3:
+                            out_start = 0
+                        elif kv_replicas > 1 and len(eff_specs) in (3, 4) and idx_s in (1, 2):
+                            out_start = (tp_rank // kv_replicas) * out_part
+                        else:
+                            out_start = tp_rank * out_part
+                    else:
+                        out_start = 0
+                    if isinstance(spec, _UnquantizedPartSpec):
+                        part = _load_unquantized_part_from_handles(
+                            handles, spec, load_device,
+                            in_start=0, in_size=input_size_per_partition,
+                            out_start=out_start, out_size=out_part,
+                        )
+                        consumed = getattr(self.quant_config, "exl3_consumed_unquant_keys", None)
+                        if isinstance(consumed, set):
+                            consumed.add(spec.weight_key)
+                            if spec.bias_key:
+                                consumed.add(spec.bias_key)
+                    else:
+                        part = _load_exl3_part_from_handles(
+                            handles, spec, load_device,
+                            in_start=0, in_size=input_size_per_partition,
+                            out_start=out_start, out_size=out_part,
+                        )
+                    parts.append(part)
 
         layer.exl3_parts = nn.ModuleList(parts)
         layer.exl3_out_sizes = [p.out_features for p in parts]
+        layer.exl3_cpu_offload = bool(cpu_offload)
+        all_exl3_parts = all(isinstance(p, PackedEXL3Part) for p in parts)
         layer.exl3_can_fast_multi = (
-            len(parts) > 1
+            not cpu_offload
+            and all_exl3_parts
+            and 1 < len(parts) <= 3
             and all(
                 p.in_pad_offset == 0
                 and p.out_trim_offset == 0
@@ -351,6 +581,8 @@ class EXL3LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "exl3_cpu_offload", False) and x.is_cuda:
+            return _exl3_linear_cpu_offload_apply(layer, x, bias)
         parts = layer.exl3_parts
         if len(parts) == 1:
             return parts[0](x, extra_bias=bias)
@@ -375,6 +607,22 @@ class EXL3LinearMethod(LinearMethodBase):
         return y
 
 
+@_exl3_eager_break
+def _exl3_linear_cpu_offload_apply(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    parts = layer.exl3_parts
+    if len(parts) == 1:
+        return parts[0](x, extra_bias=bias)
+    outs = [p(x) for p in parts]
+    y = torch.cat(outs, dim=-1)
+    if bias is not None:
+        y = y + bias.to(y.dtype)
+    return y
+
+
 class EXL3LMHeadMethod(EXL3LinearMethod):
     """EXL3 method for quantized `ParallelLMHead` (untied output vocabulary head)."""
 
@@ -394,11 +642,13 @@ class EXL3MoEMethod(FusedMoEMethodBase):
         quant_config: "EXL3Config",
         moe: FusedMoEConfig,
         expert_specs: tuple[list[EXL3LayerSpec], list[EXL3LayerSpec], list[EXL3LayerSpec]],
+        prefix: str = "",
     ) -> None:
         if _HAS_VLLM:
             super().__init__(moe)
         self.quant_config = quant_config
         self.gate_specs, self.up_specs, self.down_specs = expert_specs
+        self.prefix = prefix
 
     def create_weights(
         self,
@@ -415,6 +665,10 @@ class EXL3MoEMethod(FusedMoEMethodBase):
             raise RuntimeError("EXL3 safetensors handles not initialized; use --load-format exl3")
 
         device = torch.device(self.quant_config.exl3_device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        layer_idx = _extract_exl3_layer_idx(self.prefix)
+        offload_moe = getattr(self.quant_config, "exl3_offload_moe_layers", None) or ()
+        cpu_offload = layer_idx is not None and layer_idx in offload_moe
+        load_device = torch.device("cpu") if cpu_offload else device
         tp_rank = int(getattr(self.moe, "tp_rank", 0) or 0) if hasattr(self, "moe") else 0
         tp_size = int(getattr(self.moe, "tp_size", 1) or 1) if hasattr(self, "moe") else 1
 
@@ -427,21 +681,21 @@ class EXL3MoEMethod(FusedMoEMethodBase):
         for e in range(num_experts):
             gates.append(
                 _load_exl3_part_from_handles(
-                    handles, self.gate_specs[e], device,
+                    handles, self.gate_specs[e], load_device,
                     in_start=0, in_size=hidden_size,
                     out_start=inter_start, out_size=intermediate_size_per_partition,
                 )
             )
             ups.append(
                 _load_exl3_part_from_handles(
-                    handles, self.up_specs[e], device,
+                    handles, self.up_specs[e], load_device,
                     in_start=0, in_size=hidden_size,
                     out_start=inter_start, out_size=intermediate_size_per_partition,
                 )
             )
             downs.append(
                 _load_exl3_part_from_handles(
-                    handles, self.down_specs[e], device,
+                    handles, self.down_specs[e], load_device,
                     in_start=inter_start, in_size=intermediate_size_per_partition,
                     out_start=0, out_size=hidden_size,
                 )
@@ -453,8 +707,9 @@ class EXL3MoEMethod(FusedMoEMethodBase):
         layer.exl3_hidden_size = int(hidden_size)
         layer.exl3_inter_size = int(intermediate_size_per_partition)
         layer.exl3_num_experts = int(num_experts)
+        layer.exl3_cpu_offload = bool(cpu_offload)
 
-        # Build device pointer tables for zero-sync CUDA-graph decode
+        # Build device pointer tables for zero-sync CUDA-graph decode (GPU-resident layers only)
         def _build_tables(mod_list: list[PackedEXL3Part], prefix_name: str) -> None:
             layer.register_buffer(
                 f"{prefix_name}_trellis_ptrs",
@@ -482,9 +737,10 @@ class EXL3MoEMethod(FusedMoEMethodBase):
                 persistent=False,
             )
 
-        _build_tables(gates, "exl3_g")
-        _build_tables(ups, "exl3_u")
-        _build_tables(downs, "exl3_d")
+        if not cpu_offload:
+            _build_tables(gates, "exl3_g")
+            _build_tables(ups, "exl3_u")
+            _build_tables(downs, "exl3_d")
         layer.exl3_gu_tk = int(gates[0].trellis.shape[0])
         layer.exl3_gu_tn = int(gates[0].trellis.shape[1])
         layer.exl3_d_tk = int(downs[0].trellis.shape[0])
@@ -561,10 +817,23 @@ def _exl3_moe_apply_eager(
     act_kind = (2 if "tanh" in act_low else 1) if "gelu" in act_low else 0
     uniform_shapes = bool(getattr(layer, "exl3_uniform_shapes", True))
 
-    # Fast CUDA-graph-safe decode path (M <= 16, zero host sync, fused Gate/Up->Act->HadIn + weighted HadOut)
+    if getattr(layer, "exl3_cpu_offload", False) and x.is_cuda:
+        return _apply_cpu_offloaded_exl3_moe(
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            act_name=act_name,
+            act_kind=act_kind,
+            uniform_shapes=uniform_shapes,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
+
+    # Fast CUDA-graph-safe decode path (M <= 16, or ANY captured batch size during CUDA graph
+    # capture such as MTP/DFlash verify graphs; zero host sync, fused Gate/Up->Act->HadIn + weighted HadOut)
     if (
         x.is_cuda
-        and num_tokens <= 16
+        and (num_tokens <= 16 or torch.cuda.is_current_stream_capturing())
         and uniform_shapes
         and not layer.exl3_has_offset
         and not apply_router_weight_on_input
@@ -672,6 +941,132 @@ def _exl3_moe_apply_eager(
     return out
 
 
+@_exl3_eager_break
+def _apply_cpu_offloaded_exl3_moe(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    act_name: str,
+    act_kind: int,
+    uniform_shapes: bool,
+    apply_router_weight_on_input: bool,
+) -> torch.Tensor:
+    """Execute CPU-offloaded EXL3 MoE experts by streaming only active experts to GPU."""
+    num_tokens, hidden = x.shape
+    if num_tokens == 0:
+        return torch.empty_like(x)
+    dev = x.device
+    num_experts = int(layer.exl3_num_experts)
+
+    # Guard against padded/sentinel expert IDs during profiling or padded batches.
+    valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)
+    if not bool(valid_mask.any()):
+        return torch.zeros_like(x)
+    safe_w = torch.where(valid_mask, topk_weights, topk_weights.new_zeros(()))
+    safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))
+
+    unique_e, inv = torch.unique(safe_ids.reshape(-1), sorted=True, return_inverse=True)
+    inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
+    unique_cpu = unique_e.to(device="cpu", dtype=torch.long).tolist()
+    u = len(unique_cpu)
+    chunk_e = max(1, int(os.environ.get("KAILLM_EXL3_OFFLOAD_EXPERT_CHUNK", "32")))
+
+    def _stage_list(src_list, ids_subset: list[int]):
+        t_list = [src_list[e].trellis.to(dev, non_blocking=True) for e in ids_subset]
+        su_list = [src_list[e].suh.to(dev, non_blocking=True) for e in ids_subset]
+        sv_list = [src_list[e].svh.to(dev, non_blocking=True) for e in ids_subset]
+        ptrs_t = torch.tensor([t.data_ptr() for t in t_list], dtype=torch.int64, device=dev)
+        ptrs_su = torch.tensor([t.data_ptr() for t in su_list], dtype=torch.int64, device=dev)
+        ptrs_sv = torch.tensor([t.data_ptr() for t in sv_list], dtype=torch.int64, device=dev)
+        kh2 = torch.tensor([src_list[e].k_half2 for e in ids_subset], dtype=torch.int32, device=dev)
+        cb = torch.tensor([src_list[e].codebook for e in ids_subset], dtype=torch.int32, device=dev)
+        return (t_list, su_list, sv_list), ptrs_t, ptrs_su, ptrs_sv, kh2, cb
+
+    def _run_chunk(x_sub: torch.Tensor, w_sub: torch.Tensor, ids_sub: torch.Tensor, e_subset: list[int]) -> torch.Tensor:
+        if uniform_shapes and not layer.exl3_has_offset:
+            _keep_g, g_tp, g_sup, g_svp, g_kh2, g_cb = _stage_list(layer.exl3_gates, e_subset)
+            _keep_u, u_tp, u_sup, u_svp, u_kh2, u_cb = _stage_list(layer.exl3_ups, e_subset)
+            _keep_d, d_tp, d_sup, d_svp, d_kh2, d_cb = _stage_list(layer.exl3_downs, e_subset)
+            if x_sub.shape[0] <= 16 and not apply_router_weight_on_input:
+                out_c = exl3_moe_decode_fused(
+                    x_sub,
+                    w_sub,
+                    ids_sub,
+                    g_trellis_ptrs=g_tp, g_suh_ptrs=g_sup, g_svh_ptrs=g_svp, g_k_half2=g_kh2, g_cb=g_cb,
+                    u_trellis_ptrs=u_tp, u_suh_ptrs=u_sup, u_svh_ptrs=u_svp, u_k_half2=u_kh2, u_cb=u_cb,
+                    d_trellis_ptrs=d_tp, d_suh_ptrs=d_sup, d_svh_ptrs=d_svp, d_k_half2=d_kh2, d_cb=d_cb,
+                    gu_tk=layer.exl3_gu_tk, gu_tn=layer.exl3_gu_tn,
+                    d_tk=layer.exl3_d_tk, d_tn=layer.exl3_d_tn,
+                    inter_dim=layer.exl3_inter_size, hidden_dim=hidden,
+                    uniform_cb_g=int(getattr(layer, "exl3_uniform_cb_g", -1)),
+                    uniform_cb_u=int(getattr(layer, "exl3_uniform_cb_u", -1)),
+                    uniform_cb_d=int(getattr(layer, "exl3_uniform_cb_d", -1)),
+                    act_kind=act_kind,
+                )
+            else:
+                out_c = exl3_moe_prefill_batched(
+                    x_sub,
+                    w_sub,
+                    ids_sub,
+                    g_trellis_ptrs=g_tp, g_suh_ptrs=g_sup, g_svh_ptrs=g_svp, g_k_half2=g_kh2, g_cb=g_cb,
+                    u_trellis_ptrs=u_tp, u_suh_ptrs=u_sup, u_svh_ptrs=u_svp, u_k_half2=u_kh2, u_cb=u_cb,
+                    d_trellis_ptrs=d_tp, d_suh_ptrs=d_sup, d_svh_ptrs=d_svp, d_k_half2=d_kh2, d_cb=d_cb,
+                    gu_tk=layer.exl3_gu_tk, gu_tn=layer.exl3_gu_tn,
+                    d_tk=layer.exl3_d_tk, d_tn=layer.exl3_d_tn,
+                    inter_dim=layer.exl3_inter_size, hidden_dim=hidden,
+                    uniform_cb_g=int(getattr(layer, "exl3_uniform_cb_g", -1)),
+                    uniform_cb_u=int(getattr(layer, "exl3_uniform_cb_u", -1)),
+                    uniform_cb_d=int(getattr(layer, "exl3_uniform_cb_d", -1)),
+                    act_kind=act_kind,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                )
+            del _keep_g, _keep_u, _keep_d
+            return out_c
+
+        # Non-uniform / padded-offset fallback: per-expert forward (PackedEXL3Part stages to dev)
+        out_c = torch.zeros_like(x_sub)
+        flat_i = ids_sub.reshape(-1)
+        flat_w = w_sub.reshape(-1).to(x_sub.dtype)
+        tok_idx = torch.arange(x_sub.shape[0], device=dev).repeat_interleave(ids_sub.shape[1])
+        for local_idx, real_e in enumerate(e_subset):
+            m = (flat_i == local_idx) & (flat_w != 0)
+            if not bool(m.any()):
+                continue
+            t_sel = tok_idx[m]
+            w_sel = flat_w[m].unsqueeze(-1)
+            xe = x_sub.index_select(0, t_sel)
+            if apply_router_weight_on_input:
+                xe = xe * w_sel
+            ge = layer.exl3_gates[real_e](xe)
+            ue = layer.exl3_ups[real_e](xe)
+            me = _exl3_activate(ge, ue, act_name)
+            de = layer.exl3_downs[real_e](me)
+            if not apply_router_weight_on_input:
+                de = de * w_sel
+            out_c.index_add_(0, t_sel, de)
+        return out_c
+
+    if u <= chunk_e:
+        return _run_chunk(x, safe_w, inv_2d, unique_cpu)
+
+    acc = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=dev)
+    zeros_w = torch.zeros_like(safe_w)
+    zeros_id = torch.zeros_like(inv_2d)
+    for c0 in range(0, u, chunk_e):
+        c1 = min(c0 + chunk_e, u)
+        in_chunk = (inv_2d >= c0) & (inv_2d < c1)
+        tok_mask = in_chunk.any(dim=1)
+        if not bool(tok_mask.any()):
+            continue
+        w_sub = torch.where(in_chunk[tok_mask], safe_w[tok_mask], zeros_w[tok_mask])
+        id_sub = torch.where(in_chunk[tok_mask], inv_2d[tok_mask] - c0, zeros_id[tok_mask])
+        y_sub = _run_chunk(x[tok_mask], w_sub, id_sub, unique_cpu[c0:c1])
+        acc[tok_mask] += y_sub.float()
+    return acc.to(x.dtype)
+
+
 def _exl3_moe_apply_fake(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -716,6 +1111,10 @@ class EXL3Config(QuantizationConfig):
         self.exl3_index: EXL3ModelIndex | None = None
         self.exl3_handles: dict[str, Any] | None = None
         self.exl3_device: torch.device | None = None
+        self.exl3_offload_moe_layers: set[int] = set()
+        self.exl3_offload_dense_layers: set[int] = set()
+        self.exl3_consumed_unquant_keys: set[str] = set()
+        self._qwen4_mtp_layer_offset: int = 0
         self.packed_modules_mapping: dict[str, list[str]] = getattr(self, "packed_modules_mapping", {})
 
     def __repr__(self) -> str:
@@ -767,16 +1166,22 @@ class EXL3Config(QuantizationConfig):
         if index is None:
             return None
 
+        mtp_offset = int(getattr(self, "_qwen4_mtp_layer_offset", 0) or 0)
+
         if isinstance(layer, LinearBase):
-            specs = _resolve_packed_subprefixes(prefix, index, self.packed_modules_mapping)
+            specs = _resolve_packed_subprefixes(
+                prefix, index, self.packed_modules_mapping, mtp_layer_offset=mtp_offset
+            )
             if specs:
-                return EXL3LinearMethod(self, specs)
+                return EXL3LinearMethod(self, specs, prefix=prefix)
             return UnquantizedLinearMethod()
 
         if isinstance(layer, ParallelLMHead):
-            specs = _resolve_packed_subprefixes(prefix, index, self.packed_modules_mapping)
+            specs = _resolve_packed_subprefixes(
+                prefix, index, self.packed_modules_mapping, mtp_layer_offset=mtp_offset
+            )
             if specs:
-                return EXL3LMHeadMethod(self, specs)
+                return EXL3LMHeadMethod(self, specs, prefix=prefix)
             return UnquantizedEmbeddingMethod()
 
         if isinstance(layer, VocabParallelEmbedding):
@@ -785,12 +1190,38 @@ class EXL3Config(QuantizationConfig):
         if isinstance(layer, RoutedExperts):
             num_experts = int(getattr(layer.moe_config, "num_experts", 0) or 0)
             if num_experts > 0:
-                expert_specs = _resolve_moe_expert_specs(prefix, num_experts, index)
+                expert_specs = _resolve_moe_expert_specs(
+                    prefix, num_experts, index, mtp_layer_offset=mtp_offset
+                )
                 if expert_specs is not None:
-                    return EXL3MoEMethod(self, layer.moe_config, expert_specs)
+                    return EXL3MoEMethod(self, layer.moe_config, expert_specs, prefix=prefix)
         return None
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: Any) -> None:
-        """Remap EXL3 layer prefixes when a model applies an HF-to-vLLM WeightsMapper."""
-        if self.exl3_index is not None and self.exl3_index.layers:
-            self.exl3_index.layers = hf_to_vllm_mapper.apply_dict(self.exl3_index.layers)
+        """Remap EXL3 layer prefixes when a model applies an HF-to-vLLM WeightsMapper.
+
+        Appends a sentinel trailing dot before applying `hf_to_vllm_mapper` so both
+        prefix rules with trailing dots (e.g. `"lm_head." -> "language_model.lm_head."`)
+        and substring rules with or without trailing dots (e.g. `".self_attn.gate_proj"
+        -> ".self_attn.output_gate_proj"`, `".attn.proj." -> ".attn.o_proj."`) match
+        layer prefixes accurately, while `None` rules drop excluded modules (e.g. `"mtp."`).
+        """
+        if self.exl3_index is None or not self.exl3_index.layers:
+            return
+        remapped: dict[str, EXL3LayerSpec] = {}
+        map_fn = getattr(hf_to_vllm_mapper, "map_name", None) or getattr(hf_to_vllm_mapper, "_map_name", None)
+        if callable(map_fn):
+            for k, spec in self.exl3_index.layers.items():
+                mapped = map_fn(f"{k}.")
+                if mapped is None:
+                    continue
+                if mapped.endswith("."):
+                    mapped = mapped[:-1]
+                remapped[mapped] = spec
+            self.exl3_index.layers = remapped
+        else:
+            dotted = {f"{k}.": v for k, v in self.exl3_index.layers.items()}
+            out = hf_to_vllm_mapper.apply_dict(dotted)
+            self.exl3_index.layers = {
+                (k[:-1] if k.endswith(".") else k): v for k, v in out.items()
+            }

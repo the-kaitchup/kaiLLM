@@ -153,6 +153,9 @@ class GGUFModelLoader(BaseModelLoader):
             vllm_config.quant_config.yaqa_readers.clear()
             vllm_config.quant_config.yaqa_tensor_maps.clear()
             adapter.prepare_model(model)
+            from .cpu_offload import maybe_evict_file_cache, plan_generic_gguf_cpu_offload
+
+            generic_offload_plan = plan_generic_gguf_cpu_offload(model, adapter, vllm_config)
             consumed = vllm_config.quant_config.yaqa_consumed_tensors
             if consumed:
                 mapping = adapter.load_spec.gguf_to_hf_name_map
@@ -164,6 +167,8 @@ class GGUFModelLoader(BaseModelLoader):
             model.load_weights(
                 adapter.prepare_weights(model_config),
             )
+            if generic_offload_plan is not None and generic_offload_plan.active:
+                maybe_evict_file_cache(adapter.load_spec.weights_source)
             process_weights_after_loading(model, model_config, target_device)
         from .quantization.shared_body_prefill_cache import prepare_model
 

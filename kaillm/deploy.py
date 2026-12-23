@@ -1256,6 +1256,17 @@ def _render_hardware(hw: HardwareProfile, st: _Style) -> None:
     print(f"  Matched Profile : {st.green(match_txt)}")
     if hw.host_ram_gib is not None:
         print(f"  System RAM      : {hw.host_ram_gib:.1f} GiB available")
+        if hw.total_vram_mib is not None and not hw.unified_memory:
+            vram_tot_gib = (hw.total_vram_mib / 1024.0) * max(1, hw.gpu_count)
+            usable_ram_gib = (
+                max(0.0, hw.host_ram_gib - max(4.0, hw.host_ram_gib * 0.12))
+                if hw.host_ram_gib > 8.0
+                else max(0.0, hw.host_ram_gib * 0.80)
+            )
+            print(
+                f"  Total Pool      : {vram_tot_gib + usable_ram_gib:.1f} GiB "
+                f"({vram_tot_gib:.1f} GiB VRAM + {usable_ram_gib:.1f} GiB offloadable CPU RAM)"
+            )
     if hw.disk_free_gib is not None:
         print(f"  Disk Free       : {hw.disk_free_gib:.1f} GiB")
     nvcc = find_nvcc()
@@ -1288,6 +1299,8 @@ def _render_model_table(recs: list[FitEvaluation], hw: HardwareProfile, st: _Sty
         extra_bits = [badge, f"VRAM ~{_fmt_gib(ev.vram_used_bytes)} ({int(ev.vram_utilization * 100)}%)"]
         if e.host_engram_bytes > 0:
             extra_bits.append(f"+{_fmt_gb(e.host_engram_bytes)} host RAM Engram")
+        if ev.uses_cpu_offload:
+            extra_bits.append("CPU RAM offload (slower than full-VRAM)")
         if ev.use_dflash:
             extra_bits.append("DFlash2 spec")
         elif ev.use_dspark:
@@ -1327,10 +1340,12 @@ def _render_custom_repo_table(
             kv_s = "-"
             n_s = "-"
         print(f"  {idx:>2}{star} {label:<44} {_fmt_gb(e.vram_weight_bytes):>8} {ctx_s:>8} {kv_s:>5} {n_s:>7} {status_txt}")
-        if ev.fits and (e.host_engram_bytes > 0 or ev.use_dflash or ev.use_dspark):
+        if ev.fits and (e.host_engram_bytes > 0 or ev.uses_cpu_offload or ev.use_dflash or ev.use_dspark):
             bits = []
             if e.host_engram_bytes > 0:
                 bits.append(f"+{_fmt_gb(e.host_engram_bytes)} host RAM Engram")
+            if ev.uses_cpu_offload:
+                bits.append("CPU RAM offload (slower than full-VRAM)")
             if ev.use_dflash:
                 bits.append("DFlash2 spec")
             elif ev.use_dspark:

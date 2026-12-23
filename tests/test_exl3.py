@@ -598,10 +598,16 @@ class EXL3UnitTests(unittest.TestCase):
             self.assertIn("mistral5-nano", recs_pro)
             self.assertEqual(recs_pro["mistral5-nano"].entry.id, "mistral5-nano-chimachima")
 
-        # Item #3 + #5: verify EXL3 v3 kernel exports & MMQ adaptive MMQ_X=4/8/16/32
+        # Item #3 + #5 + Pass-3 EXL3 v4: verify EXL3 v4 MMA kernel exports & MMQ adaptive MMQ_X=4/8/16/32
         exl3_cu = (RUNTIME_ROOT / "vllm_gguf_plugin" / "native" / "kernels" / "exl3_cuda.cu").read_text(encoding="utf-8")
         self.assertIn("exl3_reconstruct_batch_c", exl3_cu)
         self.assertIn("exl3_moe_mid_act_had_c", exl3_cu)
+        self.assertIn("exl3_mma_c", exl3_cu)
+        self.assertIn("exl3_mma_multi_c", exl3_cu)
+        self.assertIn("exl3_moe_mma_grouped_c", exl3_cu)
+        self.assertIn("exl3_moe_build_groups_c", exl3_cu)
+        self.assertIn("exl3_moe_mma_decode_grouped_c", exl3_cu)
+        self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", exl3_cu)
         mmq_src = (RUNTIME_ROOT / "vllm_gguf_plugin" / "csrc" / "gguf" / "mmq.cuh").read_text(encoding="utf-8")
         self.assertIn("launch_mmq_##NAME##_x<scalar_t, 8>", mmq_src)
         self.assertIn("launch_mmq_##NAME##_x<scalar_t, 16>", mmq_src)

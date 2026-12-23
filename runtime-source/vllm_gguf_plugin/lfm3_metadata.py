@@ -164,7 +164,9 @@ def prepare_lfm3_metadata(model, cache_dir=None):
     destination = root / "vllm-gguf-lfm3" / key
     if (destination / "complete.json").is_file():
         return str(destination)
-    reader = gguf.GGUFReader(str(shards[0]))
+    from .weight_utils import open_fast_gguf_reader
+
+    reader = open_fast_gguf_reader(shards[0], include_tokenizer_arrays=True)
     arch = reader.get_field("general.architecture")
     if arch is None or arch.contents() != "lfm3":
         return None
@@ -174,7 +176,7 @@ def prepare_lfm3_metadata(model, cache_dir=None):
     has_profile = profile is not None
     logical = set(profile["tensors"]) if has_profile else set()
     for shard in shards[1:]:
-        shard_reader = gguf.GGUFReader(str(shard))
+        shard_reader = open_fast_gguf_reader(shard)
         shard_profile = read_yaqa_profile(shard_reader)
         has_profile |= shard_profile is not None
         shard_logical = (

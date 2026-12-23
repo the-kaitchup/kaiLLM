@@ -117,7 +117,9 @@ def authenticate_mixture_scales(model, config, device):
     paths = [Path(path).resolve() for path in model.gguf_paths]
     if paths != [Path(source).resolve()]:
         raise ValueError('Cannot authenticate mixture scales from a different GGUF')
-    reader = gguf.GGUFReader(str(paths[0]))
+    from ..weight_utils import open_fast_gguf_reader
+
+    reader = open_fast_gguf_reader(paths[0])
     directory = {t.name: t for t in reader.tensors}
     checked = 0
     for index, layer in enumerate(model.model.layers):
