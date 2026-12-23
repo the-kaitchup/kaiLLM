@@ -225,6 +225,91 @@ class StandardGGUFRobustnessTests(unittest.TestCase):
         fused_moe = (RUNTIME_ROOT / "vllm_gguf_plugin" / "quantization" / "fused_moe.py").read_text(encoding="utf-8")
         self.assertIn("check_negative_ids=True", fused_moe)
 
+    def test_muse_glimmer_merged_dispatch_parsers_and_dflash_sizing(self) -> None:
+        from kaillm import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            gguf_path = _write_minimal_gguf(
+                Path(td) / "glimmer.gguf",
+                "muse-glimmer",
+                name="Muse-Glimmer-1.5-30B",
+            )
+            fam = serving_defaults.inspect(gguf_path)
+            self.assertEqual(fam["architecture"], "muse-glimmer")
+            self.assertTrue(fam.get("enable_prefix_caching"))
+            self.assertEqual(fam.get("max_num_batched_tokens"), 8192)
+
+            args = SimpleNamespace(tokenizer=None, enable_auto_tool_choice=None, tool_call_parser=None, reasoning_parser=None)
+            cmd = serve.chat_options(args, fam, [])
+            self.assertIn("--enable-auto-tool-choice", cmd)
+            self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "muse_glimmer")
+            self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "muse_glimmer")
+
+            # Verify muse-glimmer metadata runs BEFORE prepare_generic_gguf_metadata call in both config_parser and plugin
+            for rel in ("config_parser.py", "plugin.py"):
+                src = (RUNTIME_ROOT / "vllm_gguf_plugin" / rel).read_text(encoding="utf-8")
+                self.assertLess(
+                    src.rindex("prepare_muse_glimmer_metadata("),
+                    src.rindex("prepare_generic_gguf_metadata("),
+                    f"prepare_muse_glimmer_metadata must precede generic fallback in {rel}",
+                )
+
+            # Verify non-Qwen4 remote DFlash-2 assistant reserves 7.5 GiB instead of tiny Qwen4 DFlash2 sizing
+            gpu = {"compute_capability": "12.0", "total_memory_MiB": 98304, "name": "RTX PRO 6000"}
+            meta_base: dict = {}
+            meta_df: dict = {}
+            cli._auto_kv_cache_bytes(str(gguf_path), 8192, gpu, 1, [], 4 * (1 << 30), meta_out=meta_base)
+            cli._auto_kv_cache_bytes(
+                str(gguf_path),
+                8192,
+                gpu,
+                1,
+                [
+                    "--speculative-config",
+                    '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15}',
+                ],
+                4 * (1 << 30),
+                meta_out=meta_df,
+            )
+            delta_gib = (meta_base["available_kv_bytes"] - meta_df["available_kv_bytes"]) / (1 << 30)
+            self.assertGreaterEqual(delta_gib, 7.0)
+            self.assertLessEqual(delta_gib, 8.0)
+
+    def test_smoke_robustness_includes_glimmer_and_mistral5_nano_targets(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("smoke_robustness", REPO_ROOT / "tests" / "gpu" / "smoke_robustness.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for tid in ("glimmer-chimachima", "glimmer-dondon", "mistral5-nano-gguf", "mistral5-nano-official"):
+            self.assertIn(tid, mod.ROBUSTNESS_TARGETS)
+            self.assertTrue(mod.ROBUSTNESS_TARGETS[tid].get("launch_hint"))
+
+        self.assertEqual(mod.resolve_profile("meta-models/Muse-Glimmer-1.5-30B"), "glimmer")
+        self.assertEqual(mod.resolve_profile("mistralai/NemoChonk-Nano-95B-A7B-Preview"), "mistral5")
+
+        p_glimmer = mod._build_chat_payload(
+            model="meta-models/Muse-Glimmer-1.5-30B",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=256,
+            profile="glimmer",
+        )
+        self.assertEqual(p_glimmer.get("chat_template_kwargs"), {"reasoning_effort": "low"})
+        self.assertNotIn("reasoning_effort", p_glimmer)
+        self.assertGreaterEqual(p_glimmer["max_tokens"], 512)
+
+        p_m5 = mod._build_chat_payload(
+            model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=256,
+            profile="mistral5",
+        )
+        self.assertEqual(p_m5.get("reasoning_effort"), "low")
+        self.assertNotIn("chat_template_kwargs", p_m5)
+        self.assertGreaterEqual(p_m5["max_tokens"], 512)
+
 
 if __name__ == "__main__":
     unittest.main()

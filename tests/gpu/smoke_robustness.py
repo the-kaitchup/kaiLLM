@@ -8,11 +8,20 @@ Linux GPU host where kaiLLM has been installed via `./setup.sh`.
 Suites:
   - workload: Basic math accuracy, long-context needle prefill/decode (32k/64k),
               concurrent B=4 SSE streaming, abrupt client disconnect/abort,
-              structured JSON output, and OpenAI function/tool calling.
+              structured JSON output, OpenAI function/tool calling, and
+              model-profile reasoning effort handling (including Muse Glimmer 1.5
+              and Mistral 5 Nano Preview).
   - chaos:    Port-8000 collision handling, busy GPU VRAM live auto-adjust
               recovery (`_serve_with_auto_adjust`), interrupted HTTP Range
               download resume + HTTP 416 corrupt `.part` reset, Ctrl+C
               mid-autotune zero-VRAM-leak cleanup, and paths with spaces.
+
+Targets:
+  Use `--list-targets` to inspect the built-in multi-architecture robustness matrix
+  (including `glimmer-chimachima`, `glimmer-dondon`, `mistral5-nano-gguf`,
+  `mistral5-nano-official`, `qwen4-chimachima`, `gemma4-*`, and standard HF GGUFs),
+  or `--target <id>` to auto-select the right served model name, context length,
+  and request payload profile for `--suite workload`.
 """
 
 from __future__ import annotations
@@ -32,6 +41,247 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+
+ROBUSTNESS_TARGETS: dict[str, dict[str, object]] = {
+    "qwen4-chimachima": {
+        "architecture": "qwen4exp",
+        "profile": "qwen4",
+        "served_model_name": "kaillm",
+        "max_model_len": 262144,
+        "min_vram_gib": 24,
+        "runtime": "kaillm",
+        "repo_id": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ",
+        "gguf": "Q3_K_S/Qwen4-35B-A3B-chimachima-kaiPTQ-Q3_K_S-00001-of-00002.gguf",
+        "launch_hint": "kaillm deploy --yes",
+    },
+    "glimmer-chimachima": {
+        "architecture": "muse-glimmer",
+        "profile": "glimmer",
+        "served_model_name": "meta-models/Muse-Glimmer-1.5-30B",
+        "max_model_len": 262144,
+        "min_vram_gib": 16,
+        "runtime": "kaillm",
+        "repo_id": "kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ",
+        "gguf": "Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf",
+        "dflash_model": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        "launch_hint": (
+            "kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf "
+            "--tokenizer meta-models/Muse-Glimmer-1.5-30B --served-model-name meta-models/Muse-Glimmer-1.5-30B "
+            "--max-model-len 262144 --kv-cache-dtype auto --enable-auto-tool-choice "
+            "--tool-call-parser muse_glimmer --reasoning-parser muse_glimmer "
+            "--extra-vllm-args '[\"--language-model-only\",\"--dtype\",\"bfloat16\",\"--trust-remote-code\"]'"
+        ),
+    },
+    "glimmer-dondon": {
+        "architecture": "muse-glimmer",
+        "profile": "glimmer",
+        "served_model_name": "meta-models/Muse-Glimmer-1.5-30B",
+        "max_model_len": 262144,
+        "min_vram_gib": 24,
+        "runtime": "kaillm",
+        "repo_id": "kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF",
+        "gguf": "Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf",
+        "dflash_model": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        "launch_hint": (
+            "kaillm serve kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF:Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf "
+            "--tokenizer meta-models/Muse-Glimmer-1.5-30B --served-model-name meta-models/Muse-Glimmer-1.5-30B "
+            "--max-model-len 262144 --kv-cache-dtype auto --enable-auto-tool-choice "
+            "--tool-call-parser muse_glimmer --reasoning-parser muse_glimmer "
+            "--extra-vllm-args '[\"--language-model-only\",\"--dtype\",\"bfloat16\",\"--trust-remote-code\"]'"
+        ),
+    },
+    "mistral5-nano-gguf": {
+        "architecture": "mistral5",
+        "profile": "mistral5",
+        "served_model_name": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "max_model_len": 262144,
+        "min_vram_gib": 48,
+        "runtime": "mistral5-fork",
+        "repo_id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "launch_hint": (
+            "KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 "
+            "python -m vllm.entrypoints.cli.main serve /path/to/serve-dir "
+            "--served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview "
+            "--tokenizer-mode mistral --config-format mistral "
+            "--load-format mistral5_gguf --quantization mistral5_gguf "
+            "--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "
+            "--max-model-len 262144"
+        ),
+    },
+    "mistral5-nano-official": {
+        "architecture": "mistral5",
+        "profile": "mistral5",
+        "served_model_name": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "max_model_len": 262144,
+        "min_vram_gib": 80,
+        "runtime": "mistral5-fork",
+        "repo_id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "launch_hint": (
+            "KAILLM_RUNTIME_FAMILY=mistral5 "
+            "python -m vllm.entrypoints.cli.main serve /path/to/NemoChonk-Nano-95B-A7B-Preview "
+            "--served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview "
+            "--tokenizer-mode mistral --config-format mistral --load-format mistral "
+            "--speculative-config '{\"method\": \"mtp\", \"num_speculative_tokens\": 3}' "
+            "--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "
+            "--max-model-len 262144"
+        ),
+    },
+    "gemma4-e4b": {
+        "architecture": "gemma4",
+        "profile": "gemma4",
+        "served_model_name": "kaillm",
+        "max_model_len": 65536,
+        "min_vram_gib": 6,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/gemma-4-E4B-it-GGUF",
+        "gguf": "gemma-4-E4B-it-Q3_K_S.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/gemma-4-E4B-it-GGUF --gguf Q3_K_S --yes",
+    },
+    "gemma4-26b-a4b": {
+        "architecture": "gemma4",
+        "profile": "gemma4",
+        "served_model_name": "kaillm",
+        "max_model_len": 131072,
+        "min_vram_gib": 24,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "gguf": "gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/gemma-4-26B-A4B-it-GGUF --gguf UD-Q3_K_XL --yes",
+    },
+    "llama31-8b": {
+        "architecture": "llama",
+        "profile": "default",
+        "served_model_name": "kaillm",
+        "max_model_len": 65536,
+        "min_vram_gib": 8,
+        "runtime": "kaillm",
+        "repo_id": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "gguf": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "launch_hint": "kaillm deploy --repo bartowski/Meta-Llama-3.1-8B-Instruct-GGUF --gguf Q4_K_M --yes",
+    },
+    "qwen3-8b": {
+        "architecture": "qwen3",
+        "profile": "qwen3",
+        "served_model_name": "kaillm",
+        "max_model_len": 40960,
+        "min_vram_gib": 8,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/Qwen3-8B-GGUF",
+        "gguf": "Qwen3-8B-Q4_K_M.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/Qwen3-8B-GGUF --gguf Q4_K_M --yes",
+    },
+    "qwen3-30b-a3b": {
+        "architecture": "qwen3moe",
+        "profile": "qwen3",
+        "served_model_name": "kaillm",
+        "max_model_len": 40960,
+        "min_vram_gib": 16,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/Qwen3-30B-A3B-GGUF",
+        "gguf": "Qwen3-30B-A3B-Q2_K_L.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/Qwen3-30B-A3B-GGUF --gguf Q2_K_L --yes",
+    },
+    "phi4-mini": {
+        "architecture": "phi3",
+        "profile": "default",
+        "served_model_name": "kaillm",
+        "max_model_len": 65536,
+        "min_vram_gib": 6,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/Phi-4-mini-instruct-GGUF",
+        "gguf": "Phi-4-mini-instruct-Q4_K_M.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/Phi-4-mini-instruct-GGUF --gguf Q4_K_M --yes",
+    },
+    "glm4-9b": {
+        "architecture": "glm4",
+        "profile": "default",
+        "served_model_name": "kaillm",
+        "max_model_len": 32768,
+        "min_vram_gib": 12,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/GLM-4-9B-0414-GGUF",
+        "gguf": "GLM-4-9B-0414-Q4_K_M.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/GLM-4-9B-0414-GGUF --gguf Q4_K_M --yes",
+    },
+    "mistral-small-31-24b": {
+        "architecture": "llama",
+        "profile": "default",
+        "served_model_name": "kaillm",
+        "max_model_len": 8192,
+        "min_vram_gib": 16,
+        "runtime": "kaillm",
+        "repo_id": "unsloth/Mistral-Small-3.1-24B-Instruct-2503-GGUF",
+        "gguf": "Mistral-Small-3.1-24B-Instruct-2503-Q3_K_M.gguf",
+        "launch_hint": "kaillm deploy --repo unsloth/Mistral-Small-3.1-24B-Instruct-2503-GGUF --gguf Q3_K_M --yes",
+    },
+}
+
+
+def resolve_profile(model: str, profile: str = "auto") -> str:
+    """Resolve model-specific request payload profile (handles Glimmer 1.5 & Mistral 5 Nano)."""
+    prof = (profile or "auto").strip().lower()
+    if prof != "auto":
+        return prof
+    low = (model or "").lower()
+    if "glimmer" in low or "muse-glimmer" in low:
+        return "glimmer"
+    if "nemochonk" in low or "mistral5" in low or "mistral-5" in low:
+        return "mistral5"
+    if "qwen4" in low:
+        return "qwen4"
+    if "qwen3" in low:
+        return "qwen3"
+    if "gemma-4" in low or "gemma4" in low:
+        return "gemma4"
+    return "default"
+
+
+def _build_chat_payload(
+    *,
+    model: str,
+    messages: list[dict],
+    max_tokens: int,
+    profile: str = "default",
+    reasoning_effort: str | None = None,
+    stream: bool = False,
+    tools: list[dict] | None = None,
+    tool_choice: str | None = None,
+    temperature: float | None = 0.0,
+) -> dict:
+    """Build an OpenAI chat completion payload tailored to model-family request contracts.
+
+    - Muse Glimmer 1.5 (`profile='glimmer'`): uses `chat_template_kwargs={'reasoning_effort': ...}`
+      and allocates enough token budget so reasoning does not truncate final JSON/tool outputs.
+    - Mistral 5 Nano (`profile='mistral5'`): places top-level `reasoning_effort` (never inside
+      `chat_template_kwargs`, per `docs/mistral5.md`) and respects reasoning token budget.
+    """
+    eff_max = int(max_tokens)
+    if profile in ("glimmer", "mistral5", "qwen3", "qwen4") and eff_max < 1024 and not stream:
+        eff_max = max(eff_max, 512)
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": eff_max,
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if stream:
+        payload["stream"] = True
+    if tools is not None:
+        payload["tools"] = tools
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+
+    effort = reasoning_effort
+    if effort is None and profile in ("glimmer", "mistral5"):
+        effort = "low"
+    if effort:
+        if profile == "mistral5":
+            payload["reasoning_effort"] = effort
+        elif profile == "glimmer":
+            payload["chat_template_kwargs"] = {"reasoning_effort": effort}
+    return payload
 
 
 def _http_json(url: str, payload: dict, timeout: float = 300.0) -> tuple[int, dict]:
@@ -84,8 +334,19 @@ def _record(results: list[dict], name: str, ok: bool, detail: str) -> None:
     results.append({"test": name, "passed": ok, "detail": detail})
 
 
-def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[dict]:
-    print(f"\n=== WORKLOAD STRESS SUITE ({base_url}, model={model}, ctx={max_model_len}) ===", flush=True)
+def run_workload_suite(
+    base_url: str,
+    model: str,
+    max_model_len: int,
+    *,
+    profile: str = "auto",
+    reasoning_effort: str | None = None,
+) -> list[dict]:
+    eff_profile = resolve_profile(model, profile)
+    print(
+        f"\n=== WORKLOAD STRESS SUITE ({base_url}, model={model}, profile={eff_profile}, ctx={max_model_len}) ===",
+        flush=True,
+    )
     results: list[dict] = []
     pre_before = _preemption_count(base_url)
 
@@ -94,12 +355,13 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
         t0 = time.monotonic()
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": "Compute 17 * 23 and give only the final integer."}],
-                "max_tokens": 1024,
-                "temperature": 0.0,
-            },
+            _build_chat_payload(
+                model=model,
+                messages=[{"role": "user", "content": "Compute 17 * 23 and give only the final integer."}],
+                max_tokens=1024,
+                profile=eff_profile,
+                reasoning_effort=reasoning_effort,
+            ),
             timeout=180.0,
         )
         msg = (body.get("choices") or [{}])[0].get("message") or {}
@@ -110,7 +372,7 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
     except Exception as exc:
         _record(results, "math_sanity", False, str(exc))
 
-    # 2. Long-context prefill + needle recall (32k or clamped to <=60% of max_model_len)
+    # 2. Long-context prefill + needle recall (32k or clamped to <=55% of max_model_len)
     target_long = min(32768, max(4096, int(max_model_len * 0.55)))
     try:
         needle = "KAILLM-ROBUST-74921"
@@ -131,12 +393,13 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
         t0 = time.monotonic()
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt_text}],
-                "max_tokens": 256,
-                "temperature": 0.0,
-            },
+            _build_chat_payload(
+                model=model,
+                messages=[{"role": "user", "content": prompt_text}],
+                max_tokens=512 if eff_profile in ("glimmer", "mistral5", "qwen3", "qwen4") else 256,
+                profile=eff_profile,
+                reasoning_effort=reasoning_effort,
+            ),
             timeout=300.0,
         )
         usage = body.get("usage") or {}
@@ -158,13 +421,16 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
         t0 = time.monotonic()
         req = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
-            data=json.dumps({
-                "model": model,
-                "messages": [{"role": "user", "content": f"Request #{idx}: List 5 concise tips for local LLM deployment."}],
-                "max_tokens": 128,
-                "temperature": 0.0,
-                "stream": True,
-            }).encode("utf-8"),
+            data=json.dumps(
+                _build_chat_payload(
+                    model=model,
+                    messages=[{"role": "user", "content": f"Request #{idx}: List 5 concise tips for local LLM deployment."}],
+                    max_tokens=128,
+                    profile=eff_profile,
+                    reasoning_effort=reasoning_effort,
+                    stream=True,
+                )
+            ).encode("utf-8"),
             headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             method="POST",
         )
@@ -204,13 +470,16 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
     try:
         req = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
-            data=json.dumps({
-                "model": model,
-                "messages": [{"role": "user", "content": "Write a 500-word essay on distributed systems."}],
-                "max_tokens": 512,
-                "temperature": 0.0,
-                "stream": True,
-            }).encode("utf-8"),
+            data=json.dumps(
+                _build_chat_payload(
+                    model=model,
+                    messages=[{"role": "user", "content": "Write a 500-word essay on distributed systems."}],
+                    max_tokens=512,
+                    profile=eff_profile,
+                    reasoning_effort=reasoning_effort,
+                    stream=True,
+                )
+            ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -221,12 +490,13 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
         time.sleep(1.5)
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": "Reply with the single word OK."}],
-                "max_tokens": 32,
-                "temperature": 0.0,
-            },
+            _build_chat_payload(
+                model=model,
+                messages=[{"role": "user", "content": "Reply with the single word OK."}],
+                max_tokens=64 if eff_profile in ("glimmer", "mistral5") else 32,
+                profile=eff_profile,
+                reasoning_effort=reasoning_effort,
+            ),
             timeout=120.0,
         )
         _record(results, "sse_client_abort_recovery", code == 200, f"post-abort http={code}")
@@ -237,12 +507,13 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
     try:
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": 'Return strictly valid JSON with keys "status" ("ok") and "answer" (42).'}],
-                "max_tokens": 256,
-                "temperature": 0.0,
-            },
+            _build_chat_payload(
+                model=model,
+                messages=[{"role": "user", "content": 'Return strictly valid JSON with keys "status" ("ok") and "answer" (42).'}],
+                max_tokens=1024 if eff_profile in ("glimmer", "mistral5", "qwen3", "qwen4") else 256,
+                profile=eff_profile,
+                reasoning_effort=reasoning_effort,
+            ),
             timeout=180.0,
         )
         msg = (body.get("choices") or [{}])[0].get("message") or {}
@@ -265,10 +536,10 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
     try:
         code, body = _http_json(
             f"{base_url}/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": "What is the current weather in Paris? Use the get_weather tool."}],
-                "tools": [
+            _build_chat_payload(
+                model=model,
+                messages=[{"role": "user", "content": "What is the current weather in Paris? Use the get_weather tool."}],
+                tools=[
                     {
                         "type": "function",
                         "function": {
@@ -282,10 +553,11 @@ def run_workload_suite(base_url: str, model: str, max_model_len: int) -> list[di
                         },
                     }
                 ],
-                "tool_choice": "auto",
-                "max_tokens": 256,
-                "temperature": 0.0,
-            },
+                tool_choice="auto",
+                max_tokens=1024 if eff_profile in ("glimmer", "mistral5", "qwen3", "qwen4") else 256,
+                profile=eff_profile,
+                reasoning_effort=reasoning_effort,
+            ),
             timeout=180.0,
         )
         msg = (body.get("choices") or [{}])[0].get("message") or {}
@@ -547,10 +819,20 @@ def run_chaos_suite(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--suite", choices=("workload", "chaos", "all"), required=True)
+    ap.add_argument("--suite", choices=("workload", "chaos", "all"))
+    ap.add_argument("--list-targets", action="store_true", help="List built-in multi-model robustness sweep targets")
+    ap.add_argument("--print-launch", choices=sorted(ROBUSTNESS_TARGETS), help="Print launch command hint for a target")
+    ap.add_argument("--target", choices=sorted(ROBUSTNESS_TARGETS), help="Apply preset model name, context, and profile")
+    ap.add_argument(
+        "--profile",
+        choices=("auto", "default", "glimmer", "mistral5", "qwen3", "qwen4", "gemma4"),
+        default="auto",
+        help="Model-family request contract profile (default: auto)",
+    )
+    ap.add_argument("--reasoning-effort", default=None, help="Override reasoning effort (e.g. low/medium/high)")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
-    ap.add_argument("--model", default="kaillm")
-    ap.add_argument("--max-model-len", type=int, default=65536)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--max-model-len", type=int, default=None)
     ap.add_argument("--repo-dir", type=Path, default=Path("/root/kaiLLM"))
     ap.add_argument("--kaillm-bin", type=Path, default=Path("/root/.local/bin/kaillm"))
     ap.add_argument("--venv-python", type=Path)
@@ -559,9 +841,35 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
+    if args.list_targets:
+        for tid, spec in ROBUSTNESS_TARGETS.items():
+            print(
+                f"{tid:24s} arch={spec['architecture']:14s} profile={spec['profile']:9s} "
+                f"runtime={spec['runtime']:13s} min_vram={spec['min_vram_gib']:>2}G ctx={spec['max_model_len']}"
+            )
+        return 0
+    if args.print_launch:
+        print(ROBUSTNESS_TARGETS[args.print_launch]["launch_hint"])
+        return 0
+    if not args.suite:
+        ap.error("--suite is required unless --list-targets or --print-launch is passed")
+
+    preset = ROBUSTNESS_TARGETS.get(args.target) if args.target else None
+    model = args.model or (str(preset["served_model_name"]) if preset else "kaillm")
+    max_model_len = args.max_model_len or (int(preset["max_model_len"]) if preset else 65536)
+    profile = args.profile if args.profile != "auto" else (str(preset["profile"]) if preset else "auto")
+
     all_results: list[dict] = []
     if args.suite in ("workload", "all"):
-        all_results.extend(run_workload_suite(args.base_url, args.model, args.max_model_len))
+        all_results.extend(
+            run_workload_suite(
+                args.base_url,
+                model,
+                max_model_len,
+                profile=profile,
+                reasoning_effort=args.reasoning_effort,
+            )
+        )
     if args.suite in ("chaos", "all"):
         if not args.model_path or not args.venv_python:
             ap.error("--model-path and --venv-python are required for chaos suite")
