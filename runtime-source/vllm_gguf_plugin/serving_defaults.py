@@ -99,25 +99,35 @@ def _shards(path):
 _STANDARD_GGUF_ARCHITECTURES = frozenset({
     "llama",
     "mistral",
+    "mistral3",
     "qwen2",
     "qwen2moe",
     "qwen3",
     "qwen3moe",
+    "gemma",
     "gemma2",
     "gemma3",
+    "glm4",
+    "glm4moe",
     "phi3",
     "starcoder2",
     "deepseek2",
+    "olmo2",
     "olmoe",
     "cohere",
+    "cohere2",
     "command-r",
+    "granite",
+    "internlm2",
     "minimax-m2",
     "lfm2",
     "gpt-oss",
     "gptoss",
+    "gpt2",
     "nemotron",
     "falcon",
     "bloom",
+    "stablelm",
 })
 
 _DEDICATED_GGUF_ARCHITECTURES = frozenset({
@@ -169,6 +179,9 @@ def inspect(model):
         result["itq"] = any(name.startswith("itq.table.") for name in names)
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         result["cudagraph_mode"] = "FULL_DECODE_ONLY"
+        tpl = metadata.get("tokenizer.chat_template")
+        if isinstance(tpl, str) and "[TOOL_CALLS]" in tpl:
+            result["mistral_tool_template"] = True
         return result
     if architecture in ("qwen35", "qwen35moe"):
         layers = int(metadata.get(f"{architecture}.nextn_predict_layers", 0) or 0)

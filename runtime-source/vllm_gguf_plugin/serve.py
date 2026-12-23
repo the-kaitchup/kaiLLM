@@ -227,6 +227,10 @@ _STD_TOOL_PARSERS = {
     "gemma4": "gemma4",
     "llama": "llama3_json",
     "mistral": "mistral",
+    "mistral3": "mistral",
+    "phi3": "phi4_mini_json",
+    "glm4": "glm45",
+    "glm4moe": "glm45",
     "deepseek2": "deepseek_v3",
     "minimax-m2": "minimax_m2",
     "lfm2": "lfm2",
@@ -291,7 +295,10 @@ def chat_options(args, family, forwarded):
         elif inkling_chat:
             tool_parser = "inkling"
         elif std_chat:
-            tool_parser = _STD_TOOL_PARSERS[arch]
+            if arch == "llama" and family.get("mistral_tool_template"):
+                tool_parser = "mistral"
+            else:
+                tool_parser = _STD_TOOL_PARSERS[arch]
     if tool_parser is not None and "--tool-call-parser" not in overrides:
         command.extend(["--tool-call-parser", tool_parser])
     if reasoning_parser is not None and "--reasoning-parser" not in overrides:

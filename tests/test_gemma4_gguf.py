@@ -260,5 +260,53 @@ class Gemma4MetadataTests(unittest.TestCase):
             self.assertEqual(launches[-1]["TILE_SIZE"], 32)
 
 
+class Glm4MetadataTests(unittest.TestCase):
+    def test_glm4_config_and_tokenizer_dicts_from_gguf_metadata(self):
+        from vllm_gguf_plugin.glm4_metadata import glm4_config_dict, glm4_tokenizer_dicts
+
+        tokens = [f"tok_{i}" for i in range(64)]
+        tokens[1] = "<|endoftext|>"
+        tokens[2] = "<|user|>"
+        tokens[3] = "<|observation|>"
+        types = [1] * 64
+        types[1] = types[2] = types[3] = 3
+        md = {
+            "general.architecture": "glm4",
+            "glm4.block_count": 40,
+            "glm4.embedding_length": 4096,
+            "glm4.feed_forward_length": 13696,
+            "glm4.attention.head_count": 32,
+            "glm4.attention.head_count_kv": 2,
+            "glm4.attention.key_length": 128,
+            "glm4.attention.value_length": 128,
+            "glm4.rope.dimension_count": 64,
+            "glm4.rope.freq_base": 10000.0,
+            "glm4.attention.layer_norm_rms_epsilon": 1e-5,
+            "glm4.context_length": 32768,
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types,
+            "tokenizer.ggml.merges": ["t o", "to k"],
+            "tokenizer.ggml.bos_token_id": 1,
+            "tokenizer.ggml.eos_token_id": 1,
+            "tokenizer.ggml.padding_token_id": 1,
+            "tokenizer.chat_template": "[gMASK]<sop><|user|>{{ content }}",
+        }
+        tnames = {"token_embd.weight", "output.weight", "blk.0.attn_q.bias"}
+        cfg = glm4_config_dict(md, tnames, tensor_shapes={"token_embd.weight": (4096, 151552)})
+        self.assertEqual(cfg["model_type"], "glm4")
+        self.assertEqual(cfg["architectures"], ["Glm4ForCausalLM"])
+        self.assertEqual(cfg["partial_rotary_factor"], 0.5)
+        self.assertEqual(cfg["rope_parameters"]["partial_rotary_factor"], 0.5)
+        self.assertTrue(cfg["attention_bias"])
+        self.assertFalse(cfg["tie_word_embeddings"])
+        self.assertEqual(cfg["vocab_size"], 151552)
+        self.assertEqual(cfg["eos_token_id"], [1, 2, 3])
+
+        tok, tok_cfg = glm4_tokenizer_dicts(md)
+        self.assertEqual(tok["model"]["type"], "BPE")
+        self.assertEqual(len(tok["added_tokens"]), 3)
+        self.assertIn("[gMASK]<sop>", tok_cfg["chat_template"])
+
+
 if __name__ == "__main__":
     unittest.main()

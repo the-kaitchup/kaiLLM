@@ -8,6 +8,8 @@ and accumulation use FP32; batched prefill approximates FP32 products with
 three-pass TF32 Tensor Cores on Ampere and newer.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -530,6 +532,76 @@ class PackedGGUFLinear(torch.nn.Module):
                 self._kai_fused = fused
             if fused and fused.supports(x):
                 output = fused(x, output_dtype)
+                return output if bias is None else output + bias
+        # Universal native CUDA fallback for sm_80+ targets without a frozen catalog native_fused
+        # library (e.g. RTX 40xx sm_89, A100 sm_80, H100 sm_90, Windows): avoids slow Triton
+        # _compact_gemv / _compact_gemm by dispatching to _C_gguf dp4a MMVQ (M<=2), in-register
+        # BF16 Tensor Core MMA (3<=M<deq_min), and chunked _C_gguf CUDA dequant + cuBLAS (M>=deq_min).
+        if (
+            rows > 0
+            and self.shape[0] > 0
+            and not self.canonical_rounding
+            and self.native_wire_padding.get("extra_resident_quant_bytes", 0) == 0
+            and output_dtype in (self.dtype, torch.float32)
+            and inputs.is_cuda
+        ):
+            from .. import ops as _ops
+
+            _deq_min_m = int(os.getenv("KAILLM_COMPACT_DEQUANT_MIN_M", "256"))
+            _mmvq_max_m = 2 if (self.shape[0] > 5120 and inputs.dtype == torch.bfloat16) else 4
+            if rows <= _mmvq_max_m and _ops._cuda_kernel_available("ggml_mul_mat_vec_a8", self.weight_type):
+                y = _ops.ggml_mul_mat_vec_a8(self.weight, inputs, self.weight_type, self.shape[0])
+                if y.dtype != output_dtype:
+                    y = y.to(output_dtype)
+                output = y.reshape(*x.shape[:-1], self.shape[0])
+                return output if bias is None else output + bias
+            if (
+                rows >= _deq_min_m
+                and inputs.dtype in (torch.bfloat16, torch.float16)
+                and _ops._cuda_kernel_available("ggml_dequantize", self.weight_type)
+            ):
+                n_out, k_in = self.shape
+                if n_out >= 16384:
+                    y = torch.empty((rows, n_out), dtype=output_dtype, device=x.device)
+                    chunk = 8192
+                    for row0 in range(0, n_out, chunk):
+                        row1 = min(row0 + chunk, n_out)
+                        w_chunk = _ops.ggml_dequantize(
+                            self.weight[row0:row1].contiguous(),
+                            self.weight_type,
+                            row1 - row0,
+                            k_in,
+                            inputs.dtype,
+                        )
+                        part = torch.mm(inputs, w_chunk.T)
+                        y[:, row0:row1] = part if part.dtype == output_dtype else part.to(output_dtype)
+                else:
+                    w_deq = _ops.ggml_dequantize(
+                        self.weight, self.weight_type, n_out, k_in, inputs.dtype
+                    )
+                    y = torch.mm(inputs, w_deq.T)
+                    if y.dtype != output_dtype:
+                        y = y.to(output_dtype)
+                output = y.reshape(*x.shape[:-1], n_out)
+                return output if bias is None else output + bias
+            if inputs.dtype == torch.bfloat16 and 3 <= rows <= 8192:
+                from ..inkling import iq_cuda as _iq_cuda
+
+                if _iq_cuda.can_run_gguf_dense_mma(self.weight_type, self.shape[1], x.device):
+                    output = _iq_cuda.gguf_dense_mma(
+                        inputs,
+                        self.weight,
+                        self.weight_type,
+                        self.shape[0],
+                        self.shape[1],
+                        out_is_f32=(output_dtype == torch.float32),
+                    ).reshape(*x.shape[:-1], self.shape[0])
+                    return output if bias is None else output + bias
+            if rows <= 8 and _ops._cuda_kernel_available("ggml_mul_mat_vec_a8", self.weight_type):
+                y = _ops.ggml_mul_mat_vec_a8(self.weight, inputs, self.weight_type, self.shape[0])
+                if y.dtype != output_dtype:
+                    y = y.to(output_dtype)
+                output = y.reshape(*x.shape[:-1], self.shape[0])
                 return output if bias is None else output + bias
         output = torch.empty((rows, self.shape[0]), dtype=output_dtype, device=x.device)
         if rows and self.shape[0]:

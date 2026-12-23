@@ -1735,6 +1735,7 @@ def _refine_fit_from_local_checkpoint(
     new_arch = fit.entry.architecture
     new_native_ctx = fit.entry.native_context_len
     new_vram_bytes = fit.entry.vram_weight_bytes
+    new_kv_bpt = fit.entry.kv_bytes_per_token_bf16
     if model_path.is_file():
         md = _cli._read_gguf_kv_header(model_path)
         real_arch = md.get("general.architecture")
@@ -1746,6 +1747,13 @@ def _refine_fit_from_local_checkpoint(
             real_vram = _cli._gguf_vram_weight_bytes(model_path, new_arch)
             if real_vram > 0:
                 new_vram_bytes = real_vram
+            est = _cli._estimate_kv_bytes(model_path, 8192)
+            if est is not None:
+                min_kv_8k, _ = est
+                fixed_est = 384 * (1024 * 1024) if new_arch in ("qwen4exp", "inkling2_loop") else 256 * (1024 * 1024)
+                bpt_est = int(max(0, min_kv_8k - fixed_est) / 8192)
+                if bpt_est >= 4096:
+                    new_kv_bpt = bpt_est
     elif model_path.is_dir() and (model_path / "config.json").is_file():
         try:
             cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
@@ -1768,6 +1776,7 @@ def _refine_fit_from_local_checkpoint(
         new_arch == fit.entry.architecture
         and new_native_ctx == fit.entry.native_context_len
         and new_vram_bytes == fit.entry.vram_weight_bytes
+        and new_kv_bpt == fit.entry.kv_bytes_per_token_bf16
     ):
         return fit
     refined_entry = _dc_replace(
@@ -1775,6 +1784,7 @@ def _refine_fit_from_local_checkpoint(
         architecture=new_arch,
         native_context_len=new_native_ctx,
         vram_weight_bytes=new_vram_bytes,
+        kv_bytes_per_token_bf16=new_kv_bpt,
     )
     refined_fit = evaluate_checkpoint_fit(refined_entry, hw, max_context_cap=max_context_cap)
     return refined_fit if refined_fit.fits else _dc_replace(fit, entry=refined_entry, target_context=min(fit.target_context, new_native_ctx))

@@ -1276,6 +1276,21 @@ def prepare_serve(args, forwarded):
     assets = root / "runtime-native-cache/native-assets.json"
     if assets.is_file():
         environment["KAILLM_NATIVE_ASSETS"] = str(assets)
+    # FlashInfer 0.7+ merged cubins into per-arch `flashinfer-jit-cache-<arch>` wheels and no longer
+    # publishes `flashinfer-cubin`; silence vLLM's stale cubin warning when our matching JIT cache is installed.
+    if "VLLM_HAS_FLASHINFER_CUBIN" not in environment:
+        try:
+            from . import flashinfer_cache
+
+            fi_ver = flashinfer_cache.detect_flashinfer_version()
+            if fi_ver and tuple(int(p) for p in fi_ver.split(".")[:2] if p.isdigit()) >= (0, 7):
+                fi_inst = flashinfer_cache.installed_provider_versions()
+                if "flashinfer-jit-cache" in fi_inst and any(
+                    k.startswith("flashinfer-jit-cache-") for k in fi_inst
+                ):
+                    environment["VLLM_HAS_FLASHINFER_CUBIN"] = "1"
+        except Exception:
+            pass
     compiler = check_host_compiler(environment, cuda_home=cuda_home)
     if compiler is not None:
         environment.update(compiler["environment"])

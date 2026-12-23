@@ -152,6 +152,7 @@ class CheckpointEntry:
     companion_ple: CompanionFile | None = None
     companion_drafter: CompanionFile | None = None
     tokenizer_subdir: str | None = None
+    kv_bytes_per_token_bf16: int | None = None
 
 
 @dataclass(frozen=True)
@@ -968,7 +969,11 @@ def evaluate_checkpoint_fit(
             uses_cpu_offload=False,
         )
 
-    base_bpt = float(_ARCH_KV_BPT_BF16.get(entry.architecture, 32_768))
+    base_bpt = float(
+        entry.kv_bytes_per_token_bf16
+        if entry.kv_bytes_per_token_bf16 and entry.kv_bytes_per_token_bf16 > 0
+        else _ARCH_KV_BPT_BF16.get(entry.architecture, 32_768)
+    )
     fixed_kv = 384 * _MIB if entry.architecture in ("qwen4exp", "inkling2_loop") else 256 * _MIB
 
     # Unified-memory targets (e.g., DGX Spark GB10 128 GB)

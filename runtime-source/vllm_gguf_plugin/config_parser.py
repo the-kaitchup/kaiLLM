@@ -211,6 +211,11 @@ class GGUFConfigParser(ConfigParserBase):
 
                 if metadata_path := prepare_gemma4_metadata(model):
                     return metadata_path
+            if arch in (None, "glm4"):
+                from .glm4_metadata import prepare_glm4_metadata
+
+                if metadata_path := prepare_glm4_metadata(model):
+                    return metadata_path
             if arch in (None, "lfm3"):
                 from .lfm3_metadata import prepare_lfm3_metadata
 
