@@ -106,10 +106,14 @@ source = Path(sys.argv[2])
 contract = sys.argv[3]
 stem = sys.argv[4]
 arch = sys.argv[5]
+wall0 = time.time()
 t0 = time.monotonic()
 ident = build_cuda_library(source, contract, stem, architecture=arch)
 elapsed = round(time.monotonic() - t0, 2)
-print(json.dumps({"library": ident["library"], "library_sha256": ident.get("library_sha256", ""), "seconds": elapsed}))
+lib_path = Path(ident["library"])
+build_log = lib_path.parent / "build.log"
+cached = (not build_log.is_file()) or (build_log.stat().st_mtime < wall0 - 0.05)
+print(json.dumps({"library": str(lib_path), "library_sha256": ident.get("library_sha256", ""), "seconds": elapsed, "cached": cached}))
 """
 
 MMA_SUPPORTED_CAPS = frozenset(((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)))
@@ -183,23 +187,27 @@ def target_environment(capability, payload=None):
     return target.get("environment", {})
 
 
+PORTABLE_CUDA_EXTENSION_CAPS = frozenset(("8.0", "8.9"))
+
+
 def wanted(capability, payload=None):
-    """True for targets that load the extension: a catalog target that does not set VLLM_GGUF_USE_CUDA=0 (8.6 in
-    this release; 12.0 and 12.1 use their own native kernels)."""
+    """True for targets that load the extension: catalog targets that do not set VLLM_GGUF_USE_CUDA=0 (7.5, 8.6)
+    plus portable Ampere/Ada targets (8.0, 8.9 — e.g. A100, RTX 4060/4070/4080/4090) where _C_gguf provides native
+    CUDA dp4a dense & MoE decode kernels; 12.0 and 12.1 use their own native kernels."""
     if capability is None:
         return False
     environment = target_environment(capability, payload)
     if environment is None:
-        return False
+        return capability in PORTABLE_CUDA_EXTENSION_CAPS
     return str(environment.get("VLLM_GGUF_USE_CUDA", "1")) != "0"
 
 
 def decide(capability, cuda_home, payload=None):
     """('build', None, False) or ('skip', message, is_warning) for the installer."""
     if capability is None:
-        return ("skip", "Warning: no NVIDIA GPU was found, so the GGUF CUDA extension for RTX 30-series GPUs was not "
-                f"built ({FALLBACK} there). Run bash install.sh again on the GPU machine, or set "
-                "KAILLM_CUDA_CAPABILITY=8.6 (or 7.5) for a GPU-less container build.", True)
+        return ("skip", "Warning: no NVIDIA GPU was found, so the GGUF CUDA extension for Turing/Ampere/Ada GPUs "
+                f"(RTX 20/30/40-series) was not built ({FALLBACK} there). Run bash install.sh again on the GPU "
+                "machine, or set KAILLM_CUDA_CAPABILITY=8.9 (or 8.6 / 7.5) for a GPU-less container build.", True)
     if not wanted(capability, payload):
         return ("skip", f"GGUF CUDA extension: not used on compute capability {capability}.", False)
     if cuda_home is None:
@@ -348,7 +356,7 @@ def build(*, payload=None, log=None, force=False, device="0", capability=None, o
             stream.flush()
 
     try:
-        record(f"GGUF CUDA extension: building for compute capability {capability} (RTX 30-series kernels)")
+        record(f"GGUF CUDA extension: building for compute capability {capability} (Turing/Ampere/Ada dp4a kernels)")
         environment = dict(os.environ)
         environment.pop("PYTHONPATH", None)
         from .cuda_host_compiler import check_host_compiler
@@ -606,7 +614,8 @@ def prebuild_mma(*, payload=None, log=None, capability=None, out=print):
             report = json.loads(lines[-1])
             secs = float(report.get("seconds", 0.0))
             lib_path = report.get("library", "")
-            if secs < 2.0:
+            is_cached = report.get("cached") if "cached" in report else (secs < 2.0)
+            if is_cached:
                 record(f"GGUF MMA kernels ({arch_label}): cached ({Path(lib_path).name}, {secs:.1f}s).")
             else:
                 record(f"GGUF MMA kernels ({arch_label}): prebuilt in {secs:.0f}s ({lib_path}).")

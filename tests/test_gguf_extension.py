@@ -34,7 +34,7 @@ class ExtensionStep(unittest.TestCase):
         self.toolkit = self.root / "cu13"
 
     def test_only_the_rtx_30_series_target_builds_it(self):
-        for capability in ("7.5", "8.6"):
+        for capability in ("7.5", "8.0", "8.6", "8.9"):
             self.assertEqual(ext.decide(capability, self.toolkit, self.payload), ("build", None, False))
         for capability in ("12.0", "12.1"):      # their catalog targets set VLLM_GGUF_USE_CUDA=0
             action, message, warning = ext.decide(capability, self.toolkit, self.payload)
