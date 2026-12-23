@@ -10,7 +10,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .cuda_ops import exl3_linear, exl3_moe_proj
+from .cuda_ops import (
+    exl3_linear,
+    exl3_linear_multi,
+    exl3_moe_decode_fused,
+    exl3_moe_prefill_batched,
+    exl3_moe_proj,
+)
 from .format import (
     EXL3LayerSpec,
     EXL3ModelIndex,
@@ -321,6 +327,23 @@ class EXL3LinearMethod(LinearMethodBase):
 
         layer.exl3_parts = nn.ModuleList(parts)
         layer.exl3_out_sizes = [p.out_features for p in parts]
+        layer.exl3_can_fast_multi = (
+            len(parts) > 1
+            and all(
+                p.in_pad_offset == 0
+                and p.out_trim_offset == 0
+                and p.bias is None
+                and p.out_features <= int(p.trellis.shape[1]) * 16
+                for p in parts
+            )
+        )
+        layer.exl3_shared_suh = (
+            layer.exl3_can_fast_multi
+            and all(
+                p.suh.shape == parts[0].suh.shape and bool(torch.equal(p.suh, parts[0].suh))
+                for p in parts[1:]
+            )
+        )
 
     def apply(
         self,
@@ -331,6 +354,20 @@ class EXL3LinearMethod(LinearMethodBase):
         parts = layer.exl3_parts
         if len(parts) == 1:
             return parts[0](x, extra_bias=bias)
+        if getattr(layer, "exl3_can_fast_multi", False) and x.is_cuda:
+            y = exl3_linear_multi(
+                x,
+                [p.trellis for p in parts],
+                [p.suh for p in parts],
+                [p.svh for p in parts],
+                [p.k_half2 for p in parts],
+                [p.codebook for p in parts],
+                [p.out_features for p in parts],
+                shared_suh=bool(getattr(layer, "exl3_shared_suh", False)),
+            )
+            if bias is not None:
+                y = y + bias.to(y.dtype)
+            return y
         outs = [p(x) for p in parts]
         y = torch.cat(outs, dim=-1)
         if bias is not None:
@@ -452,8 +489,16 @@ class EXL3MoEMethod(FusedMoEMethodBase):
         layer.exl3_gu_tn = int(gates[0].trellis.shape[1])
         layer.exl3_d_tk = int(downs[0].trellis.shape[0])
         layer.exl3_d_tn = int(downs[0].trellis.shape[1])
+        layer.exl3_uniform_cb_g = gates[0].codebook if all(m.codebook == gates[0].codebook for m in gates) else -1
+        layer.exl3_uniform_cb_u = ups[0].codebook if all(m.codebook == ups[0].codebook for m in ups) else -1
+        layer.exl3_uniform_cb_d = downs[0].codebook if all(m.codebook == downs[0].codebook for m in downs) else -1
         layer.exl3_has_offset = any(
             m.in_pad_offset > 0 or m.out_trim_offset > 0 for m in (*gates, *ups, *downs)
+        )
+        layer.exl3_uniform_shapes = (
+            layer.exl3_gu_tn == layer.exl3_d_tk
+            and all(int(m.trellis.shape[0]) == layer.exl3_gu_tk and int(m.trellis.shape[1]) == layer.exl3_gu_tn for m in (*gates, *ups))
+            and all(int(m.trellis.shape[0]) == layer.exl3_d_tk and int(m.trellis.shape[1]) == layer.exl3_d_tn for m in downs)
         )
         _EXL3_MOE_REGISTRY[id(layer)] = weakref.ref(layer)
 
@@ -512,54 +557,84 @@ def _exl3_moe_apply_eager(
         raise RuntimeError(f"EXL3 MoE layer {layer_id} no longer alive")
     top_k = int(topk_ids.shape[1])
 
-    # Fast CUDA-graph-safe decode path (M <= 16, zero host sync, masks topk_ids < 0)
-    if x.is_cuda and num_tokens <= 16 and not layer.exl3_has_offset and not apply_router_weight_on_input:
-        g_out = exl3_moe_proj(
-            x,
-            layer.exl3_g_trellis_ptrs,
-            layer.exl3_g_suh_ptrs,
-            layer.exl3_g_svh_ptrs,
-            layer.exl3_g_k_half2,
-            layer.exl3_g_cb,
-            topk_ids,
-            layer.exl3_gu_tk,
-            layer.exl3_gu_tn,
-            layer.exl3_inter_size,
-            share_input=True,
-        )
-        u_out = exl3_moe_proj(
-            x,
-            layer.exl3_u_trellis_ptrs,
-            layer.exl3_u_suh_ptrs,
-            layer.exl3_u_svh_ptrs,
-            layer.exl3_u_k_half2,
-            layer.exl3_u_cb,
-            topk_ids,
-            layer.exl3_gu_tk,
-            layer.exl3_gu_tn,
-            layer.exl3_inter_size,
-            share_input=True,
-        )
-        mid = _exl3_activate(g_out, u_out, act_name)
-        d_out = exl3_moe_proj(
-            mid,
-            layer.exl3_d_trellis_ptrs,
-            layer.exl3_d_suh_ptrs,
-            layer.exl3_d_svh_ptrs,
-            layer.exl3_d_k_half2,
-            layer.exl3_d_cb,
-            topk_ids,
-            layer.exl3_d_tk,
-            layer.exl3_d_tn,
-            hidden,
-            share_input=False,
-        )
-        d_3d = d_out.view(num_tokens, top_k, hidden)
-        w_3d = topk_weights.view(num_tokens, top_k, 1).to(d_3d.dtype)
-        valid = (topk_ids >= 0).view(num_tokens, top_k, 1)
-        return torch.where(valid, d_3d * w_3d, torch.zeros_like(d_3d)).sum(dim=1)
+    act_low = str(act_name).lower()
+    act_kind = (2 if "tanh" in act_low else 1) if "gelu" in act_low else 0
+    uniform_shapes = bool(getattr(layer, "exl3_uniform_shapes", True))
 
-    # Prefill / CPU / apply_router_weight_on_input fallback: group active tokens per expert (cuBLAS GEMM)
+    # Fast CUDA-graph-safe decode path (M <= 16, zero host sync, fused Gate/Up->Act->HadIn + weighted HadOut)
+    if (
+        x.is_cuda
+        and num_tokens <= 16
+        and uniform_shapes
+        and not layer.exl3_has_offset
+        and not apply_router_weight_on_input
+    ):
+        return exl3_moe_decode_fused(
+            x,
+            topk_weights,
+            topk_ids,
+            g_trellis_ptrs=layer.exl3_g_trellis_ptrs,
+            g_suh_ptrs=layer.exl3_g_suh_ptrs,
+            g_svh_ptrs=layer.exl3_g_svh_ptrs,
+            g_k_half2=layer.exl3_g_k_half2,
+            g_cb=layer.exl3_g_cb,
+            u_trellis_ptrs=layer.exl3_u_trellis_ptrs,
+            u_suh_ptrs=layer.exl3_u_suh_ptrs,
+            u_svh_ptrs=layer.exl3_u_svh_ptrs,
+            u_k_half2=layer.exl3_u_k_half2,
+            u_cb=layer.exl3_u_cb,
+            d_trellis_ptrs=layer.exl3_d_trellis_ptrs,
+            d_suh_ptrs=layer.exl3_d_suh_ptrs,
+            d_svh_ptrs=layer.exl3_d_svh_ptrs,
+            d_k_half2=layer.exl3_d_k_half2,
+            d_cb=layer.exl3_d_cb,
+            gu_tk=layer.exl3_gu_tk,
+            gu_tn=layer.exl3_gu_tn,
+            d_tk=layer.exl3_d_tk,
+            d_tn=layer.exl3_d_tn,
+            inter_dim=layer.exl3_inter_size,
+            hidden_dim=hidden,
+            uniform_cb_g=int(getattr(layer, "exl3_uniform_cb_g", -1)),
+            uniform_cb_u=int(getattr(layer, "exl3_uniform_cb_u", -1)),
+            uniform_cb_d=int(getattr(layer, "exl3_uniform_cb_d", -1)),
+            act_kind=act_kind,
+        )
+
+    # Fast batched Tensor-Core CUDA prefill path (M > 16): chunked batch-reconstruct + cuBLAS + fused mid-Had!
+    if x.is_cuda and uniform_shapes and not layer.exl3_has_offset:
+        return exl3_moe_prefill_batched(
+            x,
+            topk_weights,
+            topk_ids,
+            g_trellis_ptrs=layer.exl3_g_trellis_ptrs,
+            g_suh_ptrs=layer.exl3_g_suh_ptrs,
+            g_svh_ptrs=layer.exl3_g_svh_ptrs,
+            g_k_half2=layer.exl3_g_k_half2,
+            g_cb=layer.exl3_g_cb,
+            u_trellis_ptrs=layer.exl3_u_trellis_ptrs,
+            u_suh_ptrs=layer.exl3_u_suh_ptrs,
+            u_svh_ptrs=layer.exl3_u_svh_ptrs,
+            u_k_half2=layer.exl3_u_k_half2,
+            u_cb=layer.exl3_u_cb,
+            d_trellis_ptrs=layer.exl3_d_trellis_ptrs,
+            d_suh_ptrs=layer.exl3_d_suh_ptrs,
+            d_svh_ptrs=layer.exl3_d_svh_ptrs,
+            d_k_half2=layer.exl3_d_k_half2,
+            d_cb=layer.exl3_d_cb,
+            gu_tk=layer.exl3_gu_tk,
+            gu_tn=layer.exl3_gu_tn,
+            d_tk=layer.exl3_d_tk,
+            d_tn=layer.exl3_d_tn,
+            inter_dim=layer.exl3_inter_size,
+            hidden_dim=hidden,
+            uniform_cb_g=int(getattr(layer, "exl3_uniform_cb_g", -1)),
+            uniform_cb_u=int(getattr(layer, "exl3_uniform_cb_u", -1)),
+            uniform_cb_d=int(getattr(layer, "exl3_uniform_cb_d", -1)),
+            act_kind=act_kind,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
+
+    # CPU / non-uniform offset fallback: group active tokens per expert
     out = torch.zeros((num_tokens, hidden), dtype=x.dtype, device=x.device)
     flat_ids = topk_ids.reshape(-1)
     flat_w = topk_weights.reshape(-1).to(x.dtype)

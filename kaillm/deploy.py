@@ -290,6 +290,8 @@ def _infer_custom_arch_and_tier(repo_id: str, filename: str) -> tuple[str, str, 
         return "hy_v4_flash", tier, 262_144, _ALL_CAPS
     if "glimmer" in hay:
         return "muse-glimmer", tier, 262_144, ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
+    if "nemochonk" in hay or "mistral5" in hay or "mistral-5" in hay:
+        return "nemochonk", tier, 262_144, ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
     return "gguf", tier, 262_144, _ALL_CAPS
 
 
@@ -408,7 +410,10 @@ def discover_hf_gguf_candidates(
                 f"No .gguf, EXL3, or Humming safetensors checkpoints found in Hugging Face repo '{repo_id}' (revision '{revision}').{branch_hint}"
             )
         repo_short = repo_id.split("/")[-1]
-        is_exl3_repo = "exl3" in f"{repo_id} {revision}".lower()
+        repo_low = f"{repo_id} {revision}".lower()
+        is_exl3_repo = "exl3" in repo_low
+        is_humming_repo = any(tok in repo_low for tok in ("humming", "dokidoki"))
+        hf_quant_method = ""
         if not is_exl3_repo and files is None and humming_dirs:
             try:
                 sub0 = humming_dirs[0]
@@ -418,15 +423,28 @@ def discover_hf_gguf_candidates(
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     cfg_probe = json.loads(resp.read().decode("utf-8"))
                 qcfg_probe = cfg_probe.get("quantization_config") or {}
-                if str(qcfg_probe.get("quant_method") or "").lower() == "exl3" or "exl3_dense" in qcfg_probe:
+                if isinstance(qcfg_probe, dict):
+                    hf_quant_method = str(qcfg_probe.get("quant_method") or "").strip().lower()
+                if hf_quant_method == "exl3" or "exl3_dense" in (qcfg_probe if isinstance(qcfg_probe, dict) else {}):
                     is_exl3_repo = True
+                elif hf_quant_method == "humming":
+                    is_humming_repo = True
             except Exception:
                 pass
-        fmt_label = "EXL3 safetensors" if is_exl3_repo else "Humming safetensors"
+        if is_exl3_repo:
+            fmt_label = "EXL3 safetensors"
+            desc_fmt = "EXL3"
+        elif is_humming_repo:
+            fmt_label = "Humming safetensors"
+            desc_fmt = "Humming"
+        else:
+            q_tag = hf_quant_method or "bf16"
+            fmt_label = f"HF safetensors ({q_tag})"
+            desc_fmt = f"HF {q_tag}"
         h_evals: list[FitEvaluation] = []
         for sub in humming_dirs:
             arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, sub or repo_short)
-            if is_exl3_repo:
+            if is_exl3_repo or not is_humming_repo:
                 tier = "public"
             total_disk = sum(sz for _, sz in sf_dirs[sub])
             engram_disk = sum(sz for p, sz in sf_dirs[sub] if "engram" in Path(p).name.lower())
@@ -434,9 +452,9 @@ def discover_hf_gguf_candidates(
             if engram_disk > 0:
                 host_engram = engram_disk
             else:
-                host_engram = int(11.5 * _GB) if (not is_exl3_repo and arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
+                host_engram = int(11.5 * _GB) if (is_humming_repo and arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
             vram_bytes = max(int(1.0 * _GB), total_disk - host_engram)
-            rev_suffix = f" @{revision}" if (is_exl3_repo and revision != "main") else ""
+            rev_suffix = f" @{revision}" if (revision != "main") else ""
             label = f"{sub}{rev_suffix} ({fmt_label})" if sub else f"{repo_short}{rev_suffix} ({fmt_label})"
             comp_df = (
                 CompanionFile(
@@ -445,14 +463,14 @@ def discover_hf_gguf_candidates(
                     size_bytes=int(0.45 * _GB),
                     role="dflash_repo",
                 )
-                if (not is_exl3_repo and arch == "qwen4exp" and "35b" in f"{repo_id} {sub}".lower())
+                if (is_humming_repo and arch == "qwen4exp" and "35b" in f"{repo_id} {sub}".lower())
                 else None
             )
             entry = CheckpointEntry(
                 id=f"custom-{_slugify_custom(repo_id)}-{_slugify_custom(sub or revision or 'root')}",
                 family_id=f"custom-{_slugify_custom(repo_id)}",
                 family_name=repo_short,
-                family_description=f"Custom Hugging Face {'EXL3' if is_exl3_repo else 'Humming'} repo ({repo_id})",
+                family_description=f"Custom Hugging Face {desc_fmt} repo ({repo_id})",
                 variant_label=label,
                 tier=tier,
                 architecture=arch,
@@ -655,6 +673,80 @@ def _select_gguf_from_candidates(
     )
 
 
+def _try_hf_hub_download(
+    repo_id: str,
+    rel_path: str,
+    dest: Path,
+    *,
+    revision: str = "main",
+    expected_size: int = 0,
+    label: str | None = None,
+) -> bool:
+    """Fast-path download via `huggingface_hub.hf_hub_download` (uses `hf_xet` multi-stream when installed).
+
+    Links or copies the cached file into `dest` so repeated deploys reuse the HF cache instantaneously
+    and avoid single-stream HTTP bridge timeouts/504s. Returns False if `huggingface_hub` is unavailable.
+    """
+    if os.environ.get("KAILLM_DEPLOY_NO_HF_HUB") == "1":
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and (expected_size <= 0 or dest.stat().st_size == expected_size):
+        print(f"  [cached] {label or dest.name} ({dest.stat().st_size / _GB:.2f} GB)", flush=True)
+        return True
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        return False
+    try:
+        name = label or dest.name
+        t0 = time.monotonic()
+        cached = Path(hf_hub_download(repo_id=repo_id, filename=rel_path, revision=revision))
+        real_src = cached.resolve()
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        try:
+            os.link(real_src, dest)
+        except OSError:
+            try:
+                os.symlink(real_src, dest)
+            except OSError:
+                shutil.copy2(real_src, dest)
+        dt = max(time.monotonic() - t0, 1e-3)
+        sz = dest.stat().st_size
+        print(f"  [hf_hub] {name}: {sz / _GB:.2f} GB in {dt:.1f}s ({sz / dt / 1e6:.0f} MB/s)", flush=True)
+        return True
+    except Exception as exc:
+        print(f"  [hf_hub fallback] {label or dest.name}: {exc}; falling back to HTTPS resume...", flush=True)
+        return False
+
+
+def _download_hf_file(
+    repo_id: str,
+    rel_path: str,
+    dest: Path,
+    *,
+    revision: str = "main",
+    expected_size: int = 0,
+    label: str | None = None,
+) -> Path:
+    """Download a Hugging Face file preferring `hf_hub_download` (`hf_xet`) with stdlib HTTPS fallback."""
+    if _try_hf_hub_download(
+        repo_id,
+        rel_path,
+        dest,
+        revision=revision,
+        expected_size=expected_size,
+        label=label,
+    ):
+        return dest
+    return download_file_resumable(
+        _hf_resolve_url(repo_id, rel_path, revision=revision),
+        dest,
+        expected_size=expected_size,
+        label=label,
+    )
+
+
 def download_file_resumable(
     url: str,
     dest: Path,
@@ -817,24 +909,29 @@ def download_checkpoint_bundle(
                 if Path(rel_path).name.lower().startswith("cal_trace"):
                     continue
                 dest = model_dir / rel_path
-                download_file_resumable(
-                    _hf_resolve_url(entry.repo_id, rel_path, revision=entry.revision),
+                _download_hf_file(
+                    entry.repo_id,
+                    rel_path,
                     dest,
+                    revision=entry.revision,
                     expected_size=sz,
                     label=Path(rel_path).name,
                 )
         else:
             for rel_path in (entry.primary_file, *entry.extra_files):
                 dest = model_dir / Path(rel_path).name
-                download_file_resumable(
-                    _hf_resolve_url(entry.repo_id, rel_path, revision=entry.revision),
+                _download_hf_file(
+                    entry.repo_id,
+                    rel_path,
                     dest,
+                    revision=entry.revision,
                     label=Path(rel_path).name,
                 )
 
     if entry.companion_ple is not None and local_ple is not None:
-        download_file_resumable(
-            _hf_resolve_url(entry.companion_ple.repo_id, entry.companion_ple.path),
+        _download_hf_file(
+            entry.companion_ple.repo_id,
+            entry.companion_ple.path,
             local_ple,
             expected_size=entry.companion_ple.size_bytes,
             label=local_ple.name,
@@ -844,16 +941,18 @@ def download_checkpoint_bundle(
         local_dflash.mkdir(parents=True, exist_ok=True)
         for rel_path, sz in _list_hf_repo_files(entry.companion_drafter.repo_id):
             dest = local_dflash / rel_path
-            download_file_resumable(
-                _hf_resolve_url(entry.companion_drafter.repo_id, rel_path),
+            _download_hf_file(
+                entry.companion_drafter.repo_id,
+                rel_path,
                 dest,
                 expected_size=sz,
                 label=f"{local_dflash.name}/{rel_path}",
             )
 
     if fit.use_dspark and entry.companion_drafter is not None and local_dspark is not None:
-        download_file_resumable(
-            _hf_resolve_url(entry.companion_drafter.repo_id, entry.companion_drafter.path),
+        _download_hf_file(
+            entry.companion_drafter.repo_id,
+            entry.companion_drafter.path,
             local_dspark,
             label=local_dspark.name,
         )
@@ -898,8 +997,14 @@ def build_serve_spec(
         "--device", str(device),
         "--served-model-name", "kaillm",
     ]
+    if entry.architecture == "nemochonk":
+        # Mistral 5 Nano runs via isolated Mistral fork venv (`mistral5_launcher`); uses exact BF16 KV & single-stream.
+        enable_consensus = False
+        trust_me_bro_level = None
     if stages > 1:
         pflag = _multi_gpu_parallel_flag(entry.architecture, tier=entry.tier, gpu_count=stages)
+        if entry.architecture == "nemochonk":
+            pflag = "--tensor-parallel-size"
         args.extend([pflag, str(stages)])
     if paths.get("ple_path"):
         args.extend(["--ple", str(paths["ple_path"])])

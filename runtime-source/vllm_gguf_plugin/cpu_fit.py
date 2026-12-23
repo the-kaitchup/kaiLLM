@@ -76,7 +76,14 @@ def _gguf_tensor_bytes(path: Path) -> dict:
         _, names = read_header(path)
     except Exception:
         return {}
-    # read_header gives names only; sizes come from the gguf reader when available
+    # Fast header scan computes exact tensor byte sizes without parsing 128k+ vocab arrays.
+    try:
+        from .weight_utils import FastGGUFReader
+
+        reader = FastGGUFReader(str(path))
+        return {t.name: int(t.n_bytes) for t in reader.tensors}
+    except Exception:
+        pass
     try:
         reader_root = Path(__file__).resolve().parents[1] / "gguf-reader"
         if reader_root.is_dir() and str(reader_root) not in sys.path:

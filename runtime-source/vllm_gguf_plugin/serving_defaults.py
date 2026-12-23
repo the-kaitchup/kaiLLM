@@ -14,6 +14,7 @@ The launcher applies these only to settings the user did not pass explicitly:
   speculation is off unless requested (--spec-tokens selects n-gram drafts).
 """
 
+import json
 import os
 import re
 import struct
@@ -145,8 +146,122 @@ _DEDICATED_GGUF_ARCHITECTURES = frozenset({
 })
 
 
+_RECURRENT_HYBRID_ARCHS = frozenset({
+    "lfm2",
+    "lfm3",
+    "qwen35",
+    "qwen35moe",
+    "qwen4exp",
+    "nemotron",
+    "inkling2_loop",
+    "inkling2",
+})
+
+_VLLM_NATIVE_QUANT_METHODS = frozenset({
+    "compressed-tensors",
+    "fp8",
+    "awq",
+    "awq_marlin",
+    "gptq",
+    "gptq_marlin",
+    "marlin",
+    "modelopt",
+    "modelopt_fp4",
+    "mxfp4",
+    "fp_quant",
+    "bitsandbytes",
+    "fbgemm_fp8",
+    "quark",
+    "torchao",
+    "auto-round",
+    "smoothquant",
+})
+
+_HF_MODEL_TYPE_TO_ARCH = {
+    "qwen3": "qwen3",
+    "qwen3_moe": "qwen3moe",
+    "qwen2": "qwen2",
+    "qwen2_moe": "qwen2moe",
+    "llama": "llama",
+    "mistral": "mistral",
+    "mistral3": "mistral3",
+    "phi3": "phi3",
+    "glm4": "glm4",
+    "glm4_moe": "glm4moe",
+    "gemma": "gemma",
+    "gemma2": "gemma2",
+    "gemma3": "gemma3",
+    "gemma3_text": "gemma3",
+    "gemma4": "gemma4",
+    "gemma4_text": "gemma4",
+    "deepseek_v2": "deepseek2",
+    "deepseek_v3": "deepseek2",
+    "granite": "granite",
+    "cohere2": "cohere2",
+    "cohere": "command-r",
+    "internlm2": "internlm2",
+    "olmo2": "olmo2",
+    "olmoe": "olmoe",
+    "qwen3_5": "qwen35",
+    "qwen3_5_text": "qwen35",
+    "qwen4_exp": "qwen4exp",
+    "qwen4_moe": "qwen4exp",
+    "muse_glimmer": "muse-glimmer",
+    "muse_glimmer_text": "muse-glimmer",
+}
+
+
+def inspect_hf_safetensors_dir(path: Path) -> dict | None:
+    """Detect a standard or vLLM-native quantized HF safetensors directory.
+
+    Matches `compressed-tensors` (W4A16/W8A8/NVFP4/MXFP4), `fp8`, `awq`,
+    `gptq`/Marlin, `modelopt` NVFP4, and unquantized BF16/FP16 safetensors
+    directories (excluding Humming and EXL3 directories handled separately).
+    """
+    cfg_path = path / "config.json"
+    if not cfg_path.is_file():
+        return None
+    has_sf = (path / "model.safetensors.index.json").is_file() or any(
+        p.name.lower().endswith(".safetensors") and not p.name.lower().startswith("cal_trace")
+        for p in path.iterdir()
+        if p.is_file()
+    )
+    if not has_sf:
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    qcfg = cfg.get("quantization_config") or {}
+    qm = str(qcfg.get("quant_method") or "").strip().lower() if isinstance(qcfg, dict) else ""
+    if qm in ("humming", "exl3") or "exl3_dense" in (qcfg if isinstance(qcfg, dict) else {}):
+        return None
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    model_type = str(text_cfg.get("model_type") or cfg.get("model_type") or "").strip().lower()
+    arch = _HF_MODEL_TYPE_TO_ARCH.get(model_type, model_type or "hf")
+    is_vl = "vision_config" in cfg and isinstance(cfg.get("text_config"), dict)
+    return {
+        "architecture": arch,
+        "format": "hf",
+        "hf_native": True,
+        "hf_quant_method": qm or "bf16",
+        "humming": False,
+        "exl3": False,
+        "mtp_layers": 0,
+        "speculation": "none",
+        "tokenizer": None,
+        "environment": {},
+        "itq": False,
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "enable_prefix_caching": arch not in _RECURRENT_HYBRID_ARCHS,
+        "language_model_only": is_vl,
+    }
+
+
 def inspect(model):
-    """Validate a local GGUF or Humming target and derive its serving defaults."""
+    """Validate a local GGUF, Humming, EXL3, or native HF safetensors target and derive serving defaults."""
     result = {"architecture": None, "format": "gguf", "humming": False,
               "mtp_layers": 0, "speculation": "ngram",
               "tokenizer": LFM3_TOKENIZER, "environment": {}, "itq": False}
@@ -162,6 +277,9 @@ def inspect(model):
         exl3_family = inspect_exl3_dir(path)
         if exl3_family is not None:
             return exl3_family
+        hf_family = inspect_hf_safetensors_dir(path)
+        if hf_family is not None:
+            return hf_family
         return result
     if not path.is_file():
         return result
@@ -187,6 +305,8 @@ def inspect(model):
         result["itq"] = any(name.startswith("itq.table.") for name in names)
         result["environment"] = dict(QWEN35_ENVIRONMENT)
         result["cudagraph_mode"] = "FULL_DECODE_ONLY"
+        if architecture not in _RECURRENT_HYBRID_ARCHS:
+            result["enable_prefix_caching"] = True
         tpl = metadata.get("tokenizer.chat_template")
         tpl_str = tpl if isinstance(tpl, str) else ""
         model_name_low = str(metadata.get("general.name") or "").lower()

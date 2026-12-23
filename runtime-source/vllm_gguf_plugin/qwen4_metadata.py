@@ -111,57 +111,91 @@ def peek_gguf_architecture(path: str | Path) -> str | None:
     return None
 
 
-def read_gguf_header_full(path: str | Path) -> tuple[dict, list[dict], int]:
-    """Read full GGUF v2/v3 metadata, tensor descriptors, and data-section byte offset.
+_HEADER_FAST_CACHE: dict[tuple[str, int, int, bool], tuple[dict, list[dict], int]] = {}
 
-    Unlike `gguf.GGUFReader`, this streams only the header and does not require the
-    full tensor payload to be present (also fast on large vocabularies and useful on
-    header-only shards).
+
+def read_gguf_header_fast(
+    path: str | Path,
+    *,
+    include_tokenizer_arrays: bool = False,
+) -> tuple[dict, list[dict], int]:
+    """Cached, low-overhead GGUF v2/v3 header reader (milliseconds on 128k+ vocab GGUFs).
+
+    When ``include_tokenizer_arrays=False`` (default), large ``tokenizer.ggml.*`` array
+    payloads (tokens, merges, scores, token_type) are skipped with length recording
+    (``<key>.__len__``) rather than allocating hundreds of thousands of Python strings.
     """
-    with open(path, "rb", buffering=1 << 20) as stream:
+    p = Path(path)
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns), bool(include_tokenizer_arrays))
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _HEADER_FAST_CACHE:
+        return _HEADER_FAST_CACHE[cache_key]
+
+    with open(p, "rb", buffering=1 << 20) as stream:
         if stream.read(4) != b"GGUF":
-            raise ValueError(f"Not a GGUF file: {path}")
+            raise ValueError(f"Not a GGUF file: {p}")
         ver = struct.unpack("<I", stream.read(4))[0]
         if ver not in (2, 3):
-            raise ValueError(f"Unsupported GGUF version {ver}: {path}")
+            raise ValueError(f"Unsupported GGUF version {ver}: {p}")
         ntensors, nkv = struct.unpack("<QQ", stream.read(16))
 
-        def read_u64() -> int:
-            return struct.unpack("<Q", stream.read(8))[0]
+        _unpack_u64 = struct.Struct("<Q").unpack
+        _unpack_u32 = struct.Struct("<I").unpack
+        _unpack_iq = struct.Struct("<IQ").unpack
+        _scalar_structs = {
+            k: (struct.Struct("<" + fmt), struct.calcsize("<" + fmt))
+            for k, fmt in _GGUF_SCALARS.items()
+        }
 
         def read_str() -> str:
-            return stream.read(read_u64()).decode("utf-8", "replace")
+            ln = _unpack_u64(stream.read(8))[0]
+            return stream.read(ln).decode("utf-8", "replace")
 
         metadata: dict = {}
         for _ in range(nkv):
             key = read_str()
-            kind = struct.unpack("<I", stream.read(4))[0]
+            kind = _unpack_u32(stream.read(4))[0]
             if kind == _GGUF_STRING:
                 metadata[key] = read_str()
             elif kind == _GGUF_ARRAY:
-                item, length = struct.unpack("<IQ", stream.read(12))
-                if item == _GGUF_STRING:
+                item, length = _unpack_iq(stream.read(12))
+                skip_this = (not include_tokenizer_arrays) and key.startswith("tokenizer.ggml.")
+                if skip_this:
+                    metadata[f"{key}.__len__"] = int(length)
+                    if item == _GGUF_STRING:
+                        read_fn = stream.read
+                        seek_fn = stream.seek
+                        for _ in range(length):
+                            seek_fn(_unpack_u64(read_fn(8))[0], 1)
+                    elif item in _scalar_structs:
+                        _, sz = _scalar_structs[item]
+                        stream.seek(length * sz, 1)
+                    else:
+                        raise ValueError(f"Unsupported GGUF array item type {item} for {key}")
+                elif item == _GGUF_STRING:
                     metadata[key] = [read_str() for _ in range(length)]
                 elif item in _GGUF_SCALARS:
                     fmt = _GGUF_SCALARS[item]
-                    sz = struct.calcsize("<" + fmt)
+                    _, sz = _scalar_structs[item]
                     raw = stream.read(length * sz)
                     metadata[key] = list(struct.unpack("<" + fmt * length, raw))
                 else:
                     raise ValueError(f"Unsupported GGUF array item type {item} for {key}")
-            elif kind in _GGUF_SCALARS:
-                fmt = _GGUF_SCALARS[kind]
-                sz = struct.calcsize("<" + fmt)
-                metadata[key] = struct.unpack("<" + fmt, stream.read(sz))[0]
+            elif kind in _scalar_structs:
+                st_obj, sz = _scalar_structs[kind]
+                metadata[key] = st_obj.unpack(stream.read(sz))[0]
             else:
                 raise ValueError(f"Unsupported GGUF value type {kind} for {key}")
 
         tensors: list[dict] = []
         for _ in range(ntensors):
             name = read_str()
-            ndims = struct.unpack("<I", stream.read(4))[0]
+            ndims = _unpack_u32(stream.read(4))[0]
             dims = tuple(struct.unpack(f"<{ndims}Q", stream.read(8 * ndims)))
-            qtype_id, rel_offset = struct.unpack("<IQ", stream.read(12))
+            qtype_id, rel_offset = _unpack_iq(stream.read(12))
             tensors.append(
                 {
                     "name": name,
@@ -176,7 +210,23 @@ def read_gguf_header_full(path: str | Path) -> tuple[dict, list[dict], int]:
         data_offset = ((pos + alignment - 1) // alignment) * alignment
         for entry in tensors:
             entry["data_offset"] = data_offset + entry["rel_offset"]
-    return metadata, tensors, data_offset
+
+    result = (metadata, tensors, data_offset)
+    if cache_key is not None:
+        if len(_HEADER_FAST_CACHE) >= 32:
+            _HEADER_FAST_CACHE.pop(next(iter(_HEADER_FAST_CACHE)))
+        _HEADER_FAST_CACHE[cache_key] = result
+    return result
+
+
+def read_gguf_header_full(path: str | Path) -> tuple[dict, list[dict], int]:
+    """Read full GGUF v2/v3 metadata, tensor descriptors, and data-section byte offset.
+
+    Unlike `gguf.GGUFReader`, this streams only the header and does not require the
+    full tensor payload to be present (also fast on large vocabularies and useful on
+    header-only shards).
+    """
+    return read_gguf_header_fast(path, include_tokenizer_arrays=True)
 
 
 def configure_qwen4_gguf_norm(config) -> bool:

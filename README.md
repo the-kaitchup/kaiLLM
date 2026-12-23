@@ -13,6 +13,13 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 23, 2026 · Pass 2: vLLM-native HF safetensors pass-through, 3× faster generic GGUF cold boot, EXL3 v3 MoE (`+81%` B=1 / `+42%` B=8), adaptive `MMQ_X` on RTX 40xx (`643 tok/s` B=8), `hf_xet` deploy + auto prefix caching, and one-click Mistral 5 Nano.**
+  - **vLLM-native HF safetensors pass-through (`FP8`, `AWQ`, `GPTQ`/Marlin, `compressed-tensors`, `modelopt` NVFP4, `BF16`):** `kaillm serve` and `kaillm deploy` now auto-detect standard Hugging Face safetensors repos and delegate directly to vLLM's native loaders/kernels (`--load-format auto`, no forced `--quantization gguf` or `TRITON_ATTN`) with automatic prefix caching. Live verified on RTX PRO 6000 (`Qwen/Qwen3-8B-FP8`: **7/7**, `128.8` B=1, `926.2` B=8, `15,743` cold / `21,290` cached 4k prefill) and RTX 4090 (`Qwen/Qwen3-8B-AWQ`: `141.9` B=1, `1,047.4` B=8, `8,055` cold / `34,005` cached 4k prefill, `4.22×` TTFT speedup).
+  - **~3× faster generic HF GGUF cold startup (`167s → 57s` on RTX 4090 `Llama-3.1-8B-Instruct Q4_K_M`):** Added `read_gguf_header_fast(..., include_tokenizer_arrays=False)` + `FastGGUFReader` (eliminating redundant `gguf.GGUFReader` full-vocab parses across metadata/YAQA/adapter/weight paths) and direct native BPE/config synthesis (`llama`/`llama3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `granite`, `cohere2`, `deepseek2`). Cold config+tokenizer resolution dropped `16s → 2s`, model loading dropped `28.3s → 10.4s`, passing **7/7** live.
+  - **EXL3 v3 kernels (`exl3_cuda.cu` v3) — `+81%` MoE B=1 & `+42%` MoE B=8:** Added vectorized 4-warp `uint4` tile reconstruction, batched multi-expert `exl3_reconstruct_batch_c`, single-kernel fused mid-stage `exl3_moe_mid_act_had_c` (eliminating 3 VRAM round-trips), batched Tensor-Core MoE prefill, and zero-cat strided dense QKV/gate_up (`exl3_linear_multi`). On RTX PRO 6000 (`Qwen3-30B-A3B-exl3 @ 3.0bpw`, **7/7**): B=1 jumped `73.1 → 132.2 tok/s` (`+80.8%`), B=8 jumped `331.3 → 470.7 agg tok/s` (`+42.1%`), 4k prefill jumped `2,194 → 3,697 tok/s`, and 18k needle prefill dropped to `6.09s`. On RTX 4090 (`Qwen3-8B-exl3 @ 4.0bpw`): B=1 lifted `114.2 → 121.5 tok/s`, B=8 `469.2 → 483.2 agg tok/s`, cached 4k prefill `29,781 tok/s` (`4.86×`). [EXL3 serving & credits](#native-exl3-exllamav3--qtip-trellis-safetensors)
+  - **RTX 40xx (`sm_89`) adaptive `MMQ_X = 4/8/16/32` (`+16%` B=8, within `1.6%` of `llama-server`):** Replaced hardcoded `MMQ_X = 4` across all 10 CUDA MMQ types in `mmq.cuh` with adaptive `MMQ_X = 4/8/16/32` specialization (reading weights once from HBM across B=8 instead of 2×) + `new_empty` output allocations and `_cuda_gemm_kernel_available` dispatch in `compact.py`. Lifted RTX 4090 `Llama-3.1-8B-Instruct Q4_K_M` (**7/7**) to `152.4 tok/s` B=1 (ahead of `llama-server` `147.8`) and `643.0 agg tok/s` B=8 (`+16.0%` over Pass 1 `554.1`, `+27.1%` over prior `506.0`, `98.3%` of `llama-server` `653.9`).
+  - **Fast `hf_xet` downloads in `kaillm deploy` & auto prefix caching:** `deploy.py` now prefers `huggingface_hub.hf_hub_download` (`hf_xet` multi-stream + zero-copy hardlink; measured `4.92 GB` in `17.0s` = `290 MB/s` on RTX 4090), and `--enable-prefix-caching` is enabled by default for pure-attention GGUF, EXL3, and native HF models (`4.2–7.8×` cached 4k prefill TTFT speedup; recurrent/GDN/Mamba hybrids stay off by default).
+  - **One-click Mistral 5 Nano Preview (`kaillm serve` / `kaillm deploy`):** Added `kaillm/mistral5_launcher.py` + `mistral5-nano-chimachima` (`29.5 GB`) catalog entry. `kaillm serve` auto-detects `nemochonk`/`mistral5` GGUFs, lazily bootstraps the isolated Mistral 5 vLLM fork venv, wires `vllm_gguf_plugin`, fetches `params.json`/`tekken.json`, builds the serve directory, and launches end-to-end (**7/7 PASSED** live on RTX PRO 6000). [Mistral 5 one-click](#mistral-5-nano-preview-mistral-vllm-fork)
 - **December 23, 2026 · Native EXL3 (`--quantization exl3`), long-tail zero-flag HF GGUFs (`Gemma 3`, `Granite`, `Cohere2`, `DeepSeek2`), and RTX 40xx (`sm_89`) decode tuning.**
   - **Native EXL3 serving & one-click deploy:** Added clean-room native support for [ExLlamaV3](https://github.com/turboderp/exllamav3) / [QTIP](https://github.com/Cornell-RelaxML/qtip) trellis safetensors checkpoints (`--quantization exl3 --load-format exl3`, zero `exllamav3` runtime dependency) with self-contained CUDA kernels (`exl3_cuda.cu` v2: `uint4` vectorized tile loads, compile-time templated `3inst`/`mcg`/`mul1` codebooks, integer `1–8` & half-integer `1.5–7.5` bpw, `suh`/`svh` + legacy packed `su`/`sv`, dense + MoE, TP slicing, and CUDA graphs). Live verified **7/7** on RTX PRO 6000 (`Qwen3-8B @ 4.0bpw`: `101.6` B=1, `445.3` B=8, `9,345` 4k prefill; `Qwen3-30B-A3B @ 3.0bpw` 128-expert MoE: `73.1` B=1, `331.3` B=8) and RTX 4090 (`Qwen3-8B @ 4.0bpw`: `114.2` B=1, `469.2` B=8, `5,907` 4k prefill, `49s` cold boot). [EXL3 serving & credits](#native-exl3-exllamav3--qtip-trellis-safetensors)
   - **RTX 40xx (`sm_89`) batched decode & startup:** Added data-driven hybrid `mmvq`/`mmq`/`dense_mma` dispatch on `sm < 10.0` and compact geometric decode-only graph capture sizes, lifting RTX 4090 `Llama-3.1-8B-Instruct Q4_K_M` to `151.8 tok/s` B=1 (ahead of `llama-server` `147.8`) and `554.1 agg tok/s` B=8 (`+9.5%` over prior kaiLLM `506.0`).
@@ -386,41 +393,27 @@ kaillm serve /path/to/Qwen3-8B-exl3 --max-model-len 32768
 kaillm deploy --repo turboderp/Qwen3-8B-exl3 --revision 4.0bpw --no-autotune
 ```
 
-Verified live with `smoke_robustness.py` (**7/7 PASSED** on all three):
+Verified live with `smoke_robustness.py` (EXL3 v3 kernels + auto prefix caching):
 
-| GPU | Checkpoint | Cold / Warm boot | B=1 (tok/s) | B=8 agg (tok/s) | 4k Prefill (tok/s) |
+| GPU | Checkpoint | Boot | B=1 (tok/s) | B=8 agg (tok/s) | 4k Prefill Cold / Cached (tok/s) |
 |---|---|---|---:|---:|---:|
-| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense) | 85s / 42s | 101.6 | 445.3 | 9,345 |
-| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-30B-A3B-exl3 @ 3.0bpw` (128-expert MoE) | 95s / 48s | 73.1 | 331.3 | 2,194 |
-| RTX 4090 (`sm_89`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense) | 49s / — | 114.2 | 469.2 | 5,907 |
+| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense, v2) | 85s / 42s | 101.6 | 445.3 | 9,345 / — |
+| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-30B-A3B-exl3 @ 3.0bpw` (128-expert MoE, **v3**) | 137s (incl. DL) | **132.2** *(+81%)* | **470.7** *(+42%)* | **3,697** *(+69%)* / — |
+| RTX 4090 (`sm_89`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense, **v3**) | 49s | **121.5** *(+6.4%)* | **483.2** *(+3.0%)* | **6,126** / **29,781** *(4.86×)* |
 
 **EXL3 format & algorithm credits:** Native EXL3 support in kaiLLM is made possible by the format, bitshift trellis packing layout, and procedural codebook specifications (`3inst`, `mcg`, `mul1`) defined by **[ExLlamaV3](https://github.com/turboderp/exllamav3)** (`turboderp/exllamav3`, MIT License) and the trellis-coded quantization + 128-point Sylvester Hadamard incoherence framework introduced by **[QTIP](https://github.com/Cornell-RelaxML/qtip)** (Tseng et al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*).
 
 ### Mistral 5 Nano Preview (Mistral vLLM fork)
 
-Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs on
-Mistral's vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`) with
-`KAILLM_RUNTIME_FAMILY=mistral5` for the official checkpoint, or add
-`KAILLM_MISTRAL5_GGUF=1` (`--load-format mistral5_gguf --quantization mistral5_gguf`)
-for Chimachima/Dondon and public single/split `nemochonk` GGUFs:
+Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs via **one-click `kaillm serve` or `kaillm deploy`** — kaiLLM auto-detects `nemochonk` / `mistral5` GGUFs, lazily bootstraps the isolated Mistral 5 vLLM fork (`Mistral5-NemoChonk-Preview`, commit `16916ca8d`), wires `vllm_gguf_plugin`, fetches `params.json` + `tekken.json`, creates a deterministic serve directory, and launches:
 
 ```bash
-export KAILLM_RUNTIME_FAMILY=mistral5 KAILLM_MISTRAL5_GGUF=1 PYTHONPATH=/path/to/kaillm-runtime
-python -m vllm.entrypoints.cli.main serve /path/to/serve-dir \
-  --served-model-name mistralai/NemoChonk-Nano-95B-A7B-Preview \
-  --tokenizer-mode mistral --config-format mistral \
-  --load-format mistral5_gguf --quantization mistral5_gguf \
-  --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
-  --max-model-len 262144
+# One-click serve directly from Hugging Face (or a local .gguf path)
+kaillm serve kaitchup/NemoChonk-Nano-95B-A7B-Preview-chimachima-kaiPTQ:NemoChonk-Nano-95B-A7B-Preview-chimachima-29.5GB.gguf \
+  --max-model-len 65536
 ```
 
-**Validation status:** The official checkpoint on RTX PRO 6000 (`sm_120`, 262k
-context) and GGUF kernels on RTX PRO 6000 and GH200 (`sm_90`) are GPU-validated.
-Multi-GPU (`--tensor-parallel-size` / `--enable-expert-parallel`), Ampere
-(`sm_80`/`sm_86`), datacenter Blackwell (`sm_100`/`sm_103`), DGX Spark
-(`sm_121`), and full-size public `nemochonk` GGUF serving are **CPU-tested only
-and not yet GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for full
-setup, `make_serve_dir`, and architecture notes.
+**Validation status:** One-click `kaillm serve` of `Chimachima 29.5 GB` (**7/7 PASSED**), the official checkpoint on RTX PRO 6000 (`sm_120`, 262k context), and GGUF kernels on RTX PRO 6000 and GH200 (`sm_90`) are GPU-validated. Multi-GPU (`--tensor-parallel-size` / `--enable-expert-parallel`), Ampere (`sm_80`/`sm_86`), datacenter Blackwell (`sm_100`/`sm_103`), and DGX Spark (`sm_121`) are **CPU-tested only and not yet GPU-validated**. See [docs/mistral5.md](docs/mistral5.md) for manual setup, `make_serve_dir`, and architecture notes.
 
 ### Serving plans and dynamic activation quantization (`--plan`, `--act`)
 

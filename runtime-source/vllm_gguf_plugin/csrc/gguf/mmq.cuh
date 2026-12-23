@@ -104,507 +104,86 @@ static __device__ __forceinline__ void mul_mat_q(
 }
 
 #if defined(USE_ROCM)
-#define  MMQ_X_Q4_0  64
-#define  MMQ_Y_Q4_0  128
-#define NWARPS_Q4_0  8
+#define KAILLM_DEFINE_MMQ_LAUNCHER(NAME, QK, QR, QI, NEED_SUM, BLOCK_T, ALLOC_FN, LOAD_FN, VDR, VEC_DOT) \
+template<typename scalar_t, int mmq_x, bool need_check> static __global__ void \
+__launch_bounds__(WARP_SIZE_GGUF*8, 2) \
+mul_mat_##NAME( \
+    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst, \
+    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) { \
+    mul_mat_q<scalar_t, QK, QR, QI, NEED_SUM, BLOCK_T, mmq_x, 128, 8, ALLOC_FN<128>, \
+        LOAD_FN<128, 8, need_check>, VDR, VEC_DOT> \
+        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+} \
+template<typename scalar_t> \
+static void ggml_mul_mat_##NAME##_q8_1_cuda( \
+    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x, \
+    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) { \
+    constexpr int mmq_x = 64; \
+    constexpr int mmq_y = 128; \
+    constexpr int nwarps = 8; \
+    const dim3 block_nums((nrows_x + mmq_y - 1) / mmq_y, (ncols_y + mmq_x - 1) / mmq_x, 1); \
+    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1); \
+    if (nrows_x % mmq_y == 0) { \
+        mul_mat_##NAME<scalar_t, mmq_x, false><<<block_nums, block_dims, 0, stream>>> \
+            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+    } else { \
+        mul_mat_##NAME<scalar_t, mmq_x, true><<<block_nums, block_dims, 0, stream>>> \
+            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+    } \
+}
 #else
-#define  MMQ_X_Q4_0 4
-#define  MMQ_Y_Q4_0 32
-#define NWARPS_Q4_0 4
+// Adaptive MMQ_X tile width on CUDA: reads quantized weights from HBM once per
+// 4/8/16/32 batch columns instead of re-reading weights 2x at B=8 or 4x at B=16.
+#define KAILLM_DEFINE_MMQ_LAUNCHER(NAME, QK, QR, QI, NEED_SUM, BLOCK_T, ALLOC_FN, LOAD_FN, VDR, VEC_DOT) \
+template<typename scalar_t, int mmq_x, bool need_check> static __global__ void \
+mul_mat_##NAME( \
+    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst, \
+    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) { \
+    mul_mat_q<scalar_t, QK, QR, QI, NEED_SUM, BLOCK_T, mmq_x, 32, 4, ALLOC_FN<32>, \
+        LOAD_FN<32, 4, need_check>, VDR, VEC_DOT> \
+        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+} \
+template<typename scalar_t, int mmq_x> \
+static inline void launch_mmq_##NAME##_x( \
+    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x, \
+    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) { \
+    constexpr int mmq_y = 32; \
+    constexpr int nwarps = 4; \
+    const dim3 block_nums((nrows_x + mmq_y - 1) / mmq_y, (ncols_y + mmq_x - 1) / mmq_x, 1); \
+    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1); \
+    if (nrows_x % mmq_y == 0) { \
+        mul_mat_##NAME<scalar_t, mmq_x, false><<<block_nums, block_dims, 0, stream>>> \
+            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+    } else { \
+        mul_mat_##NAME<scalar_t, mmq_x, true><<<block_nums, block_dims, 0, stream>>> \
+            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst); \
+    } \
+} \
+template<typename scalar_t> \
+static void ggml_mul_mat_##NAME##_q8_1_cuda( \
+    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x, \
+    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) { \
+    if (ncols_y <= 4) { \
+        launch_mmq_##NAME##_x<scalar_t, 4>(vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream); \
+    } else if (ncols_y <= 8) { \
+        launch_mmq_##NAME##_x<scalar_t, 8>(vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream); \
+    } else if (ncols_y <= 16) { \
+        launch_mmq_##NAME##_x<scalar_t, 16>(vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream); \
+    } else { \
+        launch_mmq_##NAME##_x<scalar_t, 32>(vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, stream); \
+    } \
+}
 #endif
 
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q4_0, 2)
-#endif
-mul_mat_q4_0(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q4_0;
-    const int mmq_y  =  MMQ_Y_Q4_0;
-    const int nwarps = NWARPS_Q4_0;
-
-    mul_mat_q<scalar_t, QK4_0, QR4_0, QI4_0, true, block_q4_0, mmq_x, mmq_y, nwarps, allocate_tiles_q4_0<mmq_y>,
-        load_tiles_q4_0<mmq_y, nwarps, need_check>, VDR_Q4_0_Q8_1_MMQ, vec_dot_q4_0_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q4_0_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-
-    int mmq_x  =  MMQ_X_Q4_0;
-    int mmq_y  =  MMQ_Y_Q4_0;
-    int nwarps = NWARPS_Q4_0;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q4_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q4_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q4_1 64
-#define  MMQ_Y_Q4_1 128
-#define NWARPS_Q4_1 8
-#else
-#define  MMQ_X_Q4_1 4
-#define  MMQ_Y_Q4_1 32
-#define NWARPS_Q4_1 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q4_1, 2)
-#endif
-mul_mat_q4_1(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q4_1;
-    const int mmq_y  =  MMQ_Y_Q4_1;
-    const int nwarps = NWARPS_Q4_1;
-
-    mul_mat_q<scalar_t, QK4_1, QR4_1, QI4_1, true, block_q4_1, mmq_x, mmq_y, nwarps, allocate_tiles_q4_1<mmq_y>,
-        load_tiles_q4_1<mmq_y, nwarps, need_check>, VDR_Q4_1_Q8_1_MMQ, vec_dot_q4_1_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q4_1_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-
-    int mmq_x  =  MMQ_X_Q4_1;
-    int mmq_y  =  MMQ_Y_Q4_1;
-    int nwarps = NWARPS_Q4_1;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q4_1<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q4_1<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q5_0 64
-#define  MMQ_Y_Q5_0 128
-#define NWARPS_Q5_0 8
-#else
-#define  MMQ_X_Q5_0 4
-#define  MMQ_Y_Q5_0 32
-#define NWARPS_Q5_0 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q5_0, 2)
-#endif
-mul_mat_q5_0(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q5_0;
-    const int mmq_y  =  MMQ_Y_Q5_0;
-    const int nwarps = NWARPS_Q5_0;
-
-    mul_mat_q<scalar_t, QK5_0, QR5_0, QI5_0, false, block_q5_0, mmq_x, mmq_y, nwarps, allocate_tiles_q5_0<mmq_y>,
-        load_tiles_q5_0<mmq_y, nwarps, need_check>, VDR_Q5_0_Q8_1_MMQ, vec_dot_q5_0_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q5_0_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-
-    const int mmq_x  =  MMQ_X_Q5_0;
-    const int mmq_y  =  MMQ_Y_Q5_0;
-    const int nwarps = NWARPS_Q5_0;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q5_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q5_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q5_1 64
-#define  MMQ_Y_Q5_1 128
-#define NWARPS_Q5_1 8
-#else
-#define  MMQ_X_Q5_1 4
-#define  MMQ_Y_Q5_1 32
-#define NWARPS_Q5_1 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q5_1, 2)
-#endif
-mul_mat_q5_1(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q5_1;
-    const int mmq_y  =  MMQ_Y_Q5_1;
-    const int nwarps = NWARPS_Q5_1;
-
-    mul_mat_q<scalar_t, QK5_1, QR5_1, QI5_1, true, block_q5_1, mmq_x, mmq_y, nwarps, allocate_tiles_q5_1<mmq_y>,
-        load_tiles_q5_1<mmq_y, nwarps, need_check>, VDR_Q5_1_Q8_1_MMQ, vec_dot_q5_1_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q5_1_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q5_1;
-    const int mmq_y  =  MMQ_Y_Q5_1;
-    const int nwarps = NWARPS_Q5_1;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q5_1<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q5_1<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q8_0 64
-#define  MMQ_Y_Q8_0 128
-#define NWARPS_Q8_0 8
-#else
-#define  MMQ_X_Q8_0 4
-#define  MMQ_Y_Q8_0 32
-#define NWARPS_Q8_0 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q8_0, 2)
-#endif
-mul_mat_q8_0(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q8_0;
-    const int mmq_y  =  MMQ_Y_Q8_0;
-    const int nwarps = NWARPS_Q8_0;
-
-    mul_mat_q<scalar_t, QK8_0, QR8_0, QI8_0, false, block_q8_0, mmq_x, mmq_y, nwarps, allocate_tiles_q8_0<mmq_y>,
-        load_tiles_q8_0<mmq_y, nwarps, need_check>, VDR_Q8_0_Q8_1_MMQ, vec_dot_q8_0_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q8_0_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q8_0;
-    const int mmq_y  =  MMQ_Y_Q8_0;
-    const int nwarps = NWARPS_Q8_0;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q2_K 64
-#define  MMQ_Y_Q2_K 128
-#define NWARPS_Q2_K 8
-#else
-#define  MMQ_X_Q2_K 4
-#define  MMQ_Y_Q2_K 32
-#define NWARPS_Q2_K 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q2_K, 2)
-#endif
-mul_mat_q2_K(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q2_K;
-    const int mmq_y  =  MMQ_Y_Q2_K;
-    const int nwarps = NWARPS_Q2_K;
-
-    mul_mat_q<scalar_t, QK_K, QR2_K, QI2_K, false, block_q2_K, mmq_x, mmq_y, nwarps, allocate_tiles_q2_K<mmq_y>,
-        load_tiles_q2_K<mmq_y, nwarps, need_check>, VDR_Q2_K_Q8_1_MMQ, vec_dot_q2_K_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q2_K_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q2_K;
-    const int mmq_y  =  MMQ_Y_Q2_K;
-    const int nwarps = NWARPS_Q2_K;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q2_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q2_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q3_K 64
-#define  MMQ_Y_Q3_K 128
-#define NWARPS_Q3_K 8
-#else
-#define  MMQ_X_Q3_K 4
-#define  MMQ_Y_Q3_K 32
-#define NWARPS_Q3_K 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q3_K, 2)
-#endif
-mul_mat_q3_K(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-
-    const int mmq_x  =  MMQ_X_Q3_K;
-    const int mmq_y  =  MMQ_Y_Q3_K;
-    const int nwarps = NWARPS_Q3_K;
-
-    mul_mat_q<scalar_t, QK_K, QR3_K, QI3_K, false, block_q3_K, mmq_x, mmq_y, nwarps, allocate_tiles_q3_K<mmq_y>,
-        load_tiles_q3_K<mmq_y, nwarps, need_check>, VDR_Q3_K_Q8_1_MMQ, vec_dot_q3_K_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q3_K_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-
-    const int mmq_x  =  MMQ_X_Q3_K;
-    const int mmq_y  =  MMQ_Y_Q3_K;
-    const int nwarps = NWARPS_Q3_K;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q3_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q3_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q4_K 64
-#define  MMQ_Y_Q4_K 128
-#define NWARPS_Q4_K 8
-#else
-#define  MMQ_X_Q4_K 4
-#define  MMQ_Y_Q4_K 32
-#define NWARPS_Q4_K 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q4_K, 2)
-#endif
-mul_mat_q4_K(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q4_K;
-    const int mmq_y  =  MMQ_Y_Q4_K;
-    const int nwarps = NWARPS_Q4_K;
-
-    mul_mat_q<scalar_t, QK_K, QR4_K, QI4_K, true, block_q4_K, mmq_x, mmq_y, nwarps, allocate_tiles_q4_K<mmq_y>,
-        load_tiles_q4_K<mmq_y, nwarps, need_check>, VDR_Q4_K_Q8_1_MMQ, vec_dot_q4_K_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q4_K_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q4_K;
-    const int mmq_y  =  MMQ_Y_Q4_K;
-    const int nwarps = NWARPS_Q4_K;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q4_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q4_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q5_K 64
-#define  MMQ_Y_Q5_K 128
-#define NWARPS_Q5_K 8
-#else
-#define  MMQ_X_Q5_K 4
-#define  MMQ_Y_Q5_K 32
-#define NWARPS_Q5_K 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q5_K, 2)
-#endif
-mul_mat_q5_K(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q5_K;
-    const int mmq_y  =  MMQ_Y_Q5_K;
-    const int nwarps = NWARPS_Q5_K;
-
-    mul_mat_q<scalar_t, QK_K, QR5_K, QI5_K, true, block_q5_K, mmq_x, mmq_y, nwarps, allocate_tiles_q5_K<mmq_y>,
-        load_tiles_q5_K<mmq_y, nwarps, need_check>, VDR_Q5_K_Q8_1_MMQ, vec_dot_q5_K_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q5_K_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-
-    const int mmq_x  =  MMQ_X_Q5_K;
-    const int mmq_y  =  MMQ_Y_Q5_K;
-    const int nwarps = NWARPS_Q5_K;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q5_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q5_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
-
-#if defined(USE_ROCM)
-#define  MMQ_X_Q6_K 64
-#define  MMQ_Y_Q6_K 128
-#define NWARPS_Q6_K 8
-#else
-#define  MMQ_X_Q6_K 4
-#define  MMQ_Y_Q6_K 32
-#define NWARPS_Q6_K 4
-#endif
-
-template<typename scalar_t, bool need_check> static __global__ void
-#if defined(USE_ROCM)
-__launch_bounds__(WARP_SIZE_GGUF*NWARPS_Q6_K, 2)
-#endif
-mul_mat_q6_K(
-    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst) {
-    const int mmq_x  =  MMQ_X_Q6_K;
-    const int mmq_y  =  MMQ_Y_Q6_K;
-    const int nwarps = NWARPS_Q6_K;
-
-    mul_mat_q<scalar_t, QK_K, QR6_K, QI6_K, false, block_q6_K, mmq_x, mmq_y, nwarps, allocate_tiles_q6_K<mmq_y>,
-        load_tiles_q6_K<mmq_y, nwarps, need_check>, VDR_Q6_K_Q8_1_MMQ, vec_dot_q6_K_q8_1_mul_mat>
-        (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-}
-
-template<typename scalar_t>
-static void ggml_mul_mat_q6_K_q8_1_cuda(
-    const void * vx, const void * vy, scalar_t * dst, const int ncols_x, const int nrows_x,
-    const int ncols_y, const int nrows_y, const int nrows_dst, cudaStream_t stream) {
-    const int mmq_x  =  MMQ_X_Q6_K;
-    const int mmq_y  =  MMQ_Y_Q6_K;
-    const int nwarps = NWARPS_Q6_K;
-
-    const int block_num_x = (nrows_x + mmq_y - 1) / mmq_y;
-    const int block_num_y = (ncols_y + mmq_x - 1) / mmq_x;
-    const dim3 block_nums(block_num_x, block_num_y, 1);
-    const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
-
-    if (nrows_x % mmq_y == 0) {
-        const bool need_check = false;
-        mul_mat_q6_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    } else {
-        const bool need_check = true;
-        mul_mat_q6_K<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>
-            (vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst);
-    }
-}
+KAILLM_DEFINE_MMQ_LAUNCHER(q4_0, QK4_0, QR4_0, QI4_0, true,  block_q4_0, allocate_tiles_q4_0, load_tiles_q4_0, VDR_Q4_0_Q8_1_MMQ, vec_dot_q4_0_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q4_1, QK4_1, QR4_1, QI4_1, true,  block_q4_1, allocate_tiles_q4_1, load_tiles_q4_1, VDR_Q4_1_Q8_1_MMQ, vec_dot_q4_1_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q5_0, QK5_0, QR5_0, QI5_0, false, block_q5_0, allocate_tiles_q5_0, load_tiles_q5_0, VDR_Q5_0_Q8_1_MMQ, vec_dot_q5_0_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q5_1, QK5_1, QR5_1, QI5_1, true,  block_q5_1, allocate_tiles_q5_1, load_tiles_q5_1, VDR_Q5_1_Q8_1_MMQ, vec_dot_q5_1_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q8_0, QK8_0, QR8_0, QI8_0, false, block_q8_0, allocate_tiles_q8_0, load_tiles_q8_0, VDR_Q8_0_Q8_1_MMQ, vec_dot_q8_0_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q2_K, QK_K,  QR2_K, QI2_K, false, block_q2_K, allocate_tiles_q2_K, load_tiles_q2_K, VDR_Q2_K_Q8_1_MMQ, vec_dot_q2_K_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q3_K, QK_K,  QR3_K, QI3_K, false, block_q3_K, allocate_tiles_q3_K, load_tiles_q3_K, VDR_Q3_K_Q8_1_MMQ, vec_dot_q3_K_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q4_K, QK_K,  QR4_K, QI4_K, true,  block_q4_K, allocate_tiles_q4_K, load_tiles_q4_K, VDR_Q4_K_Q8_1_MMQ, vec_dot_q4_K_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q5_K, QK_K,  QR5_K, QI5_K, true,  block_q5_K, allocate_tiles_q5_K, load_tiles_q5_K, VDR_Q5_K_Q8_1_MMQ, vec_dot_q5_K_q8_1_mul_mat)
+KAILLM_DEFINE_MMQ_LAUNCHER(q6_K, QK_K,  QR6_K, QI6_K, false, block_q6_K, allocate_tiles_q6_K, load_tiles_q6_K, VDR_Q6_K_Q8_1_MMQ, vec_dot_q6_K_q8_1_mul_mat)
+
+#undef KAILLM_DEFINE_MMQ_LAUNCHER

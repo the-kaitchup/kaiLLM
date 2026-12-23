@@ -282,6 +282,7 @@ def inspect_exl3_dir(path: str | Path) -> dict[str, Any] | None:
         for name in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "tiktoken.model")
     )
     is_vl = "vision_config" in cfg and "text_config" in cfg
+    recurrent_archs = {"lfm2", "lfm3", "qwen35", "qwen35moe", "qwen4exp", "nemotron"}
     return {
         "architecture": arch,
         "format": "exl3",
@@ -293,6 +294,7 @@ def inspect_exl3_dir(path: str | Path) -> dict[str, Any] | None:
         "environment": {},
         "itq": False,
         "cudagraph_mode": "FULL_DECODE_ONLY",
+        "enable_prefix_caching": arch not in recurrent_archs,
         "language_model_only": is_vl,
         "exl3_bits": qcfg.get("bits") or qcfg.get("avg_bits"),
         "exl3_codebook": qcfg.get("codebook"),

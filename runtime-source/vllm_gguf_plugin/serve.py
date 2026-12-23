@@ -731,9 +731,13 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     )
     default_dtype = "float16" if is_sm75 else "bfloat16"
     dtype_flags = () if "--dtype" in overrides else ("--dtype", default_dtype)
+    is_humming = family.get("format") == "humming" or bool(family.get("humming"))
+    is_exl3 = family.get("format") == "exl3" or bool(family.get("exl3"))
+    is_hf_native = family.get("format") == "hf" or bool(family.get("hf_native"))
     skip_triton_attn = (
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
         or family.get("architecture") in ("qwen4exp", "deepseek41", "deepseek2", "deepseek_v2", "deepseek_v3", "muse-glimmer")
+        or is_hf_native
     )
     from .act_quant import resolve_serving_plan
     from .loop_breaker import resolve_loop_breaker
@@ -765,16 +769,16 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if act_quant_info.get("fallback_reason") and not getattr(args, "dry_run", False):
         print(f"kaiLLM: {act_quant_info['fallback_reason']}", file=sys.stderr)
     effective_model = act_quant_info["model_override"] or args.model
-    is_humming = family.get("format") == "humming" or bool(family.get("humming"))
-    is_exl3 = family.get("format") == "exl3" or bool(family.get("exl3"))
     if is_humming:
         format_flags = ("--quantization", "humming", "--load-format", "auto")
     elif is_exl3:
         format_flags = ("--quantization", "exl3", "--load-format", "exl3")
+    elif is_hf_native:
+        format_flags = ("--load-format", "auto")
     else:
         format_flags = ("--quantization", "gguf", "--load-format", "gguf")
     humming_extra_flags = []
-    if is_humming or is_exl3:
+    if is_humming or is_exl3 or is_hf_native:
         if family.get("language_model_only") and "--language-model-only" not in overrides:
             humming_extra_flags.append("--language-model-only")
         if family.get("has_engram") and "--engram-config" not in overrides:

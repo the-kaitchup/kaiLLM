@@ -285,10 +285,22 @@ def extract_vision_config_from_gguf(mmproj_path: str) -> "SiglipVisionConfig | N
 
 
 def extract_vocab_size_from_gguf(model_path: str | Path) -> int | None:
-    """Extract vocab size from a GGUF backbone file."""
+    """Extract vocab size from a GGUF backbone file (fast header-only scan)."""
     if not check_gguf_file(model_path):
         return None
 
+    from .qwen4_metadata import read_gguf_header_fast
+
+    try:
+        md, _, _ = read_gguf_header_fast(model_path, include_tokenizer_arrays=False)
+        tok_len = md.get(f"{Keys.Tokenizer.LIST}.__len__")
+        if tok_len is not None:
+            return int(tok_len)
+        toks = md.get(Keys.Tokenizer.LIST)
+        if toks is not None:
+            return len(toks)
+    except Exception:
+        pass
     reader = gguf.GGUFReader(str(model_path))
     field = reader.get_field(Keys.Tokenizer.LIST)
     if field is None:
@@ -302,37 +314,35 @@ def extract_lm_head_from_gguf(model_path: str | Path) -> bool:
     if not check_gguf_file(model_path):
         return None
 
+    import json as _json
     from .qwen4_metadata import (
         peek_gguf_architecture,
-        read_gguf_header_full,
+        read_gguf_header_fast,
         resolve_qwen4_shards,
     )
 
     arch = peek_gguf_architecture(model_path)
     if arch == "qwen4exp":
-        for path in resolve_qwen4_shards(model_path):
-            _, tensors, _ = read_gguf_header_full(path)
-            if any(t["name"] == "output.weight" for t in tensors):
-                return True
-        return False
-    if arch == "deepseek41":
+        shards = resolve_qwen4_shards(model_path)
+    elif arch == "deepseek41":
         from .deepseek41_metadata import resolve_deepseek41_shards
 
-        for path in resolve_deepseek41_shards(model_path):
-            _, tensors, _ = read_gguf_header_full(path)
-            if any(t["name"] == "output.weight" for t in tensors):
-                return True
-        return False
+        shards = resolve_deepseek41_shards(model_path)
+    else:
+        shards = resolve_gguf_shards(model_path)
 
-    from .yaqa_gguf import read_yaqa_profile
-
-    for path in resolve_gguf_shards(model_path):
-        reader = gguf.GGUFReader(str(path))
-        if any(tensor.name == "output.weight" for tensor in reader.tensors):
+    for path in shards:
+        md, tensors, _ = read_gguf_header_fast(path, include_tokenizer_arrays=False)
+        if any(t["name"] == "output.weight" for t in tensors):
             return True
-        profile = read_yaqa_profile(reader)
-        if profile is not None and "output.weight" in profile.get("tensors", {}):
-            return True
+        manifest_raw = md.get("yaqa.manifest")
+        if isinstance(manifest_raw, str) and "output.weight" in manifest_raw:
+            try:
+                profile = _json.loads(manifest_raw)
+                if isinstance(profile, dict) and "output.weight" in (profile.get("tensors") or {}):
+                    return True
+            except ValueError:
+                pass
     return False
 
 
@@ -376,15 +386,15 @@ def maybe_patch_hf_config_from_gguf(
     if check_gguf_file(model):
         try:
             import numpy as np
+            from .qwen4_metadata import read_gguf_header_fast
 
-            reader = gguf.GGUFReader(str(model))
-            arch_field = reader.get_field("general.architecture")
-            arch = str(arch_field.contents()) if arch_field is not None else ""
+            md, tensors, _ = read_gguf_header_fast(model, include_tokenizer_arrays=False)
+            arch = str(md.get("general.architecture") or "")
             text_config = hf_config.get_text_config()
             if arch:
-                rope_dim_f = reader.get_field(f"{arch}.rope.dimension_count")
-                key_len_f = reader.get_field(f"{arch}.attention.key_length")
-                head_dim = int(key_len_f.contents()) if key_len_f is not None else (
+                rope_dim_val = md.get(f"{arch}.rope.dimension_count")
+                key_len_val = md.get(f"{arch}.attention.key_length")
+                head_dim = int(key_len_val) if key_len_val is not None else (
                     getattr(text_config, "head_dim", None)
                     or (
                         getattr(text_config, "hidden_size", 0)
@@ -397,8 +407,8 @@ def maybe_patch_hf_config_from_gguf(
                     arch in ("deepseek2", "deepseek_v2", "deepseek_v3")
                     or getattr(text_config, "kv_lora_rank", None) is not None
                 )
-                if not is_mla and rope_dim_f is not None and head_dim and head_dim > 0:
-                    rope_dim = int(rope_dim_f.contents())
+                if not is_mla and rope_dim_val is not None and head_dim and head_dim > 0:
+                    rope_dim = int(rope_dim_val)
                     if 0 < rope_dim < head_dim:
                         prf = round(rope_dim / float(head_dim), 6)
                         if getattr(text_config, "partial_rotary_factor", 1.0) != prf or rope_params.get("partial_rotary_factor") != prf:
@@ -406,27 +416,32 @@ def maybe_patch_hf_config_from_gguf(
                             rope_params["partial_rotary_factor"] = prf
                             changed_rope = True
 
-                long_t = None
-                short_t = None
-                for t in reader.tensors:
-                    if t.name == "rope_factors_long.weight":
-                        long_t = t
-                    elif t.name == "rope_factors_short.weight":
-                        short_t = t
-                if long_t is not None and rope_params.get("rope_type", "default") in ("default", None):
-                    long_f = np.asarray(long_t.data, dtype=np.float32).reshape(-1).tolist()
-                    short_f = (
-                        np.asarray(short_t.data, dtype=np.float32).reshape(-1).tolist()
-                        if short_t is not None
-                        else [1.0] * len(long_f)
-                    )
-                    orig_ctx_f = reader.get_field(f"{arch}.rope.scaling.original_context_length")
-                    orig_ctx = int(orig_ctx_f.contents()) if orig_ctx_f is not None else int(
+                long_entry = None
+                short_entry = None
+                for t in tensors:
+                    if t["name"] == "rope_factors_long.weight":
+                        long_entry = t
+                    elif t["name"] == "rope_factors_short.weight":
+                        short_entry = t
+                if long_entry is not None and rope_params.get("rope_type", "default") in ("default", None):
+                    def _read_f32_vec(ent: dict) -> list[float]:
+                        n_el = 1
+                        for d in ent["shape"]:
+                            n_el *= int(d)
+                        with open(model, "rb") as fh:
+                            fh.seek(int(ent["data_offset"]))
+                            raw = fh.read(n_el * 4)
+                        return np.frombuffer(raw, dtype="<f4").tolist()
+
+                    long_f = _read_f32_vec(long_entry)
+                    short_f = _read_f32_vec(short_entry) if short_entry is not None else [1.0] * len(long_f)
+                    orig_ctx_val = md.get(f"{arch}.rope.scaling.original_context_length")
+                    orig_ctx = int(orig_ctx_val) if orig_ctx_val is not None else int(
                         getattr(text_config, "original_max_position_embeddings", 4096) or 4096
                     )
-                    rope_theta_f = reader.get_field(f"{arch}.rope.freq_base")
-                    if rope_theta_f is not None and "rope_theta" not in rope_params:
-                        rope_params["rope_theta"] = float(rope_theta_f.contents())
+                    rope_theta_val = md.get(f"{arch}.rope.freq_base")
+                    if rope_theta_val is not None and "rope_theta" not in rope_params:
+                        rope_params["rope_theta"] = float(rope_theta_val)
                     rope_params["rope_type"] = "longrope"
                     rope_params["short_factor"] = short_f
                     rope_params["long_factor"] = long_f

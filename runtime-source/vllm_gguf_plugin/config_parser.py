@@ -61,6 +61,24 @@ def _ensure_transformers_gguf_available() -> None:
             pass
 
 
+_LLAMA3_PRETOKENIZER = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_QWEN2_PRETOKENIZER = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_BPE_PRETOKENIZER_BY_PRE: dict[str, str] = {
+    "llama-bpe": _LLAMA3_PRETOKENIZER,
+    "llama3": _LLAMA3_PRETOKENIZER,
+    "qwen2": _QWEN2_PRETOKENIZER,
+    "deepseek-llm": _LLAMA3_PRETOKENIZER,
+    "deepseek-coder": _LLAMA3_PRETOKENIZER,
+    "command-r": _LLAMA3_PRETOKENIZER,
+}
+
+
 def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, dict, dict]:
     """Synthesize HuggingFace PreTrainedTokenizerFast JSONs + generation_config from GGUF BPE metadata."""
     from .glm4_metadata import GLM4_PRETOKENIZER
@@ -68,6 +86,8 @@ def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, 
     tokens = metadata.get("tokenizer.ggml.tokens") or []
     types = metadata.get("tokenizer.ggml.token_type") or [1] * len(tokens)
     merges_raw = metadata.get("tokenizer.ggml.merges") or []
+    pre_name = str(metadata.get("tokenizer.ggml.pre") or "").strip().lower()
+    pre_regex = _BPE_PRETOKENIZER_BY_PRE.get(pre_name, GLM4_PRETOKENIZER)
     added = [
         {
             "id": i,
@@ -93,6 +113,36 @@ def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, 
             left, right = m.split(" ", 1)
             merges.append([left, right])
 
+    add_bos = bool(metadata.get("tokenizer.ggml.add_bos_token", False))
+    bos_id_raw = metadata.get("tokenizer.ggml.bos_token_id")
+    post_processor: dict = bytelevel
+    if add_bos and bos_id_raw is not None:
+        bos_tid = int(bos_id_raw)
+        if 0 <= bos_tid < len(tokens):
+            bos_str = tokens[bos_tid]
+            post_processor = {
+                "type": "Sequence",
+                "processors": [
+                    bytelevel,
+                    {
+                        "type": "TemplateProcessing",
+                        "single": [
+                            {"SpecialToken": {"id": bos_str, "type_id": 0}},
+                            {"Sequence": {"id": "A", "type_id": 0}},
+                        ],
+                        "pair": [
+                            {"SpecialToken": {"id": bos_str, "type_id": 0}},
+                            {"Sequence": {"id": "A", "type_id": 0}},
+                            {"SpecialToken": {"id": bos_str, "type_id": 0}},
+                            {"Sequence": {"id": "B", "type_id": 1}},
+                        ],
+                        "special_tokens": {
+                            bos_str: {"id": bos_str, "ids": [bos_tid], "tokens": [bos_str]},
+                        },
+                    },
+                ],
+            }
+
     tokenizer = {
         "version": "1.0",
         "truncation": None,
@@ -104,14 +154,14 @@ def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, 
             "pretokenizers": [
                 {
                     "type": "Split",
-                    "pattern": {"Regex": GLM4_PRETOKENIZER},
+                    "pattern": {"Regex": pre_regex},
                     "behavior": "Isolated",
                     "invert": False,
                 },
                 bytelevel,
             ],
         },
-        "post_processor": bytelevel,
+        "post_processor": post_processor,
         "decoder": bytelevel,
         "model": {
             "type": "BPE",
@@ -130,7 +180,7 @@ def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, 
         "tokenizer_class": "PreTrainedTokenizerFast",
         "model_max_length": int(ctx_len),
         "clean_up_tokenization_spaces": False,
-        "add_bos_token": bool(metadata.get("tokenizer.ggml.add_bos_token", False)),
+        "add_bos_token": add_bos,
         "add_eos_token": bool(metadata.get("tokenizer.ggml.add_eos_token", False)),
         "added_tokens_decoder": {
             str(tok["id"]): {k: v for k, v in tok.items() if k != "id"}
@@ -151,21 +201,53 @@ def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, 
     return tokenizer, tokenizer_config, gen_config
 
 
-def _synthesize_fallback_gguf_config(p: Path) -> tuple[dict, dict, dict, dict] | None:
-    """Synthesize HF config + BPE tokenizer for standard GGUF architectures unsupported by transformers' gguf_file loader."""
-    import gguf as _gguf
-    from .qwen35_metadata import read_gguf_metadata, resolve_gguf_shards
+_FAST_NATIVE_BPE_ARCHS = frozenset({
+    "llama",
+    "qwen2",
+    "qwen2moe",
+    "qwen3",
+    "qwen3moe",
+    "granite",
+    "cohere2",
+    "deepseek2",
+})
+
+
+def _synthesize_fallback_gguf_config(
+    p: Path,
+    *,
+    allow_fast_bpe: bool = False,
+) -> tuple[dict, dict, dict, dict] | None:
+    """Synthesize HF config + BPE tokenizer directly from fast GGUF header metadata (no transformers GGUF parse).
+
+    Always handles architectures unsupported by transformers' `gguf_file` loader
+    (`granite`, `cohere2`, `deepseek2`). When ``allow_fast_bpe=True``, also fast-paths
+    standard BPE GGUFs (`llama` with gpt2 BPE, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`),
+    cutting cold startup metadata parsing from ~50s to <0.5s.
+    """
+    from .qwen35_metadata import resolve_gguf_shards
+    from .qwen4_metadata import read_gguf_header_fast
 
     paths = resolve_gguf_shards(p)
-    readers = [_gguf.GGUFReader(shard) for shard in paths]
-    md = read_gguf_metadata(readers[0])
+    md, tensors0, _ = read_gguf_header_fast(paths[0], include_tokenizer_arrays=False)
     arch = str(md.get("general.architecture") or "").lower()
-    if arch not in ("granite", "cohere2", "deepseek2"):
-        return None
-    tensor_names: set[str] = set()
-    for r in readers:
-        for t in r.tensors:
-            tensor_names.add(t.name)
+    always_archs = ("granite", "cohere2", "deepseek2")
+    if arch not in always_archs:
+        if not allow_fast_bpe or arch not in _FAST_NATIVE_BPE_ARCHS:
+            return None
+        tok_model = str(md.get("tokenizer.ggml.model") or "").strip().lower()
+        if tok_model != "gpt2":
+            return None
+        # Skip fast path if exotic LongRoPE factor tensors exist (let transformers/patch handle).
+        if any(t["name"] == "rope_factors_long.weight" for t in tensors0):
+            return None
+
+    # Full header read including tokenizer arrays (~0.25s vs ~50s in transformers GGUF loader).
+    md, tensors0, _ = read_gguf_header_fast(paths[0], include_tokenizer_arrays=True)
+    tensor_names: set[str] = {t["name"] for t in tensors0}
+    for shard in paths[1:]:
+        _, s_tensors, _ = read_gguf_header_fast(shard, include_tokenizer_arrays=False)
+        tensor_names.update(t["name"] for t in s_tensors)
 
     def _g(suffix: str, default=None):
         return md.get(f"{arch}.{suffix}", default)
@@ -205,7 +287,75 @@ def _synthesize_fallback_gguf_config(p: Path) -> tuple[dict, dict, dict, dict] |
     if pad_id is not None:
         common["pad_token_id"] = int(pad_id)
 
-    if arch == "granite":
+    if arch == "llama":
+        head_dim = int(_g("attention.key_length") or (hidden // max(n_heads, 1)))
+        cfg_dict = {
+            **common,
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "head_dim": head_dim,
+            "rms_norm_eps": float(_g("attention.layer_norm_rms_epsilon") or 1e-5),
+            "attention_bias": any(n.endswith(".attn_q.bias") for n in tensor_names),
+            "mlp_bias": any(n.endswith(".ffn_gate.bias") for n in tensor_names),
+        }
+        scale_type = str(_g("rope.scaling.type") or "").lower()
+        if scale_type == "yarn":
+            cfg_dict["rope_parameters"] = {
+                "rope_type": "yarn",
+                "rope_theta": rope_theta,
+                "factor": float(_g("rope.scaling.factor") or 1.0),
+                "original_max_position_embeddings": int(_g("rope.scaling.original_context_length") or 8192),
+            }
+        elif "rope_freqs.weight" in tensor_names and ctx_len >= 65536 and rope_theta >= 400000.0:
+            cfg_dict["rope_parameters"] = {
+                "rope_type": "llama3",
+                "rope_theta": rope_theta,
+                "factor": 8.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192,
+            }
+        else:
+            cfg_dict["rope_parameters"] = {"rope_type": "default", "rope_theta": rope_theta}
+    elif arch in ("qwen2", "qwen2moe"):
+        head_dim = int(_g("attention.key_length") or (hidden // max(n_heads, 1)))
+        cfg_dict = {
+            **common,
+            "architectures": ["Qwen2MoeForCausalLM" if arch == "qwen2moe" else "Qwen2ForCausalLM"],
+            "model_type": "qwen2_moe" if arch == "qwen2moe" else "qwen2",
+            "head_dim": head_dim,
+            "rms_norm_eps": float(_g("attention.layer_norm_rms_epsilon") or 1e-6),
+            "rope_parameters": {"rope_type": "default", "rope_theta": rope_theta},
+        }
+        if arch == "qwen2moe":
+            cfg_dict.update({
+                "num_experts": int(_g("expert_count") or 64),
+                "num_experts_per_tok": int(_g("expert_used_count") or 8),
+                "moe_intermediate_size": int(_g("expert_feed_forward_length") or inter),
+                "shared_expert_intermediate_size": int(_g("expert_shared_feed_forward_length") or 0),
+                "decoder_sparse_step": 1,
+                "norm_topk_prob": False,
+            })
+    elif arch in ("qwen3", "qwen3moe"):
+        head_dim = int(_g("attention.key_length") or 128)
+        cfg_dict = {
+            **common,
+            "architectures": ["Qwen3MoeForCausalLM" if arch == "qwen3moe" else "Qwen3ForCausalLM"],
+            "model_type": "qwen3_moe" if arch == "qwen3moe" else "qwen3",
+            "head_dim": head_dim,
+            "rms_norm_eps": float(_g("attention.layer_norm_rms_epsilon") or 1e-6),
+            "attention_bias": any(n.endswith(".attn_q.bias") for n in tensor_names),
+            "rope_parameters": {"rope_type": "default", "rope_theta": rope_theta},
+        }
+        if arch == "qwen3moe":
+            cfg_dict.update({
+                "num_experts": int(_g("expert_count") or 128),
+                "num_experts_per_tok": int(_g("expert_used_count") or 8),
+                "moe_intermediate_size": int(_g("expert_feed_forward_length") or inter),
+                "decoder_sparse_step": 1,
+                "norm_topk_prob": True,
+            })
+    elif arch == "granite":
         cfg_dict = {
             **common,
             "architectures": ["GraniteForCausalLM"],
@@ -299,7 +449,7 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     if not p.is_file() or (p.parent / "config.json").is_file():
         return None
     _ensure_transformers_gguf_available()
-    fingerprint = repr(("generic-gguf-v5", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
+    fingerprint = repr(("generic-gguf-v6", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     destination = root / "vllm-gguf-generic" / key
@@ -308,14 +458,21 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
 
     cfg = None
     fallback = None
-    try:
-        from transformers import AutoConfig, AutoTokenizer
+    # Fast native GGUF header + BPE synthesizer (<0.5s vs ~50s in transformers GGUF loader).
+    if os.environ.get("KAILLM_FAST_GGUF_METADATA", "1") != "0":
+        try:
+            fallback = _synthesize_fallback_gguf_config(p, allow_fast_bpe=True)
+        except Exception:
+            fallback = None
+    if fallback is None:
+        try:
+            from transformers import AutoConfig, AutoTokenizer
 
-        cfg = AutoConfig.from_pretrained(str(p.parent), gguf_file=p.name)
-    except Exception:
-        fallback = _synthesize_fallback_gguf_config(p)
-        if fallback is None:
-            return None
+            cfg = AutoConfig.from_pretrained(str(p.parent), gguf_file=p.name)
+        except Exception:
+            fallback = _synthesize_fallback_gguf_config(p, allow_fast_bpe=False)
+            if fallback is None:
+                return None
 
     if cfg is not None:
         if not getattr(cfg, "architectures", None):

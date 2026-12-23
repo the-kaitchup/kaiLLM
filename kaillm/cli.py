@@ -1149,6 +1149,11 @@ def prepare_serve(args, forwarded):
         hint = "powershell -ExecutionPolicy Bypass -File install.ps1" if IS_WINDOWS else "bash install.sh"
         raise RuntimeError(f"The runtime payload is missing. Run `{hint}` from the kaiLLM source or release archive.")
     model = resolve_model(args.model, filename=args.filename, revision=args.revision, dry_run=args.dry_run)
+    # One-click Mistral 5 Nano Preview (`nemochonk`/`mistral5`) GGUF routing via isolated fork venv.
+    from .mistral5_launcher import is_mistral5_gguf, prepare_mistral5_serve
+
+    if is_mistral5_gguf(model):
+        return prepare_mistral5_serve(args, forwarded, model=model, device=device, payload_root=root)
     ple = (
         resolve_ple(args.ple, revision=args.revision, dry_run=args.dry_run)
         if getattr(args, "ple", None) is not None

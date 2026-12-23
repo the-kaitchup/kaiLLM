@@ -435,6 +435,180 @@ class EXL3UnitTests(unittest.TestCase):
         self.assertIn("--speculative-config", s_args)
         self.assertIn("muse_glimmer", s_args)
 
+    def test_hf_native_passthrough_prefix_caching_and_hf_xet_deploy(self) -> None:
+        # Item #1 + #4: vLLM-native HF safetensors pass-through + auto prefix caching
+        with tempfile.TemporaryDirectory() as td:
+            for q_name, qcfg in (
+                ("compressed-tensors", {"quant_method": "compressed-tensors", "format": "pack-quantized"}),
+                ("fp8", {"quant_method": "fp8", "activation_scheme": "dynamic"}),
+                ("awq", {"quant_method": "awq", "bits": 4}),
+                ("gptq", {"quant_method": "gptq", "bits": 4}),
+                ("modelopt", {"quant_method": "modelopt", "quant_algo": "NVFP4"}),
+                ("bf16", None),
+            ):
+                d = Path(td) / f"hf-{q_name}"
+                d.mkdir(parents=True)
+                cfg = {
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 256,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "max_position_embeddings": 32768,
+                }
+                if qcfg is not None:
+                    cfg["quantization_config"] = qcfg
+                (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                (d / "model.safetensors").write_bytes(b"\x00" * 64)
+                fam = serving_defaults.inspect(d)
+                self.assertEqual(fam["format"], "hf")
+                self.assertTrue(fam["hf_native"])
+                self.assertEqual(fam["hf_quant_method"], q_name)
+                self.assertTrue(fam["enable_prefix_caching"])
+
+                parser = serve.parser()
+                args, _ = parser.parse_known_args([str(d), "--max-model-len", "8192", "--dry-run"])
+                prep = serve.prepare_command(args, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}}, family=fam)
+                cmd = prep["command"]
+                self.assertEqual(prep["model_format"], "hf")
+                self.assertIn("--load-format", cmd)
+                self.assertEqual(cmd[cmd.index("--load-format") + 1], "auto")
+                self.assertNotIn("--quantization", cmd)
+                self.assertNotIn("TRITON_ATTN", " ".join(cmd))
+                self.assertIn("--enable-prefix-caching", cmd)
+
+        # Deploy discovery recognizes non-Humming / non-EXL3 HF safetensors repos
+        hw = HardwareProfile(
+            os_name="Linux", arch="x86_64", gpu_name="RTX 4090", compute_capability="8.9",
+            gpu_count=1, total_vram_mib=24576, free_vram_mib=24000, host_ram_gib=64.0,
+            disk_free_gib=200.0, matched_gpu_profile="RTX 4090", exact_gpu_match=True,
+        )
+        hf_files = [("config.json", 2048), ("model-00001-of-00002.safetensors", 4_500_000_000)]
+        cands = deploy.discover_hf_gguf_candidates("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8", hw, files=hf_files)
+        self.assertEqual(len(cands), 1)
+        self.assertIn("HF safetensors", cands[0].entry.variant_label)
+
+        # Fast-path hf_hub download helper in deploy.py links cached file cleanly
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            cached = Path(td) / "cached.gguf"
+            cached.write_bytes(b"GGUF-TEST-DATA")
+            dest = Path(td) / "dest" / "model.gguf"
+            fake_hub = mock.MagicMock(hf_hub_download=lambda **kw: str(cached))
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+                ok = deploy._try_hf_hub_download("org/repo", "model.gguf", dest)
+            self.assertTrue(ok)
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), b"GGUF-TEST-DATA")
+
+    def test_fast_gguf_header_bpe_synthesis_and_mmq_v3_and_mistral5_cli(self) -> None:
+        # Item #2: fast header skip-tokenizer + fast BPE synthesis for Llama3/Qwen3 + fast weight view
+        import gguf as _gguf
+        from vllm_gguf_plugin.config_parser import _synthesize_fallback_gguf_config
+        from vllm_gguf_plugin.qwen4_metadata import read_gguf_header_fast
+        from vllm_gguf_plugin.weight_utils import _fast_open_gguf_tensors
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "llama3-fast.gguf"
+            w = _gguf.GGUFWriter(str(p), "llama")
+            w.add_string("tokenizer.ggml.model", "gpt2")
+            w.add_string("tokenizer.ggml.pre", "llama-bpe")
+            w.add_bool("tokenizer.ggml.add_bos_token", True)
+            w.add_token_list(["<|begin_of_text|>", "<|end_of_text|>", "hello", " world"])
+            w.add_array("tokenizer.ggml.token_type", [3, 3, 1, 1])
+            w.add_token_merges(["h e", "he l"])
+            w.add_bos_token_id(0)
+            w.add_eos_token_id(1)
+            w.add_uint32("llama.embedding_length", 4096)
+            w.add_uint32("llama.block_count", 32)
+            w.add_uint32("llama.attention.head_count", 32)
+            w.add_uint32("llama.attention.head_count_kv", 8)
+            w.add_uint32("llama.feed_forward_length", 14336)
+            w.add_uint32("llama.context_length", 131072)
+            w.add_float32("llama.rope.freq_base", 500000.0)
+            w.add_tensor("token_embd.weight", np.zeros((4, 16), dtype=np.float32))
+            w.add_tensor("rope_freqs.weight", np.ones((64,), dtype=np.float32))
+            w.add_tensor("output.weight", np.zeros((4, 16), dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            md_skip, t_skip, _ = read_gguf_header_fast(p, include_tokenizer_arrays=False)
+            self.assertEqual(md_skip.get("tokenizer.ggml.tokens.__len__"), 4)
+            self.assertNotIn("tokenizer.ggml.tokens", md_skip)
+            self.assertEqual(len(t_skip), 3)
+
+            mm, fast_tensors = _fast_open_gguf_tensors(p)
+            self.assertEqual([t.name for t in fast_tensors], ["token_embd.weight", "rope_freqs.weight", "output.weight"])
+            self.assertEqual(tuple(fast_tensors[0].data.shape), (4, 16))
+            del fast_tensors, mm
+
+            from vllm_gguf_plugin.weight_utils import FastGGUFReader
+            fr = FastGGUFReader(p)
+            self.assertEqual(fr.get_field("general.architecture").contents(), "llama")
+            self.assertEqual([t.name for t in fr.tensors], ["token_embd.weight", "rope_freqs.weight", "output.weight"])
+            del fr
+
+            res = _synthesize_fallback_gguf_config(p, allow_fast_bpe=True)
+            self.assertIsNotNone(res)
+            assert res is not None
+            cfg_d, tok_j, tok_cfg, gen_cfg = res
+            self.assertEqual(cfg_d["model_type"], "llama")
+            self.assertEqual(cfg_d["rope_parameters"]["rope_type"], "llama3")
+            self.assertEqual(tok_j["post_processor"]["type"], "Sequence")
+            self.assertTrue(tok_cfg["add_bos_token"])
+            self.assertEqual(gen_cfg["bos_token_id"], 0)
+
+            # Standard llama GGUF enables prefix caching by default
+            fam_l = serving_defaults.inspect(p)
+            self.assertTrue(fam_l.get("enable_prefix_caching"))
+
+            # Item #6: Mistral 5 Nano GGUF detection + dry-run plan + PRO 6000 catalog
+            m5p = Path(td) / "nemochonk.gguf"
+            wm = _gguf.GGUFWriter(str(m5p), "nemochonk")
+            wm.add_uint32("nemochonk.context_length", 262144)
+            wm.add_tensor("token_embd.weight", np.zeros((4, 16), dtype=np.float32))
+            wm.write_header_to_file()
+            wm.write_kv_data_to_file()
+            wm.write_tensors_to_file()
+            wm.close()
+
+            from kaillm import catalog as _cat, mistral5_launcher as m5l
+            self.assertTrue(m5l.is_mistral5_gguf(m5p))
+            self.assertFalse(m5l.is_mistral5_gguf(p))
+            fake_args = SimpleNamespace(
+                host="127.0.0.1", port=8000, max_model_len=65536, max_num_seqs=8,
+                tensor_parallel_size=1, served_model_name="kaillm", dry_run=True,
+            )
+            cmd_m5, env_m5 = m5l.prepare_mistral5_serve(
+                fake_args, ["--consensus", "3", "--max-num-batched-tokens", "4096"],
+                model=str(m5p), device="0", payload_root=RUNTIME_ROOT,
+            )
+            self.assertEqual(env_m5["KAILLM_RUNTIME_FAMILY"], "mistral5")
+            self.assertEqual(env_m5["KAILLM_MISTRAL5_GGUF"], "1")
+
+            hw_pro = HardwareProfile(
+                os_name="Linux", arch="x86_64", gpu_name="NVIDIA RTX PRO 6000", compute_capability="12.0",
+                gpu_count=1, total_vram_mib=98304, free_vram_mib=97000, host_ram_gib=256.0,
+                disk_free_gib=500.0, matched_gpu_profile="RTX PRO 6000", exact_gpu_match=True,
+            )
+            recs_pro = {r.entry.family_id: r for r in _cat.recommend_models(hw_pro)}
+            self.assertIn("mistral5-nano", recs_pro)
+            self.assertEqual(recs_pro["mistral5-nano"].entry.id, "mistral5-nano-chimachima")
+
+        # Item #3 + #5: verify EXL3 v3 kernel exports & MMQ adaptive MMQ_X=4/8/16/32
+        exl3_cu = (RUNTIME_ROOT / "vllm_gguf_plugin" / "native" / "kernels" / "exl3_cuda.cu").read_text(encoding="utf-8")
+        self.assertIn("exl3_reconstruct_batch_c", exl3_cu)
+        self.assertIn("exl3_moe_mid_act_had_c", exl3_cu)
+        mmq_src = (RUNTIME_ROOT / "vllm_gguf_plugin" / "csrc" / "gguf" / "mmq.cuh").read_text(encoding="utf-8")
+        self.assertIn("launch_mmq_##NAME##_x<scalar_t, 8>", mmq_src)
+        self.assertIn("launch_mmq_##NAME##_x<scalar_t, 16>", mmq_src)
+        self.assertIn("launch_mmq_##NAME##_x<scalar_t, 32>", mmq_src)
+        compact_src = (RUNTIME_ROOT / "vllm_gguf_plugin" / "quantization" / "compact.py").read_text(encoding="utf-8")
+        self.assertIn("_cuda_gemm_kernel_available", compact_src)
+
 
 if __name__ == "__main__":
     unittest.main()

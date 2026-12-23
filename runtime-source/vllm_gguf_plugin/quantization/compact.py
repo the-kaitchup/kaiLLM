@@ -568,9 +568,10 @@ class PackedGGUFLinear(torch.nn.Module):
             if (
                 _dev_cap < (10, 0)
                 and _mmvq_max_m < rows < _deq_min_m
-                and (self.shape[0] <= 8192 or rows <= 6)
-                and _ops._cuda_kernel_available("ggml_mul_mat_a8", self.weight_type)
+                and _ops._cuda_gemm_kernel_available("ggml_mul_mat_a8", self.weight_type)
             ):
+                # Adaptive MMQ_X (4/8/16/32) reads quantized weights once from HBM across
+                # the batch and avoids extra FP16/BF16 dequant overhead on sm_75..sm_90.
                 y = _ops.ggml_mul_mat_a8(self.weight, inputs, self.weight_type, self.shape[0])
                 if y.dtype != output_dtype:
                     y = y.to(output_dtype)

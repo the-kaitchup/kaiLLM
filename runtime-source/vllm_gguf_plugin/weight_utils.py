@@ -142,15 +142,31 @@ def resolve_local_gguf(local_dir: str, quant_type: str) -> str:
     return matches[0]
 
 
+def _fast_yaqa_manifest_names(metadata: dict) -> set[str]:
+    """Extract YAQA tensor names directly from header metadata without constructing GGUFReader."""
+    import json as _json
+
+    raw = metadata.get("yaqa.manifest")
+    if not isinstance(raw, str) or not raw:
+        return set()
+    try:
+        profile = _json.loads(raw)
+        if isinstance(profile, dict) and isinstance(profile.get("tensors"), dict):
+            return set(profile["tensors"].keys())
+    except ValueError:
+        pass
+    return set()
+
+
 def get_gguf_extra_tensor_names(
     gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
 ) -> list[str]:
-    reader = gguf.GGUFReader(gguf_file)
-    expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = {tensor.name for tensor in reader.tensors}
-    from .yaqa_gguf import read_yaqa_manifest
+    from .qwen4_metadata import read_gguf_header_fast
 
-    exact_gguf_keys.update(read_yaqa_manifest(reader))
+    md, tensors, _ = read_gguf_header_fast(gguf_file, include_tokenizer_arrays=False)
+    expected_gguf_keys = set(gguf_to_hf_name_map.keys())
+    exact_gguf_keys = {t["name"] for t in tensors}
+    exact_gguf_keys.update(_fast_yaqa_manifest_names(md))
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 
@@ -158,21 +174,17 @@ def get_gguf_extra_tensor_names(
 def get_gguf_weight_type_map(
     gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
 ) -> dict[str, str]:
-    reader = gguf.GGUFReader(gguf_file)
-    result = {
-        gguf_to_hf_name_map[tensor.name]: tensor.tensor_type.name
-        for tensor in reader.tensors
-        if tensor.name in gguf_to_hf_name_map
-    }
-    from .yaqa_gguf import read_yaqa_manifest
+    from .qwen4_metadata import read_gguf_header_fast
 
-    result.update(
-        {
-            gguf_to_hf_name_map[name]: "YAQA"
-            for name in read_yaqa_manifest(reader)
-            if name in gguf_to_hf_name_map
-        }
-    )
+    md, tensors, _ = read_gguf_header_fast(gguf_file, include_tokenizer_arrays=False)
+    result = {
+        gguf_to_hf_name_map[t["name"]]: t["tensor_type"].name
+        for t in tensors
+        if t["name"] in gguf_to_hf_name_map
+    }
+    for name in _fast_yaqa_manifest_names(md):
+        if name in gguf_to_hf_name_map:
+            result[gguf_to_hf_name_map[name]] = "YAQA"
     return result
 
 
@@ -280,6 +292,88 @@ def gguf_quant_weights_iterator(
     yield from gguf_quant_weights_iterator_multi([gguf_file], gguf_to_hf_name_map)
 
 
+_FAST_SCALAR_NP_DTYPES = {
+    gguf.GGMLQuantizationType.F16: np.float16,
+    gguf.GGMLQuantizationType.F32: np.float32,
+    gguf.GGMLQuantizationType.F64: np.float64,
+    gguf.GGMLQuantizationType.I8: np.int8,
+    gguf.GGMLQuantizationType.I16: np.int16,
+    gguf.GGMLQuantizationType.I32: np.int32,
+    gguf.GGMLQuantizationType.I64: np.int64,
+}
+
+
+def _fast_open_gguf_tensors(gguf_file: str | Path):
+    """Build ReaderTensor views via fast header scan + single memmap (avoids slow vocab parsing)."""
+    from .qwen4_metadata import read_gguf_header_fast
+
+    _, entries, _ = read_gguf_header_fast(gguf_file, include_tokenizer_arrays=False)
+    mm = np.memmap(str(gguf_file), mode="r")
+    tensors: list[gguf.ReaderTensor] = []
+    for ent in entries:
+        qtype = ent["tensor_type"]
+        dims_tuple = ent["shape"]
+        dims_arr = np.array(dims_tuple, dtype=np.uint64)
+        n_elems = 1
+        for d in dims_tuple:
+            n_elems *= int(d)
+        np_dims = tuple(reversed(dims_tuple))
+        block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+        n_bytes = n_elems * type_size // block_size
+        offs = int(ent["data_offset"])
+        raw_slice = mm[offs : offs + n_bytes]
+        item_type = _FAST_SCALAR_NP_DTYPES.get(qtype)
+        if item_type is not None:
+            view = raw_slice.view(dtype=item_type).reshape(np_dims)
+        else:
+            byte_dims = gguf.quant_shape_to_byte_shape(np_dims, qtype)
+            view = raw_slice.reshape(byte_dims)
+        tensors.append(
+            gguf.ReaderTensor(
+                name=ent["name"],
+                tensor_type=qtype,
+                shape=dims_arr,
+                n_elements=n_elems,
+                n_bytes=n_bytes,
+                data_offset=offs,
+                data=view,
+                field=None,  # type: ignore[arg-type]
+            )
+        )
+    return mm, tensors
+
+
+class _FastGGUFField:
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        self._value = value
+
+    def contents(self):
+        return self._value
+
+
+class FastGGUFReader:
+    """Drop-in fast subset of ``gguf.GGUFReader`` skipping slow vocab array decoding.
+
+    Exposes ``.fields``, ``.get_field(key)``, ``.tensors`` (``gguf.ReaderTensor`` views),
+    and ``.data`` (underlying ``np.memmap``). Takes ~2-10 ms on 128k+ vocab GGUFs where
+    ``gguf.GGUFReader`` spends ~10-15 s materializing every token/merge string.
+    """
+
+    def __init__(self, path: str | Path):
+        from .qwen4_metadata import read_gguf_header_fast
+
+        md, _, _ = read_gguf_header_fast(path, include_tokenizer_arrays=False)
+        mm, tensors = _fast_open_gguf_tensors(path)
+        self.data = mm
+        self.tensors = tensors
+        self.fields = {k: _FastGGUFField(v) for k, v in md.items() if not k.endswith(".__len__")}
+
+    def get_field(self, key: str):
+        return self.fields.get(key)
+
+
 def gguf_quant_weights_iterator_multi(
     gguf_files: list[str],
     gguf_to_hf_name_map: dict[str, str] | None = None,
@@ -296,11 +390,16 @@ def gguf_quant_weights_iterator_multi(
     afterwards).  When a mapping is provided, tensors not present in the map
     are skipped and names are translated accordingly.
     """
+    class _MMHolder:
+        def __init__(self, mm):
+            self.data = mm
+
     for gguf_file in gguf_files:
-        reader = gguf.GGUFReader(gguf_file)
+        mm, fast_tensors = _fast_open_gguf_tensors(gguf_file)
+        holder = _MMHolder(mm)
         try:
             for tensor in gguf_tensor_views(
-                reader.tensors, row_splits, row_concats=row_concats, col_splits=col_splits
+                fast_tensors, row_splits, row_concats=row_concats, col_splits=col_splits
             ):
                 if gguf_to_hf_name_map is not None:
                     if tensor.name not in gguf_to_hf_name_map:
@@ -328,30 +427,29 @@ def gguf_quant_weights_iterator_multi(
                 weight = tensor.data
                 if weight_type.name == "BF16" and weight.dtype == np.uint8:
                     weight = weight.view(np.uint16)
-                    if reader.byte_order == "S":
-                        weight = weight.byteswap()
-                    param = torch.tensor(weight).view(torch.bfloat16)
+                    param = torch.from_numpy(np.array(weight, copy=True)).view(torch.bfloat16)
                 else:
-                    param = torch.tensor(weight)
+                    param = torch.from_numpy(np.array(weight, copy=True))
                 nbytes = int(param.nbytes)
                 yield name, param
                 if evict_page_cache and nbytes >= (16 << 20):
-                    _evict_gguf_reader_pages(reader, gguf_file)
+                    _evict_gguf_reader_pages(holder, gguf_file)
         finally:
             if evict_page_cache:
-                _evict_gguf_reader_pages(reader, gguf_file)
-            del reader
+                _evict_gguf_reader_pages(holder, gguf_file)
+            del fast_tensors, holder, mm
 
 
 def get_gguf_unquantized_params(gguf_files: list[str]) -> list[str]:
-    return list(
-        {
-            tensor.name
-            for gguf_file in gguf_files
-            for tensor in gguf.GGUFReader(gguf_file).tensors
-            if tensor.tensor_type.name in SCALAR_GGUF_TYPES
-        }
-    )
+    from .qwen4_metadata import read_gguf_header_fast
+
+    out: set[str] = set()
+    for gguf_file in gguf_files:
+        _, tensors, _ = read_gguf_header_fast(gguf_file, include_tokenizer_arrays=False)
+        for t in tensors:
+            if t["tensor_type"].name in SCALAR_GGUF_TYPES:
+                out.add(t["name"])
+    return list(out)
     # for gguf_file in gguf_files:
     #     reader = gguf.GGUFReader(gguf_file)
     #     for tensor in reader.tensors:

@@ -72,6 +72,7 @@ _NANBEIGE_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 _LFM3_CAPS = ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 _HY4_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 _MUSE_GLIMMER_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
+_MISTRAL5_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 
 # Exact BF16 KV bytes/token (matching kaillm/cli.py:_estimate_kv_bytes)
 # Qwen4 (10 QSA layers w/ DFlash2 or no-MTP): 10 * (2*2*256*2 + 1*128*2*1.25) * 1.35 = 31,968 B/tok
@@ -93,6 +94,8 @@ _ARCH_KV_BPT_BF16: dict[str, int] = {
     "gemma4": 32_768,
     # Muse Glimmer 1.5 30B (3:1 SWA-2048 / full-attn iRoPE: 13 full layers, hkv=2, hd=128) * 1.35 = 17,971 B/tok.
     "muse-glimmer": 17_971,
+    # Mistral 5 Nano Preview 95B-A7B hybrid GDP + MLA/attention (~24.6 KiB/tok BF16 KV).
+    "nemochonk": 24_576,
 }
 
 _CONTEXT_LADDER: tuple[int, ...] = (
@@ -807,6 +810,24 @@ MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
         optimized_gpus=("RTX 3090", "RTX 5080", "RTX 5090", "RTX PRO 6000"),
     ),
 
+    # ---------------- Mistral 5 Nano Preview (95B-A7B MoE) ----------------
+    CheckpointEntry(
+        id="mistral5-nano-chimachima",
+        family_id="mistral5-nano",
+        family_name="Mistral 5 Nano",
+        family_description="95B MoE (7B active) · reasoning, coding & tool calling · 262k context · 48–96 GB GPUs",
+        variant_label="Chimachima kaiPTQ 29.5GB",
+        tier="chimachima",
+        architecture="nemochonk",
+        repo_id="kaitchup/NemoChonk-Nano-95B-A7B-Preview-chimachima-kaiPTQ",
+        primary_file="NemoChonk-Nano-95B-A7B-Preview-chimachima-29.5GB.gguf",
+        vram_weight_bytes=int(29.50 * _GB),
+        disk_bytes=int(29.50 * _GB),
+        native_context_len=262_144,
+        supported_capabilities=_MISTRAL5_CAPS,
+        optimized_gpus=("RTX PRO 6000",),
+    ),
+
     # ---------------- Hy4 Flash (No Chimachima -> promotes Dondon!) ----------------
     _hy4_dondon("Q3_K_XXS", 64.89),
     _hy4_dondon("Q2_K_M", 56.26),
@@ -839,6 +860,7 @@ FAMILY_DISPLAY_ORDER: tuple[str, ...] = (
     "qwen4-35b-a3b",
     "inkling-2-mini",
     "muse-glimmer-1.5-30b",
+    "mistral5-nano",
     "qwen3.8-27b",
     "daisyrose-27b",
     "hy4-flash",

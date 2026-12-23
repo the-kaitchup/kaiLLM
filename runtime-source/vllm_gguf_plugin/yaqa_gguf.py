@@ -228,9 +228,9 @@ def read_yaqa_profile(reader_or_path):
     original provenance. Profile presence must not depend on tensor count.
     """
     if isinstance(reader_or_path, (str, Path)):
-        import gguf
+        from .weight_utils import FastGGUFReader
 
-        reader_or_path = gguf.GGUFReader(str(reader_or_path))
+        reader_or_path = FastGGUFReader(str(reader_or_path))
     field = reader_or_path.fields.get(MANIFEST_KEY)
     if field is None:
         return None

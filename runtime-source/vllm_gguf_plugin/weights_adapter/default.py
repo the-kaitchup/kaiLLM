@@ -386,9 +386,14 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             return
         first_shard = self.load_spec.weights_source[0]
         try:
-            reader = gguf.GGUFReader(str(first_shard))
+            from ..weight_utils import FastGGUFReader
+
+            reader = FastGGUFReader(str(first_shard))
         except Exception:
-            return
+            try:
+                reader = gguf.GGUFReader(str(first_shard))
+            except Exception:
+                return
         arch_field = reader.get_field("general.architecture")
         arch = str(arch_field.contents()) if arch_field is not None else ""
 
