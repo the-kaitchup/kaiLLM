@@ -384,26 +384,58 @@ def discover_hf_gguf_candidates(
             low = Path(rel_path).name.lower()
             if low == "config.json":
                 cfg_dirs.add(parent)
-            elif low.endswith(".safetensors"):
+            elif low.endswith(".safetensors") and not low.startswith("cal_trace"):
                 sf_dirs.setdefault(parent, []).append((rel_path, sz))
         humming_dirs = sorted(d for d in sf_dirs if d in cfg_dirs)
         if not humming_dirs:
+            # EXL3 repos on Hugging Face (e.g. turboderp/*-exl3) often store quantizations on bpw branches
+            # rather than `main`; surface available branches cleanly in the error message.
+            branch_hint = ""
+            if files is None:
+                try:
+                    refs_url = f"https://huggingface.co/api/models/{repo_id}/refs"
+                    req = urllib.request.Request(refs_url, headers=_hf_headers())
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        refs = json.loads(resp.read().decode("utf-8"))
+                    branches = [b["name"] for b in refs.get("branches", []) if b.get("name") != revision]
+                    if branches:
+                        branch_hint = f" Available branches (pass --revision <branch>): {', '.join(branches[:8])}."
+                except Exception:
+                    pass
             raise ValueError(
-                f"No .gguf or Humming safetensors checkpoints found in Hugging Face repo '{repo_id}' (revision '{revision}')."
+                f"No .gguf, EXL3, or Humming safetensors checkpoints found in Hugging Face repo '{repo_id}' (revision '{revision}').{branch_hint}"
             )
         repo_short = repo_id.split("/")[-1]
+        is_exl3_repo = "exl3" in f"{repo_id} {revision}".lower()
+        if not is_exl3_repo and files is None and humming_dirs:
+            try:
+                sub0 = humming_dirs[0]
+                cfg_rel = f"{sub0}/config.json" if sub0 else "config.json"
+                cfg_url = _hf_resolve_url(repo_id, cfg_rel, revision=revision)
+                req = urllib.request.Request(cfg_url, headers=_hf_headers())
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    cfg_probe = json.loads(resp.read().decode("utf-8"))
+                qcfg_probe = cfg_probe.get("quantization_config") or {}
+                if str(qcfg_probe.get("quant_method") or "").lower() == "exl3" or "exl3_dense" in qcfg_probe:
+                    is_exl3_repo = True
+            except Exception:
+                pass
+        fmt_label = "EXL3 safetensors" if is_exl3_repo else "Humming safetensors"
         h_evals: list[FitEvaluation] = []
         for sub in humming_dirs:
             arch, tier, native_ctx, caps = _infer_custom_arch_and_tier(repo_id, sub or repo_short)
+            if is_exl3_repo:
+                tier = "public"
             total_disk = sum(sz for _, sz in sf_dirs[sub])
             engram_disk = sum(sz for p, sz in sf_dirs[sub] if "engram" in Path(p).name.lower())
             # Qwen4 Humming checkpoints (e.g. Dokidoki) offload engram-*.safetensors to host RAM.
             if engram_disk > 0:
                 host_engram = engram_disk
             else:
-                host_engram = int(11.5 * _GB) if (arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
+                host_engram = int(11.5 * _GB) if (not is_exl3_repo and arch == "qwen4exp" and total_disk >= 24 * _GB) else 0
             vram_bytes = max(int(1.0 * _GB), total_disk - host_engram)
-            label = f"{sub} (Humming safetensors)" if sub else f"{repo_short} (Humming safetensors)"
+            rev_suffix = f" @{revision}" if (is_exl3_repo and revision != "main") else ""
+            label = f"{sub}{rev_suffix} ({fmt_label})" if sub else f"{repo_short}{rev_suffix} ({fmt_label})"
             comp_df = (
                 CompanionFile(
                     repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
@@ -411,20 +443,21 @@ def discover_hf_gguf_candidates(
                     size_bytes=int(0.45 * _GB),
                     role="dflash_repo",
                 )
-                if arch == "qwen4exp" and "35b" in f"{repo_id} {sub}".lower()
+                if (not is_exl3_repo and arch == "qwen4exp" and "35b" in f"{repo_id} {sub}".lower())
                 else None
             )
             entry = CheckpointEntry(
-                id=f"custom-{_slugify_custom(repo_id)}-{_slugify_custom(sub or 'root')}",
+                id=f"custom-{_slugify_custom(repo_id)}-{_slugify_custom(sub or revision or 'root')}",
                 family_id=f"custom-{_slugify_custom(repo_id)}",
                 family_name=repo_short,
-                family_description=f"Custom Hugging Face Humming repo ({repo_id})",
+                family_description=f"Custom Hugging Face {'EXL3' if is_exl3_repo else 'Humming'} repo ({repo_id})",
                 variant_label=label,
                 tier=tier,
                 architecture=arch,
                 repo_id=repo_id,
                 primary_file=sub or ".",
                 is_directory=True,
+                revision=revision,
                 vram_weight_bytes=vram_bytes,
                 host_engram_bytes=host_engram,
                 disk_bytes=total_disk,
@@ -560,6 +593,7 @@ def discover_hf_gguf_candidates(
             repo_id=repo_id,
             primary_file=primary,
             extra_files=extras,
+            revision=revision,
             vram_weight_bytes=vram_bytes,
             host_engram_bytes=host_engram,
             disk_bytes=total_disk + (ple_comp.size_bytes if ple_comp is not None else 0),
@@ -766,17 +800,28 @@ def download_checkpoint_bundle(
         model_dir.mkdir(parents=True, exist_ok=True)
         if entry.is_directory:
             files = (
-                _list_hf_repo_files(entry.repo_id)
+                _list_hf_repo_files(entry.repo_id, revision=entry.revision)
                 if entry.primary_file in ("", ".")
-                else _list_hf_subdir_files(entry.repo_id, entry.primary_file)
+                else _list_hf_subdir_files(entry.repo_id, entry.primary_file, revision=entry.revision)
             )
             for rel_path, sz in files:
+                if Path(rel_path).name.lower().startswith("cal_trace"):
+                    continue
                 dest = model_dir / rel_path
-                download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, expected_size=sz, label=Path(rel_path).name)
+                download_file_resumable(
+                    _hf_resolve_url(entry.repo_id, rel_path, revision=entry.revision),
+                    dest,
+                    expected_size=sz,
+                    label=Path(rel_path).name,
+                )
         else:
             for rel_path in (entry.primary_file, *entry.extra_files):
                 dest = model_dir / Path(rel_path).name
-                download_file_resumable(_hf_resolve_url(entry.repo_id, rel_path), dest, label=Path(rel_path).name)
+                download_file_resumable(
+                    _hf_resolve_url(entry.repo_id, rel_path, revision=entry.revision),
+                    dest,
+                    label=Path(rel_path).name,
+                )
 
     if entry.companion_ple is not None and local_ple is not None:
         download_file_resumable(

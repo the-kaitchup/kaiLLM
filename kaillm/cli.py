@@ -616,7 +616,8 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
     except (OSError, ValueError):
         return None, None
     qcfg = cfg.get("quantization_config") or {}
-    if qcfg.get("quant_method") != "humming":
+    qm = str(qcfg.get("quant_method") or "").lower()
+    if qm not in ("humming", "exl3") and "exl3_dense" not in qcfg:
         return None, None
 
     tc = cfg.get("text_config") or cfg
@@ -630,8 +631,13 @@ def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tup
         arch = model_type or "humming"
 
     n_layers = int(tc.get("num_hidden_layers", 0) or 0)
-    hkv = int(tc.get("num_key_value_heads", 0) or 0)
+    hkv = int(tc.get("num_key_value_heads", 0) or tc.get("num_attention_heads", 0) or 0)
     hd = int(tc.get("head_dim", 0) or 0)
+    if hd <= 0:
+        n_heads = int(tc.get("num_attention_heads", 0) or 0)
+        h_size = int(tc.get("hidden_size", 0) or 0)
+        if n_heads > 0 and h_size > 0:
+            hd = h_size // n_heads
     if n_layers <= 0 or hkv <= 0 or hd <= 0:
         return None, arch
 

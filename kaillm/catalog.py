@@ -137,9 +137,10 @@ class CheckpointEntry:
     tier: str  # "chimachima" | "dondon" | "public"
     architecture: str
     repo_id: str
-    primary_file: str  # Primary GGUF filename or repo subdir for Humming safetensors
+    primary_file: str  # Primary GGUF filename or repo subdir for Humming/EXL3 safetensors
     extra_files: tuple[str, ...] = ()  # Additional shards in repo_id (e.g. shard 2)
-    is_directory: bool = False  # True for Humming safetensors directories
+    is_directory: bool = False  # True for Humming/EXL3 safetensors directories
+    revision: str = "main"  # Hugging Face branch/tag/commit revision
     vram_weight_bytes: int = 0
     host_engram_bytes: int = 0
     disk_bytes: int = 0

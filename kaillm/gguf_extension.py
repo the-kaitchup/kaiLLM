@@ -619,6 +619,28 @@ def prebuild_mma(*, payload=None, log=None, capability=None, out=print):
                 record(f"GGUF MMA kernels ({arch_label}): cached ({Path(lib_path).name}, {secs:.1f}s).")
             else:
                 record(f"GGUF MMA kernels ({arch_label}): prebuilt in {secs:.0f}s ({lib_path}).")
+            # Also prebuild the lightweight native EXL3 CUDA kernel (~3-4s) so first EXL3 launch is instant.
+            exl3_src = plugin_directory(payload) / "native" / "kernels" / "exl3_cuda.cu"
+            if exl3_src.is_file():
+                exl3_done = subprocess.run(
+                    [sys.executable, "-I", "-c", PREBUILD_MMA_WORKER, str(payload), str(exl3_src), "kaillm-exl3-cuda-v1", "kaillm_exl3_cuda", arch_arg],
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=600,
+                )
+                if exl3_done.returncode == 0:
+                    exl3_lines = [ln.strip() for ln in exl3_done.stdout.splitlines() if ln.strip()]
+                    if exl3_lines:
+                        exl3_rep = json.loads(exl3_lines[-1])
+                        exl3_secs = float(exl3_rep.get("seconds", 0.0))
+                        exl3_cached = exl3_rep.get("cached") if "cached" in exl3_rep else (exl3_secs < 2.0)
+                        if exl3_cached:
+                            record(f"EXL3 CUDA kernels ({arch_label}): cached ({Path(exl3_rep.get('library', '')).name}, {exl3_secs:.1f}s).")
+                        else:
+                            record(f"EXL3 CUDA kernels ({arch_label}): prebuilt in {exl3_secs:.0f}s.")
         return 0
     except (BuildError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         record(

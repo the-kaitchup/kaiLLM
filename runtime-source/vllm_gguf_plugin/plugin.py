@@ -65,6 +65,17 @@ def _patch_engine_args() -> None:
 
     @wraps(original_create_model_config)
     def create_model_config(self, *args, **kwargs):
+        if not _is_gguf_reference(self.model) and self.model:
+            try:
+                from .exl3.format import is_exl3_dir
+
+                if is_exl3_dir(self.model):
+                    if self.quantization in (None, "exl3"):
+                        self.quantization = "exl3"
+                    if self.load_format in ("auto", "exl3"):
+                        self.load_format = "exl3"
+            except Exception:
+                pass
         if _is_gguf_reference(self.model):
             gguf_model = self.model
             metadata_path = None
@@ -594,6 +605,21 @@ def _patch_pp_empty_uniform_kv_groups() -> None:
     planning._kaillm_pp_uniform_kv_patched = True
 
 
+def _register_exl3_support() -> None:
+    """Register native EXL3 (ExLlamaV3 / QTIP trellis) quantization config and loader."""
+    try:
+        from .exl3.loader import EXL3ModelLoader
+        from .exl3.quant_config import EXL3Config
+
+        register_quantization_config("exl3")(EXL3Config)
+        if "exl3" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(
+            get_model_loader(LoadConfig(load_format="exl3")), EXL3ModelLoader
+        ):
+            register_model_loader("exl3")(EXL3ModelLoader)
+    except Exception:
+        pass
+
+
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
     from .deepseek41_registration import register_deepseek41
@@ -608,6 +634,7 @@ def register() -> None:
     register_inkling()
     register_nanbeige()
     register_quantization_config("gguf")(GGUFConfig)
+    _register_exl3_support()
     _register_omni_diffusion_quantization()
 
     if "gguf" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(

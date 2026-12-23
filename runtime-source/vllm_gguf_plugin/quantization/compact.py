@@ -547,7 +547,17 @@ class PackedGGUFLinear(torch.nn.Module):
             from .. import ops as _ops
 
             _deq_min_m = int(os.getenv("KAILLM_COMPACT_DEQUANT_MIN_M", "256"))
-            _mmvq_max_m = 2 if (self.shape[0] > 5120 and inputs.dtype == torch.bfloat16) else 4
+            _mmvq_env = os.getenv("KAILLM_COMPACT_MMVQ_MAX_M")
+            if _mmvq_env is not None and _mmvq_env.isdigit():
+                _mmvq_max_m = int(_mmvq_env)
+            else:
+                _dev_cap = torch.cuda.get_device_capability(x.device)
+                # Multi-vector dp4a MMVQ (mul_mat_vec_q_multi NVECS=2,4,8) loads quantized weights
+                # once for M<=8 and closes the B=2..8 decode gap on sm_75/sm_80/sm_86/sm_89/sm_90.
+                if _dev_cap < (10, 0):
+                    _mmvq_max_m = 8
+                else:
+                    _mmvq_max_m = 2 if (self.shape[0] > 5120 and inputs.dtype == torch.bfloat16) else 4
             if rows <= _mmvq_max_m and _ops._cuda_kernel_available("ggml_mul_mat_vec_a8", self.weight_type):
                 y = _ops.ggml_mul_mat_vec_a8(self.weight, inputs, self.weight_type, self.shape[0])
                 if y.dtype != output_dtype:

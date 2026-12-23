@@ -80,8 +80,23 @@ def resolve_model(reference, *, filename=None, revision="main", dry_run=False):
     from huggingface_hub import hf_hub_download, list_repo_files
 
     if filename is None:
-        files = [name for name in list_repo_files(repository, revision=revision)
-                 if name.lower().endswith(".gguf")]
+        all_files = list_repo_files(repository, revision=revision)
+        files = [name for name in all_files if name.lower().endswith(".gguf")]
+        if not files:
+            has_cfg = "config.json" in all_files
+            has_sf = any(
+                name.lower().endswith(".safetensors")
+                and not Path(name).name.lower().startswith("cal_trace")
+                for name in all_files
+            )
+            if has_cfg and has_sf:
+                from huggingface_hub import snapshot_download
+
+                return snapshot_download(
+                    repo_id=repository,
+                    revision=revision,
+                    ignore_patterns=["cal_trace*"],
+                )
         if len(files) != 1:
             raise ValueError("This repository needs an explicit GGUF filename: "
                              "kaillm serve owner/repository:filename.gguf")

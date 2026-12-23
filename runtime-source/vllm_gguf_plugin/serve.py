@@ -236,6 +236,10 @@ _STD_TOOL_PARSERS = {
     "lfm2": "lfm2",
     "gpt-oss": "openai",
     "gptoss": "openai",
+    "granite": "granite",
+    "cohere2": "cohere_command3",
+    "command-r": "cohere_command3",
+    "internlm2": "internlm",
 }
 _STD_REASONING_PARSERS = {
     "qwen3": "qwen3",
@@ -674,6 +678,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             draft_sizes = {c for c in range(1, min(max_num_seqs, 8) + 1)}
             if tokens >= 8:
                 captures = sorted(draft_sizes | exact_verify | {rows})
+            elif tokens == 0:
+                # Non-speculative decode-only graphs: exact 1..8 plus geometric steps above 8
+                # cuts cold-start CUDA graph capture count ~2x without hurting B=1..64 throughput.
+                geom_above_8 = {c for c in (12, 16, 24, 32, 48, 64, 96, 128, 192, 256) if c <= rows}
+                captures = sorted(
+                    {c for c in range(1, min(rows, 8) + 1)}
+                    | geom_above_8
+                    | {rows}
+                )
             else:
                 captures = sorted(
                     {c for c in range(1, min(rows, 8) + 1)}
@@ -748,13 +761,15 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         print(f"kaiLLM: {act_quant_info['fallback_reason']}", file=sys.stderr)
     effective_model = act_quant_info["model_override"] or args.model
     is_humming = family.get("format") == "humming" or bool(family.get("humming"))
-    format_flags = (
-        ("--quantization", "humming", "--load-format", "auto")
-        if is_humming
-        else ("--quantization", "gguf", "--load-format", "gguf")
-    )
-    humming_extra_flags = []
+    is_exl3 = family.get("format") == "exl3" or bool(family.get("exl3"))
     if is_humming:
+        format_flags = ("--quantization", "humming", "--load-format", "auto")
+    elif is_exl3:
+        format_flags = ("--quantization", "exl3", "--load-format", "exl3")
+    else:
+        format_flags = ("--quantization", "gguf", "--load-format", "gguf")
+    humming_extra_flags = []
+    if is_humming or is_exl3:
         if family.get("language_model_only") and "--language-model-only" not in overrides:
             humming_extra_flags.append("--language-model-only")
         if family.get("has_engram") and "--engram-config" not in overrides:

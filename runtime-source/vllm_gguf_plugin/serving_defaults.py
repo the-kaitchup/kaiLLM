@@ -157,6 +157,11 @@ def inspect(model):
         humming_family = inspect_humming_dir(path)
         if humming_family is not None:
             return humming_family
+        from .exl3.format import inspect_exl3_dir
+
+        exl3_family = inspect_exl3_dir(path)
+        if exl3_family is not None:
+            return exl3_family
         return result
     if not path.is_file():
         return result
