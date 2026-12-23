@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 
@@ -46,6 +47,50 @@ class MuseGlimmerCPUPinnedBF16Embedding(CPUPinnedBF16Embedding):
 def _glimmer_cpu_embed_enabled() -> bool:
     raw = os.environ.get("KAILLM_GLIMMER_CPU_EMBED", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
+
+
+_COMPACT_AUTO_VRAM_BYTES = 18 * (1024 ** 3)
+
+
+def _muse_glimmer_compact_gguf() -> bool:
+    """Select compact GGUF vs Humming backend for Muse-Glimmer.
+
+    Explicit `VLLM_GGUF_BACKEND=compact|humming` always wins. When unset or
+    `auto`, GPUs with <= 18 GiB VRAM (e.g. RTX 5060 Ti / 5070 Ti / 5080 16 GB)
+    default to `compact` to avoid Humming's lm_head/attention repack peak
+    (~0.7-1.1 GiB extra VRAM that causes load-time OOM on 16 GB cards), while
+    >= 24 GiB GPUs keep `humming`.
+    """
+    requested = os.getenv("VLLM_GGUF_BACKEND", "").strip().lower()
+    if requested == "compact":
+        return True
+    if requested == "humming":
+        return False
+    if torch.cuda.is_available():
+        try:
+            total_bytes = int(
+                torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+            )
+            if total_bytes <= _COMPACT_AUTO_VRAM_BYTES:
+                logger.info(
+                    "Muse-Glimmer: GPU has %.2f GiB VRAM (<= 18 GiB); auto-selecting "
+                    "compact GGUF backend to avoid Humming repack OOM "
+                    "(set VLLM_GGUF_BACKEND=humming to override).",
+                    total_bytes / (1024 ** 3),
+                )
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_unscaled_rope(rope_parameters) -> bool:
+    if not isinstance(rope_parameters, dict):
+        return True
+    rope_type = str(rope_parameters.get("rope_type") or rope_parameters.get("type") or "default").lower()
+    if rope_type != "default":
+        return False
+    return rope_parameters.get("factor") in (None, 1, 1.0)
 
 # Only the 4 per-layer sandwich norms are centered (+1 baked into GGUF at conversion time).
 # Final `model.norm.weight` (`output_norm.weight`) is a standard uncentered RMSNorm!
@@ -173,14 +218,13 @@ class MuseGlimmerGGUFAdapter(BaseGGUFWeightsAdapter):
         if "token_embd.weight" in tensors and "model.embed_tokens" not in unquantized:
             unquantized.append("model.embed_tokens")
         self._hidden_size = int(config.hidden_size)
+        self._max_model_len = getattr(model_config, "max_model_len", None)
         self._cpu_pinned_bf16_embed = bool(
             _glimmer_cpu_embed_enabled()
             and not config.tie_word_embeddings
             and "token_embd.weight" in tensors
         )
-        compact_override = (
-            True if os.getenv("VLLM_GGUF_BACKEND") == "compact" else False
-        )
+        compact_override = _muse_glimmer_compact_gguf()
         self.load_spec = GGUFLoadSpec(
             [str(p) for p in paths],
             unquantized,
@@ -213,7 +257,15 @@ class MuseGlimmerGGUFAdapter(BaseGGUFWeightsAdapter):
                     num_emb, emb_dim, embed_norm=embed_norm
                 )
                 inner.embed_tokens = cpu_emb
+                # Release storage of the replaced embedding immediately rather
+                # than waiting for GC (avoids a ~2.5 GiB load-time VRAM spike on
+                # 16 GB GPUs while leaving reused `embed_norm` untouched).
+                for param in existing.parameters(recurse=False):
+                    param.data = param.data.new_empty(0)
+                for buf in existing.buffers(recurse=False):
+                    buf.data = buf.data.new_empty(0)
                 del existing
+                gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 logger.info(
@@ -237,9 +289,17 @@ class MuseGlimmerGGUFAdapter(BaseGGUFWeightsAdapter):
                 ref_param = next(module.parameters(), None)
                 device = ref_param.device if ref_param is not None else None
                 dtype = ref_param.dtype if ref_param is not None else torch.bfloat16
+                max_pos = int(cfg.max_position_embeddings)
+                target_max_len = getattr(self, "_max_model_len", None)
+                if (
+                    isinstance(target_max_len, int)
+                    and 0 < target_max_len < max_pos
+                    and _is_unscaled_rope(getattr(cfg, "rope_parameters", None))
+                ):
+                    max_pos = target_max_len
                 new_rope = get_rope(
                     module.head_dim,
-                    max_position=cfg.max_position_embeddings,
+                    max_position=max_pos,
                     rope_parameters=cfg.rope_parameters,
                     is_neox_style=False,
                 )

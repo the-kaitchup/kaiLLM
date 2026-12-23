@@ -184,9 +184,11 @@ def inspect(model):
         result["itq"] = any(name.startswith("itq.table.") for name in names) or ("yaqa.manifest" in metadata)
         result["enable_prefix_caching"] = True
         result["max_num_batched_tokens"] = 8192
+        requested_backend = os.getenv("VLLM_GGUF_BACKEND", "").strip().lower()
         result["environment"] = {
             **QWEN35_ENVIRONMENT,
-            "VLLM_GGUF_BACKEND": os.getenv("VLLM_GGUF_BACKEND", "humming"),
+            "VLLM_GGUF_BACKEND": requested_backend or "auto",
+            "KAILLM_KV_GROUPS": os.getenv("KAILLM_KV_GROUPS", "auto"),
         }
         full = os.getenv("KAILLM_MUSE_GLIMMER_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
         result["cudagraph_mode"] = "FULL" if full else os.getenv("KAILLM_MUSE_GLIMMER_CUDAGRAPH_MODE", "FULL_DECODE_ONLY")
