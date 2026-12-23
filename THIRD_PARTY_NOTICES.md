@@ -9,6 +9,17 @@ components retain their existing copyright and license terms.
   arithmetic portions use this work. License texts are in `vendor/licenses`.
 - **Humming kernels and tabulate:** their original licenses are retained under
   `runtime-source/third-party`, and with the runtime distribution.
+- **ExLlamaV3 (format & codebook specification):** MIT
+  ([`turboderp/exllamav3`](https://github.com/turboderp/exllamav3)). kaiLLM's
+  native EXL3 loader and self-contained CUDA kernels (`exl3_cuda.cu`) are
+  clean-room implementations compatible with the ExLlamaV3 trellis checkpoint
+  format, bitshift packing layout, and procedural codebooks (`3inst`, `mcg`,
+  `mul1`). `exllamav3` is not bundled or imported at runtime.
+- **QTIP (algorithmic foundation):** Cornell RelaxML
+  ([`Cornell-RelaxML/qtip`](https://github.com/Cornell-RelaxML/qtip); Tseng et
+  al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*).
+  Provides the trellis-coded quantization and 128-point Sylvester Hadamard
+  incoherence formulation underlying EXL3 checkpoints.
 - **PyTorch, Triton, NVIDIA CUDA and other installed dependencies:** their own
   licenses apply. The installer retrieves pinned upstream distributions.
 - **GNU C/C++ runtime libraries:** their original notices are retained with the

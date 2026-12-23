@@ -61,11 +61,233 @@ def _ensure_transformers_gguf_available() -> None:
             pass
 
 
+def _build_bpe_tokenizer_from_gguf(metadata: dict, ctx_len: int) -> tuple[dict, dict, dict]:
+    """Synthesize HuggingFace PreTrainedTokenizerFast JSONs + generation_config from GGUF BPE metadata."""
+    from .glm4_metadata import GLM4_PRETOKENIZER
+
+    tokens = metadata.get("tokenizer.ggml.tokens") or []
+    types = metadata.get("tokenizer.ggml.token_type") or [1] * len(tokens)
+    merges_raw = metadata.get("tokenizer.ggml.merges") or []
+    added = [
+        {
+            "id": i,
+            "content": token,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": int(token_type) == 3,
+        }
+        for i, (token, token_type) in enumerate(zip(tokens, types))
+        if int(token_type) in (3, 4)
+    ]
+    bytelevel = {
+        "type": "ByteLevel",
+        "add_prefix_space": False,
+        "trim_offsets": False,
+        "use_regex": False,
+    }
+    merges = []
+    for m in merges_raw:
+        if isinstance(m, str) and " " in m:
+            left, right = m.split(" ", 1)
+            merges.append([left, right])
+
+    tokenizer = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": GLM4_PRETOKENIZER},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                bytelevel,
+            ],
+        },
+        "post_processor": bytelevel,
+        "decoder": bytelevel,
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": "",
+            "end_of_word_suffix": "",
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": False,
+            "vocab": {token: i for i, token in enumerate(tokens)},
+            "merges": merges,
+        },
+    }
+    tokenizer_config: dict = {
+        "tokenizer_class": "PreTrainedTokenizerFast",
+        "model_max_length": int(ctx_len),
+        "clean_up_tokenization_spaces": False,
+        "add_bos_token": bool(metadata.get("tokenizer.ggml.add_bos_token", False)),
+        "add_eos_token": bool(metadata.get("tokenizer.ggml.add_eos_token", False)),
+        "added_tokens_decoder": {
+            str(tok["id"]): {k: v for k, v in tok.items() if k != "id"}
+            for tok in added
+        },
+        "additional_special_tokens": [tok["content"] for tok in added if tok["special"]],
+    }
+    gen_config: dict = {}
+    for role, key in (("bos", "bos"), ("eos", "eos"), ("pad", "padding")):
+        token_id = metadata.get(f"tokenizer.ggml.{key}_token_id")
+        if token_id is not None:
+            tid = int(token_id)
+            gen_config[f"{role}_token_id"] = tid
+            if 0 <= tid < len(tokens):
+                tokenizer_config[f"{role}_token"] = tokens[tid]
+    if template := metadata.get("tokenizer.chat_template"):
+        tokenizer_config["chat_template"] = template
+    return tokenizer, tokenizer_config, gen_config
+
+
+def _synthesize_fallback_gguf_config(p: Path) -> tuple[dict, dict, dict, dict] | None:
+    """Synthesize HF config + BPE tokenizer for standard GGUF architectures unsupported by transformers' gguf_file loader."""
+    import gguf as _gguf
+    from .qwen35_metadata import read_gguf_metadata, resolve_gguf_shards
+
+    paths = resolve_gguf_shards(p)
+    readers = [_gguf.GGUFReader(shard) for shard in paths]
+    md = read_gguf_metadata(readers[0])
+    arch = str(md.get("general.architecture") or "").lower()
+    if arch not in ("granite", "cohere2", "deepseek2"):
+        return None
+    tensor_names: set[str] = set()
+    for r in readers:
+        for t in r.tensors:
+            tensor_names.add(t.name)
+
+    def _g(suffix: str, default=None):
+        return md.get(f"{arch}.{suffix}", default)
+
+    tokens = md.get("tokenizer.ggml.tokens") or []
+    vocab_size = int(_g("vocab_size") or len(tokens) or 0)
+    hidden = int(_g("embedding_length"))
+    inter = int(_g("feed_forward_length"))
+    n_layers = int(_g("block_count"))
+    n_heads = int(_g("attention.head_count"))
+    n_kv = int(_g("attention.head_count_kv") or n_heads)
+    ctx_len = int(_g("context_length") or 32768)
+    rope_theta = float(_g("rope.freq_base") or 10000.0)
+    tie = "output.weight" not in tensor_names
+    bos_id = md.get("tokenizer.ggml.bos_token_id")
+    eos_id = md.get("tokenizer.ggml.eos_token_id")
+    pad_id = md.get("tokenizer.ggml.padding_token_id")
+
+    common: dict = {
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": n_kv,
+        "max_position_embeddings": ctx_len,
+        "rope_theta": rope_theta,
+        "vocab_size": vocab_size,
+        "hidden_act": "silu",
+        "tie_word_embeddings": tie,
+        "use_cache": True,
+        "torch_dtype": "bfloat16",
+    }
+    if bos_id is not None:
+        common["bos_token_id"] = int(bos_id)
+    if eos_id is not None:
+        common["eos_token_id"] = int(eos_id)
+    if pad_id is not None:
+        common["pad_token_id"] = int(pad_id)
+
+    if arch == "granite":
+        cfg_dict = {
+            **common,
+            "architectures": ["GraniteForCausalLM"],
+            "model_type": "granite",
+            "rms_norm_eps": float(_g("attention.layer_norm_rms_epsilon") or 1e-5),
+            "attention_multiplier": float(_g("attention.scale") or (1.0 / (hidden // n_heads) ** 0.5)),
+            "embedding_multiplier": float(_g("embedding_scale") or 1.0),
+            "logits_scaling": float(_g("logit_scale") or 1.0),
+            "residual_multiplier": float(_g("residual_scale") or 1.0),
+            "attention_bias": any(n.endswith(".attn_q.bias") for n in tensor_names),
+            "mlp_bias": False,
+        }
+    elif arch == "cohere2":
+        cfg_dict = {
+            **common,
+            "architectures": ["Cohere2ForCausalLM"],
+            "model_type": "cohere2",
+            "layer_norm_eps": float(_g("attention.layer_norm_epsilon") or 1e-5),
+            "logit_scale": float(_g("logit_scale") or 0.25),
+            "sliding_window": int(_g("attention.sliding_window") or 4096),
+            "sliding_window_pattern": 4,
+            "use_qk_norm": any(n.endswith(".attn_q_norm.weight") for n in tensor_names),
+            "attention_bias": any(n.endswith(".attn_q.bias") for n in tensor_names),
+        }
+    else:  # deepseek2
+        k_len = int(_g("attention.key_length") or 192)
+        v_len = int(_g("attention.value_length") or 128)
+        rope_dim = int(_g("rope.dimension_count") or 64)
+        nope_dim = max(0, k_len - rope_dim)
+        q_lora = _g("attention.q_lora_rank")
+        kv_lora = int(_g("attention.kv_lora_rank") or 512)
+        cfg_dict = {
+            **common,
+            "architectures": ["DeepseekV2ForCausalLM"],
+            "model_type": "deepseek_v2",
+            "rms_norm_eps": float(_g("attention.layer_norm_rms_epsilon") or 1e-6),
+            "kv_lora_rank": kv_lora,
+            "q_lora_rank": int(q_lora) if q_lora is not None else None,
+            "qk_nope_head_dim": nope_dim,
+            "qk_rope_head_dim": rope_dim,
+            "v_head_dim": v_len,
+            "n_routed_experts": int(_g("expert_count") or 64),
+            "n_shared_experts": int(_g("expert_shared_count") or 2),
+            "num_experts_per_tok": int(_g("expert_used_count") or 6),
+            "moe_intermediate_size": int(_g("expert_feed_forward_length") or 1408),
+            "first_k_dense_replace": int(_g("leading_dense_block_count") or 1),
+            "routed_scaling_factor": float(_g("expert_weights_scale") or 1.0),
+            "scoring_func": "softmax",
+            "topk_method": "greedy",
+            "n_group": 1,
+            "topk_group": 1,
+            "norm_topk_prob": False,
+            "attention_bias": False,
+        }
+        scale_type = str(_g("rope.scaling.type") or "").lower()
+        if scale_type == "yarn":
+            cfg_dict["rope_parameters"] = {
+                "rope_type": "yarn",
+                "rope_theta": rope_theta,
+                "factor": float(_g("rope.scaling.factor") or 40.0),
+                "original_max_position_embeddings": int(_g("rope.scaling.original_context_length") or 4096),
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "mscale": 0.707,
+                "mscale_all_dim": 0.707,
+            }
+        else:
+            cfg_dict["rope_parameters"] = {
+                "rope_type": "default",
+                "rope_theta": rope_theta,
+            }
+
+    tok_json, tok_cfg, gen_cfg = _build_bpe_tokenizer_from_gguf(md, ctx_len)
+    return cfg_dict, tok_json, tok_cfg, gen_cfg
+
+
 def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     """Materialize cached HF config + tokenizer directly from a standard standalone GGUF file.
 
     Enables one-click serving of standard GGUF architectures (Llama, Qwen2/3, Gemma2/3/4,
-    Mistral, Phi3, DeepSeek2, etc.) even when only the `.gguf` file was downloaded (no adjacent config.json).
+    Mistral, Phi3, Granite, Cohere2, DeepSeek2, etc.) even when only the `.gguf` file was
+    downloaded (no adjacent config.json).
     """
     import hashlib
     import json
@@ -77,40 +299,56 @@ def prepare_generic_gguf_metadata(model: str | Path) -> str | None:
     if not p.is_file() or (p.parent / "config.json").is_file():
         return None
     _ensure_transformers_gguf_available()
-    fingerprint = repr(("generic-gguf-v3", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
+    fingerprint = repr(("generic-gguf-v5", str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns))
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     destination = root / "vllm-gguf-generic" / key
     if (destination / "complete.json").is_file():
         return str(destination)
+
+    cfg = None
+    fallback = None
     try:
         from transformers import AutoConfig, AutoTokenizer
 
         cfg = AutoConfig.from_pretrained(str(p.parent), gguf_file=p.name)
     except Exception:
-        return None
-    if not getattr(cfg, "architectures", None):
-        mt = getattr(cfg, "model_type", None)
-        if mt and mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
-            cfg.architectures = [MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[mt]]
-    try:
-        cfg = maybe_patch_hf_config_from_gguf(str(p), cfg)
-    except Exception:
-        pass
+        fallback = _synthesize_fallback_gguf_config(p)
+        if fallback is None:
+            return None
+
+    if cfg is not None:
+        if not getattr(cfg, "architectures", None):
+            mt = getattr(cfg, "model_type", None)
+            if mt and mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
+                cfg.architectures = [MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[mt]]
+        try:
+            cfg = maybe_patch_hf_config_from_gguf(str(p), cfg)
+        except Exception:
+            pass
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(destination) + ".lock"):
         if (destination / "complete.json").is_file():
             return str(destination)
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             tmp_path = Path(tmp)
-            cfg.save_pretrained(str(tmp_path))
-            try:
-                tok = AutoTokenizer.from_pretrained(str(p.parent), gguf_file=p.name)
-                tok.save_pretrained(str(tmp_path))
-            except Exception:
-                pass
+            if cfg is not None:
+                cfg.save_pretrained(str(tmp_path))
+                try:
+                    tok = AutoTokenizer.from_pretrained(str(p.parent), gguf_file=p.name)
+                    tok.save_pretrained(str(tmp_path))
+                except Exception:
+                    pass
+            else:
+                cfg_dict, tok_json, tok_cfg, gen_cfg = fallback
+                (tmp_path / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+                (tmp_path / "tokenizer.json").write_text(json.dumps(tok_json), encoding="utf-8")
+                (tmp_path / "tokenizer_config.json").write_text(json.dumps(tok_cfg, indent=2), encoding="utf-8")
+                if gen_cfg:
+                    (tmp_path / "generation_config.json").write_text(json.dumps(gen_cfg, indent=2), encoding="utf-8")
             (tmp_path / "complete.json").write_text(
-                json.dumps({"source": str(p.resolve()), "version": 2}),
+                json.dumps({"source": str(p.resolve()), "version": 4}),
                 encoding="utf-8",
             )
             tmp_path.rename(destination)

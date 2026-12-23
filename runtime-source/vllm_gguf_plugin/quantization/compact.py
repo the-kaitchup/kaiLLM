@@ -548,18 +548,30 @@ class PackedGGUFLinear(torch.nn.Module):
 
             _deq_min_m = int(os.getenv("KAILLM_COMPACT_DEQUANT_MIN_M", "256"))
             _mmvq_env = os.getenv("KAILLM_COMPACT_MMVQ_MAX_M")
+            _dev_cap = torch.cuda.get_device_capability(x.device)
             if _mmvq_env is not None and _mmvq_env.isdigit():
                 _mmvq_max_m = int(_mmvq_env)
+            elif _dev_cap < (10, 0):
+                # On sm_75..sm_90 (e.g. RTX 4090 sm_89): mmvq dominates M<=2; for M>=3,
+                # mmq (dp4a tiled GEMM) beats both mmvq and BF16 dense_mma on N<=8192
+                # (25-50% faster on o_proj/down_proj) and M<=6, while dense_mma wins on
+                # tall N>8192 matrices (gate_up_proj, lm_head) at M>=7.
+                _mmvq_max_m = 2
             else:
-                _dev_cap = torch.cuda.get_device_capability(x.device)
-                # Multi-vector dp4a MMVQ (mul_mat_vec_q_multi NVECS=2,4,8) loads quantized weights
-                # once for M<=8 and closes the B=2..8 decode gap on sm_75/sm_80/sm_86/sm_89/sm_90.
-                if _dev_cap < (10, 0):
-                    _mmvq_max_m = 8
-                else:
-                    _mmvq_max_m = 2 if (self.shape[0] > 5120 and inputs.dtype == torch.bfloat16) else 4
+                _mmvq_max_m = 2 if (self.shape[0] > 5120 and inputs.dtype == torch.bfloat16) else 4
             if rows <= _mmvq_max_m and _ops._cuda_kernel_available("ggml_mul_mat_vec_a8", self.weight_type):
                 y = _ops.ggml_mul_mat_vec_a8(self.weight, inputs, self.weight_type, self.shape[0])
+                if y.dtype != output_dtype:
+                    y = y.to(output_dtype)
+                output = y.reshape(*x.shape[:-1], self.shape[0])
+                return output if bias is None else output + bias
+            if (
+                _dev_cap < (10, 0)
+                and _mmvq_max_m < rows < _deq_min_m
+                and (self.shape[0] <= 8192 or rows <= 6)
+                and _ops._cuda_kernel_available("ggml_mul_mat_a8", self.weight_type)
+            ):
+                y = _ops.ggml_mul_mat_a8(self.weight, inputs, self.weight_type, self.shape[0])
                 if y.dtype != output_dtype:
                     y = y.to(output_dtype)
                 output = y.reshape(*x.shape[:-1], self.shape[0])

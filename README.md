@@ -13,6 +13,10 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 23, 2026 · Native EXL3 (`--quantization exl3`), long-tail zero-flag HF GGUFs (`Gemma 3`, `Granite`, `Cohere2`, `DeepSeek2`), and RTX 40xx (`sm_89`) decode tuning.**
+  - **Native EXL3 serving & one-click deploy:** Added clean-room native support for [ExLlamaV3](https://github.com/turboderp/exllamav3) / [QTIP](https://github.com/Cornell-RelaxML/qtip) trellis safetensors checkpoints (`--quantization exl3 --load-format exl3`, zero `exllamav3` runtime dependency) with self-contained CUDA kernels (`exl3_cuda.cu` v2: `uint4` vectorized tile loads, compile-time templated `3inst`/`mcg`/`mul1` codebooks, integer `1–8` & half-integer `1.5–7.5` bpw, `suh`/`svh` + legacy packed `su`/`sv`, dense + MoE, TP slicing, and CUDA graphs). Live verified **7/7** on RTX PRO 6000 (`Qwen3-8B @ 4.0bpw`: `101.6` B=1, `445.3` B=8, `9,345` 4k prefill; `Qwen3-30B-A3B @ 3.0bpw` 128-expert MoE: `73.1` B=1, `331.3` B=8) and RTX 4090 (`Qwen3-8B @ 4.0bpw`: `114.2` B=1, `469.2` B=8, `5,907` 4k prefill, `49s` cold boot). [EXL3 serving & credits](#native-exl3-exllamav3--qtip-trellis-safetensors)
+  - **RTX 40xx (`sm_89`) batched decode & startup:** Added data-driven hybrid `mmvq`/`mmq`/`dense_mma` dispatch on `sm < 10.0` and compact geometric decode-only graph capture sizes, lifting RTX 4090 `Llama-3.1-8B-Instruct Q4_K_M` to `151.8 tok/s` B=1 (ahead of `llama-server` `147.8`) and `554.1 agg tok/s` B=8 (`+9.5%` over prior kaiLLM `506.0`).
+  - **Long-tail zero-flag HF GGUF & catalog hardening:** Added fallback GGUF config + BPE tokenizer synthesis, chunked dequant for unquantized embeddings/MLA `kv_b_proj`, MLA RoPE/attention guards, container-safe UVA fallback for Muse Glimmer CPU embeddings, and catalog entries for Muse Glimmer 1.5 30B (Chimachima `IQ2_M` + Dondon `Q3_K_S` with DFlash-2). Live verified zero-flag on `Gemma 3`, `Granite 3.2 8B` (`7/7`), `Cohere2 Command-R7B`, `DeepSeek-Coder-V2-Lite` MLA+MoE (`7/7`), `Muse Glimmer 1.5` (`7/7` plain + DFlash-2), and `Mistral 5 Nano Preview` (`7/7`).
 - **December 23, 2026 · Muse Glimmer 1.5 30B (`muse-glimmer`) GGUF, `kaiPTQ` ITQ, and DFlash-2.**
   Added native serving for [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
   across [Dondon](https://huggingface.co/kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF) (`Q3_K_S`),
@@ -370,6 +374,28 @@ kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30
 
 See [docs/glimmer.md](docs/glimmer.md) for Dondon/Chimachima commands and sampling notes.
 
+### Native EXL3 (ExLlamaV3 / QTIP trellis safetensors)
+
+kaiLLM natively detects and serves [ExLlamaV3](https://github.com/turboderp/exllamav3) trellis-quantized safetensors checkpoints (`--quantization exl3 --load-format exl3`) using self-contained CUDA kernels (`exl3_cuda.cu`) with **no `exllamav3` Python dependency**. Supported features include dense and MoE architectures, integer (`1–8`) and half-integer (`1.5–7.5`) bitrates, mixed per-layer bitrates, all three procedural codebooks (`3inst`, `mcg`, `mul1`), `suh`/`svh` and legacy packed `su`/`sv` Hadamard sign vectors, tensor-parallel slicing (including non-128-multiple vocabularies), and `FULL_DECODE_ONLY` CUDA graphs.
+
+```bash
+# Serve a local EXL3 checkpoint directory (auto-detects EXL3 from config.json / *.trellis)
+kaillm serve /path/to/Qwen3-8B-exl3 --max-model-len 32768
+
+# Or deploy directly from a Hugging Face EXL3 repo branch (e.g. 4.0bpw / 3.0bpw)
+kaillm deploy --repo turboderp/Qwen3-8B-exl3 --revision 4.0bpw --no-autotune
+```
+
+Verified live with `smoke_robustness.py` (**7/7 PASSED** on all three):
+
+| GPU | Checkpoint | Cold / Warm boot | B=1 (tok/s) | B=8 agg (tok/s) | 4k Prefill (tok/s) |
+|---|---|---|---:|---:|---:|
+| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense) | 85s / 42s | 101.6 | 445.3 | 9,345 |
+| RTX PRO 6000 (`sm_120`) | `turboderp/Qwen3-30B-A3B-exl3 @ 3.0bpw` (128-expert MoE) | 95s / 48s | 73.1 | 331.3 | 2,194 |
+| RTX 4090 (`sm_89`) | `turboderp/Qwen3-8B-exl3 @ 4.0bpw` (dense) | 49s / — | 114.2 | 469.2 | 5,907 |
+
+**EXL3 format & algorithm credits:** Native EXL3 support in kaiLLM is made possible by the format, bitshift trellis packing layout, and procedural codebook specifications (`3inst`, `mcg`, `mul1`) defined by **[ExLlamaV3](https://github.com/turboderp/exllamav3)** (`turboderp/exllamav3`, MIT License) and the trellis-coded quantization + 128-point Sylvester Hadamard incoherence framework introduced by **[QTIP](https://github.com/Cornell-RelaxML/qtip)** (Tseng et al., 2024, *"QTIP: Quantization with Trellises and Incoherence Processing"*).
+
 ### Mistral 5 Nano Preview (Mistral vLLM fork)
 
 Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) runs on
@@ -575,4 +601,9 @@ matching parsers via `--tool-call-parser` and `--reasoning-parser`.
 kaiLLM uses Apache-2.0. Third-party components retain their own licenses.
 [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-Thanks to the vLLM, llama.cpp/ggml, PyTorch, Humming, and model-author communities.
+Thanks to the [vLLM](https://github.com/vllm-project/vllm),
+[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp),
+[ExLlamaV3](https://github.com/turboderp/exllamav3) (MIT — EXL3 trellis format
+& procedural codebooks), [QTIP](https://github.com/Cornell-RelaxML/qtip) (Tseng
+et al., 2024 — trellis quantization & Hadamard incoherence processing), PyTorch,
+Humming, and model-author communities.

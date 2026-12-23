@@ -212,17 +212,29 @@ class MuseGlimmerGGUFAdapter(BaseGGUFWeightsAdapter):
                 cpu_emb = MuseGlimmerCPUPinnedBF16Embedding(
                     num_emb, emb_dim, embed_norm=embed_norm
                 )
-                inner.embed_tokens = cpu_emb
-                del existing
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                logger.info(
-                    "Installed Muse-Glimmer CPU-pinned BF16 token_embd.weight "
-                    "(%dx%d, %.2f GB host RAM, 0 B GPU VRAM).",
-                    num_emb,
-                    emb_dim,
-                    cpu_emb.host_bytes / 1e9,
+                uva_ok = (not torch.cuda.is_available()) or (
+                    cpu_emb._use_pin and cpu_emb.maybe_register_uva()
                 )
+                if not uva_ok:
+                    logger.warning(
+                        "Muse-Glimmer CPU-pinned BF16 embedding UVA unavailable "
+                        "(container memlock/cuMemHostAlloc limit); keeping embed_tokens "
+                        "on GPU to preserve FULL_DECODE_ONLY CUDA graphs."
+                    )
+                    del cpu_emb
+                    self._cpu_pinned_bf16_embed = False
+                else:
+                    inner.embed_tokens = cpu_emb
+                    del existing
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    logger.info(
+                        "Installed Muse-Glimmer CPU-pinned BF16 token_embd.weight "
+                        "(%dx%d, %.2f GB host RAM, 0 B GPU VRAM).",
+                        num_emb,
+                        emb_dim,
+                        cpu_emb.host_bytes / 1e9,
+                    )
 
         self._parameter_dtypes = {n: p.dtype for n, p in model.named_parameters()}
         for module in model.modules():

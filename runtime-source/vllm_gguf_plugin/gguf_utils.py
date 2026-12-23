@@ -393,7 +393,11 @@ def maybe_patch_hf_config_from_gguf(
                 )
                 rope_params = dict(getattr(text_config, "rope_parameters", None) or {})
                 changed_rope = False
-                if rope_dim_f is not None and head_dim and head_dim > 0:
+                is_mla = (
+                    arch in ("deepseek2", "deepseek_v2", "deepseek_v3")
+                    or getattr(text_config, "kv_lora_rank", None) is not None
+                )
+                if not is_mla and rope_dim_f is not None and head_dim and head_dim > 0:
                     rope_dim = int(rope_dim_f.contents())
                     if 0 < rope_dim < head_dim:
                         prf = round(rope_dim / float(head_dim), 6)

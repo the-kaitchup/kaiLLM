@@ -1604,7 +1604,14 @@ def _serve_with_auto_adjust(command: list[str], environment: dict[str, str], *, 
                         continue
                 return rc
 
-            if any(tok in low_tail for tok in ("outofmemoryerror", "cuda out of memory", "free memory on device")):
+            if any(
+                tok in low_tail
+                for tok in (
+                    "outofmemoryerror",
+                    "cuda out of memory",
+                    "is less than desired gpu memory utilization",
+                )
+            ):
                 prev_util_raw = _flag_value(cur_cmd, "--gpu-memory-utilization")
                 prev_util = float(prev_util_raw) if prev_util_raw else 0.90
                 new_util = max(0.15, round(prev_util - 0.05, 2))

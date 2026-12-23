@@ -291,7 +291,9 @@ class EXL3UnitTests(unittest.TestCase):
         self.assertIn("launch_mul_mat_vec_q", mmvq_src)
         compact_src = (RUNTIME_ROOT / "vllm_gguf_plugin" / "quantization" / "compact.py").read_text(encoding="utf-8")
         self.assertIn("if _dev_cap < (10, 0):", compact_src)
-        self.assertIn("_mmvq_max_m = 8", compact_src)
+        # Hybrid sm_89/sm_86 dispatch: mmvq for M<=2, mmq (ggml_mul_mat_a8) for small/mid N or M<=6, dense_mma for large N & M>=7
+        self.assertIn("ggml_mul_mat_a8", compact_src)
+        self.assertIn("mmvq_max_m", compact_src)
 
         # Verify non-speculative FULL_DECODE_ONLY uses compact geometric capture sizes above 8
         parser = serve.parser()
@@ -299,6 +301,139 @@ class EXL3UnitTests(unittest.TestCase):
         fam = {"architecture": "llama", "speculation": "none", "cudagraph_mode": "FULL_DECODE_ONLY", "tokenizer": None}
         prep = serve.prepare_command(args, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm89"}}, family=fam)
         self.assertEqual(prep["capture_sizes"], [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64])
+
+    def test_long_tail_gguf_guards_and_oom_classifier(self) -> None:
+        # 1. DeepSeek2 MLA skips forced TRITON_ATTN so vLLM selects native MLA backend
+        parser = serve.parser()
+        args, _ = parser.parse_known_args(["dummy.gguf", "--max-model-len", "8192", "--dry-run"])
+        fam_ds2 = {"architecture": "deepseek2", "speculation": "none", "cudagraph_mode": "FULL_DECODE_ONLY", "tokenizer": None}
+        prep_ds2 = serve.prepare_command(args, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}}, family=fam_ds2)
+        self.assertNotIn("TRITON_ATTN", " ".join(prep_ds2["command"]))
+
+        # 2. Cohere2 tool parser does not crash when optional cohere_melody is absent
+        fam_coh = {"architecture": "cohere2", "speculation": "none", "cudagraph_mode": "FULL_DECODE_ONLY", "tokenizer": None}
+        prep_coh = serve.prepare_command(args, {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}}, family=fam_coh)
+        self.assertIn("--quantization", prep_coh["command"])
+
+        # 3. Granite, Cohere2, and DeepSeek2 fallback GGUF config + BPE tokenizer synthesizer
+        import gguf as _gguf
+        from vllm_gguf_plugin.config_parser import _synthesize_fallback_gguf_config
+
+        def _make_tiny_gguf(path: Path, arch: str, kv: dict) -> Path:
+            w = _gguf.GGUFWriter(str(path), arch)
+            w.add_token_list(["<unk>", "<s>", "</s>", "hello", " world"])
+            w.add_token_merges(["h e", "he l"])
+            w.add_bos_token_id(1)
+            w.add_eos_token_id(2)
+            for k, v in kv.items():
+                if isinstance(v, float):
+                    w.add_float32(k, v)
+                elif isinstance(v, int):
+                    w.add_uint32(k, v)
+                elif isinstance(v, str):
+                    w.add_string(k, v)
+            w.add_tensor("token_embd.weight", np.zeros((5, 16), dtype=np.float32))
+            w.add_tensor("output.weight", np.zeros((5, 16), dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            g_p = _make_tiny_gguf(
+                Path(td) / "granite.gguf",
+                "granite",
+                {
+                    "granite.embedding_length": 4096,
+                    "granite.block_count": 40,
+                    "granite.attention.head_count": 32,
+                    "granite.attention.head_count_kv": 8,
+                    "granite.feed_forward_length": 12800,
+                    "granite.context_length": 131072,
+                    "granite.vocab_size": 49155,
+                },
+            )
+            g_res = _synthesize_fallback_gguf_config(g_p)
+            self.assertIsNotNone(g_res)
+            assert g_res is not None
+            self.assertEqual(g_res[0]["model_type"], "granite")
+            self.assertEqual(g_res[0]["architectures"], ["GraniteForCausalLM"])
+
+            c_p = _make_tiny_gguf(
+                Path(td) / "cohere2.gguf",
+                "cohere2",
+                {
+                    "cohere2.embedding_length": 4096,
+                    "cohere2.block_count": 32,
+                    "cohere2.attention.head_count": 32,
+                    "cohere2.attention.head_count_kv": 8,
+                    "cohere2.feed_forward_length": 14336,
+                    "cohere2.context_length": 131072,
+                    "cohere2.vocab_size": 255000,
+                },
+            )
+            c_res = _synthesize_fallback_gguf_config(c_p)
+            self.assertIsNotNone(c_res)
+            assert c_res is not None
+            self.assertEqual(c_res[0]["model_type"], "cohere2")
+            self.assertEqual(c_res[0]["architectures"], ["Cohere2ForCausalLM"])
+
+            d_p = _make_tiny_gguf(
+                Path(td) / "deepseek2.gguf",
+                "deepseek2",
+                {
+                    "deepseek2.embedding_length": 2048,
+                    "deepseek2.block_count": 27,
+                    "deepseek2.attention.head_count": 16,
+                    "deepseek2.attention.head_count_kv": 16,
+                    "deepseek2.feed_forward_length": 10944,
+                    "deepseek2.expert_feed_forward_length": 1408,
+                    "deepseek2.expert_count": 64,
+                    "deepseek2.expert_used_count": 6,
+                    "deepseek2.attention.kv_lora_rank": 512,
+                    "deepseek2.attention.key_length": 192,
+                    "deepseek2.attention.value_length": 128,
+                    "deepseek2.rope.dimension_count": 64,
+                    "deepseek2.rope.scaling.type": "yarn",
+                    "deepseek2.rope.scaling.factor": 40.0,
+                    "deepseek2.context_length": 163840,
+                    "deepseek2.vocab_size": 102400,
+                },
+            )
+            d_res = _synthesize_fallback_gguf_config(d_p)
+            self.assertIsNotNone(d_res)
+            assert d_res is not None
+            self.assertEqual(d_res[0]["model_type"], "deepseek_v2")
+            self.assertEqual(d_res[0]["architectures"], ["DeepseekV2ForCausalLM"])
+            self.assertEqual(d_res[0]["kv_lora_rank"], 512)
+            self.assertEqual(d_res[0]["qk_rope_head_dim"], 64)
+            self.assertEqual(d_res[0]["rope_parameters"]["rope_type"], "yarn")
+
+        # 4. OOM classifier does NOT false-trigger on normal vLLM startup INFO lines
+        cli_src = (REPO_ROOT / "kaillm" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn('"free memory on device"', cli_src)
+        self.assertIn("is less than desired gpu memory utilization", cli_src)
+
+        # 5. Muse Glimmer 1.5 catalog entry & serve spec wiring
+        from kaillm import catalog as _cat
+        hw_pro = HardwareProfile(
+            os_name="Linux", arch="x86_64", gpu_name="NVIDIA RTX PRO 6000", compute_capability="12.0",
+            gpu_count=1, total_vram_mib=98304, free_vram_mib=97000, host_ram_gib=256.0,
+            disk_free_gib=500.0, matched_gpu_profile="RTX PRO 6000", exact_gpu_match=True,
+        )
+        recs = {r.entry.family_id: r for r in _cat.recommend_models(hw_pro)}
+        self.assertIn("muse-glimmer-1.5-30b", recs)
+        gl = recs["muse-glimmer-1.5-30b"]
+        self.assertEqual(gl.entry.id, "glimmer-chimachima-iq2_m")
+        self.assertEqual(gl.target_context, 262_144)
+        self.assertTrue(gl.use_dflash)
+        paths = deploy.download_checkpoint_bundle(gl, Path("/tmp/kaillm-glimmer-test"), dry_run=True)
+        s_args, _ = deploy.build_serve_spec(gl, paths, hw=hw_pro)
+        self.assertIn("--tokenizer", s_args)
+        self.assertIn("meta-models/Muse-Glimmer-1.5-30B", s_args)
+        self.assertIn("--speculative-config", s_args)
+        self.assertIn("muse_glimmer", s_args)
 
 
 if __name__ == "__main__":

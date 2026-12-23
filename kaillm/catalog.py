@@ -71,6 +71,7 @@ _QWEN35_GGUF_CAPS = ("12.0",)
 _NANBEIGE_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 _LFM3_CAPS = ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 _HY4_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
+_MUSE_GLIMMER_CAPS = ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
 
 # Exact BF16 KV bytes/token (matching kaillm/cli.py:_estimate_kv_bytes)
 # Qwen4 (10 QSA layers w/ DFlash2 or no-MTP): 10 * (2*2*256*2 + 1*128*2*1.25) * 1.35 = 31,968 B/tok
@@ -90,6 +91,8 @@ _ARCH_KV_BPT_BF16: dict[str, int] = {
     "lfm3": 16_589,
     "hy_v4_flash": 44_237,
     "gemma4": 32_768,
+    # Muse Glimmer 1.5 30B (3:1 SWA-2048 / full-attn iRoPE: 13 full layers, hkv=2, hd=128) * 1.35 = 17,971 B/tok.
+    "muse-glimmer": 17_971,
 }
 
 _CONTEXT_LADDER: tuple[int, ...] = (
@@ -400,6 +403,38 @@ def _hy4_dondon(quant: str, gpu_gb: float, engram_gb: float = 35.64) -> Checkpoi
     )
 
 
+def _muse_glimmer_entry(
+    tier: str,
+    repo_id: str,
+    filename: str,
+    variant_label: str,
+    disk_gb: float,
+) -> CheckpointEntry:
+    quant_slug = variant_label.split()[-1].lower()
+    return CheckpointEntry(
+        id=f"glimmer-{tier}-{quant_slug}",
+        family_id="muse-glimmer-1.5-30b",
+        family_name="Muse Glimmer 1.5",
+        family_description="30B dense hybrid 3:1 SWA/iRoPE · reasoning, coding & tools · DFlash-2 · 262k context",
+        variant_label=variant_label,
+        tier=tier,
+        architecture="muse-glimmer",
+        repo_id=repo_id,
+        primary_file=filename,
+        vram_weight_bytes=int(disk_gb * _GB),
+        disk_bytes=int(disk_gb * _GB),
+        native_context_len=262_144,
+        supported_capabilities=_MUSE_GLIMMER_CAPS,
+        optimized_gpus=("RTX 3090", "RTX 4090", "RTX 5090", "RTX PRO 6000"),
+        companion_drafter=CompanionFile(
+            repo_id="meta-models/Muse-Glimmer-1.5-30B-assistant",
+            path="",
+            size_bytes=int(0.80 * _GB),
+            role="dflash_repo",
+        ),
+    )
+
+
 # Curated catalog of verified Hugging Face checkpoints natively supported by kaiLLM.
 MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
     # ---------------- Qwen4-35B-A3B ----------------
@@ -475,6 +510,22 @@ MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
     _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "Unsloth UD-Q4_K_XL", 17.63, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
     _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q3_K_XL.gguf", "Unsloth UD-Q3_K_XL", 13.63, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
     _inkling_entry("public", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q2_K_XL.gguf", "Unsloth UD-Q2_K_XL", 9.14, dspark_repo="unsloth/Inkling-2-Mini-GGUF", dspark_file="dspark-Inkling-2-Mini-Q8_0.gguf"),
+
+    # ---------------- Muse Glimmer 1.5 30B ----------------
+    _muse_glimmer_entry(
+        "chimachima",
+        "kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ",
+        "Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf",
+        "Chimachima kaiPTQ IQ2_M",
+        14.18,
+    ),
+    _muse_glimmer_entry(
+        "dondon",
+        "kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF",
+        "Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf",
+        "Dondon GGUF Q3_K_S",
+        16.04,
+    ),
 
     # ---------------- Qwen3.8 27B ----------------
     CheckpointEntry(
@@ -787,6 +838,7 @@ MODEL_CATALOG: tuple[CheckpointEntry, ...] = (
 FAMILY_DISPLAY_ORDER: tuple[str, ...] = (
     "qwen4-35b-a3b",
     "inkling-2-mini",
+    "muse-glimmer-1.5-30b",
     "qwen3.8-27b",
     "daisyrose-27b",
     "hy4-flash",

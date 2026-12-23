@@ -288,6 +288,8 @@ def _infer_custom_arch_and_tier(repo_id: str, filename: str) -> tuple[str, str, 
         return "lfm3", tier, 32_768, _ALL_CAPS
     if "hy4" in hay or "hy_v4" in hay or "hunyuan" in hay:
         return "hy_v4_flash", tier, 262_144, _ALL_CAPS
+    if "glimmer" in hay:
+        return "muse-glimmer", tier, 262_144, ("8.0", "8.6", "8.9", "9.0", "10.0", "12.0")
     return "gguf", tier, 262_144, _ALL_CAPS
 
 
@@ -579,6 +581,13 @@ def discover_hf_gguf_candidates(
                 repo_id="quant-mind/Qwen4-35B-A3B-DFlash2-W4A16",
                 path="",
                 size_bytes=int(0.45 * _GB),
+                role="dflash_repo",
+            )
+        elif arch == "muse-glimmer":
+            companion = CompanionFile(
+                repo_id="meta-models/Muse-Glimmer-1.5-30B-assistant",
+                path="",
+                size_bytes=int(0.80 * _GB),
                 role="dflash_repo",
             )
 
@@ -896,12 +905,24 @@ def build_serve_spec(
         args.extend(["--ple", str(paths["ple_path"])])
     if paths.get("tokenizer_path"):
         args.extend(["--tokenizer", str(paths["tokenizer_path"])])
+    elif entry.architecture == "muse-glimmer":
+        args.extend(["--tokenizer", "meta-models/Muse-Glimmer-1.5-30B"])
     if fit.kv_mode and fit.kv_mode != "auto":
         args.extend(["--kv-cache-dtype", fit.kv_mode])
     if paths.get("dflash_path"):
-        args.extend(["--dflash", str(paths["dflash_path"])])
-        if trust_me_bro_level is None or int(trust_me_bro_level) <= 0:
-            args.extend(["--spec-tokens", "3"])
+        if entry.architecture == "muse-glimmer":
+            args.extend([
+                "--speculative-config",
+                json.dumps({
+                    "method": "dflash",
+                    "model": str(paths["dflash_path"]),
+                    "num_speculative_tokens": 15,
+                }),
+            ])
+        else:
+            args.extend(["--dflash", str(paths["dflash_path"])])
+            if trust_me_bro_level is None or int(trust_me_bro_level) <= 0:
+                args.extend(["--spec-tokens", "3"])
     elif paths.get("dspark_path"):
         args.extend(["--dspark", str(paths["dspark_path"])])
     elif fit.uses_cpu_offload and entry.architecture == "qwen4exp":
@@ -914,6 +935,13 @@ def build_serve_spec(
         args.append("--no-enable-prefix-caching")
     if entry.architecture in ("qwen35", "qwen35moe"):
         args.extend(["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_xml", "--reasoning-parser", "qwen3"])
+    elif entry.architecture == "muse-glimmer":
+        args.extend([
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "muse_glimmer",
+            "--reasoning-parser", "muse_glimmer",
+            "--extra-vllm-args", json.dumps(["--language-model-only", "--dtype", "bfloat16", "--trust-remote-code"]),
+        ])
     if trust_me_bro_level is not None and int(trust_me_bro_level) > 0:
         args.extend(["--trust-me-bro", str(int(trust_me_bro_level))])
 

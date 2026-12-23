@@ -87,6 +87,8 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
 
         if model_type == "cohere":
             model_type = "command-r"
+        if model_type == "cohere2":
+            gguf_to_hf_name_map["output.weight"] = "lm_head.weight"
         if model_type == "gemma3_text":
             model_type = "gemma3"
         if model_type == "gemma4_text":
@@ -344,15 +346,42 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             model_path, model_config.hf_config, gguf_to_hf_name_map
         )
         weight_type_map = self.get_weight_type_map(model_path, gguf_to_hf_name_map)
+        unquantized_modules = self.get_unquantized_modules(weight_type_map)
+        # MLA attention absorbs `kv_b_proj` into dense W_UK_T/W_UV during process_weights_after_loading;
+        # keep kv_b_proj unquantized (auto-dequantized on load) so vLLM's MLA absorption works on GGUFs.
+        if getattr(model_config.hf_config.get_text_config(), "kv_lora_rank", None) is not None:
+            for hf_name in gguf_to_hf_name_map.values():
+                if hf_name.endswith(".kv_b_proj.weight"):
+                    mod_prefix = hf_name.removesuffix(".weight")
+                    if mod_prefix not in unquantized_modules:
+                        unquantized_modules.append(mod_prefix)
         self.load_spec = GGUFLoadSpec(
             weights_source=self._get_all_gguf_files(model_path),
             gguf_to_hf_name_map=gguf_to_hf_name_map,
-            unquantized_modules=self.get_unquantized_modules(weight_type_map),
+            unquantized_modules=unquantized_modules,
         )
         return self.load_spec
 
     def prepare_model(self, model: torch.nn.Module) -> None:
-        """Match llama.cpp RoPE pairing (NORM vs NeoX) and `rope_freqs.weight` scaling."""
+        """Match llama.cpp RoPE pairing (NORM vs NeoX), `rope_freqs.weight`, and unquantized embedding targets."""
+        self._unquantized_embed_targets: dict[str, tuple[int, torch.dtype]] = {}
+        for mod_name, mod in model.named_modules():
+            if (
+                hasattr(mod, "weight")
+                and not hasattr(mod, "qweight")
+                and getattr(mod, "weight", None) is not None
+                and isinstance(mod.weight, torch.Tensor)
+                and mod.weight.ndim == 2
+                and (
+                    "embed_tokens" in mod_name
+                    or mod_name == "lm_head"
+                    or mod_name.endswith(".kv_b_proj")
+                )
+            ):
+                self._unquantized_embed_targets[mod_name] = (
+                    int(mod.weight.shape[1]),
+                    mod.weight.dtype,
+                )
         if not self.load_spec or not self.load_spec.weights_source:
             return
         first_shard = self.load_spec.weights_source[0]
@@ -436,4 +465,57 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             self.load_spec.weights_source,
             self.load_spec.gguf_to_hf_name_map,
         )
-        yield from self.map_weights(weights)
+        unquant_embeds = getattr(self, "_unquantized_embed_targets", None) or {}
+        if not unquant_embeds:
+            yield from self.map_weights(weights)
+            return
+
+        pending_qtypes: dict[str, int] = {}
+        from gguf import GGMLQuantizationType as WeightType
+        from .. import ops
+
+        def _filtered():
+            for name, weight in weights:
+                if name.endswith(".qweight_type"):
+                    prefix = name[:-len(".qweight_type")]
+                    if prefix in unquant_embeds:
+                        pending_qtypes[prefix] = int(weight.item())
+                        continue
+                if name.endswith(".qweight"):
+                    prefix = name[:-len(".qweight")]
+                    if prefix in unquant_embeds and prefix in pending_qtypes:
+                        qtype = pending_qtypes.pop(prefix)
+                        hidden, target_dtype = unquant_embeds[prefix]
+                        block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+                        row_bytes = (hidden // block_size) * type_size
+                        q_2d = weight.reshape(-1, row_bytes)
+                        nrows = int(q_2d.shape[0])
+                        out = torch.empty((nrows, hidden), dtype=target_dtype, device="cpu")
+                        use_triton = qtype in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K)
+                        if use_triton:
+                            from ..triton.dequantize.interface import ggml_dequantize_triton
+                        chunk = 16384
+                        for s in range(0, nrows, chunk):
+                            e = min(s + chunk, nrows)
+                            q_gpu = q_2d[s:e].contiguous().cuda()
+                            if use_triton:
+                                deq = ggml_dequantize_triton(q_gpu, qtype, e - s, hidden, target_dtype)
+                            else:
+                                deq = ops.ggml_dequantize(q_gpu, qtype, e - s, hidden, target_dtype)
+                            out[s:e].copy_(deq.reshape(e - s, hidden).cpu())
+                            del q_gpu, deq
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        logger.info(
+                            "Dequantized unquantized embedding target %s (%s, %dx%d) -> %s.",
+                            prefix,
+                            WeightType(qtype).name,
+                            nrows,
+                            hidden,
+                            target_dtype,
+                        )
+                        yield f"{prefix}.weight", out
+                        continue
+                yield name, weight
+
+        yield from self.map_weights(_filtered())

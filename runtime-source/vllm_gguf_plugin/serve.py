@@ -237,10 +237,15 @@ _STD_TOOL_PARSERS = {
     "gpt-oss": "openai",
     "gptoss": "openai",
     "granite": "granite",
-    "cohere2": "cohere_command3",
-    "command-r": "cohere_command3",
     "internlm2": "internlm",
 }
+try:
+    import importlib.util as _ilu
+    if _ilu.find_spec("cohere_melody") is not None:
+        _STD_TOOL_PARSERS["cohere2"] = "cohere_command3"
+        _STD_TOOL_PARSERS["command-r"] = "cohere_command3"
+except Exception:
+    pass
 _STD_REASONING_PARSERS = {
     "qwen3": "qwen3",
     "qwen3moe": "qwen3",
@@ -728,7 +733,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     dtype_flags = () if "--dtype" in overrides else ("--dtype", default_dtype)
     skip_triton_attn = (
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
-        or family.get("architecture") in ("qwen4exp", "deepseek41", "muse-glimmer")
+        or family.get("architecture") in ("qwen4exp", "deepseek41", "deepseek2", "deepseek_v2", "deepseek_v3", "muse-glimmer")
     )
     from .act_quant import resolve_serving_plan
     from .loop_breaker import resolve_loop_breaker

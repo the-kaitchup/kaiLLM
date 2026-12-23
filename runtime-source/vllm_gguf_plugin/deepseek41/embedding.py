@@ -97,12 +97,34 @@ class CPUPinnedBF16Embedding(nn.Module):
         self.embedding_dim = int(embedding_dim)
         self._pin_requested = bool(pin_memory)
         self._use_pin = bool(pin_memory and torch.cuda.is_available())
-        backing = torch.empty(
-            (self.num_embeddings, self.embedding_dim),
-            dtype=torch.bfloat16,
-            device="cpu",
-            pin_memory=self._use_pin,
-        )
+        if self._use_pin:
+            try:
+                backing = torch.empty(
+                    (self.num_embeddings, self.embedding_dim),
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            except RuntimeError as exc:
+                logger.warning(
+                    "CPU pinned BF16 embedding allocation failed (%s); "
+                    "falling back to pageable CPU host memory (0 B GPU VRAM).",
+                    exc,
+                )
+                self._use_pin = False
+                backing = torch.empty(
+                    (self.num_embeddings, self.embedding_dim),
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    pin_memory=False,
+                )
+        else:
+            backing = torch.empty(
+                (self.num_embeddings, self.embedding_dim),
+                dtype=torch.bfloat16,
+                device="cpu",
+                pin_memory=False,
+            )
         self.weight = nn.Parameter(backing, requires_grad=False)
         self.weight.weight_loader = self._weight_loader  # type: ignore[attr-defined]
         self._uva_alias: torch.Tensor | None = None

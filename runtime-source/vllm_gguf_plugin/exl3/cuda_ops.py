@@ -16,7 +16,7 @@ _LIB_ERR: Exception | None = None
 _LIB_LOCK = threading.Lock()
 
 _KERNEL_SRC = Path(__file__).resolve().parents[1] / "native" / "kernels" / "exl3_cuda.cu"
-_CONTRACT = "kaillm-exl3-cuda-v1"
+_CONTRACT = "kaillm-exl3-cuda-v2"
 _STEM = "kaillm_exl3_cuda"
 
 
@@ -27,6 +27,9 @@ def _bind_lib(path: str) -> ctypes.CDLL:
 
     lib.exl3_had_128_c.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_vp]
     lib.exl3_had_128_c.restype = c_i
+
+    lib.exl3_had_128_f32_out_c.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_vp]
+    lib.exl3_had_128_f32_out_c.restype = c_i
 
     lib.exl3_reconstruct_c.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_vp]
     lib.exl3_reconstruct_c.restype = c_i
@@ -144,23 +147,23 @@ def _exl3_linear_eager(
     tk_count = int(trellis.shape[0])
     tn_total = int(trellis.shape[1])
 
-    # Step 2 + 3: decode GEMV (M<=16) or chunked reconstruct + cuBLAS GEMM (M>16)
+    # Step 2 + 3: decode GEMV (M<=16, split-K FP32 accum -> fused Hadamard out) or chunked reconstruct + cuBLAS GEMM (M>16)
     if rows <= gemv_max_m:
-        y_h = torch.empty((rows, n_pad), dtype=work_dtype, device=x.device)
+        y_f32 = torch.empty((rows, n_pad), dtype=torch.float32, device=x.device)
         err = lib.exl3_gemv_c(
-            x_h.data_ptr(), trellis.data_ptr(), y_h.data_ptr(),
+            x_h.data_ptr(), trellis.data_ptr(), y_f32.data_ptr(),
             rows, tk_count, tn_total, int(k_half2), int(codebook), is_bf16, stream,
         )
         if err != 0:
             raise RuntimeError(f"exl3_gemv_c failed with CUDA error {err}")
         y = torch.empty((rows, out_dim), dtype=work_dtype, device=x.device)
-        err = lib.exl3_had_128_c(
-            y_h.data_ptr(), y.data_ptr(),
-            0, svh.data_ptr(), bias_work.data_ptr() if bias_work is not None else 0,
-            rows, n_pad, n_pad, out_dim, is_bf16, stream,
+        err = lib.exl3_had_128_f32_out_c(
+            y_f32.data_ptr(), y.data_ptr(),
+            svh.data_ptr(), bias_work.data_ptr() if bias_work is not None else 0,
+            rows, n_pad, out_dim, is_bf16, stream,
         )
         if err != 0:
-            raise RuntimeError(f"exl3_had_128_c (out) failed with CUDA error {err}")
+            raise RuntimeError(f"exl3_had_128_f32_out_c failed with CUDA error {err}")
     else:
         slice_tiles = max(8, ((reconstruct_slice_n + 127) // 128) * 8)
         if tn_total <= slice_tiles:
@@ -269,12 +272,12 @@ def _exl3_moe_proj_eager(
     stream = _cuda_stream_ptr(x.device)
 
     x_h = torch.empty((num_pairs, k_pad), dtype=work_dtype, device=x.device)
-    y_h = torch.empty((num_pairs, n_pad), dtype=work_dtype, device=x.device)
+    y_f32 = torch.empty((num_pairs, n_pad), dtype=torch.float32, device=x.device)
     y_out = torch.empty((num_pairs, int(out_dim)), dtype=work_dtype, device=x.device)
     if num_pairs == 0:
         return y_out.to(x.dtype)
     err = lib.exl3_moe_proj_c(
-        xc_work.data_ptr(), x_h.data_ptr(), y_h.data_ptr(), y_out.data_ptr(),
+        xc_work.data_ptr(), x_h.data_ptr(), y_f32.data_ptr(), y_out.data_ptr(),
         trellis_ptrs.data_ptr(), suh_ptrs.data_ptr(), svh_ptrs.data_ptr(),
         k_half2_arr.data_ptr(), cb_arr.data_ptr(), ids_c.data_ptr(),
         num_pairs, top_k, num_experts, in_dim, int(tk_count), int(tn_count), int(out_dim),
