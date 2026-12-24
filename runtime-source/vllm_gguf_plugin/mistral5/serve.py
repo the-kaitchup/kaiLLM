@@ -457,6 +457,11 @@ class M5ExpertsMethod(FusedMoEMethodBase):
     def __init__(self, moe, prefix: str):
         super().__init__(moe)
         self.prefix = prefix
+        from .runtime_patches import M5GGUFOverlapTag
+
+        tp_size = int(getattr(moe, "tp_size", 1) or 1) if moe is not None else 1
+        if tp_size == 1:
+            self.experts_cls = M5GGUFOverlapTag
 
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype,
                        **extra_weight_attrs):
@@ -489,9 +494,19 @@ class M5ExpertsMethod(FusedMoEMethodBase):
         if emap is not None:
             emap = emap.to(device=device, dtype=torch.int32)
         before = _cuda_bytes()
-        relu2 = ex.layer_experts(view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
-                                 round_dtype=torch.bfloat16, expert_indices=expert_indices,
-                                 expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap)
+        plan = getattr(M5Loader, "OFFLOAD_PLAN", None)
+        if plan is not None and plan.is_block_offloaded(int(layer.m5_block)):
+            from .offload import build_offloaded_m5_layer
+
+            relu2 = build_offloaded_m5_layer(
+                view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
+                round_dtype=torch.bfloat16, plan=plan, expert_indices=expert_indices,
+                expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap,
+            )
+        else:
+            relu2 = ex.layer_experts(view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
+                                     round_dtype=torch.bfloat16, expert_indices=expert_indices,
+                                     expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap)
         if (relu2.E, relu2.L, relu2.F) != (exp_E, L, exp_F):
             raise RuntimeError(f"{self.prefix}: GGUF experts {(relu2.E, relu2.L, relu2.F)} != "
                                f"expected {(exp_E, L, exp_F)}")
@@ -626,10 +641,24 @@ class M5Loader(BaseModelLoader):
 
     VIEW = None
     CLAMP = None
+    OFFLOAD_PLAN = None
 
     def create_model(self, *args, **kwargs):
         _patch_fused_ar_wide_residual()
         return super().create_model(*args, **kwargs)
+
+    def load_model(self, vllm_config, model_config):
+        model = super().load_model(vllm_config, model_config)
+        plan = M5Loader.OFFLOAD_PLAN
+        if plan is not None and plan.active:
+            if plan.adaptive_manager is not None:
+                plan.adaptive_manager.attach_to_model(model)
+            from .offload import evict_dead_gguf_pagecache
+
+            evicted = evict_dead_gguf_pagecache(M5Loader.VIEW, plan)
+            if evicted > 0:
+                STATS["evicted_dead_pagecache_mib"] = round(evicted / (1024 * 1024), 1)
+        return model
 
     def download_model(self, model_config) -> None:
         pass
@@ -650,6 +679,7 @@ class M5Loader(BaseModelLoader):
         _check_params(view, model_dir, gguf_file)
         M5Loader.VIEW = view
         M5Loader.CLAMP = float(cfg.activation_tanh_clamp_scale)
+        M5Loader.OFFLOAD_PLAN = None
         bf16 = _decode_bf16()
         sub = blocks_of_sublayers(cfg.hybrid_layer_pattern)
         stacked = model._packed_weights_mapper().orig_to_new_stacked
@@ -749,6 +779,11 @@ class M5Loader(BaseModelLoader):
             _count("router", router.nbytes)
             setattr(mods[parent], leaf, router)
         _host_embedding(model, view)
+        from .offload import plan_m5_offload
+
+        M5Loader.OFFLOAD_PLAN = plan_m5_offload(model, view, device=device, decode_bf16=bf16)
+        if M5Loader.OFFLOAD_PLAN.active:
+            STATS["expert_offload"] = M5Loader.OFFLOAD_PLAN.summary
         # the fork's FP32 head (`head_dtype` float32, params `unemb_logits_in_fp32`) is `torch.mm(h, W.T,
         # out_dtype=float32)` on an unquantized lm_head; M5LinearMethod(fp32=True) computes those FP32 logits itself
         # on the head's GGUF type (BF16 activations exactly, FP32 accumulation), so the processor calls it directly
@@ -938,8 +973,10 @@ def register() -> None:
     global _REGISTERED
     if _REGISTERED:
         return
+    from ..inkling.ggml_types import ensure_gguf_new_types
     from vllm.model_executor.layers.quantization import register_quantization_config
     from vllm.model_executor.model_loader import register_model_loader
+    ensure_gguf_new_types()
     register_quantization_config(QUANT)(M5GGUFConfig)
     register_model_loader(QUANT)(M5Loader)
     _REGISTERED = True

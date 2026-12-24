@@ -40,6 +40,9 @@ namespace {
 using cudaHostFn_t = void (*)(void*);
 using cudaMemcpyAsync_t = int (*)(void*, const void*, size_t, int, void*);
 using cudaLaunchHostFunc_t = int (*)(void*, cudaHostFn_t, void*);
+using cudaStreamWaitEvent_t = int (*)(void*, void*, unsigned int);
+using cudaEventRecord_t = int (*)(void*, void*);
+using cudaSetDevice_t = int (*)(int);
 
 constexpr int kCudaMemcpyHostToDevice = 1;
 constexpr int kCudaMemcpyDeviceToHost = 2;
@@ -47,6 +50,9 @@ constexpr int kCudaMemcpyDeviceToHost = 2;
 struct CudaApi {
   cudaMemcpyAsync_t memcpy_async = nullptr;
   cudaLaunchHostFunc_t launch_host_func = nullptr;
+  cudaStreamWaitEvent_t stream_wait_event = nullptr;
+  cudaEventRecord_t event_record = nullptr;
+  cudaSetDevice_t set_device = nullptr;
   bool loaded = false;
 
   bool ensure() {
@@ -64,13 +70,22 @@ struct CudaApi {
             memcpy_async = reinterpret_cast<cudaMemcpyAsync_t>(GetProcAddress(h, "cudaMemcpyAsync"));
           if (!launch_host_func)
             launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(GetProcAddress(h, "cudaLaunchHostFunc"));
-          if (memcpy_async && launch_host_func) break;
+          if (!stream_wait_event)
+            stream_wait_event = reinterpret_cast<cudaStreamWaitEvent_t>(GetProcAddress(h, "cudaStreamWaitEvent"));
+          if (!event_record)
+            event_record = reinterpret_cast<cudaEventRecord_t>(GetProcAddress(h, "cudaEventRecord"));
+          if (!set_device)
+            set_device = reinterpret_cast<cudaSetDevice_t>(GetProcAddress(h, "cudaSetDevice"));
+          if (memcpy_async && launch_host_func && stream_wait_event && event_record) break;
         }
       }
 #else
       memcpy_async = reinterpret_cast<cudaMemcpyAsync_t>(dlsym(RTLD_DEFAULT, "cudaMemcpyAsync"));
       launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(dlsym(RTLD_DEFAULT, "cudaLaunchHostFunc"));
-      if (!memcpy_async || !launch_host_func) {
+      stream_wait_event = reinterpret_cast<cudaStreamWaitEvent_t>(dlsym(RTLD_DEFAULT, "cudaStreamWaitEvent"));
+      event_record = reinterpret_cast<cudaEventRecord_t>(dlsym(RTLD_DEFAULT, "cudaEventRecord"));
+      set_device = reinterpret_cast<cudaSetDevice_t>(dlsym(RTLD_DEFAULT, "cudaSetDevice"));
+      if (!memcpy_async || !launch_host_func || !stream_wait_event || !event_record) {
         void* h = dlopen("libcudart.so", RTLD_LAZY | RTLD_GLOBAL);
         if (!h) h = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_GLOBAL);
         if (!h) h = dlopen("libcudart.so.13", RTLD_LAZY | RTLD_GLOBAL);
@@ -78,6 +93,12 @@ struct CudaApi {
           if (!memcpy_async) memcpy_async = reinterpret_cast<cudaMemcpyAsync_t>(dlsym(h, "cudaMemcpyAsync"));
           if (!launch_host_func)
             launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(dlsym(h, "cudaLaunchHostFunc"));
+          if (!stream_wait_event)
+            stream_wait_event = reinterpret_cast<cudaStreamWaitEvent_t>(dlsym(h, "cudaStreamWaitEvent"));
+          if (!event_record)
+            event_record = reinterpret_cast<cudaEventRecord_t>(dlsym(h, "cudaEventRecord"));
+          if (!set_device)
+            set_device = reinterpret_cast<cudaSetDevice_t>(dlsym(h, "cudaSetDevice"));
         }
       }
 #endif
@@ -2040,7 +2061,9 @@ static void itq_prep_row_cpu(const float* x_f32, const float* pis, const int8_t*
     __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
     __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
     __m256i q_plain = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_q_plain + p * 32), q_plain);
+    if (out_q_plain) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_q_plain + p * 32), q_plain);
+    }
     if (out_q_v4) {
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_q_v4 + p * 32), _mm256_permute4x64_epi64(q_plain, 0xD8));
     }
@@ -2242,10 +2265,17 @@ static inline __m256i itq_dot32_i8(__m256i vw, __m256i vx, __m256i v_ones16) {
 }
 
 static inline __m128i itq_hsum4_epi32(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
-  __m256i s01 = _mm256_hadd_epi32(p0, p1);
-  __m256i s23 = _mm256_hadd_epi32(p2, p3);
-  __m256i s0123 = _mm256_hadd_epi32(s01, s23);
-  return _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
+  // Port-friendly 4x4 transpose-add (avoids slow multi-uOp vphaddd on Zen/Skylake, bit-exact!)
+  __m256i t0 = _mm256_unpacklo_epi32(p0, p1);
+  __m256i t1 = _mm256_unpackhi_epi32(p0, p1);
+  __m256i t2 = _mm256_unpacklo_epi32(p2, p3);
+  __m256i t3 = _mm256_unpackhi_epi32(p2, p3);
+  __m256i s01 = _mm256_add_epi32(t0, t1);
+  __m256i s23 = _mm256_add_epi32(t2, t3);
+  __m256i lo = _mm256_unpacklo_epi64(s01, s23);
+  __m256i hi = _mm256_unpackhi_epi64(s01, s23);
+  __m256i sum = _mm256_add_epi32(lo, hi);
+  return _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
 }
 
 template <int F, int TB, int R0>
@@ -2476,11 +2506,15 @@ struct LayerMoEDesc {
   int32_t F;
   float beta;
   float lb;
+  // Lock-free decode routing telemetry ring (optional; nullptr when adaptive cache disabled)
+  int32_t* route_ring;      // [route_ring_cap] (power-of-2 capacity)
+  int32_t* route_ring_head; // [1] monotonic atomic write cursor
+  int32_t route_ring_cap;   // power-of-2 capacity (e.g. 512)
 };
 
 // Scratch workspace per HostMoEJob (allocated once on host, zero malloc in hot path)
 static constexpr int kMaxBatchT = 32;
-static constexpr int kMaxTopK = 8;
+static constexpr int kMaxTopK = 16;
 static constexpr int kMaxSlots = kMaxBatchT * kMaxTopK;
 
 struct FusedWorkState {
@@ -2494,15 +2528,36 @@ struct FusedWorkState {
   int pass_index;
   int act_is_fp16;
 
-  // Per-call working arrays (member static, ~5 MB total, zero malloc in hot path)
-  alignas(32) float x_f32[kMaxBatchT * 2304];
-  alignas(32) int8_t gu_xq[3][kMaxBatchT * 2304];  // 0=plain (F=4), 1=v4 (5..12), 2=v2 (35..40)
-  alignas(32) float gu_xs[kMaxBatchT * 72];
-  alignas(32) float gu_out[kMaxSlots * 2304];
-  alignas(32) float h_f32[kMaxSlots * 1152];
-  alignas(32) int8_t dn_xq[3][kMaxSlots * 1152];
-  alignas(32) float dn_xs[kMaxSlots * 36];
-  alignas(32) float dn_out[kMaxSlots * 2304];
+  // Per-call working arrays (grown lazily once per max shape, zero malloc in steady-state hot path)
+  std::vector<float> x_f32;
+  std::vector<int8_t> gu_xq[3];  // 0=plain (F=4), 1=v4 (5..12), 2=v2 (35..40)
+  std::vector<float> gu_xs;
+  std::vector<float> gu_out;
+  std::vector<float> h_f32;
+  std::vector<int8_t> dn_xq[3];
+  std::vector<float> dn_xs;
+  std::vector<float> dn_out;
+
+  void ensure_capacity(int max_T, int max_R, int D, int gu_rows, int F, int dn_rows) {
+    const size_t x_need = size_t(max_T) * size_t(D);
+    if (x_f32.size() < x_need) x_f32.resize(x_need);
+    for (int j = 0; j < 3; ++j) {
+      if (gu_xq[j].size() < x_need) gu_xq[j].resize(x_need);
+    }
+    const size_t gu_xs_need = size_t(max_T) * size_t((D + 31) >> 5);
+    if (gu_xs.size() < gu_xs_need) gu_xs.resize(gu_xs_need);
+    const size_t gu_out_need = size_t(max_R) * size_t(gu_rows);
+    if (gu_out.size() < gu_out_need) gu_out.resize(gu_out_need);
+    const size_t h_need = size_t(max_R) * size_t(F);
+    if (h_f32.size() < h_need) h_f32.resize(h_need);
+    for (int j = 0; j < 3; ++j) {
+      if (dn_xq[j].size() < h_need) dn_xq[j].resize(h_need);
+    }
+    const size_t dn_xs_need = size_t(max_R) * size_t((F + 31) >> 5);
+    if (dn_xs.size() < dn_xs_need) dn_xs.resize(dn_xs_need);
+    const size_t dn_out_need = size_t(max_R) * size_t(dn_rows);
+    if (dn_out.size() < dn_out_need) dn_out.resize(dn_out_need);
+  }
 
   struct ExpGroup {
     int32_t e;
@@ -2595,14 +2650,14 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
       int idx = st->next_prep.fetch_add(1, std::memory_order_relaxed);
       if (idx >= st->num_active_toks) break;
       const int t = st->active_toks[idx];
-      float* xf = st->x_f32 + size_t(t) * d.D;
+      float* xf = st->x_f32.data() + size_t(t) * d.D;
       act16_row_to_f32(st->x_bf16 + size_t(t) * d.D, xf, d.D, st->act_is_fp16);
       if (d.gu.kind == STAGE_ITQ) {
         itq_prep_row_cpu(xf, d.gu.pis, d.gu.su, d.D, d.gu.block_in,
-                         st->gu_xq[0] + size_t(t) * d.D,
-                         st->gu_xq[1] + size_t(t) * d.D,
-                         st->gu_xq[2] + size_t(t) * d.D,
-                         st->gu_xs + size_t(t) * n32_gu);
+                         st->gu_xq[0].data() + size_t(t) * d.D,
+                         st->gu_xq[1].data() + size_t(t) * d.D,
+                         st->gu_xq[2].data() + size_t(t) * d.D,
+                         st->gu_xs.data() + size_t(t) * n32_gu);
       }
     }
   }
@@ -2612,7 +2667,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
   {
     const StageDesc& sg = d.gu;
     const int n_rb = (sg.kind == STAGE_ITQ) ? (sg.rows / 16) : ((sg.rows + 63) / 64);
-    const int rb_step = (sg.kind == STAGE_ITQ) ? 2 : 1;  // 64 rows per task for both!
+    const int rb_step = (sg.kind == STAGE_ITQ) ? ((n_rb >= 128) ? 4 : 2) : 1;  // 64 rows per task for large ITQ!
     const int chunks_per_g = (n_rb + rb_step - 1) / rb_step;
     const int total = st->num_groups * chunks_per_g;
 
@@ -2635,11 +2690,11 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
           const int r0 = rb0 * 16, r1 = rb1 * 16;
           if (m == 1) {
             gguf_rows_dot_m1(40, wbase, sg.nv_row_bytes, r0, r1, sg.cols,
-                             st->x_f32 + size_t(grp.toks[0]) * sg.cols,
-                             st->gu_out + size_t(grp.slots[0]) * sg.rows, d.iq);
+                             st->x_f32.data() + size_t(grp.toks[0]) * sg.cols,
+                             st->gu_out.data() + size_t(grp.slots[0]) * sg.rows, d.iq);
           } else {
             const float* xs[16];
-            for (int g = 0; g < m; ++g) xs[g] = st->x_f32 + size_t(grp.toks[g]) * sg.cols;
+            for (int g = 0; g < m; ++g) xs[g] = st->x_f32.data() + size_t(grp.toks[g]) * sg.cols;
             for (int r = r0; r < r1; ++r) {
               float acc[16];
               gguf_row_dot_multi(40, wbase + size_t(r) * sg.nv_row_bytes, sg.cols, xs, m, acc, d.iq);
@@ -2652,15 +2707,15 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
           const float* xss[16];
           const int n32 = sg.cols >> 5;
           for (int g = 0; g < m; ++g) {
-            xqs[g] = st->gu_xq[lay] + size_t(grp.toks[g]) * sg.cols;
-            xss[g] = st->gu_xs + size_t(grp.toks[g]) * n32;
+            xqs[g] = st->gu_xq[lay].data() + size_t(grp.toks[g]) * sg.cols;
+            xss[g] = st->gu_xs.data() + size_t(grp.toks[g]) * n32;
           }
           const uint32_t* ebase = sg.words + sg.woff[e];
           const int ct = sg.cols >> 4;
           const float ws = sg.wscale[e];
           for (int rb = rb0; rb < rb1; ++rb) {
             float* ys[16];
-            for (int g = 0; g < m; ++g) ys[g] = st->gu_out + size_t(grp.slots[g]) * sg.rows + rb * 16;
+            for (int g = 0; g < m; ++g) ys[g] = st->gu_out.data() + size_t(grp.slots[g]) * sg.rows + rb * 16;
             itq_gemv_rb_dispatch(f, ebase, rb, ct, sg.t4, sg.t2, ws, xqs, xss, m, ys);
           }
         }
@@ -2671,11 +2726,11 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
         const uint8_t* wbase = sg.data + size_t(hidx) * sg.rows * sg.row_bytes;
         if (m == 1) {
           gguf_rows_dot_m1(sg.ggml_type, wbase, sg.row_bytes, r0, r1, sg.cols,
-                           st->x_f32 + size_t(grp.toks[0]) * sg.cols,
-                           st->gu_out + size_t(grp.slots[0]) * sg.rows, d.iq);
+                           st->x_f32.data() + size_t(grp.toks[0]) * sg.cols,
+                           st->gu_out.data() + size_t(grp.slots[0]) * sg.rows, d.iq);
         } else {
           const float* xs[16];
-          for (int g = 0; g < m; ++g) xs[g] = st->x_f32 + size_t(grp.toks[g]) * sg.cols;
+          for (int g = 0; g < m; ++g) xs[g] = st->x_f32.data() + size_t(grp.toks[g]) * sg.cols;
           for (int r = r0; r < r1; ++r) {
             float acc[16];
             gguf_row_dot_multi(sg.ggml_type, wbase + size_t(r) * sg.row_bytes, sg.cols, xs, m, acc, d.iq);
@@ -2700,7 +2755,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
       if (idx >= st->num_active) break;
       const int s = st->active_slots[idx];
       const int e = st->ids[s];
-      float* y = st->gu_out + size_t(s) * gu.rows;
+      float* y = st->gu_out.data() + size_t(s) * gu.rows;
 
       if (gu.kind == STAGE_ITQ) {
         const bool is_nv = (gu.fmt[e] == 0);
@@ -2725,47 +2780,80 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
         for (int i = 0; i < gu.rows; ++i) y[i] *= sc;
       }
 
-      // Vectorized exact SITU activation -> BF16-rounded h_f32[s, 0..F-1]
-      float* h = st->h_f32 + size_t(s) * d.F;
+      // Vectorized activation -> BF16/FP16-rounded h_f32[s, 0..F-1]
+      // gu.rows == F: non-gated Mistral 5 clamped_relu2(y, c=beta) = relu(round(c*tanh(y/c)))^2
+      // gu.rows == 2*F: gated Inkling SITU(gate, up; beta, lb)
+      float* h = st->h_f32.data() + size_t(s) * d.F;
       int i = 0;
+      if (gu.rows == d.F) {
 #if defined(__AVX2__) && defined(__FMA__)
-      const __m256 v_beta = _mm256_set1_ps(d.beta);
-      const __m256 v_ibeta = _mm256_set1_ps(inv_beta);
-      const __m256 v_lb = _mm256_set1_ps(d.lb);
-      const __m256 v_ilb = _mm256_set1_ps(inv_lb);
-      const __m256 v_one = _mm256_set1_ps(1.0f);
-      const __m256 v_neg0 = _mm256_set1_ps(-0.0f);
-      const bool has_lb = (d.lb > 0.0f);
-      for (; i + 8 <= d.F; i += 8) {
-        const __m256 g = _mm256_loadu_ps(y + i);
-        const __m256 u = _mm256_loadu_ps(y + i + d.F);
-        const __m256 th_g = avx2_tanh_ps(_mm256_mul_ps(g, v_ibeta));
-        const __m256 sig_den = _mm256_add_ps(v_one, avx2_exp_ps(_mm256_xor_ps(g, v_neg0)));
-        const __m256 act = _mm256_div_ps(_mm256_mul_ps(v_beta, th_g), sig_den);
-        const __m256 upv = has_lb ? _mm256_mul_ps(v_lb, avx2_tanh_ps(_mm256_mul_ps(u, v_ilb))) : u;
-        const __m256 prod = _mm256_mul_ps(act, upv);
-        _mm256_storeu_ps(h + i, st->act_is_fp16 ? avx2_round_f16_ps(prod) : avx2_round_bf16_ps(prod));
-      }
+        const __m256 v_beta = _mm256_set1_ps(d.beta);
+        const __m256 v_ibeta = _mm256_set1_ps(inv_beta);
+        const __m256 v_zero = _mm256_setzero_ps();
+        for (; i + 8 <= d.F; i += 8) {
+          const __m256 vy = _mm256_loadu_ps(y + i);
+          const __m256 vpos = _mm256_max_ps(v_zero, vy);
+          if (_mm256_movemask_ps(_mm256_cmp_ps(vpos, v_zero, _CMP_GT_OQ)) == 0) {
+            _mm256_storeu_ps(h + i, v_zero);
+            continue;
+          }
+          __m256 vt = _mm256_mul_ps(v_beta, avx2_tanh_ps(_mm256_mul_ps(vpos, v_ibeta)));
+          vt = st->act_is_fp16 ? avx2_round_f16_ps(vt) : avx2_round_bf16_ps(vt);
+          __m256 va = _mm256_mul_ps(vt, vt);
+          _mm256_storeu_ps(h + i, st->act_is_fp16 ? avx2_round_f16_ps(va) : avx2_round_bf16_ps(va));
+        }
 #endif
-      for (; i < d.F; ++i) {
-        const float g = y[i];
-        const float u = y[i + d.F];
-        const float act = d.beta * std::tanh(g * inv_beta) / (1.0f + std::exp(-g));
-        const float upv = d.lb > 0.0f ? (d.lb * std::tanh(u * inv_lb)) : u;
-        h[i] = st->act_is_fp16 ? round_f16_f32(act * upv) : round_bf16_f32(act * upv);
+        for (; i < d.F; ++i) {
+          if (y[i] <= 0.0f) {
+            h[i] = 0.0f;
+            continue;
+          }
+          float t = d.beta * std::tanh(y[i] * inv_beta);
+          t = st->act_is_fp16 ? round_f16_f32(t) : round_bf16_f32(t);
+          float a = (t > 0.0f) ? (t * t) : 0.0f;
+          h[i] = st->act_is_fp16 ? round_f16_f32(a) : round_bf16_f32(a);
+        }
+      } else {
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_beta = _mm256_set1_ps(d.beta);
+        const __m256 v_ibeta = _mm256_set1_ps(inv_beta);
+        const __m256 v_lb = _mm256_set1_ps(d.lb);
+        const __m256 v_ilb = _mm256_set1_ps(inv_lb);
+        const __m256 v_one = _mm256_set1_ps(1.0f);
+        const __m256 v_neg0 = _mm256_set1_ps(-0.0f);
+        const bool has_lb = (d.lb > 0.0f);
+        for (; i + 8 <= d.F; i += 8) {
+          const __m256 g = _mm256_loadu_ps(y + i);
+          const __m256 u = _mm256_loadu_ps(y + i + d.F);
+          const __m256 th_g = avx2_tanh_ps(_mm256_mul_ps(g, v_ibeta));
+          const __m256 sig_den = _mm256_add_ps(v_one, avx2_exp_ps(_mm256_xor_ps(g, v_neg0)));
+          const __m256 act = _mm256_div_ps(_mm256_mul_ps(v_beta, th_g), sig_den);
+          const __m256 upv = has_lb ? _mm256_mul_ps(v_lb, avx2_tanh_ps(_mm256_mul_ps(u, v_ilb))) : u;
+          const __m256 prod = _mm256_mul_ps(act, upv);
+          _mm256_storeu_ps(h + i, st->act_is_fp16 ? avx2_round_f16_ps(prod) : avx2_round_bf16_ps(prod));
+        }
+#endif
+        for (; i < d.F; ++i) {
+          const float g = y[i];
+          const float u = y[i + d.F];
+          const float act = d.beta * std::tanh(g * inv_beta) / (1.0f + std::exp(-g));
+          const float upv = d.lb > 0.0f ? (d.lb * std::tanh(u * inv_lb)) : u;
+          h[i] = st->act_is_fp16 ? round_f16_f32(act * upv) : round_bf16_f32(act * upv);
+        }
       }
 
-      // Prep for ITQ down (if down is ITQ and expert e is not hybrid NVFP4)
+      // Prep for ITQ down (compute ONLY the 1 required SIMD layout for dn.fmt[e]!)
       if (dn.kind == STAGE_ITQ && dn.fmt[e] != 0) {
         const float* pis_e = nullptr;
         if (dn.pis != nullptr) {
           pis_e = dn.pis_per_expert ? (dn.pis + size_t(e) * dn.cols) : dn.pis;
         }
+        const int lay = itq_xq_layout(dn.fmt[e]);
         itq_prep_row_cpu(h, pis_e, dn.su, dn.cols, dn.block_in,
-                         st->dn_xq[0] + size_t(s) * dn.cols,
-                         st->dn_xq[1] + size_t(s) * dn.cols,
-                         st->dn_xq[2] + size_t(s) * dn.cols,
-                         st->dn_xs + size_t(s) * (dn.cols >> 5));
+                         (lay == 0) ? (st->dn_xq[0].data() + size_t(s) * dn.cols) : nullptr,
+                         (lay == 1) ? (st->dn_xq[1].data() + size_t(s) * dn.cols) : nullptr,
+                         (lay == 2) ? (st->dn_xq[2].data() + size_t(s) * dn.cols) : nullptr,
+                         st->dn_xs.data() + size_t(s) * (dn.cols >> 5));
       }
     }
   }
@@ -2798,11 +2886,11 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
           const int r0 = rb0 * 16, r1 = rb1 * 16;
           if (m == 1) {
             gguf_rows_dot_m1(40, wbase, sg.nv_row_bytes, r0, r1, sg.cols,
-                             st->h_f32 + size_t(grp.slots[0]) * sg.cols,
-                             st->dn_out + size_t(grp.slots[0]) * sg.rows, d.iq);
+                             st->h_f32.data() + size_t(grp.slots[0]) * sg.cols,
+                             st->dn_out.data() + size_t(grp.slots[0]) * sg.rows, d.iq);
           } else {
             const float* xs[16];
-            for (int g = 0; g < m; ++g) xs[g] = st->h_f32 + size_t(grp.slots[g]) * sg.cols;
+            for (int g = 0; g < m; ++g) xs[g] = st->h_f32.data() + size_t(grp.slots[g]) * sg.cols;
             for (int r = r0; r < r1; ++r) {
               float acc[16];
               gguf_row_dot_multi(40, wbase + size_t(r) * sg.nv_row_bytes, sg.cols, xs, m, acc, d.iq);
@@ -2815,15 +2903,15 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
           const float* xss[16];
           const int n32 = sg.cols >> 5;
           for (int g = 0; g < m; ++g) {
-            xqs[g] = st->dn_xq[lay] + size_t(grp.slots[g]) * sg.cols;
-            xss[g] = st->dn_xs + size_t(grp.slots[g]) * n32;
+            xqs[g] = st->dn_xq[lay].data() + size_t(grp.slots[g]) * sg.cols;
+            xss[g] = st->dn_xs.data() + size_t(grp.slots[g]) * n32;
           }
           const uint32_t* ebase = sg.words + sg.woff[e];
           const int ct = sg.cols >> 4;
           const float ws = sg.wscale[e];
           for (int rb = rb0; rb < rb1; ++rb) {
             float* ys[16];
-            for (int g = 0; g < m; ++g) ys[g] = st->dn_out + size_t(grp.slots[g]) * sg.rows + rb * 16;
+            for (int g = 0; g < m; ++g) ys[g] = st->dn_out.data() + size_t(grp.slots[g]) * sg.rows + rb * 16;
             itq_gemv_rb_dispatch(f, ebase, rb, ct, sg.t4, sg.t2, ws, xqs, xss, m, ys);
           }
         }
@@ -2834,11 +2922,11 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
         const uint8_t* wbase = sg.data + size_t(hidx) * sg.rows * sg.row_bytes;
         if (m == 1) {
           gguf_rows_dot_m1(sg.ggml_type, wbase, sg.row_bytes, r0, r1, sg.cols,
-                           st->h_f32 + size_t(grp.slots[0]) * sg.cols,
-                           st->dn_out + size_t(grp.slots[0]) * sg.rows, d.iq);
+                           st->h_f32.data() + size_t(grp.slots[0]) * sg.cols,
+                           st->dn_out.data() + size_t(grp.slots[0]) * sg.rows, d.iq);
         } else {
           const float* xs[16];
-          for (int g = 0; g < m; ++g) xs[g] = st->h_f32 + size_t(grp.slots[g]) * sg.cols;
+          for (int g = 0; g < m; ++g) xs[g] = st->h_f32.data() + size_t(grp.slots[g]) * sg.cols;
           for (int r = r0; r < r1; ++r) {
             float acc[16];
             gguf_row_dot_multi(sg.ggml_type, wbase + size_t(r) * sg.row_bytes, sg.cols, xs, m, acc, d.iq);
@@ -2859,7 +2947,7 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
       if (idx >= st->num_active) break;
       const int s = st->active_slots[idx];
       const int e = st->ids[s];
-      float* y = st->dn_out + size_t(s) * dn.rows;
+      float* y = st->dn_out.data() + size_t(s) * dn.rows;
       if (dn.kind == STAGE_ITQ) {
         const bool is_nv = (dn.fmt[e] == 0);
         const float* pos_e = dn.pos ? (dn.pos + size_t(e) * dn.rows) : nullptr;
@@ -2886,20 +2974,25 @@ static void run_fused_layer_all_phases(int tid, int nthreads, void* ctx) {
   }
   st->bar.wait(nthreads);
 
-  // Phase 4: Parallel weighted combine partitioned across column slices [c0, c1) (zero race!)
+  // Phase 4: Weighted combine (single-thread when tiny T=1 D<=1024 to avoid cross-CCD false sharing!)
   {
     const int D = d.D;
     const int k = st->k;
-    const int blocks8 = D >> 3;
-    const int b0 = (blocks8 * tid) / nthreads;
-    const int b1 = (blocks8 * (tid + 1)) / nthreads;
-    const int c0 = b0 << 3;
-    const int c1 = (tid == nthreads - 1) ? D : (b1 << 3);
+    int c0 = 0, c1 = D;
+    if (st->T == 1 && D <= 1024) {
+      if (tid != 0) return;
+    } else {
+      const int blocks8 = D >> 3;
+      const int b0 = (blocks8 * tid) / nthreads;
+      const int b1 = (blocks8 * (tid + 1)) / nthreads;
+      c0 = b0 << 3;
+      c1 = (tid == nthreads - 1) ? D : (b1 << 3);
+    }
     for (int i = 0; i < st->num_active; ++i) {
       const int s = st->active_slots[i];
       const int t = s / k;
       const float w = st->weights[s];
-      const float* y = st->dn_out + size_t(s) * D;
+      const float* y = st->dn_out.data() + size_t(s) * D;
       float* o = st->out_f32 + size_t(t) * D;
       int c = c0;
 #if defined(__AVX2__) && defined(__FMA__)
@@ -2931,15 +3024,32 @@ static void execute_fused_moe_host(const LayerMoEDesc* desc, const uint16_t* x_b
 
   const int D = desc->D;
   const int R = T * k;
+  st.ensure_capacity(T, R, D, desc->gu.rows, desc->F, desc->dn.rows);
 
   // Build active slot list, active token list, and expert groups (reuses DDR4 weights across tokens!)
   st.num_active = 0;
   st.num_groups = 0;
   st.num_active_toks = 0;
-  int16_t e_to_grp[256];
+  int16_t e_to_grp[1024];
   std::memset(e_to_grp, -1, sizeof(e_to_grp));
   bool tok_active[kMaxBatchT];
   std::memset(tok_active, 0, sizeof(tok_active));
+
+  // Record ALL routed expert IDs (both VRAM hits and CPU misses!) into optional lock-free ring buffer
+  // for adaptive hot-expert VRAM caching (zero overhead, 100% CUDA-graph compatible!).
+  if (desc->route_ring != nullptr && desc->route_ring_head != nullptr && desc->route_ring_cap > 0) {
+    const uint32_t mask = static_cast<uint32_t>(desc->route_ring_cap - 1);
+    auto* head_atom = reinterpret_cast<std::atomic<int32_t>*>(desc->route_ring_head);
+    int32_t cur = head_atom->load(std::memory_order_relaxed);
+    for (int s = 0; s < R; ++s) {
+      const int e = ids[s];
+      if (e >= 0 && e < desc->gu.E) {
+        desc->route_ring[static_cast<uint32_t>(cur) & mask] = e;
+        ++cur;
+      }
+    }
+    head_atom->store(cur, std::memory_order_release);
+  }
 
   for (int s = 0; s < R; ++s) {
     const int e = ids[s];
@@ -2951,12 +3061,12 @@ static void execute_fused_moe_host(const LayerMoEDesc* desc, const uint16_t* x_b
       st.active_toks[st.num_active_toks++] = t;
     }
     st.active_slots[st.num_active++] = s;
-    int g = (e < 256) ? e_to_grp[e] : -1;
+    int g = (e < 1024) ? e_to_grp[e] : -1;
     if (g < 0 || st.groups[g].count >= 16) {
       g = st.num_groups++;
       st.groups[g].e = e;
       st.groups[g].count = 0;
-      if (e < 256) e_to_grp[e] = static_cast<int16_t>(g);
+      if (e < 1024) e_to_grp[e] = static_cast<int16_t>(g);
     }
     int c = st.groups[g].count++;
     st.groups[g].slots[c] = s;
@@ -3131,6 +3241,104 @@ KAI_OFFLOAD_EXPORT int offload_fused_moe_cuda_async(void* job_ptr, const void* x
   if (rc) return rc;
   rc = g_cuda.memcpy_async(out_dev, job->out_host, size_t(T) * D * sizeof(float), kCudaMemcpyHostToDevice, stream);
   return rc;
+}
+
+struct MaskUpdateJob {
+  uint8_t* cpu_mask;
+  int n_updates;
+  int32_t pairs[32];  // up to 16 (expert_id, new_val) pairs per commit
+};
+
+static void mask_update_trampoline(void* user_data) {
+  auto* job = static_cast<MaskUpdateJob*>(user_data);
+  if (job->cpu_mask != nullptr) {
+    for (int i = 0; i < job->n_updates; ++i) {
+      const int e = job->pairs[2 * i];
+      const uint8_t v = static_cast<uint8_t>(job->pairs[2 * i + 1]);
+      if (e >= 0) job->cpu_mask[e] = v;
+    }
+  }
+  delete job;
+}
+
+// Stream-ordered atomic cpu_mask update via cudaLaunchHostFunc (0 GPU sync, 0 CPU/GPU race!).
+// `pairs_ptr` points to 2*n_updates int32s: [e0, val0, e1, val1, ...], copied synchronously before return.
+KAI_OFFLOAD_EXPORT int offload_update_cpu_mask_async(void* cpu_mask_ptr, const void* pairs_ptr,
+                                                     int n_updates, void* stream) {
+  if (!g_cuda.ensure()) return -100;
+  if (n_updates <= 0 || n_updates > 16 || cpu_mask_ptr == nullptr || pairs_ptr == nullptr) return -1;
+  auto* job = new MaskUpdateJob();
+  job->cpu_mask = static_cast<uint8_t*>(cpu_mask_ptr);
+  job->n_updates = n_updates;
+  std::memcpy(job->pairs, pairs_ptr, size_t(2 * n_updates) * sizeof(int32_t));
+  int rc = g_cuda.launch_host_func(stream, mask_update_trampoline, job);
+  if (rc != 0) delete job;
+  return rc;
+}
+
+struct CopyJobCtx {
+  uint8_t* dst;
+  const uint8_t* src;
+  size_t nbytes;
+};
+
+static void run_copy_parallel(int tid, int nthreads, void* ctx) {
+  auto* c = static_cast<CopyJobCtx*>(ctx);
+  const size_t chunk = (c->nbytes + size_t(nthreads) - 1) / size_t(nthreads);
+  const size_t off = size_t(tid) * chunk;
+  if (off >= c->nbytes) return;
+  const size_t len = (off + chunk <= c->nbytes) ? chunk : (c->nbytes - off);
+  std::memcpy(c->dst + off, c->src + off, len);
+}
+
+// Fast multi-threaded memcpy via persistent ThreadPool (for staging unpinned mmap experts into pinned RAM).
+KAI_OFFLOAD_EXPORT int offload_copy_parallel(void* dst, const void* src, size_t nbytes) {
+  if (nbytes == 0 || dst == nullptr || src == nullptr) return 0;
+  if (nbytes < (256u << 10) || pool().num_threads() <= 1) {
+    std::memcpy(dst, src, nbytes);
+    return 0;
+  }
+  CopyJobCtx ctx{static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), nbytes};
+  pool().run(run_copy_parallel, &ctx);
+  return 0;
+}
+
+struct StageCopyOp {
+  void* pin_dst;      // pinned host staging address (nullptr => copy directly from already-pinned src)
+  const void* src;    // unpinned host / mmap or pinned source address
+  void* vram_dst;     // GPU VRAM destination address
+  size_t nbytes;
+};
+
+// Batched GIL-free CPU stage + async H2D copy for background adaptive-cache stager thread!
+// Runs single-threaded memcpy (zero contention with CPU MoE ThreadPool!) + cudaMemcpyAsync on copy_stream.
+KAI_OFFLOAD_EXPORT int offload_stage_h2d_batch(
+    int device_index, void* ev_wait, void* copy_stream, const StageCopyOp* ops, int n_ops, void* ev_done) {
+  if (!g_cuda.ensure()) return -100;
+  if (device_index >= 0 && g_cuda.set_device != nullptr) {
+    int rc = g_cuda.set_device(device_index);
+    if (rc) return rc;
+  }
+  if (ev_wait != nullptr && g_cuda.stream_wait_event != nullptr) {
+    int rc = g_cuda.stream_wait_event(copy_stream, ev_wait, 0);
+    if (rc) return rc;
+  }
+  for (int i = 0; i < n_ops; ++i) {
+    const auto& op = ops[i];
+    if (op.nbytes == 0 || op.src == nullptr || op.vram_dst == nullptr) continue;
+    const void* h2d_src = op.src;
+    if (op.pin_dst != nullptr) {
+      std::memcpy(op.pin_dst, op.src, op.nbytes);
+      h2d_src = op.pin_dst;
+    }
+    int rc = g_cuda.memcpy_async(op.vram_dst, h2d_src, op.nbytes, kCudaMemcpyHostToDevice, copy_stream);
+    if (rc) return rc;
+  }
+  if (ev_done != nullptr && g_cuda.event_record != nullptr) {
+    int rc = g_cuda.event_record(ev_done, copy_stream);
+    if (rc) return rc;
+  }
+  return 0;
 }
 
 }  // extern "C"

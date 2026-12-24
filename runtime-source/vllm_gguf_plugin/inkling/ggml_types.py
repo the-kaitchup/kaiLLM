@@ -17,6 +17,43 @@ import torch
 MXFP4, NVFP4, Q1_0, Q2_0, F8_E4M3 = 39, 40, 41, 42, 43
 BLOCK = {MXFP4: (32, 17), NVFP4: (64, 36), Q1_0: (128, 18), Q2_0: (64, 18), F8_E4M3: (1, 1)}
 NEW_TYPES = frozenset(BLOCK)
+_NEW_TYPE_NAMES = {
+    MXFP4: "MXFP4",
+    NVFP4: "NVFP4",
+    Q1_0: "Q1_0",
+    Q2_0: "Q2_0",
+    F8_E4M3: "F8_E4M3",
+}
+_GGUF_PATCHED = False
+
+
+def ensure_gguf_new_types() -> None:
+    """Register GGML types 39..43 (MXFP4/NVFP4/Q1_0/Q2_0/F8_E4M3) into installed PyPI `gguf` if absent."""
+    global _GGUF_PATCHED
+    if _GGUF_PATCHED:
+        return
+    try:
+        import gguf
+        from gguf import constants as _gc
+    except Exception:
+        return
+    enum_cls = gguf.GGMLQuantizationType
+    for val, name in _NEW_TYPE_NAMES.items():
+        if val not in enum_cls._value2member_map_:
+            member = int.__new__(enum_cls, val)
+            member._name_ = name
+            member._value_ = val
+            enum_cls._member_map_[name] = member
+            enum_cls._value2member_map_[val] = member
+            enum_cls._member_names_.append(name)
+            type.__setattr__(enum_cls, name, member)
+        else:
+            member = enum_cls._value2member_map_[val]
+        if member not in gguf.GGML_QUANT_SIZES:
+            gguf.GGML_QUANT_SIZES[member] = BLOCK[val]
+        if hasattr(_gc, "GGML_QUANT_SIZES") and member not in _gc.GGML_QUANT_SIZES:
+            _gc.GGML_QUANT_SIZES[member] = BLOCK[val]
+    _GGUF_PATCHED = True
 KVALUES_FP4 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 _KV: dict = {}                       # KVALUES_FP4 per device: no host-to-device copy per call (CUDA graph capture)
 

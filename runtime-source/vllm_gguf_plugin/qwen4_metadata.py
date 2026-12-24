@@ -196,6 +196,9 @@ def read_gguf_header_fast(
             else:
                 raise ValueError(f"Unsupported GGUF value type {kind} for {key}")
 
+        from .inkling.ggml_types import ensure_gguf_new_types
+
+        ensure_gguf_new_types()
         tensors: list[dict] = []
         for _ in range(ntensors):
             name = read_str()

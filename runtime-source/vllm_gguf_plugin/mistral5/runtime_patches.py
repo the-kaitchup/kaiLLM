@@ -318,6 +318,49 @@ def _patch_ampere_dsa_indexer() -> None:
                     _ampere_get_cudagraph_support._kaillm_mistral5 = True  # type: ignore[attr-defined]
                     builder_cls.get_cudagraph_support = classmethod(_ampere_get_cudagraph_support)
 
+    # 4b. Preserve PIECEWISE breakable CUDA graphs when downgrading FULL_AND_PIECEWISE on Ampere.
+    #     Mistral's fork enables VLLM_USE_BREAKABLE_CUDAGRAPH=1 with mode=NONE, but
+    #     CompilationConfig.resolve_cudagraph_mode_and_sizes only checked mode==VLLM_COMPILE
+    #     when downgrading AttentionCGSupport.NEVER -> PIECEWISE, accidentally dropping to NONE.
+    try:
+        from vllm.config.compilation import CompilationConfig as _CompCfg, CUDAGraphMode as _CGMode
+        from vllm.v1.attention.backend import AttentionCGSupport as _AttnCG
+    except ImportError:
+        _CompCfg = None  # type: ignore[assignment]
+        _CGMode = None  # type: ignore[assignment]
+        _AttnCG = None  # type: ignore[assignment]
+
+    if _CompCfg is not None and _CGMode is not None and _AttnCG is not None:
+        orig_resolve_cg = getattr(_CompCfg, "resolve_cudagraph_mode_and_sizes", None)
+        if orig_resolve_cg is not None and not getattr(orig_resolve_cg, "_kaillm_mistral5", False):
+
+            @wraps(orig_resolve_cg)
+            def _ampere_resolve_cudagraph_mode_and_sizes(
+                self,
+                min_cg_support,
+                min_cg_attn_backend,
+                *args,
+                **kwargs,
+            ):
+                if (
+                    is_ampere_or_pre_fp8()
+                    and min_cg_support == _AttnCG.NEVER
+                    and getattr(self, "use_breakable_cudagraph", False)
+                    and kwargs.get("piecewise_capture_available", True)
+                    and self.cudagraph_mode is not None
+                    and self.cudagraph_mode.decode_mode() == _CGMode.FULL
+                    and self.cudagraph_mode.mixed_mode() != _CGMode.FULL
+                ):
+                    _mark_used(
+                        "ampere_breakable_piecewise_cg",
+                        "Ampere (< sm_89): preserving Breakable PIECEWISE CUDA graphs instead of NONE",
+                    )
+                    self.cudagraph_mode = _CGMode.PIECEWISE
+                return orig_resolve_cg(self, min_cg_support, min_cg_attn_backend, *args, **kwargs)
+
+            _ampere_resolve_cudagraph_mode_and_sizes._kaillm_mistral5 = True  # type: ignore[attr-defined]
+            _CompCfg.resolve_cudagraph_mode_and_sizes = _ampere_resolve_cudagraph_mode_and_sizes
+
     # 5. Validate KV cache dtype on Ampere (block fp8_ds_mla which emits tl.float8e4nv) and allow SM8x/SM12x capability.
     try:
         from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa as ml5_sparse_mqa
@@ -373,10 +416,106 @@ def _patch_ampere_dsa_indexer() -> None:
     )
 
 
+class M5GGUFOverlapTag:
+    """Marker class for `M5ExpertsMethod.experts_cls` enabling side-stream routed/shared MoE overlap."""
+
+    @staticmethod
+    def is_monolithic() -> bool:
+        return False
+
+
+def _patch_routed_moe_overlap() -> None:
+    """Enable Mistral 5's built-in `RoutedMoEOverlap` side stream for kaiLLM's `M5ExpertsMethod`.
+
+    Mistral 5's shortcut MoE reads the pre-attention residual stream, making routed experts
+    mathematically independent of `shared_experts` (and of `self_attn` during eager/prefill).
+    Unlike FlashInfer CuTe-DSL experts, kaiLLM's GGUF/ITQ/CPU-offload experts use disjoint
+    scratch buffers and have no swap-AB idle-warp hazard, so overlapping routed MoE on the
+    side stream hides `shared_experts` (and attention in eager/prefill) behind CPU+VRAM MoE!
+    """
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia import routed_moe_overlap as rmo
+    except ImportError:
+        return
+
+    orig_policy_for = getattr(rmo, "_policy_for", None)
+    policy_cls = getattr(rmo, "_OverlapPolicy", None)
+    overlap_cls = getattr(rmo, "RoutedMoEOverlap", None)
+    if orig_policy_for is None or policy_cls is None or overlap_cls is None:
+        return
+
+    if not getattr(orig_policy_for, "_kaillm_mistral5", False):
+        @wraps(orig_policy_for)
+        def _kaillm_policy_for(experts_cls, moe_config):
+            if (
+                experts_cls is M5GGUFOverlapTag
+                and os.environ.get("KAILLM_M5_ROUTED_OVERLAP", "1").strip().lower() not in ("0", "false", "no", "off")
+                and int(getattr(moe_config, "tp_size", 1) or 1) == 1
+            ):
+                _mark_used(
+                    "routed_moe_overlap_gguf",
+                    "kaiLLM M5ExpertsMethod: enabled RoutedMoEOverlap side stream (overlaps shared_experts + mixer)",
+                )
+                return policy_cls(
+                    side_all_reduce_max_tokens=0,
+                    green_min_tokens=10**9,
+                    clc_min_tokens=10**9,
+                )
+            return orig_policy_for(experts_cls, moe_config)
+
+        _kaillm_policy_for._kaillm_mistral5 = True  # type: ignore[attr-defined]
+        rmo._policy_for = _kaillm_policy_for
+
+    orig_check = getattr(overlap_cls, "_check_experts", None)
+    if orig_check is not None and not getattr(orig_check, "_kaillm_mistral5", False):
+        @wraps(orig_check)
+        def _kaillm_check_experts(self):
+            quant_method = getattr(getattr(self, "runner", None), "_quant_method", None)
+            if getattr(quant_method, "experts_cls", None) is M5GGUFOverlapTag:
+                self.checked_experts = True
+                return
+            return orig_check(self)
+
+        _kaillm_check_experts._kaillm_mistral5 = True  # type: ignore[attr-defined]
+        overlap_cls._check_experts = _kaillm_check_experts
+
+    # During large eager prefill (T > 32, GPU Tensor Cores + PCIe saturated), running routed MoE
+    # and self_attn simultaneously on two streams creates SM/L2 contention; keep decode & CUDA
+    # graphs overlapped on side_stream, and run large eager prefill single-stream on current_stream().
+    orig_launch = getattr(overlap_cls, "_launch", None)
+    if orig_launch is not None and not getattr(orig_launch, "_kaillm_mistral5", False):
+        @wraps(orig_launch)
+        def _kaillm_launch(self, shortcut, side_prologue, side_epilogue):
+            import torch
+
+            quant_method = getattr(getattr(self, "runner", None), "_quant_method", None)
+            if (
+                getattr(quant_method, "experts_cls", None) is M5GGUFOverlapTag
+                and not torch.cuda.is_current_stream_capturing()
+                and shortcut.shape[0] > 32
+            ):
+                orig_fs = self.fork_stream
+                self.fork_stream = torch.cuda.current_stream(shortcut.device)
+                try:
+                    return orig_launch(self, shortcut, side_prologue, side_epilogue)
+                finally:
+                    self.fork_stream = orig_fs
+            return orig_launch(self, shortcut, side_prologue, side_epilogue)
+
+        _kaillm_launch._kaillm_mistral5 = True  # type: ignore[attr-defined]
+        overlap_cls._launch = _kaillm_launch
+
+    _mark(
+        "routed_moe_overlap_gguf",
+        "Mistral 5 GGUF routed experts overlap shared_experts (and eager/prefill mixer) via RoutedMoEOverlap side stream",
+    )
+
+
 PATCHES = (
     ("local_safetensors_listing", _patch_local_safetensors_listing, False),
     ("routed_experts_sm12x", _patch_routed_experts_route, True),
     ("ampere_dsa_indexer", _patch_ampere_dsa_indexer, False),
+    ("routed_moe_overlap_gguf", _patch_routed_moe_overlap, False),
 )
 
 

@@ -399,7 +399,7 @@ class ITQExpertStage:
         y = torch.empty(R, self.m, dtype=torch.float32, device=dev) if out is None else out
         if ONE_LAUNCH:
             t4, t2 = self.tables.get(4), self.tables.get(2)
-            if R <= 8 and os.getenv("KAILLM_ITQ_GEMV_SK2", "1") != "0":
+            if R <= 8 and not self.allow_negative_ids and os.getenv("KAILLM_ITQ_GEMV_SK2", "1") != "0":
                 from . import itq_moe_fast
                 flib = itq_moe_fast.library(dev)
                 use_sk4 = (

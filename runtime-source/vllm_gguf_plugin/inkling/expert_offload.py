@@ -156,6 +156,18 @@ class _LayerMoEDescC(ctypes.Structure):
         ("F", ctypes.c_int32),
         ("beta", ctypes.c_float),
         ("lb", ctypes.c_float),
+        ("route_ring", ctypes.c_void_p),
+        ("route_ring_head", ctypes.c_void_p),
+        ("route_ring_cap", ctypes.c_int32),
+    ]
+
+
+class _StageCopyOpC(ctypes.Structure):
+    _fields_ = [
+        ("pin_dst", ctypes.c_void_p),
+        ("src", ctypes.c_void_p),
+        ("vram_dst", ctypes.c_void_p),
+        ("nbytes", ctypes.c_size_t),
     ]
 
 
@@ -274,6 +286,15 @@ def get_cpu_lib() -> ctypes.CDLL | None:
         lib.offload_single_stage_cpu_sync.restype = i
         lib.offload_single_stage_cpu_sync_f16.argtypes = [p, p, p, p, p, i, i, i, i]
         lib.offload_single_stage_cpu_sync_f16.restype = i
+        if hasattr(lib, "offload_update_cpu_mask_async"):
+            lib.offload_update_cpu_mask_async.argtypes = [p, p, i, p]
+            lib.offload_update_cpu_mask_async.restype = i
+        if hasattr(lib, "offload_copy_parallel"):
+            lib.offload_copy_parallel.argtypes = [p, p, ctypes.c_size_t]
+            lib.offload_copy_parallel.restype = i
+        if hasattr(lib, "offload_stage_h2d_batch"):
+            lib.offload_stage_h2d_batch.argtypes = [i, p, p, p, i, p]
+            lib.offload_stage_h2d_batch.restype = i
         _CPU_LIB = lib
         return lib
     except Exception as exc:
@@ -1008,15 +1029,19 @@ def _get_offload_stream(device: torch.device) -> torch.cuda.Stream:
     return s
 
 
-def _get_pinned_scratch(device: torch.device, D: int = 2304, max_T: int = 32, max_k: int = 8) -> dict[str, torch.Tensor]:
+def _get_pinned_scratch(device: torch.device, D: int = 2304, max_T: int = 32, max_k: int = 16) -> dict[str, torch.Tensor]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     sc = _SCRATCH_POOLS.get(idx)
-    if sc is None:
+    if (sc is None or sc["x"].shape[0] < max_T or sc["x"].shape[1] < D
+            or sc["ids"].shape[1] < max_k):
+        use_T = max(max_T, 32 if sc is None else sc["x"].shape[0])
+        use_D = max(D, 2304 if sc is None else sc["x"].shape[1])
+        use_k = max(max_k, 16 if sc is None else sc["ids"].shape[1])
         sc = {
-            "x": torch.empty((max_T, D), dtype=torch.int16, device="cpu", pin_memory=True),
-            "ids": torch.empty((max_T, max_k), dtype=torch.int32, device="cpu", pin_memory=True),
-            "w": torch.empty((max_T, max_k), dtype=torch.float32, device="cpu", pin_memory=True),
-            "out": torch.empty((max_T, D), dtype=torch.float32, device="cpu", pin_memory=True),
+            "x": torch.empty((use_T, use_D), dtype=torch.int16, device="cpu", pin_memory=True),
+            "ids": torch.empty((use_T, use_k), dtype=torch.int32, device="cpu", pin_memory=True),
+            "w": torch.empty((use_T, use_k), dtype=torch.float32, device="cpu", pin_memory=True),
+            "out": torch.empty((use_T, use_D), dtype=torch.float32, device="cpu", pin_memory=True),
         }
         _SCRATCH_POOLS[idx] = sc
     return sc
@@ -1040,7 +1065,7 @@ def _get_dma_staging_pair(device: torch.device, nbytes: int) -> tuple[torch.Tens
 # 6. Offloaded Stage / Layer Construction & Execution (CPU / ZeroCopy / DMA)
 # ============================================================================
 def _build_itq_stage_host_or_split(descriptor, components, device: torch.device,
-                                   vram_experts: list[int], mode: str):
+                                   vram_experts: list[int], mode: str, *, allow_pin: bool = True):
     """Build an ITQExpertStage without spiking VRAM for offloaded layers."""
     from .. import yaqa_gguf as yg
     from .itq_moe import ITQExpertStage, _pack_table
@@ -1049,7 +1074,7 @@ def _build_itq_stage_host_or_split(descriptor, components, device: torch.device,
     if len(vram_experts) == E:
         return ITQExpertStage(descriptor, components, device)
 
-    # Construct stage metadata directly on CPU, placing streams in pinned host memory!
+    # Construct stage metadata directly on CPU, placing streams in pinned (or unpinned when RAM is tight) host memory!
     stage = object.__new__(ITQExpertStage)
     stage.descriptor = descriptor
     stage.E, stage.m, stage.n = E, m, n
@@ -1061,12 +1086,18 @@ def _build_itq_stage_host_or_split(descriptor, components, device: torch.device,
     stage.device = dev
     stage.components = None
 
-    # Keep full stream in pinned host memory (zero VRAM!)
+    # Keep full stream in pinned (or unpinned) host memory (zero VRAM!)
     stream_raw = components["stream"].reshape(-1).view(torch.uint8)
     pad = (-stream_raw.numel()) % 4
     if pad:
         stream_raw = torch.cat([stream_raw, stream_raw.new_zeros(pad)])
-    words_cpu = pin_cpu_tensor(stream_raw.view(torch.int32))
+    words_src = stream_raw.view(torch.int32)
+    if allow_pin:
+        words_cpu = pin_cpu_tensor(words_src)
+        stage._host_pinned = True
+    else:
+        words_cpu = words_src.contiguous()
+        stage._host_pinned = False
     stage.word_off_host = [o // 4 for o in offsets[:-1]]
     stage.word_end_host = [o // 4 for o in offsets[1:]]
     stage.codes_host = [0 if V == 0 else (bps if V == 4 else 32 + bps) for V, bps in stage.formats]
@@ -1095,10 +1126,15 @@ def _build_itq_stage_host_or_split(descriptor, components, device: torch.device,
     stage.wscale = stage._cpu_wscale.to(dev)
     stage.su = stage._cpu_su.to(dev)
     stage.sv = stage._cpu_sv.to(dev)
+    stage.per_expert_su = stage.su.dim() == 2
+    stage.per_expert_sv = stage.sv.dim() == 2
+    stage._su_kernel = torch.ones((n,), dtype=torch.int8, device=dev) if stage.per_expert_su else stage.su
+    stage._sv_kernel = torch.ones((m,), dtype=torch.int8, device=dev) if stage.per_expert_sv else stage.sv
     stage.tables = {V: t.to(dev) for V, t in stage._cpu_tables.items()}
     stage.pis = None if stage._cpu_pis is None else stage._cpu_pis.to(dev)
     stage.pos = None if stage._cpu_pos is None else stage._cpu_pos.to(dev)
     stage.pass_scale = None if stage._cpu_pass_scale is None else stage._cpu_pass_scale.to(dev)
+    stage.allow_negative_ids = True
     stage._dense = {}
 
     # Hybrid NVFP4 experts (if any): keep full NVFP4 bytes in pinned host memory!
@@ -1135,11 +1171,11 @@ def _build_itq_stage_host_or_split(descriptor, components, device: torch.device,
         stage.itq_id_lut = None
 
     # Set `stage.words`:
-    if mode in ("zerocopy", "cpu"):
+    if stage._host_pinned and mode in ("zerocopy", "cpu"):
         # Zero-VRAM UVA pointer alias to pinned `words_cpu` (enables zero-copy AND concurrent CPU+UVA dual-bus!)
         stage.words, _ = host_alias_any(words_cpu, already_pinned=True)
     else:
-        # In dma mode, keep plain CPU pointer on stage.words
+        # Unpinned or dma mode: keep plain CPU pointer on stage.words
         stage.words = words_cpu
 
     # If partial VRAM split (0 < len(vram_experts) < E), create a compact GPU sub-stage for ONLY VRAM experts!
@@ -1193,6 +1229,11 @@ def _build_itq_vram_substage(full_stage, vram_experts: list[int], dev: torch.dev
     sub.wscale = full_stage._cpu_wscale[idx_t].to(dev)
     sub.su = full_stage.su
     sub.sv = full_stage.sv
+    sub.per_expert_su = sub.su.dim() == 2
+    sub.per_expert_sv = sub.sv.dim() == 2
+    sub._su_kernel = torch.ones((sub.n,), dtype=torch.int8, device=dev) if sub.per_expert_su else sub.su
+    sub._sv_kernel = torch.ones((sub.m,), dtype=torch.int8, device=dev) if sub.per_expert_sv else sub.sv
+    sub.allow_negative_ids = True
     sub.tables = full_stage.tables
     sub.pis = (None if full_stage._cpu_pis is None else
                (full_stage._cpu_pis[idx_t].to(dev) if full_stage._cpu_pis.dim() == 2 else full_stage.pis))

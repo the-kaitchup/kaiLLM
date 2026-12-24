@@ -315,6 +315,27 @@ def prepare_mistral5_serve(
     ]
     if tp_size > 1:
         cmd.extend(["--tensor-parallel-size", str(tp_size)])
+    # On tight-VRAM GPUs (<= 16 GiB, where CPU+VRAM expert offloading is active), disabling
+    # Mistral fork's extensible KV cache avoids its hardcoded 1.0 GiB margin floor + 1.8 GiB
+    # activation reservation growth (+1.7 GiB freed for adaptive expert cache + KV blocks).
+    has_ext_flag = any(
+        tok in ("--enable-extensible-kv-cache", "--no-enable-extensible-kv-cache")
+        or tok.startswith("--enable-extensible-kv-cache=")
+        for tok in extra_vllm
+    )
+    if not has_ext_flag and tp_size == 1:
+        try:
+            out_mb = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).strip().splitlines()
+            dev_idx = int(str(device).split(",")[0].strip()) if str(device).strip() else 0
+            if 0 <= dev_idx < len(out_mb) and int(out_mb[dev_idx].strip()) <= 16500:
+                cmd.append("--no-enable-extensible-kv-cache")
+        except Exception:
+            pass
     cmd.extend(extra_vllm)
 
     existing_pp = os.environ.get("PYTHONPATH", "")

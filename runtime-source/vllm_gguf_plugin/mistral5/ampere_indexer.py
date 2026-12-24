@@ -265,18 +265,19 @@ def ampere_prefill_mqa_topk(
 
             q_s = q_chunk[sub0:sub1].float()       # [q_len, H, D]
             w_s = w_chunk[sub0:sub1]               # [q_len, H]
-            k_tile = max(1, budget // (4 * q_len))
+            k_tile = max(1, budget // (4 * q_len * max(num_heads, 1)))
             best_vals: torch.Tensor | None = None
             best_idx: torch.Tensor | None = None
 
+            q_flat = q_s.reshape(q_len * num_heads, -1)
+            w_bmm = w_s.unsqueeze(1)               # [q_len, 1, H]
             for t0 in range(k_min, k_max, k_tile):
                 t1 = min(k_max, t0 + k_tile)
                 tile_len = t1 - t0
                 kt = cached_k_flat[t0:t1].float()  # [tile_len, D]
-                logits = torch.zeros((q_len, tile_len), dtype=torch.float32, device=q.device)
-                for h in range(num_heads):
-                    dot = torch.matmul(q_s[:, h, :], kt.t())
-                    logits.addcmul_(torch.relu(dot), w_s[:, h : h + 1])
+                dot = torch.mm(q_flat, kt.t())     # [q_len * H, tile_len]
+                torch.relu_(dot)
+                logits = torch.bmm(w_bmm, dot.view(q_len, num_heads, tile_len)).squeeze(1)
 
                 pos = torch.arange(t0, t1, device=q.device, dtype=torch.long)[None, :]
                 valid = (pos >= ks_s[:, None]) & (pos < ke_s[:, None])
@@ -317,13 +318,23 @@ def _batched_paged_mqa_topk(
     if max_k <= 0:
         return out
 
+    # Exact short-context fast path: when every sequence fits within topk_tokens, every valid
+    # position [0, eff_seq_lens) is guaranteed to be selected regardless of score.
+    if max_k <= topk_tokens:
+        pos = torch.arange(max_k, device=device, dtype=torch.int32)[None, None, :]
+        valid = pos < eff_seq_lens[:, :, None]
+        out[:, :, :max_k] = torch.where(valid, pos.expand(B, N, max_k), -1)
+        return out
+
     block_size = int(kv_cache.shape[1])
     max_pages = (max_k + block_size - 1) // block_size
-    pages_per_tile = max(1, budget // max(1, 4 * B * N * block_size))
+    pages_per_tile = max(1, budget // max(1, 4 * B * N * H * block_size))
     pages_per_tile = min(pages_per_tile, max_pages)
 
     best_vals: torch.Tensor | None = None
     best_idx: torch.Tensor | None = None
+    q_flat = q_b.reshape(B, N * H, D)
+    w_bmm = w_b.reshape(B * N, 1, H)
 
     for p0 in range(0, max_pages, pages_per_tile):
         p1 = min(max_pages, p0 + pages_per_tile)
@@ -333,11 +344,10 @@ def _batched_paged_mqa_topk(
         blk_ids = block_table[:B, p0:p1].clamp_min(0).long()                 # [B, pages]
         kt = kv_cache[blk_ids].reshape(B, (p1 - p0) * block_size, D)[:, :tile_len, :].float()
 
-        logits = torch.zeros((B, N, tile_len), dtype=torch.float32, device=device)
         kt_t = kt.transpose(1, 2)                                            # [B, D, tile_len]
-        for h in range(H):
-            dot = torch.bmm(q_b[:, :, h, :], kt_t)                           # [B, N, tile_len]
-            logits.addcmul_(torch.relu(dot), w_b[:, :, h : h + 1])
+        dot = torch.bmm(q_flat, kt_t)                                        # [B, N*H, tile_len]
+        torch.relu_(dot)
+        logits = torch.bmm(w_bmm, dot.view(B * N, H, tile_len)).view(B, N, tile_len)
 
         pos = torch.arange(t0, t1, device=device, dtype=torch.long)[None, None, :]
         valid = pos < eff_seq_lens[:, :, None]
