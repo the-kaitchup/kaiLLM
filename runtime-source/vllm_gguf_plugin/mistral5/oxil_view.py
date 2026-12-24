@@ -29,6 +29,8 @@ import ctypes
 import json
 from functools import lru_cache
 import math
+import mmap
+import os
 from pathlib import Path
 import re
 import struct
@@ -1031,14 +1033,24 @@ class OxilAffineExpertStage:
                 out[sel] = rows_in @ self.dense(e, torch.float32).t()
             return out
 
+        if R > 32768 and not torch.cuda.is_current_stream_capturing():
+            t_step = max(1, 32768 // max(k, 1))
+            chunks = []
+            for t0 in range(0, T, t_step):
+                t1 = min(T, t0 + t_step)
+                x_sub = x[t0:t1] if shared else x[t0 * k : t1 * k]
+                chunks.append(self.run(x_sub, ids[t0:t1], shared))
+            return torch.cat(chunks, dim=0)
+
         lib = _get_oxil_cuda_lib(x.device)
         ids_i32 = flat_ids.to(device=x.device, dtype=torch.int32).contiguous()
         act_div = k if shared else 1
         sb_is_f16 = int(self.scales.dtype == torch.float16)
         xc = x.contiguous()
         stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+        prefill_min_r = int(os.getenv("KAILLM_OXIL_Q3_PREFILL_MIN_R", "2048"))
 
-        if R <= 64:
+        if R <= prefill_min_r:
             out = torch.empty((R, self.rows), dtype=torch.float32, device=x.device)
             if xc.dtype == torch.bfloat16:
                 rc = lib.oxil_q3_moe_gemv_bf16(
@@ -1062,31 +1074,51 @@ class OxilAffineExpertStage:
             _check_cuda_rc(rc, "oxil_q3_moe_gemv")
             return out
 
-        # Prefill path: chunked active-expert dequant to BF16/F16 + cuBLAS GEMM
+        # Zero-host-sync CUDA-graph-safe batched decode & prefill: chunked dequant + grouped_moe_triton Tensor Cores.
+        from ..inkling.iq_cuda import (
+            build_expert_tiles_chunk_gpu,
+            default_expert_chunk,
+            get_bf16_workspace,
+            get_fp16_workspace,
+            sort_tokens_by_expert,
+        )
+        from ..inkling.moe_triton import grouped_moe_triton
+
+        dev = x.device
         mm_dtype = torch.float16 if xc.dtype == torch.float16 else torch.bfloat16
-        xm = xc if xc.dtype == mm_dtype else xc.to(mm_dtype)
-        out = torch.zeros((R, self.rows), dtype=torch.float32, device=x.device)
-        valid_mask = ids_i32 >= 0
-        if not bool(valid_mask.any()):
-            return out
-        uniq_e = torch.unique(ids_i32[valid_mask]).to(torch.int32).contiguous()
-        chunk_sz = 32
-        deq_buf = torch.empty((min(chunk_sz, int(uniq_e.numel())), self.rows, self.cols), dtype=mm_dtype, device=x.device)
+        xm = xc if xc.dtype == mm_dtype else xc.to(mm_dtype).contiguous()
+        out = torch.zeros((R, self.rows), dtype=torch.float32, device=dev)
+        perm, offs = sort_tokens_by_expert(ids_i32, self.E)
+        perm32 = perm.to(torch.int32).contiguous()
+        total_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+        e_chunk = min(256, self.E, max(64 if total_gb >= 40.0 else 1, default_expert_chunk(dev, self.E, rows=self.rows, cols=self.cols, use_fp8=False)))
+        bm = 16 if R < 4096 else (32 if R < 16384 else 64)
+        q_buf_full = (
+            get_fp16_workspace(dev, e_chunk, self.rows, self.cols)
+            if mm_dtype == torch.float16
+            else get_bf16_workspace(dev, e_chunk, self.rows, self.cols)
+        )
         deq_fn = lib.oxil_q3_moe_dequant_f16 if mm_dtype == torch.float16 else lib.oxil_q3_moe_dequant_bf16
-        for start in range(0, int(uniq_e.numel()), chunk_sz):
-            sub_e = uniq_e[start : start + chunk_sz].contiguous()
-            n_act = int(sub_e.numel())
-            buf = deq_buf[:n_act]
+        e_all = getattr(self, "_e_arange_cuda", None)
+        if e_all is None or e_all.device != dev:
+            e_all = torch.arange(self.E, dtype=torch.int32, device=dev)
+            self._e_arange_cuda = e_all
+        for e_start in range(0, self.E, e_chunk):
+            e_count = min(e_chunk, self.E - e_start)
+            buf = q_buf_full[:e_count]
+            sub_e = e_all[e_start : e_start + e_count]
+            t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm)
             rc = deq_fn(
                 self.qweight.data_ptr(), self.scales.data_ptr(), self.biases.data_ptr(),
-                sub_e.data_ptr(), buf.data_ptr(), n_act, self.rows, self.cols,
+                sub_e.data_ptr(), buf.data_ptr(), e_count, self.rows, self.cols,
                 self.group_size, sb_is_f16, stream,
             )
             _check_cuda_rc(rc, "oxil_q3_moe_dequant")
-            for idx_in_chunk, e_val in enumerate(sub_e.tolist()):
-                sel = (ids_i32 == e_val).nonzero(as_tuple=True)[0]
-                rows_in = xm[sel // k] if shared else xm[sel]
-                out[sel] = torch.mm(rows_in, buf[idx_in_chunk].t(), out_dtype=torch.float32)
+            grouped_moe_triton(
+                xm, buf, perm32, t0, t1, te,
+                top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
+                scalar_scale=1.0, bm=bm, out=out, offs=offs, e_start=e_start,
+            )
         return out
 
 
@@ -1281,6 +1313,14 @@ class OxilFITQExpertStage:
             return torch.empty((0, self.rows), dtype=torch.float32, device=x.device)
         if not x.is_cuda:
             return self._run_cpu(x, ids, shared)
+        if R > 32768 and not torch.cuda.is_current_stream_capturing():
+            t_step = max(1, 32768 // max(k, 1))
+            chunks = []
+            for t0 in range(0, T, t_step):
+                t1 = min(T, t0 + t_step)
+                x_sub = x[t0:t1] if shared else x[t0 * k : t1 * k]
+                chunks.append(self.run(x_sub, ids[t0:t1], shared))
+            return torch.cat(chunks, dim=0)
 
         lib = _get_oxil_cuda_lib(x.device)
         ids_i32 = ids.reshape(-1).to(device=x.device, dtype=torch.int32).contiguous()
@@ -1294,7 +1334,8 @@ class OxilFITQExpertStage:
         eff_shared = int(self.shared_isign or self.rot_in <= 1 or not has_isign)
         n_rot_rows = (R // act_div) if (eff_shared and act_div > 1) else R
 
-        if R <= 64:
+        prefill_min_r = int(os.getenv("KAILLM_OXIL_FITQ_PREFILL_MIN_R", "2048"))
+        if R <= prefill_min_r:
             x_rot = torch.empty((n_rot_rows, self.cols), dtype=torch.float32, device=x.device)
             out = torch.empty((R, self.rows), dtype=torch.float32, device=x.device)
             if xc.dtype == torch.bfloat16:
@@ -1316,7 +1357,7 @@ class OxilFITQExpertStage:
             _check_cuda_rc(rc, "oxil_fitq_moe_gemv")
             return out
 
-        # Prefill path: rotate input -> chunked W_tilde dequant + cuBLAS GEMM -> rotate output
+        # Prefill / large-R path: rotate input -> chunked W_tilde dequant + grouped_moe_triton (zero host sync) -> rotate output
         mm_dtype = torch.float16 if xc.dtype == torch.float16 else (
             torch.float32 if xc.dtype == torch.float32 else torch.bfloat16
         )
@@ -1339,34 +1380,74 @@ class OxilFITQExpertStage:
         )
         _check_cuda_rc(rc, "oxil_fitq_rotate_in")
 
-        y_tilde = torch.zeros((R, self.rows), dtype=torch.float32, device=x.device)
-        valid_mask = ids_i32 >= 0
-        if not bool(valid_mask.any()):
-            return y_tilde
-        uniq_e = torch.unique(ids_i32[valid_mask]).to(torch.int32).contiguous()
-        chunk_sz = 32
-        deq_buf = torch.empty(
-            (min(chunk_sz, int(uniq_e.numel())), self.rows, self.cols), dtype=mm_dtype, device=x.device
-        )
+        dev = x.device
+        y_tilde = torch.zeros((R, self.rows), dtype=torch.float32, device=dev)
         use_div = eff_shared and act_div > 1
-        for start in range(0, int(uniq_e.numel()), chunk_sz):
-            sub_e = uniq_e[start : start + chunk_sz].contiguous()
-            n_act = int(sub_e.numel())
-            buf = deq_buf[:n_act]
-            rc = deq_fn(
-                self.words.data_ptr(), self.rscale.data_ptr(),
-                self.expert_codes.data_ptr(), self.word_offsets.data_ptr(),
-                sub_e.data_ptr(), buf.data_ptr(), n_act, self.rows, self.cols,
-                self.uniform_code, stream,
+        if mm_dtype in (torch.bfloat16, torch.float16):
+            from ..inkling.iq_cuda import (
+                build_expert_tiles_chunk_gpu,
+                default_expert_chunk,
+                get_bf16_workspace,
+                get_fp16_workspace,
+                sort_tokens_by_expert,
             )
-            _check_cuda_rc(rc, "oxil_fitq_moe_dequant")
-            for idx_in_chunk, e_val in enumerate(sub_e.tolist()):
-                sel = (ids_i32 == e_val).nonzero(as_tuple=True)[0]
-                rows_in = x_rot[sel // k] if use_div else x_rot[sel]
-                if mm_dtype == torch.float32:
+            from ..inkling.moe_triton import grouped_moe_triton
+
+            perm, offs = sort_tokens_by_expert(ids_i32, self.E)
+            perm32 = perm.to(torch.int32).contiguous()
+            total_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+            e_chunk = min(256, self.E, max(64 if total_gb >= 40.0 else 1, default_expert_chunk(dev, self.E, rows=self.rows, cols=self.cols, use_fp8=False)))
+            bm = 16 if R < 4096 else (32 if R < 16384 else 64)
+            q_buf_full = (
+                get_fp16_workspace(dev, e_chunk, self.rows, self.cols)
+                if mm_dtype == torch.float16
+                else get_bf16_workspace(dev, e_chunk, self.rows, self.cols)
+            )
+            e_all = getattr(self, "_e_arange_cuda", None)
+            if e_all is None or e_all.device != dev:
+                e_all = torch.arange(self.E, dtype=torch.int32, device=dev)
+                self._e_arange_cuda = e_all
+            for e_start in range(0, self.E, e_chunk):
+                e_count = min(e_chunk, self.E - e_start)
+                buf = q_buf_full[:e_count]
+                sub_e = e_all[e_start : e_start + e_count]
+                t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm)
+                rc = deq_fn(
+                    self.words.data_ptr(), self.rscale.data_ptr(),
+                    self.expert_codes.data_ptr(), self.word_offsets.data_ptr(),
+                    sub_e.data_ptr(), buf.data_ptr(), e_count, self.rows, self.cols,
+                    self.uniform_code, stream,
+                )
+                _check_cuda_rc(rc, "oxil_fitq_moe_dequant")
+                grouped_moe_triton(
+                    x_rot, buf, perm32, t0, t1, te,
+                    top_k=k if use_div else 1, shared_x=use_div, x_is_sorted=False, scatter_y=True,
+                    scalar_scale=1.0, bm=bm, out=y_tilde, offs=offs, e_start=e_start,
+                )
+        else:
+            valid_mask = ids_i32 >= 0
+            if not bool(valid_mask.any()):
+                return y_tilde
+            uniq_e = torch.unique(ids_i32[valid_mask]).to(torch.int32).contiguous()
+            chunk_sz = 32
+            deq_buf = torch.empty(
+                (min(chunk_sz, int(uniq_e.numel())), self.rows, self.cols), dtype=mm_dtype, device=dev
+            )
+            for start in range(0, int(uniq_e.numel()), chunk_sz):
+                sub_e = uniq_e[start : start + chunk_sz].contiguous()
+                n_act = int(sub_e.numel())
+                buf = deq_buf[:n_act]
+                rc = deq_fn(
+                    self.words.data_ptr(), self.rscale.data_ptr(),
+                    self.expert_codes.data_ptr(), self.word_offsets.data_ptr(),
+                    sub_e.data_ptr(), buf.data_ptr(), n_act, self.rows, self.cols,
+                    self.uniform_code, stream,
+                )
+                _check_cuda_rc(rc, "oxil_fitq_moe_dequant")
+                for idx_in_chunk, e_val in enumerate(sub_e.tolist()):
+                    sel = (ids_i32 == e_val).nonzero(as_tuple=True)[0]
+                    rows_in = x_rot[sel // k] if use_div else x_rot[sel]
                     y_tilde[sel] = torch.mm(rows_in, buf[idx_in_chunk].t())
-                else:
-                    y_tilde[sel] = torch.mm(rows_in, buf[idx_in_chunk].t(), out_dtype=torch.float32)
 
         if self.rot_out <= 1:
             return y_tilde
@@ -1506,6 +1587,93 @@ def is_mistral5_oxil_dir(path: str | Path) -> bool:
 # Unified M5CheckpointView implementation: M5OxilView
 # ====================================================================================================
 
+_ST_DTYPES: dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "U16": torch.uint16,
+    "I32": torch.int32,
+    "U32": torch.uint32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+class _AlignedSafetensorsHandle:
+    """Zero-copy mmap fallback for safetensors shards with 16-byte inter-tensor alignment padding.
+
+    Some exporters (e.g. OXIL-Q3-MTP) pad tensor offsets to 16-byte boundaries, which Rust's
+    strict ``safetensors.safe_open`` rejects with ``SafetensorError: invalid offset`` even
+    though every ``[start, end)`` slice is strictly in-bounds and non-overlapping.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._fp = path.open("rb")
+        self._mm = mmap.mmap(self._fp.fileno(), 0, access=mmap.ACCESS_READ)
+        if len(self._mm) < 8:
+            self.close()
+            raise ValueError(f"{path}: truncated safetensors file")
+        (hlen,) = struct.unpack_from("<Q", self._mm, 0)
+        self._data_base = 8 + int(hlen)
+        if self._data_base > len(self._mm):
+            self.close()
+            raise ValueError(f"{path}: header length {hlen} exceeds file size {len(self._mm)}")
+        raw = json.loads(bytes(self._mm[8 : self._data_base]).decode("utf-8"))
+        self._entries: dict[str, tuple[torch.dtype, tuple[int, ...], int, int]] = {}
+        data_len = len(self._mm) - self._data_base
+        for k, v in raw.items():
+            if k == "__metadata__":
+                continue
+            dt = _ST_DTYPES[str(v["dtype"])]
+            sh = tuple(int(d) for d in v["shape"])
+            a, b = int(v["data_offsets"][0]), int(v["data_offsets"][1])
+            if a < 0 or b < a or b > data_len:
+                self.close()
+                raise ValueError(f"{path}: tensor {k} offsets [{a}, {b}) out of bounds [0, {data_len}]")
+            self._entries[k] = (dt, sh, a, b)
+
+    def _view(self, key: str) -> torch.Tensor:
+        dt, sh, a, b = self._entries[key]
+        if a == b:
+            return torch.empty(sh, dtype=dt)
+        mv = memoryview(self._mm)[self._data_base + a : self._data_base + b]
+        return torch.frombuffer(mv, dtype=dt).reshape(sh)
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        return self._view(key).clone()
+
+    def get_slice(self, key: str):
+        view = self._view(key)
+
+        class _SliceProxy:
+            def __getitem__(self, idx):
+                return view[idx].clone()
+
+        return _SliceProxy()
+
+    def close(self) -> None:
+        mm = getattr(self, "_mm", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        fp = getattr(self, "_fp", None)
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            self._fp = None
+
+
 class M5OxilView:
     """Unified ``M5CheckpointView`` over a local Mistral 5 OXIL-Q3 or OXIL-Q2.5-FITQ directory."""
 
@@ -1613,6 +1781,9 @@ class M5OxilView:
         self._moe_sublayers: list[int] = sorted(self._moe_experts)
 
     def close(self) -> None:
+        for h in self._open_handles.values():
+            if hasattr(h, "close"):
+                h.close()
         self._open_handles.clear()
 
     def __enter__(self) -> "M5OxilView":
@@ -1624,9 +1795,14 @@ class M5OxilView:
     def _handle(self, shard_path: Path):
         h = self._open_handles.get(shard_path)
         if h is None:
-            from safetensors import safe_open
+            from safetensors import SafetensorError, safe_open
 
-            h = safe_open(str(shard_path), framework="pt", device="cpu")
+            try:
+                h = safe_open(str(shard_path), framework="pt", device="cpu")
+            except SafetensorError as exc:
+                if "invalid offset" not in str(exc).lower():
+                    raise
+                h = _AlignedSafetensorsHandle(shard_path)
             self._open_handles[shard_path] = h
         return h
 

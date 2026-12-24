@@ -997,16 +997,20 @@ class GyroExpertStage:
                 y.zero_()
                 perm, offs = sort_tokens_by_expert(ids32, self.E)
                 perm32 = perm.to(torch.int32).contiguous()
-                t0, t1, te = build_expert_tiles_gpu(offs, R, self.E, bm=4)
                 fn_grp = getattr(lib, f"tq_gyro_moe_gemv_grouped_{sfx}")
-                _check_cuda(
-                    fn_grp(
-                        x_rot.data_ptr(), self.data.data_ptr(), perm32.data_ptr(),
-                        t0.data_ptr(), t1.data_ptr(), te.data_ptr(), y.data_ptr(),
-                        self.type, int(te.shape[0]), act_div, self.rows, self.cols, stream,
-                    ),
-                    f"moe_gemv_grouped_{sfx}",
-                )
+                for e_start in range(0, self.E, 256):
+                    e_count = min(256, self.E - e_start)
+                    t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm=4)
+                    if e_start > 0:
+                        te = torch.where(te >= 0, te + e_start, te)
+                    _check_cuda(
+                        fn_grp(
+                            x_rot.data_ptr(), self.data.data_ptr(), perm32.data_ptr(),
+                            t0.data_ptr(), t1.data_ptr(), te.data_ptr(), y.data_ptr(),
+                            self.type, int(te.shape[0]), act_div, self.rows, self.cols, stream,
+                        ),
+                        f"moe_gemv_grouped_{sfx}",
+                    )
                 return y
             fn_gemv = getattr(lib, f"tq_gyro_moe_gemv_{sfx}")
             _check_cuda(

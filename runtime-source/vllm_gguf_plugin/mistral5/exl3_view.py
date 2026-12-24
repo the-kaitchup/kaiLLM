@@ -759,6 +759,50 @@ class M5EXL3ExpertStage:
 
         stream = _cuda_stream_ptr(x.device)
 
+        # Fast GPU-only grouped Tensor-Core MMA path for batched decode & prefill (`num_pairs > 128`,
+        # zero host sync, 100% CUDA-graph safe, works for any num_experts e.g. Mistral 5 E=512!).
+        if num_pairs > 128 and _can_use_mma(x.device):
+            from ..inkling.iq_cuda import build_expert_tiles_chunk_gpu, sort_tokens_by_expert
+
+            flat_ids = ids_i32.reshape(-1)
+            perm, offs = sort_tokens_by_expert(flat_ids, num_experts)
+            s_ids = flat_ids.index_select(0, perm).contiguous()
+            s_src = (perm // top_k) if shared else perm
+            x_sorted = xc.index_select(0, s_src).contiguous()
+            x_h = torch.empty((num_pairs, k_pad), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_had_in_c(
+                x_sorted.data_ptr(), x_h.data_ptr(), suh_ptrs.data_ptr(), s_ids.data_ptr(),
+                num_pairs, 1, num_experts, in_dim, k_pad, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_had_in_c (grouped) failed with CUDA error {err}")
+
+            y_h = torch.zeros((num_pairs, n_pad), dtype=work_dtype, device=x.device)
+            for e_start in range(0, num_experts, 256):
+                e_count = min(256, num_experts - e_start)
+                t0, t1, te = build_expert_tiles_chunk_gpu(offs, num_pairs, e_start, e_count, 32)
+                if e_start > 0:
+                    te = torch.where(te >= 0, te + e_start, te)
+                tile_meta = torch.stack((te, t0, t1), dim=1).contiguous()
+                err = lib.exl3_moe_mma_grouped_c(
+                    x_h.data_ptr(), trellis_ptrs.data_ptr(), k_half2_arr.data_ptr(), cb_arr.data_ptr(),
+                    tile_meta.data_ptr(), y_h.data_ptr(),
+                    int(tile_meta.shape[0]), tk, tn, uniform_cb, is_bf16, stream,
+                )
+                if err != 0:
+                    raise RuntimeError(f"exl3_moe_mma_grouped_c (grouped) failed with CUDA error {err}")
+
+            y_sorted = torch.empty((num_pairs, self.rows), dtype=work_dtype, device=x.device)
+            err = lib.exl3_moe_had_out_c(
+                y_h.data_ptr(), y_sorted.data_ptr(), svh_ptrs.data_ptr(), 0, s_ids.data_ptr(),
+                num_pairs, num_experts, n_pad, self.rows, 0, is_bf16, stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"exl3_moe_had_out_c (grouped) failed with CUDA error {err}")
+            y_out = torch.empty((num_pairs, self.rows), dtype=work_dtype, device=x.device)
+            y_out.index_copy_(0, perm, y_sorted)
+            return y_out if y_out.dtype == x.dtype else y_out.to(x.dtype)
+
         # Decode / CUDA-graph capture path (zero host synchronization!)
         if num_pairs <= 128 or capturing:
             if t_tokens >= 2 and num_pairs <= 128 and _can_use_mma(x.device):
@@ -959,6 +1003,14 @@ class M5EXL3ExpertStage:
             )
         if not x.is_cuda or self.device.type != "cuda":
             return self._run_cpu(x, ids, shared)
+        if num_pairs > 32768 and not torch.cuda.is_current_stream_capturing():
+            t_step = max(1, 32768 // max(top_k, 1))
+            chunks = []
+            for t0 in range(0, t_tokens, t_step):
+                t1 = min(t_tokens, t0 + t_step)
+                x_sub = x[t0:t1] if shared else x[t0 * top_k : t1 * top_k]
+                chunks.append(self.run(x_sub, ids[t0:t1], shared))
+            return torch.cat(chunks, dim=0)
 
         if self._uniform_tiles:
             assert self._trellis_ptrs is not None

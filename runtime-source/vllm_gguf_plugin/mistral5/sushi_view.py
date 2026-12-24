@@ -1482,7 +1482,7 @@ class SushiPair1ExpertStage:
         if x_in.dtype == torch.float32:
             use_bf16_in = False
 
-        prefill_min_r = int(os.getenv("KAILLM_SUSHI_PAIR1_PREFILL_MIN_R", "64"))
+        prefill_min_r = int(os.getenv("KAILLM_SUSHI_PAIR1_PREFILL_MIN_R", "2400"))
         x_rot = torch.empty((r_total, self.cols), dtype=torch.float32, device=dev)
         y_rot = torch.empty((r_total, self.rows), dtype=torch.float32, device=dev)
         y_out = torch.empty((r_total, self.rows), dtype=torch.float32, device=dev)
@@ -1533,54 +1533,61 @@ class SushiPair1ExpertStage:
         if err != 0:
             raise RuntimeError(f"sushi_pair1_moe_had_in failed with CUDA error {err}")
 
+        # Zero-host-sync CUDA-graph-safe batched decode & prefill: chunked dequant + grouped_moe_triton Tensor Cores!
+        from ..inkling.iq_cuda import (
+            build_expert_tiles_chunk_gpu,
+            default_expert_chunk,
+            get_bf16_workspace,
+            get_fp16_workspace,
+            sort_tokens_by_expert,
+        )
+        from ..inkling.moe_triton import grouped_moe_triton
+
         y_rot.zero_()
-        valid_mask = (ids_i32 >= 0) & (ids_i32 < self.E)
-        valid_positions = valid_mask.nonzero(as_tuple=True)[0]
-        if valid_positions.numel() > 0:
-            valid_ids = ids_i32[valid_positions]
-            sort_idx = torch.argsort(valid_ids, stable=True)
-            sorted_pos = valid_positions[sort_idx]
-            sorted_ids = valid_ids[sort_idx]
-            unique_ids, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
-            offsets = torch.zeros((unique_ids.numel() + 1,), dtype=torch.int64, device="cpu")
-            counts_cpu = counts.cpu()
-            torch.cumsum(counts_cpu, dim=0, out=offsets[1:])
-            num_unique = int(unique_ids.numel())
-
-            use_bf16_dq = os.getenv("KAILLM_SUSHI_PAIR1_PREFILL_DTYPE", "f16").lower() == "bf16"
-            dq_dtype = torch.bfloat16 if use_bf16_dq else torch.float16
-            dq_fn = lib.sushi_pair1_moe_dequant_bf16 if use_bf16_dq else lib.sushi_pair1_moe_dequant_f16
-            chunk_e = max(1, int(os.getenv("KAILLM_SUSHI_PAIR1_PREFILL_CHUNK_E", "16")))
-            q_buf = torch.empty((min(chunk_e, num_unique), self.rows, self.cols), dtype=dq_dtype, device=dev)
-
-            x_rot_cast = x_rot.to(dq_dtype)
-            for u0 in range(0, num_unique, chunk_e):
-                u1 = min(num_unique, u0 + chunk_e)
-                nu = u1 - u0
-                act_ids = unique_ids[u0:u1].to(torch.int32).contiguous()
-                q_chunk = q_buf[:nu]
-                err = dq_fn(
-                    self.trellis_u32.data_ptr(),
-                    act_ids.data_ptr(),
-                    self.trellis_u32_offs.data_ptr(),
-                    self.expert_in_dim.data_ptr(),
-                    self.expert_out_dim.data_ptr(),
-                    self.expert_rate_n.data_ptr(),
-                    q_chunk.data_ptr(),
-                    nu,
-                    self.rows,
-                    self.cols,
-                    self.E,
-                    stream,
-                )
-                if err != 0:
-                    raise RuntimeError(f"sushi_pair1_moe_dequant failed with CUDA error {err}")
-                for local_i in range(nu):
-                    s0 = int(offsets[u0 + local_i].item())
-                    s1 = int(offsets[u0 + local_i + 1].item())
-                    pos = sorted_pos[s0:s1]
-                    y_e = torch.mm(x_rot_cast.index_select(0, pos), q_chunk[local_i].T, out_dtype=torch.float32)
-                    y_rot.index_copy_(0, pos, y_e)
+        perm, offs = sort_tokens_by_expert(ids_i32, self.E)
+        perm32 = perm.to(torch.int32).contiguous()
+        use_bf16_dq = os.getenv("KAILLM_SUSHI_PAIR1_PREFILL_DTYPE", "bf16").lower() == "bf16"
+        dq_dtype = torch.bfloat16 if use_bf16_dq else torch.float16
+        dq_fn = lib.sushi_pair1_moe_dequant_bf16 if use_bf16_dq else lib.sushi_pair1_moe_dequant_f16
+        total_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+        e_chunk = min(256, self.E, max(64 if total_gb >= 40.0 else 1, default_expert_chunk(dev, self.E, rows=self.rows, cols=self.cols, use_fp8=False)))
+        bm = 16 if r_total < 4096 else (32 if r_total < 16384 else 64)
+        q_buf_full = (
+            get_bf16_workspace(dev, e_chunk, self.rows, self.cols)
+            if use_bf16_dq
+            else get_fp16_workspace(dev, e_chunk, self.rows, self.cols)
+        )
+        e_all = getattr(self, "_e_arange_cuda", None)
+        if e_all is None or e_all.device != dev:
+            e_all = torch.arange(self.E, dtype=torch.int32, device=dev)
+            self._e_arange_cuda = e_all
+        x_rot_cast = x_rot.to(dq_dtype).contiguous()
+        for e_start in range(0, self.E, e_chunk):
+            e_count = min(e_chunk, self.E - e_start)
+            q_chunk = q_buf_full[:e_count]
+            act_ids = e_all[e_start : e_start + e_count]
+            t0, t1, te = build_expert_tiles_chunk_gpu(offs, r_total, e_start, e_count, bm)
+            err = dq_fn(
+                self.trellis_u32.data_ptr(),
+                act_ids.data_ptr(),
+                self.trellis_u32_offs.data_ptr(),
+                self.expert_in_dim.data_ptr(),
+                self.expert_out_dim.data_ptr(),
+                self.expert_rate_n.data_ptr(),
+                q_chunk.data_ptr(),
+                e_count,
+                self.rows,
+                self.cols,
+                self.E,
+                stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"sushi_pair1_moe_dequant failed with CUDA error {err}")
+            grouped_moe_triton(
+                x_rot_cast, q_chunk, perm32, t0, t1, te,
+                top_k=1, shared_x=False, x_is_sorted=False, scatter_y=True,
+                scalar_scale=1.0, bm=bm, out=y_rot, offs=offs, e_start=e_start,
+            )
 
         err = lib.sushi_pair1_moe_had_out_f32(
             y_rot.data_ptr(),
@@ -1609,6 +1616,15 @@ class SushiPair1ExpertStage:
         del pass_index
         if not x.is_cuda or self.device.type != "cuda":
             return self._run_cpu(x, ids, shared)
+        t_tokens, top_k = int(ids.shape[0]), int(ids.shape[1])
+        if t_tokens * top_k > 32768 and not torch.cuda.is_current_stream_capturing():
+            t_step = max(1, 32768 // max(top_k, 1))
+            chunks = []
+            for t0 in range(0, t_tokens, t_step):
+                t1 = min(t_tokens, t0 + t_step)
+                x_sub = x[t0:t1] if shared else x[t0 * top_k : t1 * top_k]
+                chunks.append(self._run_cuda(x_sub, ids[t0:t1], shared))
+            return torch.cat(chunks, dim=0)
         return self._run_cuda(x, ids, shared)
 
 

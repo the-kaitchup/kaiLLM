@@ -130,6 +130,9 @@ def open_checkpoint_view(path: str | os.PathLike, *, max_forget: float | None = 
         except ImportError:
             pass
         raise ValueError(f"{QUANT}: unsupported Mistral 5 checkpoint directory: {p}")
+    from . import ampint_view
+    if ampint_view.is_ampint_gguf(p):
+        return ampint_view.open_ampint_view(p, max_forget=max_forget)
     from . import gguf_weights as gw
 
     return gw.open_release(path, max_forget=max_forget)
@@ -935,7 +938,7 @@ class M5Loader(BaseModelLoader):
                 if not isinstance(mod.quant_method, M5LinearMethod):
                     M5LinearMethod.adopt(mod, path, bf16)
                     adopted.append(path)
-                n_rows = int(view.linear_rows(rname)[0])
+                n_rows = int(view.linear_rows(rname))
                 off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, 0, n_rows)
                 mod.m5_custom_src.append((off, off + local_n, rname, src_g0, src_g1))
                 placed["linear"] += 1
@@ -1060,7 +1063,7 @@ def _check_params(view, model_dir, path) -> None:
     """Validate a nemochonk / Maya GGUF's key-values against the serve dir's params.json."""
     from . import gguf_weights as gw
     from . import read_params
-    if model_dir is None or view.ARCH not in ("nemochonk", "nemochonk_maya"):
+    if model_dir is None or view.ARCH not in ("nemochonk", "nemochonk_maya", "nemochonk_ampint"):
         return
     params = read_params(model_dir)
     if params is None:

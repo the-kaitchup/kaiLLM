@@ -182,7 +182,7 @@ def test_make_serve_dir_and_custom_view_loader_e2e(tmp_path, monkeypatch):
 
         def linear_rows(self, rname):
             t = self._linears[rname]
-            return int(t.shape[0]), int(t.shape[1])
+            return int(t.shape[0])
 
         def linear_part(self, rname, r0=None, r1=None, c0=None, c1=None, device="cpu"):
             t = self._linears[rname]

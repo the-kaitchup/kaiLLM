@@ -849,14 +849,14 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
     bte = _active_qwen4_batch_top_e(T)
     aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
     aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))
-    base_decode_cap = 2048 if (E <= 256 and qt in _GROUPED_TYPES) else 512
+    base_decode_cap = 2048 if qt in _GROUPED_TYPES else 512
     decode_max_r = min(base_decode_cap, aq_min_r - 1) if aq_moe_mode and aq_moe_mode != "off" else base_decode_cap
     if bte > 0:
         # Keep consolidated decode batches (up to B=8, K=31, top_k=8 -> R=2048) on the grouped
         # empty-expert-skipping GEMV path instead of dequantizing all 256 experts!
         decode_max_r = max(decode_max_r, 2048)
     if os.environ.get("KAILLM_GGUF_MMA_MOE", "1") != "0" and qt in _MMA_SUPPORTED_TYPES and (cols & 255) == 0:
-        decode_max_r = max(decode_max_r, int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "8192")))
+        decode_max_r = max(decode_max_r, int(os.environ.get("KAILLM_GGUF_MMA_MAX_R", "16384")))
 
     if R <= decode_max_r:
         if x.dtype in (torch.bfloat16, torch.float16):
@@ -898,51 +898,65 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
         y = out if out is not None else torch.empty((R, rows), dtype=torch.float32, device=dev)
         act_div = k if shared else 1
 
-        # Model-agnostic fused in-register -> BF16 Tensor Core MMA grouped MoE (sm_80+, BM=16, BN=64, BK=256)
+        # Model-agnostic fused in-register -> BF16 Tensor Core MMA grouped MoE (sm_80+, BM=16, BN=64, BK=256).
+        # Supports arbitrary E (e.g. Mistral 5 E=512) by chunking GPU tile builds in 256-expert slices (zero host sync).
         if (
             os.environ.get("KAILLM_GGUF_MMA_MOE", "1") != "0"
             and xin.dtype == torch.bfloat16
             and qt in _MMA_SUPPORTED_TYPES
             and (cols & 255) == 0
-            and E <= 256
             and R >= int(os.environ.get("KAILLM_GGUF_MMA_MIN_R", "320"))
             and torch.cuda.get_device_capability(dev) >= (8, 0)
         ):
-            perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, 16)
-            max_tiles = int(te.shape[0])
-            mlib = library_mma(dev)
-            if qt in _MMA_SIMPLE_NAMES:
-                fn_mma = getattr(mlib, f"{_MMA_SIMPLE_NAMES[qt]}_moe_mma")
-                rc = fn_mma(
-                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
-                )
-            elif qt in _MMA_IQ_GRID_SIGN_NAMES:
-                nm, gkey = _MMA_IQ_GRID_SIGN_NAMES[qt]
-                tables = get_iq_table_tensors(dev)
-                fn_mma = getattr(mlib, f"{nm}_moe_mma")
-                rc = fn_mma(
-                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
-                    tables["ksigns_iq2xs"].data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
-                )
+            if E <= 256:
+                perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, 16)
+                tile_chunks = [(t0, t1, te)]
             else:
-                nm, gkey = _MMA_IQ_GRID_ONLY_NAMES[qt]
-                tables = get_iq_table_tensors(dev)
-                fn_mma = getattr(mlib, f"{nm}_moe_mma")
-                rc = fn_mma(
-                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
-                    y.data_ptr(), max_tiles, act_div, rows, cols, stream,
-                )
-            if rc != 0:
-                raise RuntimeError(f"gguf_moe_mma({qt}) failed: cuda error {rc}")
+                y.zero_()
+                perm, offs = sort_tokens_by_expert(ids32, E)
+                perm32 = perm.to(torch.int32).contiguous()
+                tile_chunks = []
+                for e_start in range(0, E, 256):
+                    e_count = min(256, E - e_start)
+                    t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, 16)
+                    if e_start > 0:
+                        te = torch.where(te >= 0, te + e_start, te)
+                    tile_chunks.append((t0, t1, te))
+            mlib = library_mma(dev)
+            for t0, t1, te in tile_chunks:
+                max_tiles = int(te.shape[0])
+                if qt in _MMA_SIMPLE_NAMES:
+                    fn_mma = getattr(mlib, f"{_MMA_SIMPLE_NAMES[qt]}_moe_mma")
+                    rc = fn_mma(
+                        xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                        t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                    )
+                elif qt in _MMA_IQ_GRID_SIGN_NAMES:
+                    nm, gkey = _MMA_IQ_GRID_SIGN_NAMES[qt]
+                    tables = get_iq_table_tensors(dev)
+                    fn_mma = getattr(mlib, f"{nm}_moe_mma")
+                    rc = fn_mma(
+                        xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                        t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
+                        tables["ksigns_iq2xs"].data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                    )
+                else:
+                    nm, gkey = _MMA_IQ_GRID_ONLY_NAMES[qt]
+                    tables = get_iq_table_tensors(dev)
+                    fn_mma = getattr(mlib, f"{nm}_moe_mma")
+                    rc = fn_mma(
+                        xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                        t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(),
+                        y.data_ptr(), max_tiles, act_div, rows, cols, stream,
+                    )
+                if rc != 0:
+                    raise RuntimeError(f"gguf_moe_mma({qt}) failed: cuda error {rc}")
             return y
 
         grouped_min_r = _default_grouped_min_r(qt, dev)
         if bte > 0:
             grouped_min_r = min(grouped_min_r, 16) if grouped_min_r > 0 else 16
-        use_grouped = (grouped_min_r > 0 and R >= grouped_min_r and qt in _GROUPED_TYPES and E <= 256)
+        use_grouped = (grouped_min_r > 0 and R >= grouped_min_r and qt in _GROUPED_TYPES)
 
         if use_grouped:
             if qt == 40 and blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80:
@@ -957,32 +971,44 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                 else (R >= int(os.environ.get("KAILLM_GGUF_GROUPED_BM8_MIN_R", default_bm8_r)))
             )
             bm_g = 8 if use_bm8 else 4
-            # Always keep full `max_tiles` bound (`max_active_experts=None`) here because
-            # unconsolidated layers (e.g. MTP `blk.40` or protected edges) share `run_iq_moe_cuda`.
-            perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, bm_g)
-            max_tiles = te.shape[0]
-            if qt in _SIMPLE_NAMES:
-                lib = _simple_lib(dev, qt)
-                fn_name = f"{_SIMPLE_NAMES[qt]}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
-                fn = getattr(lib, fn_name)
-                rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                        t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
-            elif qt == 20:
-                fn_nl = getattr(library(dev), f"iq4_nl_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}")
-                rc = fn_nl(
-                    xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                    t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
+            if E <= 256:
+                perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, E, bm_g)
+                tile_chunks = [(t0, t1, te)]
             else:
-                tables = get_iq_table_tensors(dev)
-                nm, gkey, skey = _IQ256_INFO[qt]
-                sptr = tables[skey].data_ptr() if skey else 0
-                fn_name = f"{nm}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
-                fn = getattr(library_iq_ext(dev), fn_name)
-                rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
-                        t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(), sptr,
-                        y.data_ptr(), max_tiles, act_div, rows, cols, stream)
-            if rc != 0:
-                raise RuntimeError(f"gguf_moe_gemv_grouped({qt}) failed: cuda error {rc}")
+                y.zero_()
+                perm, offs = sort_tokens_by_expert(ids32, E)
+                perm32 = perm.to(torch.int32).contiguous()
+                tile_chunks = []
+                for e_start in range(0, E, 256):
+                    e_count = min(256, E - e_start)
+                    t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm_g)
+                    if e_start > 0:
+                        te = torch.where(te >= 0, te + e_start, te)
+                    tile_chunks.append((t0, t1, te))
+            for t0, t1, te in tile_chunks:
+                max_tiles = te.shape[0]
+                if qt in _SIMPLE_NAMES:
+                    lib = _simple_lib(dev, qt)
+                    fn_name = f"{_SIMPLE_NAMES[qt]}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
+                    fn = getattr(lib, fn_name)
+                    rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                            t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
+                elif qt == 20:
+                    fn_nl = getattr(library(dev), f"iq4_nl_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}")
+                    rc = fn_nl(
+                        xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                        t1.data_ptr(), te.data_ptr(), y.data_ptr(), max_tiles, act_div, rows, cols, stream)
+                else:
+                    tables = get_iq_table_tensors(dev)
+                    nm, gkey, skey = _IQ256_INFO[qt]
+                    sptr = tables[skey].data_ptr() if skey else 0
+                    fn_name = f"{nm}_moe_gemv_grouped{'_bm8' if use_bm8 else ''}{sfx}"
+                    fn = getattr(library_iq_ext(dev), fn_name)
+                    rc = fn(xin.data_ptr(), w.data_ptr(), perm32.data_ptr(), t0.data_ptr(),
+                            t1.data_ptr(), te.data_ptr(), tables[gkey].data_ptr(), sptr,
+                            y.data_ptr(), max_tiles, act_div, rows, cols, stream)
+                if rc != 0:
+                    raise RuntimeError(f"gguf_moe_gemv_grouped({qt}) failed: cuda error {rc}")
             return y
 
         if qt in _SIMPLE_NAMES:
