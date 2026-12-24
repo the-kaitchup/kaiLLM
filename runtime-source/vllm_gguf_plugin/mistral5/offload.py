@@ -130,10 +130,15 @@ def _pending_linear_bytes(model, view, decode_bf16: bool) -> int:
     return tot
 
 
+def _expert_names(view, blk: int) -> tuple[str, str]:
+    if view is not None and hasattr(view, "expert_tensor_names"):
+        return view.expert_tensor_names(blk)
+    return f"blk.{blk}.{m5ex.UP}", f"blk.{blk}.{m5ex.DOWN}"
+
+
 def _cpu_cost_weight(view, blk: int) -> float:
     """Relative CPU decode cost per byte for smart GPU-pin ordering (slowest-on-CPU first)."""
-    up_name = f"blk.{blk}.{m5ex.UP}"
-    dn_name = f"blk.{blk}.{m5ex.DOWN}"
+    up_name, dn_name = _expert_names(view, blk)
     manifest = getattr(view, "manifest", None) or {}
     if up_name in manifest or dn_name in manifest:
         # ITQ: larger byte size means higher avg bitrate -> prioritize heavier layers on GPU
@@ -190,7 +195,10 @@ def plan_m5_offload(model, view, *, device: str | torch.device = "cuda",
     dev = torch.device(device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return M5OffloadPlan(active=False)
+    if not hasattr(view, "reader") or not hasattr(view, "tensors"):
+        return M5OffloadPlan(active=False)
 
+    from ..inkling.tq_gyro import TQ_TYPES
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     moe_mods: list[tuple[int, Any]] = []
@@ -208,8 +216,13 @@ def plan_m5_offload(model, view, *, device: str | torch.device = "cuda",
         E, _, _ = getattr(mod, "m5_shape", (512, 768, 4096))
         gE, _, _ = getattr(mod, "m5_global_shape", (E, 768, 4096))
         frac = float(E) / max(1, int(gE))
-        up_b = _tensor_nbytes(view, f"blk.{blk}.{m5ex.UP}")
-        dn_b = _tensor_nbytes(view, f"blk.{blk}.{m5ex.DOWN}")
+        up_name, dn_name = _expert_names(view, blk)
+        tu = view.tensors.get(up_name)
+        td = view.tensors.get(dn_name)
+        if (tu is not None and int(tu.tensor_type) in TQ_TYPES) or (td is not None and int(td.tensor_type) in TQ_TYPES):
+            return M5OffloadPlan(active=False)
+        up_b = _tensor_nbytes(view, up_name)
+        dn_b = _tensor_nbytes(view, dn_name)
         block_bytes[blk] = int((up_b + dn_b) * frac)
         block_E[blk] = int(E)
 
@@ -291,8 +304,7 @@ def plan_m5_offload(model, view, *, device: str | torch.device = "cuda",
             if E != int(gE):
                 ok_all = False  # TP/EP sharded experts keep static path
                 break
-            up_name = f"blk.{blk}.{m5ex.UP}"
-            dn_name = f"blk.{blk}.{m5ex.DOWN}"
+            up_name, dn_name = _expert_names(view, blk)
             if up_name in manifest and dn_name in manifest:
                 du, dd = manifest[up_name], manifest[dn_name]
                 fu = yg.itq_moe_formats(du)
@@ -1336,7 +1348,9 @@ def build_offloaded_m5_layer(reader, blk: int, clamp: float, *, device: str | to
                              manifest: dict | None, round_dtype: torch.dtype | None,
                              plan: M5OffloadPlan, expert_indices=None, expert_offset: int = 0,
                              global_num_experts: int | None = None,
-                             expert_map: torch.Tensor | None = None) -> M5OffloadedExperts:
+                             expert_map: torch.Tensor | None = None,
+                             up_name: str | None = None,
+                             down_name: str | None = None) -> M5OffloadedExperts:
     """Construct an offloaded Mistral 5 MoE layer without spiking GPU VRAM or host RAM."""
     from .. import yaqa_gguf as yg
 
@@ -1363,8 +1377,10 @@ def build_offloaded_m5_layer(reader, blk: int, clamp: float, *, device: str | to
                 )
         raise KeyError(f"{name} is neither a GGUF tensor nor in the yaqa manifest")
 
-    up = _build_stage(f"blk.{blk}.{m5ex.UP}")
-    down = _build_stage(f"blk.{blk}.{m5ex.DOWN}")
+    up_name = f"blk.{blk}.{m5ex.UP}" if up_name is None else up_name
+    down_name = f"blk.{blk}.{m5ex.DOWN}" if down_name is None else down_name
+    up = _build_stage(up_name)
+    down = _build_stage(down_name)
     if allow_pin:
         _evict_reader_pagecache(reader)
 
@@ -1470,8 +1486,7 @@ def evict_dead_gguf_pagecache(view, plan: M5OffloadPlan | None) -> int:
     manifest = getattr(view, "manifest", None) or {}
     keep_names: set[str] = set()
     for blk in offloaded_blks:
-        for suffix in (m5ex.UP, m5ex.DOWN):
-            gname = f"blk.{blk}.{suffix}"
+        for gname in _expert_names(view, blk):
             keep_names.add(gname)
             if gname in manifest:
                 for tname in manifest[gname].get("components", {}).values():

@@ -45,6 +45,98 @@ def is_mistral5_gguf(model_path: str | Path) -> bool:
     return arch in MISTRAL5_ARCHS
 
 
+def _first_safetensors_header_keys(root: Path) -> set[str]:
+    """Read key names from a safetensors index JSON or first shard header without reading weights."""
+    import struct
+
+    for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        idx_p = root / idx_name
+        if idx_p.is_file():
+            try:
+                wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map")
+                if isinstance(wm, dict) and wm:
+                    return set(wm.keys())
+            except (OSError, ValueError):
+                pass
+    for sf in sorted(root.glob("*.safetensors")):
+        if sf.name.lower().startswith("cal_trace"):
+            continue
+        try:
+            with sf.open("rb") as fh:
+                raw = fh.read(8)
+                if len(raw) != 8:
+                    continue
+                hlen = struct.unpack("<Q", raw)[0]
+                if 2 <= hlen <= 256 * 1024 * 1024:
+                    hdr = json.loads(fh.read(hlen).decode("utf-8"))
+                    if isinstance(hdr, dict):
+                        return set(hdr.keys())
+        except (OSError, ValueError, struct.error):
+            continue
+    return set()
+
+
+def is_mistral5_quant_dir(model_path: str | Path) -> bool:
+    """Return True when `model_path` is a local Mistral 5 quantized safetensors directory:
+    EXL3 (`turboderp`), OXIL-Q3 / OXIL-FITQ (`oxil-engine`), or Sushi-STQ (`Xylolabs`/`beamster`)."""
+    p = Path(str(model_path)).expanduser()
+    if not p.is_dir():
+        return False
+    # 1) Mistral 5 / NemoChonk EXL3 (`config.json` + `.trellis`)
+    cfg_p = p / "config.json"
+    if cfg_p.is_file():
+        try:
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        tc = cfg.get("text_config") or cfg
+        mt = str(tc.get("model_type") or cfg.get("model_type") or "").lower()
+        archs = [str(a) for a in (cfg.get("architectures") or ())]
+        is_m5 = mt in ("nemochonk", "nemochonk_text", "mistral5") or any(
+            ("NemoChonk" in a or "MistralLarge5" in a) for a in archs
+        )
+        if is_m5:
+            qcfg = cfg.get("quantization_config") or {}
+            if str(qcfg.get("quant_method") or "").lower() == "exl3" or "exl3_dense" in qcfg:
+                return True
+            if any(k.endswith(".trellis") for k in _first_safetensors_header_keys(p)):
+                return True
+
+    # 2) Mistral 5 native `params.json` + safetensors (OXIL-Q3, OXIL-FITQ, Sushi-STQ)
+    params_p = p / "params.json"
+    if params_p.is_file():
+        try:
+            params = json.loads(params_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            params = {}
+        pat = params.get("hybrid_layer_pattern")
+        is_m5_params = (
+            isinstance(pat, str)
+            and "M" in pat
+            and "*" in pat
+            and isinstance(params.get("gdp"), dict)
+            and isinstance(params.get("dsa"), dict)
+            and isinstance(params.get("moe"), dict)
+        )
+        if is_m5_params:
+            if (
+                (p / "omlx_oqh.json").is_file()
+                or isinstance(params.get("oxil_quant"), dict)
+                or isinstance(params.get("sushi_mistral5_pack"), dict)
+            ):
+                return True
+            keys = _first_safetensors_header_keys(p)
+            if any(k.endswith((".trellis_pm", ".tq_words", ".qweight", ".trellis")) for k in keys):
+                return True
+    return False
+
+
+def is_mistral5_model(model_path: str | Path) -> bool:
+    """Return True when `model_path` is any kaiLLM-supported Mistral 5 checkpoint (GGUF, Maya, Gyro,
+    EXL3, OXIL-Q3, OXIL-FITQ, or Sushi-STQ)."""
+    return is_mistral5_gguf(model_path) or is_mistral5_quant_dir(model_path)
+
+
 def _mistral5_data_root() -> Path:
     env_dir = os.environ.get("KAILLM_MISTRAL5_HOME")
     if env_dir:
@@ -278,6 +370,21 @@ def wire_mistral5_plugin_dir(payload_root: Path) -> Path:
 
 
 def _gguf_serve_dir_key(gguf_path: Path) -> str:
+    if gguf_path.is_dir():
+        parts: list[str] = [str(gguf_path.resolve())]
+        for p in sorted(gguf_path.iterdir()):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if low.startswith("cal_trace"):
+                continue
+            if low.endswith(".safetensors") or p.name in (
+                "config.json", "params.json", "omlx_oqh.json", "MANIFEST", "tekken.json",
+                "model.safetensors.index.json", "consolidated.safetensors.index.json",
+            ):
+                st = p.stat()
+                parts.append(f"{p.name}:{st.st_size}:{st.st_mtime_ns}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
     st = gguf_path.stat()
     raw = f"{gguf_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -583,7 +690,14 @@ def ensure_mistral5_serve_dir(
         return serve_dir
 
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    need_cfg = not ((cfg_dir / "params.json").is_file() and (cfg_dir / "tekken.json").is_file())
+    self_contained_dir = (
+        gguf_path.is_dir()
+        and (gguf_path / "tekken.json").is_file()
+        and ((gguf_path / "params.json").is_file() or (gguf_path / "config.json").is_file())
+    )
+    need_cfg = (not self_contained_dir) and (
+        not ((cfg_dir / "params.json").is_file() and (cfg_dir / "tekken.json").is_file())
+    )
     if need_cfg:
         fetch_script = (
             "from huggingface_hub import hf_hub_download; import sys; "
@@ -597,11 +711,13 @@ def ensure_mistral5_serve_dir(
         serve_dir.parent.mkdir(parents=True, exist_ok=True)
         prep_script = (
             "import sys; from vllm_gguf_plugin.mistral5.serve import make_serve_dir; "
-            "make_serve_dir(sys.argv[1], sys.argv[2], gguf=sys.argv[3])"
+            "rel = None if sys.argv[1] == '' else sys.argv[1]; "
+            "make_serve_dir(rel, sys.argv[2], gguf=sys.argv[3])"
         )
         env = {**os.environ, "PYTHONPATH": str(plugin_rt_dir)}
+        rel_arg = "" if self_contained_dir else str(cfg_dir)
         subprocess.run(
-            [str(python_exe), "-c", prep_script, str(cfg_dir), str(serve_dir), str(gguf_path.resolve())],
+            [str(python_exe), "-c", prep_script, rel_arg, str(serve_dir), str(gguf_path.resolve())],
             env=env,
             check=True,
         )

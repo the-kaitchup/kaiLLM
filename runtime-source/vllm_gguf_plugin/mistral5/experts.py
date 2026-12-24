@@ -366,16 +366,38 @@ def itq_stage(reader, descriptor: dict, device="cpu", expert_indices: Sequence[i
     return ITQExpertStage(descriptor, comps, device)
 
 
+def _cached_prism_hadamard(reader):
+    cached = getattr(reader, "_kaillm_prism_hadamard", _UNSET_HADAMARD)
+    if cached is not _UNSET_HADAMARD:
+        return cached
+    from ..inkling.tq_gyro import parse_prism_hadamard_from_reader
+
+    had = parse_prism_hadamard_from_reader(reader)
+    try:
+        setattr(reader, "_kaillm_prism_hadamard", had)
+    except Exception:
+        pass
+    return had
+
+
+_UNSET_HADAMARD = object()
+
+
 def expert_stage(reader, name: str, manifest: dict | None = None, device="cpu",
-                 expert_indices: Sequence[int] | slice | None = None):
-    """The kaiLLM stage of GGUF expert tensor ``name`` (ITQ when the manifest lists it, else its GGML stack)."""
+                 expert_indices: Sequence[int] | slice | None = None, hadamard=None):
+    """The kaiLLM stage of GGUF expert tensor ``name`` (ITQ when the manifest lists it, Gyro TQ for
+    types 144..146 with ``prism.hadamard.*``, else stock GGML stack)."""
     from .. import yaqa_gguf as yg
+    from ..inkling.tq_gyro import TQ_TYPES, gyro_expert_stage
 
     manifest = yg.read_yaqa_manifest(reader) if manifest is None else manifest
     if name in manifest:
         return itq_stage(reader, manifest[name], device, expert_indices=expert_indices)
     for t in reader.tensors:
         if t.name == name:
+            if int(t.tensor_type) in TQ_TYPES:
+                had = _cached_prism_hadamard(reader) if hadamard is None else hadamard
+                return gyro_expert_stage(t, had, device=device, expert_indices=expert_indices)
             return ggml_stage(t, device, expert_indices=expert_indices)
     raise KeyError(f"{name} is neither a GGUF tensor nor in the yaqa manifest")
 
@@ -383,19 +405,33 @@ def expert_stage(reader, name: str, manifest: dict | None = None, device="cpu",
 def layer_experts(reader, block: int, clamp: float = CLAMP, device="cpu", manifest: dict | None = None,
                   round_dtype: torch.dtype | None = None, expert_indices: Sequence[int] | slice | None = None,
                   expert_offset: int = 0, global_num_experts: int | None = None,
-                  expert_map: torch.Tensor | None = None) -> Relu2Experts:
-    """Block ``block``'s routed experts of a mistral5 GGUF (Dondon or Chimachima)."""
+                  expert_map: torch.Tensor | None = None,
+                  up_name: str | None = None, down_name: str | None = None,
+                  view=None) -> Relu2Experts:
+    """Block ``block``'s routed experts of a mistral5 / nemochonk / Maya / Gyro GGUF."""
     from .. import yaqa_gguf as yg
 
     manifest = yg.read_yaqa_manifest(reader) if manifest is None else manifest
-    up = expert_stage(reader, f"blk.{block}.{UP}", manifest, device, expert_indices=expert_indices)
-    down = expert_stage(reader, f"blk.{block}.{DOWN}", manifest, device, expert_indices=expert_indices)
+    if up_name is None or down_name is None:
+        if view is not None and hasattr(view, "expert_tensor_names"):
+            u_def, d_def = view.expert_tensor_names(block)
+        else:
+            u_def, d_def = f"blk.{block}.{UP}", f"blk.{block}.{DOWN}"
+        up_name = u_def if up_name is None else up_name
+        down_name = d_def if down_name is None else down_name
+    had = _cached_prism_hadamard(reader)
+    up = expert_stage(reader, up_name, manifest, device, expert_indices=expert_indices, hadamard=had)
+    down = expert_stage(reader, down_name, manifest, device, expert_indices=expert_indices, hadamard=had)
     return Relu2Experts(up, down, clamp, round_dtype, expert_offset=expert_offset,
                         global_num_experts=global_num_experts, expert_map=expert_map)
 
 
 def moe_blocks(reader) -> list[int]:
-    """Blocks of a mistral5 GGUF with routed experts."""
+    """Blocks (or Maya sublayers) of a mistral5 / nemochonk / Maya GGUF with routed experts."""
+    from . import maya_view as mv
+
+    if mv.is_maya_gguf(reader):
+        return mv.moe_blocks_of(reader)
     names = {t.name for t in reader.tensors}
     from .. import yaqa_gguf as yg
 

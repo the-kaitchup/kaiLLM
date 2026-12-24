@@ -53,6 +53,11 @@ def ensure_gguf_new_types() -> None:
             gguf.GGML_QUANT_SIZES[member] = BLOCK[val]
         if hasattr(_gc, "GGML_QUANT_SIZES") and member not in _gc.GGML_QUANT_SIZES:
             _gc.GGML_QUANT_SIZES[member] = BLOCK[val]
+    try:
+        from .tq_gyro import ensure_gguf_tq_types
+        ensure_gguf_tq_types()
+    except Exception:
+        pass
     _GGUF_PATCHED = True
 KVALUES_FP4 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 _KV: dict = {}                       # KVALUES_FP4 per device: no host-to-device copy per call (CUDA graph capture)

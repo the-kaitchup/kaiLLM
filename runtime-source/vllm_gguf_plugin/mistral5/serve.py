@@ -70,11 +70,69 @@ QUANT = "mistral5_gguf"
 ENV_GGUF = "KAILLM_MISTRAL5_GGUF"     # "1": the serve dir's GGUF (SERVE_RECORD); a path: that GGUF
 ENV_BF16 = "KAILLM_MISTRAL5_DECODE_BF16"
 BF16 = 30
-SERVE_DROP = ("quantization", "converted", "vision_encoder")    # params.json keys a GGUF serve dir leaves out
-SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's GGUF (make_serve_dir(..., gguf=...)): `gguf_record`
+SERVE_DROP = ("quantization", "converted", "vision_encoder", "oxil_quant", "sushi_mistral5_pack")    # params.json keys a serve dir drops
+SERVE_RECORD = "kaillm-gguf.json"     # the serve dir's checkpoint record (make_serve_dir(..., gguf=...))
 STATS: dict = {}                      # what the loader placed where, and the CUDA bytes per kind
 _REGISTERED = False
 _TARGET_DEVICE = "cuda"
+
+
+def _checkpoint_dir_parts(root: Path) -> list[str]:
+    """Deterministic file list for a non-GGUF Mistral 5 checkpoint directory (EXL3 / OXIL / Sushi)."""
+    files: list[Path] = []
+    for p in sorted(root.iterdir()):
+        if not p.is_file():
+            continue
+        name = p.name
+        low = name.lower()
+        if low.startswith("cal_trace"):
+            continue
+        if low.endswith(".safetensors") or name in (
+            "config.json",
+            "params.json",
+            "omlx_oqh.json",
+            "MANIFEST",
+            "tekken.json",
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+        ):
+            files.append(p)
+    if not files:
+        raise ValueError(f"{QUANT}: no safetensors/config files found in directory {root}")
+    return [str(p.resolve()) for p in files]
+
+
+def _checkpoint_parts(path: str | os.PathLike) -> tuple[str, list[str]]:
+    """Return ``(kind, parts)`` where kind is ``'dir'`` (EXL3/OXIL/Sushi) or ``'gguf'``."""
+    abs_p = Path(os.path.abspath(path))
+    if abs_p.is_dir():
+        return "dir", _checkpoint_dir_parts(abs_p)
+    from . import gguf_weights as gw
+
+    return "gguf", gw.gguf_parts(str(abs_p))
+
+
+def open_checkpoint_view(path: str | os.PathLike, *, max_forget: float | None = None):
+    """Open a Mistral 5 GGUF file (mistral5 / nemochonk / Maya / Gyro) or safetensors directory
+    (EXL3 / OXIL-Q3 / OXIL-FITQ / Sushi-STQ) as a unified view."""
+    p = Path(path)
+    if p.is_dir():
+        from . import exl3_view
+        if exl3_view.is_mistral5_exl3_dir(p):
+            return exl3_view.open_exl3_view(p)
+        from . import oxil_view
+        if oxil_view.is_mistral5_oxil_dir(p):
+            return oxil_view.open_oxil_view(p)
+        try:
+            from . import sushi_view
+            if sushi_view.is_mistral5_sushi_dir(p):
+                return sushi_view.open_sushi_view(p)
+        except ImportError:
+            pass
+        raise ValueError(f"{QUANT}: unsupported Mistral 5 checkpoint directory: {p}")
+    from . import gguf_weights as gw
+
+    return gw.open_release(path, max_forget=max_forget)
 
 
 def _load_device() -> str:
@@ -96,12 +154,12 @@ def _decode_bf16() -> bool:
 
 
 def gguf_record(gguf: str | os.PathLike, decode_bf16: bool = False) -> dict:
-    """The serve dir record of a GGUF (a file, or any part of a split GGUF): every part by absolute path, each part's
-    [size, mtime_ns] (a file rewritten in place shows there) and the decode mode."""
-    from . import gguf_weights as gw
-
-    parts = gw.gguf_parts(os.path.abspath(gguf))
+    """The serve dir record of a GGUF (file or split parts) or Mistral 5 checkpoint directory
+    (EXL3 / OXIL / Sushi): every part by absolute path, each part's [size, mtime_ns], and decode mode."""
+    kind, parts = _checkpoint_parts(gguf)
     files = [[int(st.st_size), int(st.st_mtime_ns)] for st in map(os.stat, parts)]
+    if kind == "dir":
+        return {"gguf": os.path.abspath(gguf), "kind": "dir", "parts": parts, "files": files, "decode_bf16": bool(decode_bf16)}
     return {"gguf": parts[0], "parts": parts, "files": files, "decode_bf16": bool(decode_bf16)}
 
 
@@ -140,12 +198,12 @@ def _gguf_path(model_dir: str | os.PathLike | None = None, compile_cache: bool =
         return env
     bf16 = bool(record.get("decode_bf16", False))
     where = f"{model_dir} serves {record['parts']} (decode_bf16={bf16})"
-    if env is not None and not _same_files(gw.gguf_parts(os.path.abspath(env)), record["parts"]):
+    if env is not None and not _same_files(_checkpoint_parts(env)[1], record["parts"]):
         raise ValueError(f"{QUANT}: {ENV_GGUF}={env} is not the GGUF {where}: one serve dir per GGUF")
     if bf16 != _decode_bf16():
         raise ValueError(f"{QUANT}: {ENV_BF16}={os.environ.get(ENV_BF16)!r}, and {where}: one serve dir per decode "
                          f"mode (make_serve_dir(..., decode_bf16=...))")
-    now = gguf_record(record["parts"][0], bf16)
+    now = gguf_record(record["gguf"], bf16)
     if not _same_files(now["parts"], record["parts"]) or now["files"] != record.get("files"):
         raise ValueError(f"{QUANT}: the GGUF changed since {where} was recorded ([size, mtime_ns] "
                          f"{record.get('files')} -> {now['files']}): make a serve dir for the new file")
@@ -278,19 +336,28 @@ def _attach(module: nn.Module, i: int, w, bf16: bool) -> tuple:
 
 
 def _run_parts(module: nn.Module, x: torch.Tensor, fp32: bool, bf16: bool) -> torch.Tensor:
-    if not x.is_cuda:
+    has_custom = any(item[0] == "custom" for item in module.m5_meta)
+    if not x.is_cuda or has_custom:
         from .linear import GGUFWeight, gguf_linear
         ys = []
-        for i, (q, rows, cols) in enumerate(module.m5_meta):
+        custom_parts = getattr(module, "m5_custom_parts", None)
+        lin = _ops()[0] if x.is_cuda else None
+        for i, item in enumerate(module.m5_meta):
+            if item[0] == "custom":
+                part = custom_parts[item[1]]
+                ys.append(part(x, fp32=fp32))
+                continue
+            q, rows, cols = item
             d = getattr(module, f"m5_d{i}")
             if bf16:
-                ys.append(torch.nn.functional.linear(x.to(torch.bfloat16), d))
+                y_i = torch.nn.functional.linear(x.to(torch.bfloat16), d)
+                ys.append(y_i.float() if fp32 else y_i.to(x.dtype))
+            elif x.is_cuda:
+                ys.append(lin(x, d, getattr(module, f"m5_s{i}"), q, rows, cols, fp32))
             else:
                 ys.append(gguf_linear(x, GGUFWeight(d, q, rows, cols, getattr(module, f"m5_s{i}")), "auto", fp32=fp32))
         y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
-        if bf16:
-            y = y.float() if fp32 else y.to(x.dtype)
-        return y
+        return y.float() if fp32 else y.to(x.dtype)
     lin, cat = _ops()
     ys = []
     for i, (q, rows, cols) in enumerate(module.m5_meta):
@@ -327,7 +394,7 @@ class M5LinearMethod(LinearMethodBase):
         else:
             layer.m5_col_range = None
         layer.m5_pad_rows = 0
-        layer.m5_src, layer.m5_meta = [], None
+        layer.m5_src, layer.m5_custom_src, layer.m5_custom_parts, layer.m5_meta = [], [], None, None
 
     @classmethod
     def adopt(cls, layer, prefix: str, bf16: bool) -> "M5LinearMethod":
@@ -347,7 +414,7 @@ class M5LinearMethod(LinearMethodBase):
         else:
             layer.m5_col_range = None
         layer.m5_pad_rows = 0
-        layer.m5_src, layer.m5_meta = [], None
+        layer.m5_src, layer.m5_custom_src, layer.m5_custom_parts, layer.m5_meta = [], [], None, None
         layer.quant_method = m
         return m
 
@@ -355,6 +422,40 @@ class M5LinearMethod(LinearMethodBase):
         if layer.m5_meta is not None:
             return
         view = M5Loader.VIEW
+        custom_src = sorted(getattr(layer, "m5_custom_src", ()))
+        if custom_src:
+            col_range = getattr(layer, "m5_col_range", None)
+            device = _load_device()
+            r = 0
+            meta = []
+            custom_parts = nn.ModuleList()
+            for r0, r1, rname, g0, g1 in custom_src:
+                if r0 != r:
+                    raise RuntimeError(f"{self.prefix}: output rows {r}..{r0} have no source")
+                if g1 == g0:
+                    continue
+                c0, c1 = (col_range[0], col_range[1]) if col_range is not None else (None, None)
+                part = view.linear_part(rname, r0=g0, r1=g1, c0=c0, c1=c1, device=device)
+                if part.cols != layer.m5_cols:
+                    raise RuntimeError(f"{self.prefix}: {rname} has {part.cols} columns, the module {layer.m5_cols}")
+                if self.bf16:
+                    d = part.dequantize_cpu().to(torch.bfloat16).to(device)
+                    layer.register_buffer(f"m5_d{len(meta)}", d, persistent=False)
+                    layer.register_buffer(f"m5_s{len(meta)}", None, persistent=False)
+                    _count("head" if self.fp32 else "linear", d.numel() * 2)
+                    meta.append((BF16, part.rows, part.cols))
+                else:
+                    custom_parts.append(part)
+                    _count("head" if self.fp32 else "linear", part.nbytes)
+                    meta.append(("custom", len(custom_parts) - 1, part.rows, part.cols))
+                r = r1
+            if r != layer.m5_rows and not (self.fp32 and r < layer.m5_rows):
+                raise RuntimeError(f"{self.prefix}: checkpoint rows cover {r} of {layer.m5_rows} output rows")
+            layer.m5_pad_rows = max(0, layer.m5_rows - r)
+            layer.m5_custom_parts = custom_parts if len(custom_parts) else None
+            layer.m5_meta = meta
+            layer.m5_custom_src = []
+            return
         src = sorted(layer.m5_src)
         if not src:
             raise RuntimeError(f"{self.prefix}: no GGUF rows attached by the mistral5_gguf loader")
@@ -513,19 +614,38 @@ class M5ExpertsMethod(FusedMoEMethodBase):
         if emap is not None:
             emap = emap.to(device=device, dtype=torch.int32)
         before = _cuda_bytes()
-        plan = getattr(M5Loader, "OFFLOAD_PLAN", None)
-        if plan is not None and plan.is_block_offloaded(int(layer.m5_block)):
-            from .offload import build_offloaded_m5_layer
-
-            relu2 = build_offloaded_m5_layer(
-                view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
-                round_dtype=torch.bfloat16, plan=plan, expert_indices=expert_indices,
-                expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap,
+        if hasattr(view, "build_experts"):
+            relu2 = view.build_experts(
+                layer.m5_block,
+                clamp=M5Loader.CLAMP,
+                device=device,
+                round_dtype=torch.bfloat16,
+                expert_indices=expert_indices,
+                expert_offset=expert_offset,
+                global_num_experts=glob_E,
+                expert_map=emap,
             )
         else:
-            relu2 = ex.layer_experts(view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
-                                     round_dtype=torch.bfloat16, expert_indices=expert_indices,
-                                     expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap)
+            up_name, down_name = (
+                view.expert_tensor_names(layer.m5_block) if hasattr(view, "expert_tensor_names") else (None, None)
+            )
+            plan = getattr(M5Loader, "OFFLOAD_PLAN", None)
+            if plan is not None and plan.is_block_offloaded(int(layer.m5_block)):
+                from .offload import build_offloaded_m5_layer
+
+                relu2 = build_offloaded_m5_layer(
+                    view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
+                    round_dtype=torch.bfloat16, plan=plan, expert_indices=expert_indices,
+                    expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap,
+                    up_name=up_name, down_name=down_name,
+                )
+            else:
+                relu2 = ex.layer_experts(
+                    view.reader, layer.m5_block, M5Loader.CLAMP, device=device, manifest=view.manifest,
+                    round_dtype=torch.bfloat16, expert_indices=expert_indices,
+                    expert_offset=expert_offset, global_num_experts=glob_E, expert_map=emap,
+                    up_name=up_name, down_name=down_name, view=view,
+                )
         if (relu2.E, relu2.L, relu2.F) != (exp_E, L, exp_F):
             raise RuntimeError(f"{self.prefix}: GGUF experts {(relu2.E, relu2.L, relu2.F)} != "
                                f"expected {(exp_E, L, exp_F)}")
@@ -539,13 +659,26 @@ class M5ExpertsMethod(FusedMoEMethodBase):
 
 
 class M5Router(nn.Module):
-    """The MoE router as an FP32 GEMM on its stored GGUF type (`GateLinear`'s call convention: (logits, None))."""
+    """The MoE router as an FP32 GEMM on its stored weight (GGUFWeight or custom LinearPart)."""
 
     def __init__(self, w, bf16: bool):
         super().__init__()
         self.bf16 = bf16
-        q, rows, cols, self.nbytes = _attach(self, 0, w, bf16)
-        self.m5_meta = [(q, rows, cols)]
+        if isinstance(w, nn.Module):
+            if bf16:
+                dev = next((b.device for b in w.buffers()), torch.device("cpu"))
+                d = w.dequantize_cpu().to(torch.bfloat16).to(dev)
+                self.register_buffer("m5_d0", d, persistent=False)
+                self.register_buffer("m5_s0", None, persistent=False)
+                self.nbytes = d.numel() * 2
+                self.m5_meta = [(BF16, w.rows, w.cols)]
+            else:
+                self.m5_custom_parts = nn.ModuleList([w])
+                self.nbytes = int(w.nbytes)
+                self.m5_meta = [("custom", 0, w.rows, w.cols)]
+        else:
+            q, rows, cols, self.nbytes = _attach(self, 0, w, bf16)
+            self.m5_meta = [(q, rows, cols)]
 
     def forward(self, x: torch.Tensor):
         return _run_parts(self, x, True, self.bf16), None
@@ -558,15 +691,13 @@ def _cuda_bytes() -> int:
     return int(torch.cuda.memory_allocated())
 
 
-def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None = None,
+def make_serve_dir(release: str | Path | None, out: str | Path, gguf: str | Path | None = None,
                    decode_bf16: bool = False) -> Path:
-    """A fork model dir for a GGUF: the release params.json without `quantization`, `converted` and
-    `vision_encoder`; tekken.json.  ``gguf`` (a file, or any part of a split GGUF): recorded in `kaillm-gguf.json`
-    (``gguf_record``: every part by absolute path, their [size, mtime_ns], ``decode_bf16``), the GGUF the loader
-    serves under KAILLM_MISTRAL5_GGUF=1, in that decode mode (KAILLM_MISTRAL5_DECODE_BF16).  A dir that records
-    another GGUF, a changed file or another decode mode is refused (one serve dir per GGUF and decode mode: vLLM's
-    compiled-model cache is keyed by the serve dir); making the same one again changes nothing."""
-    release, out = Path(release), Path(out)
+    """A fork model dir for a Mistral 5 checkpoint (GGUF file/split or EXL3/OXIL/Sushi directory):
+    the release params.json without `quantization`, `converted`, `vision_encoder` and `oxil_quant`, plus
+    `tekken.json` and `kaillm-gguf.json` binding the serve dir to that exact checkpoint."""
+    release_p = Path(release) if release is not None else None
+    out = Path(out)
     record = None if gguf is None else gguf_record(gguf, decode_bf16)
     old = read_record(out) if out.is_dir() else None
     if record is not None and old is not None and not (
@@ -575,17 +706,44 @@ def make_serve_dir(release: str | Path, out: str | Path, gguf: str | Path | None
         raise ValueError(f"{out} records {old}, not {record}: one serve dir per GGUF and decode mode (vLLM keys "
                          f"its compiled-model cache by the serve dir); make another serve dir")
     out.mkdir(parents=True, exist_ok=True)
-    p = json.loads((release / "params.json").read_text())
+
+    p: dict | None = None
+    tekken_src: Path | None = None
+    if gguf is not None and Path(gguf).is_dir():
+        gdir = Path(gguf)
+        if (gdir / "tekken.json").is_file():
+            tekken_src = gdir / "tekken.json"
+        if (gdir / "params.json").is_file():
+            p = json.loads((gdir / "params.json").read_text())
+        else:
+            view = open_checkpoint_view(gdir)
+            try:
+                if hasattr(view, "params_dict"):
+                    p = dict(view.params_dict())
+                if tekken_src is None and hasattr(view, "tekken_path"):
+                    tp = view.tekken_path()
+                    if tp is not None and Path(tp).is_file():
+                        tekken_src = Path(tp)
+            finally:
+                if hasattr(view, "close"):
+                    view.close()
+    if p is None:
+        if release_p is None or not (release_p / "params.json").is_file():
+            raise FileNotFoundError(f"params.json not found in {release_p or gguf}")
+        p = json.loads((release_p / "params.json").read_text())
+    if tekken_src is None and release_p is not None and (release_p / "tekken.json").is_file():
+        tekken_src = release_p / "tekken.json"
+
     for k in SERVE_DROP:
         p.pop(k, None)
     (out / "params.json").write_text(json.dumps(p, indent=1))
     tok = out / "tekken.json"
-    if not tok.exists() and (release / "tekken.json").exists():
+    if not tok.exists() and tekken_src is not None and tekken_src.exists():
         try:
-            tok.symlink_to(release / "tekken.json")
+            tok.symlink_to(tekken_src)
         except OSError:
             import shutil
-            shutil.copy2(release / "tekken.json", tok)
+            shutil.copy2(tekken_src, tok)
     if record is not None and old is None:
         (out / SERVE_RECORD).write_text(json.dumps(record, indent=1))
     return out
@@ -669,21 +827,29 @@ class M5Loader(BaseModelLoader):
         return super().create_model(*args, **kwargs)
 
     def load_model(self, vllm_config, model_config):
-        model = super().load_model(vllm_config, model_config)
-        plan = M5Loader.OFFLOAD_PLAN
-        if plan is not None and plan.active:
-            if plan.adaptive_manager is not None:
-                plan.adaptive_manager.attach_to_model(model)
-            from .offload import evict_dead_gguf_pagecache
+        try:
+            model = super().load_model(vllm_config, model_config)
+            plan = M5Loader.OFFLOAD_PLAN
+            if plan is not None and plan.active:
+                if plan.adaptive_manager is not None:
+                    plan.adaptive_manager.attach_to_model(model)
+                from .offload import evict_dead_gguf_pagecache
 
-            evicted = evict_dead_gguf_pagecache(M5Loader.VIEW, plan)
-            total_ev = max(evicted, getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0))
-            if total_ev > 0:
-                STATS["evicted_dead_pagecache_mib"] = round(total_ev / (1024 * 1024), 1)
-                STATS["incremental_evicted_pagecache_mib"] = round(
-                    getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0) / (1024 * 1024), 1
-                )
-        return model
+                evicted = evict_dead_gguf_pagecache(M5Loader.VIEW, plan)
+                total_ev = max(evicted, getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0))
+                if total_ev > 0:
+                    STATS["evicted_dead_pagecache_mib"] = round(total_ev / (1024 * 1024), 1)
+                    STATS["incremental_evicted_pagecache_mib"] = round(
+                        getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0) / (1024 * 1024), 1
+                    )
+            return model
+        finally:
+            v = M5Loader.VIEW
+            if v is not None and hasattr(v, "close"):
+                try:
+                    v.close()
+                except Exception:
+                    pass
 
     def download_model(self, model_config) -> None:
         pass
@@ -700,7 +866,7 @@ class M5Loader(BaseModelLoader):
         cfg = model.config
         model_dir = getattr(model_config, "model", None)
         gguf_file = _gguf_path(model_dir, compile_cache=_compile_cached(model_config))
-        view = gw.open_release(gguf_file, max_forget=getattr(cfg, "wide_residual_max_forget", None))
+        view = open_checkpoint_view(gguf_file, max_forget=getattr(cfg, "wide_residual_max_forget", None))
         _check_params(view, model_dir, gguf_file)
         M5Loader.VIEW = view
         M5Loader.CLAMP = float(cfg.activation_tanh_clamp_scale)
@@ -740,115 +906,178 @@ class M5Loader(BaseModelLoader):
 
         floats, routers, adopted, skipped = [], {}, [], []
         placed = {"linear": 0, "router": 0, "experts": 0, "float": 0}
-        for gname, entry in view.entries.items():
-            kind = entry[0]
-            if kind == "experts":
-                sample = view.release_names_of(gname)[0]
+        is_custom_view = hasattr(view, "iter_float_weights") and hasattr(view, "build_experts")
+        if is_custom_view:
+            for sublayer in view.moe_sublayers():
+                sample = f"layers.{sublayer}.experts.0.w1.weight"
                 name = map_ml5_weight_name(sample, sub)
-                if name is None:                                  # not in this model (the MTP drafter's experts)
-                    skipped.append(gname)
+                if name is None:
+                    skipped.append(f"layers.{sublayer}.experts")
                     continue
-                path = name.rsplit(".", 3)[0]                     # model.layers.N.mlp.experts
+                path = name.rsplit(".", 3)[0]
                 hits = [m for p, m in mods.items() if isinstance(m, RoutedExperts) and p.startswith(path)]
                 if len(hits) != 1:
-                    raise RuntimeError(f"{gname}: {len(hits)} RoutedExperts modules under {path}")
-                blk = int(gname.split(".")[1])
-                if hits[0].m5_block not in (None, blk):
-                    raise RuntimeError(f"{gname}: {path} already has block {hits[0].m5_block}")
-                hits[0].m5_block = blk
+                    raise RuntimeError(f"layers.{sublayer}.experts: {len(hits)} RoutedExperts modules under {path}")
+                hits[0].m5_block = int(sublayer)
                 placed["experts"] += 1
-                continue
-            if gname == "token_embd.weight":
-                continue
-            names = view.release_names_of(gname)
-            tg = [target(n) for n in names]
-            if all(t is None for t in tg):                        # not in this model (the MTP drafter)
-                skipped.append(gname)
-                continue
-            if any(is_router(t) for t in tg):
-                (mod, path, _, _), = tg
-                routers[path] = gname
-                placed["router"] += 1
-                continue
-            mm = [is_matmul(t) for t in tg]
-            if any(mm):
-                if not all(mm):
-                    raise RuntimeError(f"{gname}: mixes matmul and parameter targets {[t and t[1] for t in tg]}")
-                rows = view.matmul_rows(gname)
-                if rows is None or len(rows) != len(tg):
-                    raise RuntimeError(f"{gname}: a {kind} entry cannot feed linear rows")
-                g = 0
-                for (mod, path, _, shard), n in zip(tg, rows):
-                    if not isinstance(mod.quant_method, M5LinearMethod):
-                        M5LinearMethod.adopt(mod, path, bf16)
-                        adopted.append(path)
-                    off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, g, n)
-                    mod.m5_src.append((off, off + local_n, gname, src_g0, src_g1))
-                    M5Loader.LINEAR_REFCOUNTS[gname] = M5Loader.LINEAR_REFCOUNTS.get(gname, 0) + 1
-                    g += n
+            for rname in view.linear_release_names():
+                t = target(rname)
+                if t is None:
+                    skipped.append(rname)
+                    continue
+                if is_router(t):
+                    routers[t[1]] = rname
+                    placed["router"] += 1
+                    continue
+                if not is_matmul(t):
+                    raise RuntimeError(f"{rname}: expected matmul target, got {t[1]}.{t[2]}")
+                mod, path, _, shard = t
+                if not isinstance(mod.quant_method, M5LinearMethod):
+                    M5LinearMethod.adopt(mod, path, bf16)
+                    adopted.append(path)
+                n_rows = int(view.linear_rows(rname)[0])
+                off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, 0, n_rows)
+                mod.m5_custom_src.append((off, off + local_n, rname, src_g0, src_g1))
                 placed["linear"] += 1
-                continue
-            floats += view.release_values(gname)
-            placed["float"] += 1
+            for rname, val in view.iter_float_weights():
+                t = target(rname)
+                if t is None:
+                    skipped.append(rname)
+                    continue
+                floats.append((rname, val))
+                placed["float"] += 1
+        else:
+            for gname, entry in view.entries.items():
+                kind = entry[0]
+                if kind == "experts":
+                    sample = view.release_names_of(gname)[0]
+                    name = map_ml5_weight_name(sample, sub)
+                    if name is None:                                  # not in this model (the MTP drafter's experts)
+                        skipped.append(gname)
+                        continue
+                    path = name.rsplit(".", 3)[0]                     # model.layers.N.mlp.experts
+                    hits = [m for p, m in mods.items() if isinstance(m, RoutedExperts) and p.startswith(path)]
+                    if len(hits) != 1:
+                        raise RuntimeError(f"{gname}: {len(hits)} RoutedExperts modules under {path}")
+                    blk = (
+                        view.block_of_expert_tensor(gname)
+                        if hasattr(view, "block_of_expert_tensor")
+                        else int(gname.split(".")[1])
+                    )
+                    if hits[0].m5_block not in (None, blk):
+                        raise RuntimeError(f"{gname}: {path} already has block {hits[0].m5_block}")
+                    hits[0].m5_block = blk
+                    placed["experts"] += 1
+                    continue
+                if gname == "token_embd.weight":
+                    continue
+                names = view.release_names_of(gname)
+                tg = [target(n) for n in names]
+                if all(t is None for t in tg):                        # not in this model (the MTP drafter)
+                    skipped.append(gname)
+                    continue
+                if any(is_router(t) for t in tg):
+                    (mod, path, _, _), = tg
+                    routers[path] = gname
+                    placed["router"] += 1
+                    continue
+                mm = [is_matmul(t) for t in tg]
+                if any(mm):
+                    if not all(mm):
+                        raise RuntimeError(f"{gname}: mixes matmul and parameter targets {[t and t[1] for t in tg]}")
+                    rows = view.matmul_rows(gname)
+                    if rows is None or len(rows) != len(tg):
+                        raise RuntimeError(f"{gname}: a {kind} entry cannot feed linear rows")
+                    g = 0
+                    for (mod, path, _, shard), n in zip(tg, rows):
+                        if not isinstance(mod.quant_method, M5LinearMethod):
+                            M5LinearMethod.adopt(mod, path, bf16)
+                            adopted.append(path)
+                        off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, g, n)
+                        mod.m5_src.append((off, off + local_n, gname, src_g0, src_g1))
+                        M5Loader.LINEAR_REFCOUNTS[gname] = M5Loader.LINEAR_REFCOUNTS.get(gname, 0) + 1
+                        g += n
+                    placed["linear"] += 1
+                    continue
+                floats += view.release_values(gname)
+                placed["float"] += 1
         unfused = _unfuse_gdp(mods)
 
         want = {f"{t[1]}.{t[2]}" for t in (target(n) for n, _ in floats) if t is not None}
         loaded = set(model.load_weights(iter(floats)) or ())
         not_loaded = sorted(want - loaded)
         if not_loaded:
-            raise RuntimeError(f"the fork did not load {len(not_loaded)} GGUF float tensors: {not_loaded[:8]}")
+            raise RuntimeError(f"the fork did not load {len(not_loaded)} checkpoint float tensors: {not_loaded[:8]}")
         _count("float_params", sum(p.numel() * p.element_size() for n, p in model.named_parameters()
                                    if n in want and p.is_cuda))
 
         device = _load_device()
         for path, gname in routers.items():
             parent, _, leaf = path.rpartition(".")
-            router = M5Router(_weight(view, gname, 0, int(view.tensors[gname].shape[1])).to(device), bf16)
+            if is_custom_view:
+                rw = view.linear_part(gname, device=device)
+            else:
+                rw = _weight(view, gname, 0, int(view.tensors[gname].shape[1])).to(device)
+            router = M5Router(rw, bf16)
             _count("router", router.nbytes)
             setattr(mods[parent], leaf, router)
         _host_embedding(model, view)
-        from .offload import evict_gguf_tensor_pagecache, plan_m5_offload
+        if not is_custom_view:
+            from .offload import evict_gguf_tensor_pagecache, plan_m5_offload
 
-        emb_ev = evict_gguf_tensor_pagecache(view, ("token_embd.weight",))
-        if emb_ev > 0:
-            M5Loader.INCREMENTAL_EVICTED_BYTES += emb_ev
-        M5Loader.OFFLOAD_PLAN = plan_m5_offload(model, view, device=device, decode_bf16=bf16)
-        if M5Loader.OFFLOAD_PLAN.active:
-            STATS["expert_offload"] = M5Loader.OFFLOAD_PLAN.summary
+            emb_gname = view.raw_tensor_name("token_embd.weight") if hasattr(view, "raw_tensor_name") else "token_embd.weight"
+            emb_ev = evict_gguf_tensor_pagecache(view, (emb_gname,))
+            if emb_ev > 0:
+                M5Loader.INCREMENTAL_EVICTED_BYTES += emb_ev
+            M5Loader.OFFLOAD_PLAN = plan_m5_offload(model, view, device=device, decode_bf16=bf16)
+            if M5Loader.OFFLOAD_PLAN.active:
+                STATS["expert_offload"] = M5Loader.OFFLOAD_PLAN.summary
         # the fork's FP32 head (`head_dtype` float32, params `unemb_logits_in_fp32`) is `torch.mm(h, W.T,
         # out_dtype=float32)` on an unquantized lm_head; M5LinearMethod(fp32=True) computes those FP32 logits itself
-        # on the head's GGUF type (BF16 activations exactly, FP32 accumulation), so the processor calls it directly
+        # on the head's stored type (BF16 activations exactly, FP32 accumulation), so the processor calls it directly
         lp = getattr(model, "logits_processor", None)
         if lp is not None and getattr(lp, "head_dtype", None) is not None:
             STATS["head_dtype_cleared"] = str(lp.head_dtype)
             lp.head_dtype = None
         tp_size, tp_rank = _tp_info()
+        n_parts = (
+            len(getattr(view, "safetensors_files", ()))
+            if is_custom_view
+            else len(getattr(view.reader, "parts", [0]))
+        )
         STATS.update(placed=placed, float_tensors=len(floats), adopted=adopted, skipped=skipped, gdp_unfused=unfused,
                      decode_bf16=bf16, gguf=gguf_file, gguf_arch=view.ARCH, tp_size=tp_size, tp_rank=tp_rank,
-                     gguf_parts=len(getattr(view.reader, "parts", [0])), types=_type_counts(view))
+                     gguf_parts=n_parts, types=_type_counts(view))
         if hasattr(view, "stats"):
-            STATS["snap"] = view.stats["snap"]
+            STATS["snap"] = view.stats.get("snap", {})
+            STATS["skipped"] = skipped + list(getattr(view, "skipped", []))
+        elif hasattr(view, "skipped"):
             STATS["skipped"] = skipped + list(getattr(view, "skipped", []))
         _log_load()
 
 
 def _check_params(view, model_dir, path) -> None:
-    """A nemochonk file's key-values against the serve dir's params.json (the model the fork builds)."""
+    """Validate a nemochonk / Maya GGUF's key-values against the serve dir's params.json."""
     from . import gguf_weights as gw
     from . import read_params
-    if view.ARCH == gw.ARCH or model_dir is None:
+    if model_dir is None or view.ARCH not in ("nemochonk", "nemochonk_maya"):
         return
     params = read_params(model_dir)
     if params is None:
         return
-    from .nemochonk_view import hparam_mismatches
-    bad = hparam_mismatches(view.kv, params)
+    if hasattr(view, "hparam_mismatches"):
+        bad = view.hparam_mismatches(params)
+    else:
+        from .nemochonk_view import hparam_mismatches
+        bad = hparam_mismatches(view.kv, params)
     if bad:
         raise RuntimeError(f"{path} does not match {model_dir}/params.json: " + "; ".join(bad[:6]))
 
 
 def _type_counts(view) -> dict:
-    """GGML types of the served tensors: {type: count}."""
+    """Stored quantization/dtype counts of the served tensors: {type: count}."""
+    if hasattr(view, "type_counts"):
+        return dict(view.type_counts())
     out: dict = {}
     for gname in view.entries:
         t = view.gguf_type(gname)
@@ -966,31 +1195,48 @@ def _plan_linear_shard(mod, shard, g: int, n: int) -> tuple[int, int, int, int]:
 
 def _host_embedding(model: nn.Module, view) -> None:
     """token_embd as a BF16 table in pinned host memory, gathered by the GPU (the table is not in the on-GPU bytes):
-    a BF16 table's bytes, or any other type's exact dequantization rounded once to BF16 (``gguf_weights.bf16_words``,
-    on the CPU). Under TP > 1, each rank decodes and pins only its VocabParallelEmbedding shard."""
+    supports GGUF `token_embd.weight` and custom directory views (`embedding_bf16_words`: EXL3 trellis,
+    OXIL BF16, Sushi FAST6-G1). Under TP > 1, each rank decodes and pins only its VocabParallelEmbedding shard."""
     from ..host_tables import host_alias
     from . import gguf_weights as gw
     emb = getattr(model.model, "embed_tokens", None)
     if emb is None or getattr(emb, "weight", None) is None:
         return
-    t = view.tensors["token_embd.weight"]
-    vocab, hidden = int(t.shape[1]), int(t.shape[0])
     si = getattr(emb, "shard_indices", None)
     tp_size = int(getattr(emb, "tp_size", 1))
-    if si is not None and tp_size > 1:
-        v0, v1 = int(si.org_vocab_start_index), int(si.org_vocab_end_index)
-        local_vocab = v1 - v0
-        if hidden != emb.weight.shape[1] or v1 > vocab or local_vocab > emb.weight.shape[0]:
-            raise RuntimeError(f"token_embd shard [{v0}, {v1}) of {(vocab, hidden)} does not fit "
-                               f"embed_tokens {tuple(emb.weight.shape)}")
-        words = gw.bf16_words(t, row_start=v0, row_end=v1)
-        pad_rows = emb.weight.shape[0] - local_vocab
+    if hasattr(view, "embedding_bf16_words"):
+        vocab, hidden = view.embedding_shape()
+        if si is not None and tp_size > 1:
+            v0, v1 = int(si.org_vocab_start_index), int(si.org_vocab_end_index)
+            local_vocab = v1 - v0
+            if hidden != emb.weight.shape[1] or v1 > vocab or local_vocab > emb.weight.shape[0]:
+                raise RuntimeError(f"token_embd shard [{v0}, {v1}) of {(vocab, hidden)} does not fit "
+                                   f"embed_tokens {tuple(emb.weight.shape)}")
+            words = view.embedding_bf16_words(row_start=v0, row_end=v1)
+            pad_rows = emb.weight.shape[0] - local_vocab
+        else:
+            if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
+                raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
+            words = view.embedding_bf16_words()
+            pad_rows = emb.weight.shape[0] - vocab
+        STATS["embedding_type"] = str(getattr(view, "embedding_type", "CUSTOM"))
     else:
-        if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
-            raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
-        words = gw.bf16_words(t)
-        pad_rows = emb.weight.shape[0] - vocab
-    STATS["embedding_type"] = view.gguf_type("token_embd.weight")
+        t = view.tensors["token_embd.weight"]
+        vocab, hidden = int(t.shape[1]), int(t.shape[0])
+        if si is not None and tp_size > 1:
+            v0, v1 = int(si.org_vocab_start_index), int(si.org_vocab_end_index)
+            local_vocab = v1 - v0
+            if hidden != emb.weight.shape[1] or v1 > vocab or local_vocab > emb.weight.shape[0]:
+                raise RuntimeError(f"token_embd shard [{v0}, {v1}) of {(vocab, hidden)} does not fit "
+                                   f"embed_tokens {tuple(emb.weight.shape)}")
+            words = gw.bf16_words(t, row_start=v0, row_end=v1)
+            pad_rows = emb.weight.shape[0] - local_vocab
+        else:
+            if hidden != emb.weight.shape[1] or vocab > emb.weight.shape[0]:
+                raise RuntimeError(f"token_embd {(vocab, hidden)} does not fit embed_tokens {tuple(emb.weight.shape)}")
+            words = gw.bf16_words(t)
+            pad_rows = emb.weight.shape[0] - vocab
+        STATS["embedding_type"] = view.gguf_type("token_embd.weight")
     if pad_rows > 0:
         words = torch.cat([words, torch.zeros(pad_rows, hidden, dtype=torch.int16)])
     table = host_alias(words).view(torch.bfloat16)

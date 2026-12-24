@@ -256,16 +256,19 @@ def open_gguf(path_or_reader):
     read), or an open reader (returned as it is)."""
     if hasattr(path_or_reader, "tensors"):
         return path_or_reader
+    from ..inkling.ggml_types import ensure_gguf_new_types
     from ..weight_utils import open_fast_gguf_reader
 
+    ensure_gguf_new_types()
     parts = gguf_parts(path_or_reader)
     return open_fast_gguf_reader(parts[0]) if len(parts) == 1 else SplitReader(parts)
 
 
 def open_release(path_or_reader, *, max_forget: float | None = None):
-    """The release view of a GGUF by its architecture: ``GGUFRelease`` (mistral5) or
-    ``nemochonk_view.NemochonkRelease`` (nemochonk; ``max_forget``: the wide residual's, which the file does not
-    store, default the release's)."""
+    """The release view of a GGUF by its architecture: ``GGUFRelease`` (mistral5),
+    ``maya_view.MayaRelease`` (Project Maya native-named nemochonk), or
+    ``nemochonk_view.NemochonkRelease`` (standard nemochonk; ``max_forget``: the wide residual's,
+    which the file does not store, default the release's)."""
     reader = open_gguf(path_or_reader)
     field = reader.fields.get("general.architecture")
     arch = None if field is None else field.contents()
@@ -274,7 +277,12 @@ def open_release(path_or_reader, *, max_forget: float | None = None):
     from . import nemochonk_view as nv
 
     if arch == nv.ARCH:
-        return nv.NemochonkRelease(reader, max_forget=RELEASE_MAX_FORGET if max_forget is None else max_forget)
+        from . import maya_view as mv
+
+        mf = RELEASE_MAX_FORGET if max_forget is None else max_forget
+        if mv.is_maya_gguf(reader):
+            return mv.MayaRelease(reader, max_forget=mf)
+        return nv.NemochonkRelease(reader, max_forget=mf)
     raise ValueError(f"not a {ARCH} or {nv.ARCH} GGUF: {arch}")
 
 
@@ -307,10 +315,19 @@ def ggml_ne(tensor) -> list[int]:
 def dequantize(tensor) -> torch.Tensor:
     """A GGUF tensor -> float32 in torch order."""
     from gguf import GGMLQuantizationType, quants
+    from ..inkling.ggml_types import NEW_TYPES, dequantize as dequantize_new
+    from ..inkling.tq_gyro import TQ_TYPES, dequantize_tq
 
     shape = tuple(reversed(ggml_ne(tensor)))
-    typ = GGMLQuantizationType(int(tensor.tensor_type))
+    q = int(tensor.tensor_type)
     data = np.asarray(tensor.data)
+    if q in NEW_TYPES:
+        raw = torch.from_numpy(np.ascontiguousarray(data).view(np.uint8))
+        return dequantize_new(raw, q).reshape(shape).float()
+    if q in TQ_TYPES:
+        raw = torch.from_numpy(np.ascontiguousarray(data).view(np.uint8))
+        return dequantize_tq(raw, q).reshape(shape).float()
+    typ = GGMLQuantizationType(q)
     if typ in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
         arr = data.astype(np.float32)
     else:
@@ -351,6 +368,15 @@ def decode_bf16_words(data: np.ndarray, qtype: int, rows: int, cols: int, rows_p
             r1 = min(n_rows, r0 + rows_per_chunk)
             part = torch.from_numpy(np.ascontiguousarray(raw[r0:r1]).view(np.uint8))
             v = dequantize_new(part, q, cols).reshape(r1 - r0, cols)
+            out[r0:r1] = v.to(torch.bfloat16).view(torch.int16)
+        return out
+    from ..inkling.tq_gyro import TQ_TYPES, dequantize_tq
+
+    if q in TQ_TYPES:
+        for r0 in range(0, n_rows, rows_per_chunk):
+            r1 = min(n_rows, r0 + rows_per_chunk)
+            part = torch.from_numpy(np.ascontiguousarray(raw[r0:r1]).view(np.uint8))
+            v = dequantize_tq(part, q, cols).reshape(r1 - r0, cols)
             out[r0:r1] = v.to(torch.bfloat16).view(torch.int16)
         return out
     from gguf import GGMLQuantizationType, quants

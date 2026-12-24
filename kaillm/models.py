@@ -46,7 +46,7 @@ def resolve_ple(reference, *, revision="main", dry_run=False):
 def resolve_model(reference, *, filename=None, revision="main", dry_run=False):
     """Return a local checkpoint path; dry runs never download model files."""
     local = Path(reference).expanduser()
-    if local.is_dir() and (local / "config.json").is_file():
+    if local.is_dir() and ((local / "config.json").is_file() or (local / "params.json").is_file()):
         if filename is not None:
             raise ValueError("--filename applies only to a Hugging Face repository")
         return os.path.abspath(local)
@@ -83,7 +83,7 @@ def resolve_model(reference, *, filename=None, revision="main", dry_run=False):
         all_files = list_repo_files(repository, revision=revision)
         files = [name for name in all_files if name.lower().endswith(".gguf")]
         if not files:
-            has_cfg = "config.json" in all_files
+            has_cfg = "config.json" in all_files or "params.json" in all_files
             has_sf = any(
                 name.lower().endswith(".safetensors")
                 and not Path(name).name.lower().startswith("cal_trace")
