@@ -189,12 +189,12 @@ The 76,000-token cell and the Chimachima rows were measured on the same code bef
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, 8k-in / 64k-out Code B=1, December 24)
 
-100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 3060 (`sm_86`, 12,288 MiB GDDR6) running the full **8,192-token Code prompt (CPython `Lib/ast.py`) → 65,536 generated output tokens (`73,728`-token trajectory)** at B=1 with recommended sampling (`T=1.0, top_p=1.0, seed=42`, `--kv-cache-dtype fp8 --max-model-len 75776 --no-enable-prefix-caching --max-num-batched-tokens 2048`, `MATH` sanity exact `17*23=391`).
+Full-GPU `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 3060 (`sm_86`) with FP8 KV cache, generating **65,536 output tokens** from an **8,192-token code prompt** (CPython `Lib/ast.py`) at batch size 1 (`T=1.0`, `top_p=1.0`, `seed=42`, prefix caching disabled).
 
 | Mode | Placement | 8k Code Prefill (tok/s) | 64k-out Code B=1 Decode (tok/s) | Decode Wall Time (65,536 tok) | Spec Acceptance (`ml` / rate) | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|
-| **Exact FP8 KV** | 100% GPU | 826.14 | **53.75** | 1,219.2 s | — | 10,903 MiB |
-| **Lossless `--dspark K=5`** | 100% GPU | 822.23 | **81.85** | 800.7 s | 4.47 / 69.4% | 11,121 MiB |
+| **Standard (FP8 KV)** | Full GPU | 826.14 | **53.75** | 1,219.2 s | — | 10,903 MiB |
+| **Speculative decoding (DSpark, K=5)** | Full GPU | 822.23 | **81.85** | 800.7 s | 4.47 / 69.4% | 11,121 MiB |
 
 <a id="gpu-3080-1"></a>
 
@@ -235,12 +235,12 @@ Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV c
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, 8k-in / 64k-out Code B=1, December 24)
 
-100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 10 GB RTX 3080 (`sm_86`, 10,240 MiB GDDR6X) with `KAILLM_HOST_EMBEDDING=1` running the full **8,192-token Code prompt (CPython `Lib/ast.py`) → 65,536 generated output tokens (`73,728`-token trajectory)** at B=1 with recommended sampling (`T=1.0, top_p=1.0, seed=42`, `--kv-cache-dtype fp8 --max-model-len 75776 --no-enable-prefix-caching --max-num-batched-tokens 2048`, `MATH` sanity exact `17*23=391`).
+Full-GPU `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) with CPU embeddings on a 10 GB RTX 3080 (`sm_86`) with FP8 KV cache, generating **65,536 output tokens** from an **8,192-token code prompt** (CPython `Lib/ast.py`) at batch size 1 (`T=1.0`, `top_p=1.0`, `seed=42`, prefix caching disabled).
 
 | Mode | Placement | 8k Code Prefill (tok/s) | 64k-out Code B=1 Decode (tok/s) | Decode Wall Time (65,536 tok) | Spec Acceptance (`ml` / rate) | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|
-| **Exact FP8 KV** | 100% GPU (+ host emb) | 1,831.49 | **88.36** | 741.7 s | — | 9,203 MiB |
-| **Lossless `--dspark K=5`** | 100% GPU (+ host emb) | 1,815.45 | **150.21** | 436.3 s | 4.47 / 69.5% | 9,421 MiB |
+| **Standard (FP8 KV)** | Full GPU (CPU embeddings) | 1,831.49 | **88.36** | 741.7 s | — | 9,203 MiB |
+| **Speculative decoding (DSpark, K=5)** | Full GPU (CPU embeddings) | 1,815.45 | **150.21** | 436.3 s | 4.47 / 69.5% | 9,421 MiB |
 
 <a id="gpu-3090-1"></a>
 
@@ -506,13 +506,11 @@ No full-length benchmark results.
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, 8k-in / 64k-out Code B=1, December 24)
 
-8 GB RTX 4060 (`sm_89`, 8,188 MiB GDDR6) serving `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on the full **8,192-token Code prompt (CPython `Lib/ast.py`) → 65,536 generated output tokens (`73,728`-token trajectory)** at B=1 with recommended sampling (`T=1.0, top_p=1.0, seed=42`, `--kv-cache-dtype fp8 --max-model-len 75776 --no-enable-prefix-caching --max-num-batched-tokens 1024`, pinned host `embed_tokens`, automatic Looped-First + per-layer adaptive hot-expert VRAM cache: `12` full-VRAM layers + `12` adaptive-cached layers averaging `53.9 + 2.0` shadow slots/layer, `41.1/48 = 85.5%` static visits in VRAM, triple-bus `hybrid` VRAM + PCIe UVA + CPU miss backend; `MATH` sanity exact `17*23=391`).
+8 GB RTX 4060 (`sm_89`) serving `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) with FP8 KV cache and automatic GPU + CPU offload (12 layers fully in VRAM, 12 layers using the adaptive expert cache, CPU embeddings), generating **65,536 output tokens** from an **8,192-token code prompt** (CPython `Lib/ast.py`) at batch size 1 (`T=1.0`, `top_p=1.0`, `seed=42`, prefix caching disabled).
 
 | Mode | Placement | 8k Code Prefill (tok/s) | 64k-out Code B=1 Decode (tok/s) | Decode Wall Time (65,536 tok) | Peak VRAM |
 |---|---|---:|---:|---:|---:|
-| **Exact FP8 KV (adaptive cache + hybrid miss)** | 12 full + 12 adaptive (`85.5%` VRAM) | 593.98 | **45.77** | 1,431.8 s | 7,240 MiB |
-
-¹ Controlled miss-backend ablation at `2.3 GiB` expert VRAM (`12` full + `12` adaptive, `77.2%` VRAM visits, B=1 greedy Code): CPU-only misses `32.85 tok/s` vs triple-bus `hybrid` (VRAM + PCIe UVA + CPU) **`40.39 tok/s`** (`+23.0%`, bit-identical output).
+| **Standard (FP8 KV)** | GPU + CPU offload (12 full + 12 cached layers) | 593.98 | **45.77** | 1,431.8 s | 7,240 MiB |
 
 <a id="gpu-4060-ti-1"></a>
 
@@ -539,14 +537,14 @@ No full-length benchmark results.
 
 #### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, 8k-in / 64k-out Code B=1, December 24)
 
-100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 4070 SUPER (`sm_89`, 12,282 MiB GDDR6X) running the full **8,192-token Code prompt (CPython `Lib/ast.py`) → 65,536 generated output tokens (`73,728`-token trajectory)** at B=1 with recommended sampling (`T=1.0, top_p=1.0, seed=42`, `--kv-cache-dtype fp8 --max-model-len 75776 --no-enable-prefix-caching --max-num-batched-tokens 2048`, `MATH` sanity exact `17*23=391`).
+Full-GPU `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 4070 SUPER (`sm_89`) with FP8 KV cache, generating **65,536 output tokens** from an **8,192-token code prompt** (CPython `Lib/ast.py`) at batch size 1 (`T=1.0`, `top_p=1.0`, `seed=42`, prefix caching disabled).
 
 ![Inkling 2 Mini Chimachima Q1_0_S — B=1 Code Decode (8k Input, 64k Output)](docs/images/inkling-q1s-64k-small-gpu-b1-code.png)
 
 | Mode | Placement | 8k Code Prefill (tok/s) | 64k-out Code B=1 Decode (tok/s) | Decode Wall Time (65,536 tok) | Spec Acceptance (`ml` / rate) | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|
-| **Exact FP8 KV** | 100% GPU | 2,070.25 | **86.61** | 756.7 s | — | 10,973 MiB |
-| **Lossless `--dspark K=5`** | 100% GPU | 2,033.90 | **177.76** | 368.7 s | 4.60 / 72.0% | 11,069 MiB |
+| **Standard (FP8 KV)** | Full GPU | 2,070.25 | **86.61** | 756.7 s | — | 10,973 MiB |
+| **Speculative decoding (DSpark, K=5)** | Full GPU | 2,033.90 | **177.76** | 368.7 s | 4.60 / 72.0% | 11,069 MiB |
 
 <a id="gpu-5070-ti-1"></a>
 
