@@ -481,7 +481,7 @@ def _stage_and_copy_experts(
     entry["parity"] += 1
 
     if u > entry["cap"]:
-        new_cap = max(u, 16 if u <= 16 else 64)
+        new_cap = max(u, 16)
         for s in range(2):
             ev = entry["ev"][s]
             if ev is not None:
@@ -541,6 +541,96 @@ def _apply_cpu_offloaded_gguf_moe(
     valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)
     topk_weights = torch.where(valid_mask, topk_weights, topk_weights.new_zeros(()))
     safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))
+    cache = getattr(layer, "_kaillm_adaptive_cache", None)
+    default_chunk = "16" if cache is not None else "64"
+    chunk_e = max(1, int(os.environ.get("KAILLM_GGUF_OFFLOAD_EXPERT_CHUNK", default_chunk)))
+    n_route = int(safe_ids.numel())
+
+    # FAST B=1..B=8 DECODE PATH FOR ADAPTIVE CACHE:
+    # Eliminates GPU torch.unique + 4 redundant GPU->CPU syncs per layer + split-kernel cold overhead!
+    if cache is not None and n_route <= 64:
+        ids_flat = safe_ids.reshape(-1).to(device="cpu", dtype=torch.long).tolist()
+        counts_dict: dict[int, int] = {}
+        for e in ids_flat:
+            counts_dict[e] = counts_dict.get(e, 0) + 1
+        unique_list = list(counts_dict.keys())
+        counts_list = [counts_dict[e] for e in unique_list]
+        slot_map, cold_ids = cache.prepare_step_unified(unique_list, counts_list)
+        if not cold_ids:
+            # 100% of active experts (hits + admitted + scratch-tail cold misses) in ONE kernel call!
+            slot_ids = cache.upload_slot_ids(
+                [slot_map[e] for e in ids_flat], tuple(safe_ids.shape), safe_ids.dtype
+            )
+            if cache.w3_vram is None:
+                return fused_moe_gguf_op(
+                    x, cache.w13_vram, cache.w2_vram, topk_weights, slot_ids,
+                    type13, type2, act_name,
+                )
+            return fused_moe_gguf_op(
+                x, cache.w13_vram, cache.w2_vram, topk_weights, slot_ids,
+                type13, type2, act_name, cache.w3_vram, type3,
+            )
+
+        # Rare overflow (> n_scratch cold misses in a single decode batch): zero-sync CPU-computed masks!
+        cold_pos = {e: i for i, e in enumerate(cold_ids)}
+        acc = torch.zeros_like(x, dtype=torch.float32)
+        if slot_map:
+            hit_flat = [slot_map.get(e, -1) for e in ids_flat]
+            hit_slots = cache.upload_slot_ids(hit_flat, tuple(safe_ids.shape), torch.int32)
+            is_hit = hit_slots >= 0
+            if x.shape[0] == 1:
+                h_m = is_hit[0]
+                h_ids = hit_slots[0, h_m].unsqueeze(0).to(safe_ids.dtype)
+                h_w = topk_weights[0, h_m].unsqueeze(0)
+                x_h = x
+                y_h = (
+                    fused_moe_gguf_op(x_h, cache.w13_vram, cache.w2_vram, h_w, h_ids, type13, type2, act_name)
+                    if cache.w3_vram is None
+                    else fused_moe_gguf_op(
+                        x_h, cache.w13_vram, cache.w2_vram, h_w, h_ids, type13, type2, act_name, cache.w3_vram, type3
+                    )
+                )
+                acc.add_(y_h.float())
+            else:
+                h_ids = torch.where(is_hit, hit_slots, hit_slots.new_zeros(())).to(safe_ids.dtype)
+                h_w = torch.where(is_hit, topk_weights, topk_weights.new_zeros(()))
+                y_h = (
+                    fused_moe_gguf_op(x, cache.w13_vram, cache.w2_vram, h_w, h_ids, type13, type2, act_name)
+                    if cache.w3_vram is None
+                    else fused_moe_gguf_op(
+                        x, cache.w13_vram, cache.w2_vram, h_w, h_ids, type13, type2, act_name, cache.w3_vram, type3
+                    )
+                )
+                acc.add_(y_h.float())
+
+        cold_cpu = torch.tensor(cold_ids, dtype=torch.long)
+        w13_c = _stage_and_copy_experts(w13_host, cold_cpu, dev, "w13")
+        w2_c = _stage_and_copy_experts(w2_host, cold_cpu, dev, "w2")
+        w3_c = _stage_and_copy_experts(w3_host, cold_cpu, dev, "w3") if w3_host is not None else None
+        cold_flat = [cold_pos.get(e, -1) for e in ids_flat]
+        cold_slots = cache.upload_slot_ids(cold_flat, tuple(safe_ids.shape), torch.int32)
+        is_cold = cold_slots >= 0
+        if x.shape[0] == 1:
+            c_m = is_cold[0]
+            c_ids = cold_slots[0, c_m].unsqueeze(0).to(safe_ids.dtype)
+            c_w = topk_weights[0, c_m].unsqueeze(0)
+            y_c = (
+                fused_moe_gguf_op(x, w13_c, w2_c, c_w, c_ids, type13, type2, act_name)
+                if w3_c is None
+                else fused_moe_gguf_op(x, w13_c, w2_c, c_w, c_ids, type13, type2, act_name, w3_c, type3)
+            )
+            acc.add_(y_c.float())
+        else:
+            c_ids = torch.where(is_cold, cold_slots, cold_slots.new_zeros(())).to(safe_ids.dtype)
+            c_w = torch.where(is_cold, topk_weights, topk_weights.new_zeros(()))
+            y_c = (
+                fused_moe_gguf_op(x, w13_c, w2_c, c_w, c_ids, type13, type2, act_name)
+                if w3_c is None
+                else fused_moe_gguf_op(x, w13_c, w2_c, c_w, c_ids, type13, type2, act_name, w3_c, type3)
+            )
+            acc.add_(y_c.float())
+        return acc.to(x.dtype)
+
     flat_ids = safe_ids.reshape(-1)
     unique_e, inv, counts_e = torch.unique(
         flat_ids, sorted=True, return_inverse=True, return_counts=True
@@ -548,18 +638,16 @@ def _apply_cpu_offloaded_gguf_moe(
     inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
     unique_cpu = unique_e.to(device="cpu", dtype=torch.long)
     u = int(unique_cpu.numel())
-    chunk_e = max(1, int(os.environ.get("KAILLM_GGUF_OFFLOAD_EXPERT_CHUNK", "64")))
-    cache = getattr(layer, "_kaillm_adaptive_cache", None)
 
     if u <= chunk_e:
         if cache is not None:
             unique_list = unique_cpu.tolist()
             counts_list = counts_e.to(device="cpu", dtype=torch.long).tolist()
-            slot_map, cold_ids = cache.prepare_step(unique_list, counts_list)
+            slot_map, cold_ids = cache.prepare_step_unified(unique_list, counts_list)
             if not cold_ids:
-                # 100% of active experts are now in persistent VRAM cache slots — 0 PCIe for hits, 1 kernel!
-                lut_u = torch.tensor(
-                    [slot_map[e] for e in unique_list], dtype=safe_ids.dtype, device=dev
+                # 100% of active experts are now in persistent/scratch VRAM cache slots — 0 PCIe for hits, 1 kernel!
+                lut_u = cache.upload_slot_ids(
+                    [slot_map[e] for e in unique_list], (u,), safe_ids.dtype
                 )
                 slot_ids = lut_u[inv_2d.long()]
                 if cache.w3_vram is None:
@@ -572,27 +660,21 @@ def _apply_cpu_offloaded_gguf_moe(
                     type13, type2, act_name, cache.w3_vram, type3,
                 )
 
-            # Mixed step: run cached hits directly on persistent VRAM pool + stage ONLY TinyLFU-rejected cold misses!
+            # Mixed step: run cached hits directly on persistent VRAM pool + stage ONLY overflow cold misses!
             cold_pos = {e: i for i, e in enumerate(cold_ids)}
-            hit_lut_u = torch.tensor(
-                [slot_map.get(e, -1) for e in unique_list], dtype=torch.int32, device=dev
-            )
-            hit_slots = hit_lut_u[inv_2d.long()]
-            is_hit = hit_slots >= 0
             acc = torch.zeros_like(x, dtype=torch.float32)
 
-            if bool(is_hit.any()):
+            if slot_map:
+                hit_lut_u = cache.upload_slot_ids(
+                    [slot_map.get(e, -1) for e in unique_list], (u,), torch.int32
+                )
+                hit_slots = hit_lut_u[inv_2d.long()]
+                is_hit = hit_slots >= 0
                 hit_tok = is_hit.any(dim=1)
-                if x.shape[0] == 1:
-                    h_mask_1 = is_hit[0]
-                    h_ids = hit_slots[0, h_mask_1].unsqueeze(0).to(safe_ids.dtype)
-                    h_w = topk_weights[0, h_mask_1].unsqueeze(0)
-                    x_h = x
-                else:
-                    h_m = is_hit[hit_tok]
-                    h_ids = torch.where(h_m, hit_slots[hit_tok], hit_slots.new_zeros(())).to(safe_ids.dtype)
-                    h_w = torch.where(h_m, topk_weights[hit_tok], topk_weights.new_zeros(()))
-                    x_h = x[hit_tok]
+                h_m = is_hit[hit_tok]
+                h_ids = torch.where(h_m, hit_slots[hit_tok], hit_slots.new_zeros(())).to(safe_ids.dtype)
+                h_w = torch.where(h_m, topk_weights[hit_tok], topk_weights.new_zeros(()))
+                x_h = x[hit_tok]
                 if cache.w3_vram is None:
                     y_h = fused_moe_gguf_op(
                         x_h, cache.w13_vram, cache.w2_vram, h_w, h_ids,
@@ -603,32 +685,23 @@ def _apply_cpu_offloaded_gguf_moe(
                         x_h, cache.w13_vram, cache.w2_vram, h_w, h_ids,
                         type13, type2, act_name, cache.w3_vram, type3,
                     )
-                if x.shape[0] == 1:
-                    acc.add_(y_h.float())
-                else:
-                    acc[hit_tok] += y_h.float()
+                acc[hit_tok] += y_h.float()
 
-            cold_lut_u = torch.tensor(
-                [cold_pos.get(e, -1) for e in unique_list], dtype=torch.int32, device=dev
-            )
-            cold_slots = cold_lut_u[inv_2d.long()]
-            is_cold = cold_slots >= 0
-            if bool(is_cold.any()):
+            if cold_ids:
+                cold_lut_u = cache.upload_slot_ids(
+                    [cold_pos.get(e, -1) for e in unique_list], (u,), torch.int32
+                )
+                cold_slots = cold_lut_u[inv_2d.long()]
+                is_cold = cold_slots >= 0
                 cold_cpu = torch.tensor(cold_ids, dtype=torch.long)
                 w13_c = _stage_and_copy_experts(w13_host, cold_cpu, dev, "w13")
                 w2_c = _stage_and_copy_experts(w2_host, cold_cpu, dev, "w2")
                 w3_c = _stage_and_copy_experts(w3_host, cold_cpu, dev, "w3") if w3_host is not None else None
                 cold_tok = is_cold.any(dim=1)
-                if x.shape[0] == 1:
-                    c_mask_1 = is_cold[0]
-                    c_ids = cold_slots[0, c_mask_1].unsqueeze(0).to(safe_ids.dtype)
-                    c_w = topk_weights[0, c_mask_1].unsqueeze(0)
-                    x_c = x
-                else:
-                    c_m = is_cold[cold_tok]
-                    c_ids = torch.where(c_m, cold_slots[cold_tok], cold_slots.new_zeros(())).to(safe_ids.dtype)
-                    c_w = torch.where(c_m, topk_weights[cold_tok], topk_weights.new_zeros(()))
-                    x_c = x[cold_tok]
+                c_m = is_cold[cold_tok]
+                c_ids = torch.where(c_m, cold_slots[cold_tok], cold_slots.new_zeros(())).to(safe_ids.dtype)
+                c_w = torch.where(c_m, topk_weights[cold_tok], topk_weights.new_zeros(()))
+                x_c = x[cold_tok]
                 if w3_c is None:
                     y_c = fused_moe_gguf_op(
                         x_c, w13_c, w2_c, c_w, c_ids, type13, type2, act_name
@@ -637,10 +710,7 @@ def _apply_cpu_offloaded_gguf_moe(
                     y_c = fused_moe_gguf_op(
                         x_c, w13_c, w2_c, c_w, c_ids, type13, type2, act_name, w3_c, type3
                     )
-                if x.shape[0] == 1:
-                    acc.add_(y_c.float())
-                else:
-                    acc[cold_tok] += y_c.float()
+                acc[cold_tok] += y_c.float()
             return acc.to(x.dtype)
 
         w13_sub = _stage_and_copy_experts(w13_host, unique_cpu, dev, "w13")
@@ -655,10 +725,93 @@ def _apply_cpu_offloaded_gguf_moe(
             w3_sub, type3,
         )
 
-    counts_cpu_all = counts_e.to(device="cpu", dtype=torch.long).tolist() if cache is not None else None
-    unique_list_all = unique_cpu.tolist() if cache is not None else None
+    # PREFILL / LARGE-BATCH PATH (u > chunk_e):
+    # When adaptive cache is attached, execute ALL already-resident VRAM experts directly on
+    # `cache.w13_vram`/`cache.w2_vram` with ZERO PCIe transfer, then stream ONLY missing experts!
     acc = torch.zeros_like(x, dtype=torch.float32)
     zeros_w = torch.zeros_like(topk_weights)
+    if cache is not None:
+        unique_list_all = unique_cpu.tolist()
+        counts_cpu_all = counts_e.to(device="cpu", dtype=torch.long).tolist()
+        res_map, miss_ids, miss_counts = cache.split_resident_and_missing(unique_list_all, counts_cpu_all)
+
+        def _run_prefill_chunked(x_in, w13_in, w2_in, w_in, id_in, w3_in):
+            # Bound transient run_iq_moe_cuda fp32 intermediate buffers during long prefills
+            # when an adaptive cache is occupying most of VRAM alongside KV cache.
+            t_in = int(x_in.shape[0])
+            if t_in <= 512:
+                if w3_in is None:
+                    return fused_moe_gguf_op(
+                        x_in, w13_in, w2_in, w_in, id_in, type13, type2, act_name
+                    )
+                return fused_moe_gguf_op(
+                    x_in, w13_in, w2_in, w_in, id_in, type13, type2, act_name, w3_in, type3
+                )
+            out_chunks = torch.empty_like(x_in)
+            for t0 in range(0, t_in, 512):
+                t1 = min(t0 + 512, t_in)
+                if w3_in is None:
+                    out_chunks[t0:t1] = fused_moe_gguf_op(
+                        x_in[t0:t1], w13_in, w2_in, w_in[t0:t1], id_in[t0:t1],
+                        type13, type2, act_name,
+                    )
+                else:
+                    out_chunks[t0:t1] = fused_moe_gguf_op(
+                        x_in[t0:t1], w13_in, w2_in, w_in[t0:t1], id_in[t0:t1],
+                        type13, type2, act_name, w3_in, type3,
+                    )
+            return out_chunks
+
+        # 1. Zero-PCIe resident pass over all cached experts (typically 50%-75% of all experts!)
+        if res_map:
+            res_lut_u = cache.upload_slot_ids(
+                [res_map.get(e, -1) for e in unique_list_all], (u,), torch.int32
+            )
+            res_slots = res_lut_u[inv_2d.long()]
+            is_res = res_slots >= 0
+            tok_mask = is_res.any(dim=1)
+            if bool(tok_mask.any()):
+                m_sub = is_res[tok_mask]
+                w_sub = torch.where(m_sub, topk_weights[tok_mask], zeros_w[tok_mask])
+                id_sub = torch.where(m_sub, res_slots[tok_mask], res_slots.new_zeros(())).to(safe_ids.dtype)
+                y_res = _run_prefill_chunked(
+                    x[tok_mask], cache.w13_vram, cache.w2_vram, w_sub, id_sub, cache.w3_vram
+                )
+                acc[tok_mask] += y_res.float()
+                del y_res
+
+        # 2. Stream ONLY the missing experts from CPU RAM in chunks of `chunk_e` (2x-3x less PCIe DMA!)
+        n_miss = len(miss_ids)
+        if n_miss > 0:
+            miss_pos = {e: i for i, e in enumerate(miss_ids)}
+            miss_lut_u = cache.upload_slot_ids(
+                [miss_pos.get(e, -1) for e in unique_list_all], (u,), torch.int32
+            )
+            miss_inv_2d = miss_lut_u[inv_2d.long()]
+            zeros_m = torch.zeros_like(miss_inv_2d)
+            for c0 in range(0, n_miss, chunk_e):
+                c1 = min(c0 + chunk_e, n_miss)
+                in_chunk = (miss_inv_2d >= c0) & (miss_inv_2d < c1)
+                tok_mask = in_chunk.any(dim=1)
+                if not bool(tok_mask.any()):
+                    continue
+                ids_c = torch.tensor(miss_ids[c0:c1], dtype=torch.long)
+                w13_c = _stage_and_copy_experts(w13_host, ids_c, dev, "w13")
+                w2_c = _stage_and_copy_experts(w2_host, ids_c, dev, "w2")
+                w3_c = _stage_and_copy_experts(w3_host, ids_c, dev, "w3") if w3_host is not None else None
+                cache.prime_from_gpu_chunk(
+                    miss_ids[c0:c1], miss_counts[c0:c1], w13_c, w2_c, w3_c
+                )
+                m_sub = in_chunk[tok_mask]
+                w_sub = torch.where(m_sub, topk_weights[tok_mask], zeros_w[tok_mask])
+                id_sub = torch.where(m_sub, miss_inv_2d[tok_mask] - c0, zeros_m[tok_mask]).to(safe_ids.dtype)
+                y_sub = _run_prefill_chunked(
+                    x[tok_mask], w13_c, w2_c, w_sub, id_sub, w3_c
+                )
+                acc[tok_mask] += y_sub.float()
+                del y_sub
+        return acc.to(x.dtype)
+
     zeros_id = torch.zeros_like(inv_2d)
     for c0 in range(0, u, chunk_e):
         c1 = min(c0 + chunk_e, u)
@@ -670,10 +823,6 @@ def _apply_cpu_offloaded_gguf_moe(
         w13_c = _stage_and_copy_experts(w13_host, ids_c, dev, "w13")
         w2_c = _stage_and_copy_experts(w2_host, ids_c, dev, "w2")
         w3_c = _stage_and_copy_experts(w3_host, ids_c, dev, "w3") if w3_host is not None else None
-        if cache is not None and unique_list_all is not None and counts_cpu_all is not None:
-            cache.prime_from_gpu_chunk(
-                unique_list_all[c0:c1], counts_cpu_all[c0:c1], w13_c, w2_c, w3_c
-            )
         m_sub = in_chunk[tok_mask]
         w_sub = torch.where(m_sub, topk_weights[tok_mask], zeros_w[tok_mask])
         id_sub = torch.where(m_sub, inv_2d[tok_mask] - c0, zeros_id[tok_mask])

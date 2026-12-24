@@ -83,18 +83,95 @@ def find_mistral5_python() -> Path | None:
     return None
 
 
-def _ensure_uv() -> str:
+def _find_existing_uv() -> str | None:
     found = shutil.which("uv")
     if found:
         return found
-    for cand in (
+    candidates: list[Path] = [
         Path.home() / ".local" / "bin" / "uv",
+        Path.home() / ".cargo" / "bin" / "uv",
         Path("/usr/local/bin/uv"),
-    ):
+        Path(sys.executable).resolve().parent / "uv",
+        _mistral5_data_root() / "bin" / "uv",
+        _mistral5_data_root() / "uv-pkg" / "bin" / "uv",
+    ]
+    for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
+    return None
+
+
+def _ensure_uv() -> str:
+    found = _find_existing_uv()
+    if found:
+        return found
+    if not IS_WINDOWS:
+        # Auto-bootstrap standalone `uv` into our managed Mistral 5 data dir so
+        # `kaillm serve <NemoChonk-Nano>` works out-of-the-box on fresh Linux machines
+        # where `uv` is not pre-installed on PATH.
+        bin_dir = _mistral5_data_root() / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        uv_target = bin_dir / "uv"
+        try:
+            print(
+                f"kaiLLM: `uv` not found on PATH; bootstrapping standalone uv into {bin_dir}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            install_script = None
+            curl_bin = shutil.which("curl")
+            if curl_bin:
+                res = subprocess.run(
+                    [curl_bin, "-LsSf", "https://astral.sh/uv/install.sh"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    install_script = res.stdout
+            if not install_script:
+                import urllib.request
+
+                with urllib.request.urlopen("https://astral.sh/uv/install.sh", timeout=60) as resp:
+                    install_script = resp.read().decode("utf-8", errors="replace")
+            if install_script:
+                env = {
+                    **os.environ,
+                    "UV_UNMANAGED_INSTALL": str(bin_dir),
+                    "INSTALLER_NO_MODIFY_PATH": "1",
+                }
+                subprocess.run(
+                    ["sh"],
+                    input=install_script,
+                    text=True,
+                    env=env,
+                    timeout=180,
+                    check=True,
+                )
+                if uv_target.is_file() and os.access(uv_target, os.X_OK):
+                    return str(uv_target)
+        except Exception as exc:
+            print(f"kaiLLM: standalone uv install failed ({exc}); trying pip fallback...", file=sys.stderr, flush=True)
+
+        # Fallback: install `uv` wheel via `pip` into a private target directory if pip exists
+        try:
+            pkg_dir = _mistral5_data_root() / "uv-pkg"
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "--target", str(pkg_dir), "uv"],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            pip_uv = pkg_dir / "bin" / "uv"
+            if res.returncode == 0 and pip_uv.is_file() and os.access(pip_uv, os.X_OK):
+                return str(pip_uv)
+        except Exception:
+            pass
+
     raise RuntimeError(
-        "Mistral 5 Nano auto-bootstrap requires `uv` on PATH. "
+        "Mistral 5 Nano auto-bootstrap requires `uv` on PATH and automatic download failed. "
         "Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`) or set `KAILLM_MISTRAL5_VENV` "
         "to an existing Mistral5-NemoChonk-Preview Python environment (see docs/mistral5.md)."
     )

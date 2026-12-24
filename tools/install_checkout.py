@@ -187,6 +187,28 @@ def validate(python, package, revision):
                    stdout=subprocess.DEVNULL, check=True)
 
 
+def hydrate_kernel_bundle(python, log, bundle=None):
+    """Hydrate a prebuilt arch-tagged kernel + _C_gguf release bundle before local nvcc builds.
+    Best effort: if no bundle is configured/cached or hydration warns, local compilation proceeds."""
+    warned = 3
+    cmd = [str(python), "-IBu", "-m", "kaillm.kernel_bundle", "hydrate"]
+    if bundle:
+        cmd.append(str(bundle))
+    try:
+        completed = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        if completed.stdout.strip():
+            print(completed.stdout.strip(), flush=True)
+        if log and (completed.stdout or completed.stderr):
+            Path(log).write_text((completed.stdout or "") + "\n" + (completed.stderr or ""), encoding="utf-8")
+        status = completed.returncode
+    except (OSError, subprocess.SubprocessError) as error:
+        status = error
+    if status not in (0, warned):
+        print(f"Warning: kernel bundle hydration failed ({status}); falling back to local compilation. "
+              f"Details: {log}", flush=True)
+    return status == 0
+
+
 def build_gguf_extension(python, log):
     """The GGUF CUDA extension for RTX 30-series GPUs (kaillm/gguf_extension.py), built with the installed
     interpreter; its output streams into the installation output. Best effort: any failure keeps the Triton paths and
@@ -320,7 +342,7 @@ def publish(python, launcher, target):
     subprocess.run([str(python), "-IB", "-c", command, str(launcher), str(target)], check=True)
 
 
-def install(project=PROJECT, archive=None, prefix=None):
+def install(project=PROJECT, archive=None, prefix=None, kernel_bundle=None):
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise ValueError("The x86-64 checkout installer requires Linux x86-64")
     revision, files = checkout_files(project)
@@ -348,6 +370,9 @@ def install(project=PROJECT, archive=None, prefix=None):
         validate(python, package, revision)
         if not ready:
             atomic_write(destination / READY, (revision + "\n").encode())
+        # Hydrate prebuilt kernel bundle (if provided via --kernel-bundle, KAILLM_KERNEL_BUNDLE, or cache)
+        # BEFORE running local extension/MMA builds so matching kernels skip nvcc completely!
+        hydrate_kernel_bundle(python, destination / "kernel-bundle-hydrate.log", bundle=kernel_bundle)
         # Every run checks all three: a GPU added later, an interrupted build or new sources rebuild/fetch them.
         install_flashinfer_cache(python, destination / "flashinfer-cache-install.log")
         build_gguf_extension(python, destination / "gguf-extension-build.log")
@@ -361,9 +386,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, help="Use the pinned release from a local archive")
     parser.add_argument("--prefix", type=Path, help="Use a custom base directory for revision-specific installations")
+    parser.add_argument("--kernel-bundle", help="Optional prebuilt arch-tagged CUDA kernel + _C_gguf bundle path or URL")
     args = parser.parse_args()
     try:
-        launcher, revision = install(archive=args.archive, prefix=args.prefix)
+        launcher, revision = install(archive=args.archive, prefix=args.prefix, kernel_bundle=args.kernel_bundle)
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(1, "kaiLLM checkout installation failed: " + str(error) + "\n")
     print(f"Installed checkout {revision[:12]}: {launcher}")

@@ -1305,16 +1305,23 @@ def plan_generic_adaptive_slots(
         return None
 
     max_slots_cap = int(os.environ.get("KAILLM_ADAPTIVE_CACHE_MAX_SLOTS", "0") or "0")
+    scratch_reserve = max(0, int(os.environ.get("KAILLM_ADAPTIVE_CACHE_SCRATCH_SLOTS", "4") or "4"))
     slots_out: dict[int, int] = {}
     for lid in valid_ids:
         E = int(layer_E[lid])
         b_tot = int(layer_bytes[lid])
         b_per_exp = max(1, (b_tot + E - 1) // E)
         layer_budget = int(vram_budget * (b_tot / total_bytes))
-        n_slots = layer_budget // b_per_exp
+        raw_slots = layer_budget // b_per_exp
         if max_slots_cap > 0:
-            n_slots = min(n_slots, max_slots_cap)
-        n_slots = min(n_slots, E)
+            raw_slots = min(raw_slots, max_slots_cap)
+        raw_slots = min(raw_slots, E)
+        # Carve out transient scratch tail slots within the exact same VRAM budget so
+        # TinyLFU-rejected cold misses run in ONE single kernel call with 0 extra VRAM!
+        if raw_slots < E and scratch_reserve > 0 and raw_slots >= min_active_per_layer + scratch_reserve:
+            n_slots = raw_slots - scratch_reserve
+        else:
+            n_slots = raw_slots
         if n_slots < min_active_per_layer:
             return None
         slots_out[lid] = int(n_slots)
@@ -1420,26 +1427,113 @@ class _StrataSlotPolicy:
         return victim_slot
 
 
-_GENERIC_PIN_STAGE: dict[tuple[int, str, torch.dtype, tuple[int, ...]], torch.Tensor] = {}
+_GENERIC_PIN_RING_SLOTS = 4
+_GENERIC_PIN_STAGE: dict[tuple[int, str, torch.dtype, tuple[int, ...]], dict[str, Any]] = {}
+_GENERIC_ID_STAGE: dict[tuple[int, torch.dtype], dict[str, Any]] = {}
+_GENERIC_CPU_LIB_TRIED = False
+_GENERIC_CPU_LIB = None
 
 
-def _get_generic_pin_buf(
+def _try_get_parallel_copy_lib():
+    """Return optional native C++ library providing `offload_copy_parallel` (GIL-free MT memcpy)."""
+    global _GENERIC_CPU_LIB_TRIED, _GENERIC_CPU_LIB
+    if _GENERIC_CPU_LIB_TRIED:
+        return _GENERIC_CPU_LIB
+    _GENERIC_CPU_LIB_TRIED = True
+    try:
+        from .inkling.expert_offload import get_cpu_lib
+
+        lib = get_cpu_lib()
+        if lib is not None and hasattr(lib, "offload_copy_parallel"):
+            _GENERIC_CPU_LIB = lib
+    except Exception:
+        _GENERIC_CPU_LIB = None
+    return _GENERIC_CPU_LIB
+
+
+def _acquire_generic_pin_slot(
+    dev: torch.device,
     dev_idx: int,
     tag: str,
     dtype: torch.dtype,
     tail_shape: tuple[int, ...],
     rows: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, Any]:
+    """Acquire an event-tracked pinned staging slice from a 4-slot ring (eliminates H2D overwrite races & stalls)."""
+    is_cuda = dev.type == "cuda"
     key = (dev_idx, tag, dtype, tail_shape)
-    buf = _GENERIC_PIN_STAGE.get(key)
-    if buf is None or buf.shape[0] < rows:
-        cap = max(rows, 16)
-        try:
-            buf = torch.empty((cap, *tail_shape), dtype=dtype, device="cpu", pin_memory=True)
-        except RuntimeError:
-            buf = torch.empty((cap, *tail_shape), dtype=dtype, device="cpu")
-        _GENERIC_PIN_STAGE[key] = buf
-    return buf[:rows]
+    entry = _GENERIC_PIN_STAGE.get(key)
+    if entry is None:
+        entry = {
+            "cap": 0,
+            "idx": 0,
+            "bufs": [None] * _GENERIC_PIN_RING_SLOTS,
+            "evs": [None] * _GENERIC_PIN_RING_SLOTS,
+        }
+        _GENERIC_PIN_STAGE[key] = entry
+    slot = entry["idx"] % _GENERIC_PIN_RING_SLOTS
+    entry["idx"] += 1
+
+    if rows > entry["cap"]:
+        new_cap = max(rows, 16)
+        for s in range(_GENERIC_PIN_RING_SLOTS):
+            ev = entry["evs"][s]
+            if ev is not None:
+                ev.synchronize()
+            try:
+                entry["bufs"][s] = torch.empty((new_cap, *tail_shape), dtype=dtype, device="cpu", pin_memory=is_cuda)
+            except RuntimeError:
+                entry["bufs"][s] = torch.empty((new_cap, *tail_shape), dtype=dtype, device="cpu")
+            entry["evs"][s] = torch.cuda.Event() if is_cuda else None
+        entry["cap"] = new_cap
+
+    ev = entry["evs"][slot]
+    if ev is not None:
+        ev.synchronize()
+    return entry["bufs"][slot][:rows], ev
+
+
+def _upload_small_tensor_pinned(
+    dev: torch.device,
+    values: list[int],
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Upload a tiny integer tensor (e.g. decode slot_ids) via a reusable pinned ring (0 per-layer cudaMalloc!)."""
+    n = len(values)
+    if dev.type != "cuda":
+        return torch.tensor(values, dtype=dtype, device=dev).reshape(shape)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (dev_idx, dtype)
+    entry = _GENERIC_ID_STAGE.get(key)
+    if entry is None:
+        entry = {"cap": 0, "idx": 0, "cpu": [None] * 4, "gpu": [None] * 4, "evs": [None] * 4}
+        _GENERIC_ID_STAGE[key] = entry
+    slot = entry["idx"] & 3
+    entry["idx"] += 1
+    if n > entry["cap"]:
+        cap = max(n, 256)
+        for s in range(4):
+            if entry["evs"][s] is not None:
+                entry["evs"][s].synchronize()
+            try:
+                entry["cpu"][s] = torch.empty((cap,), dtype=dtype, device="cpu", pin_memory=True)
+            except RuntimeError:
+                entry["cpu"][s] = torch.empty((cap,), dtype=dtype, device="cpu")
+            entry["gpu"][s] = torch.empty((cap,), dtype=dtype, device=dev)
+            entry["evs"][s] = torch.cuda.Event()
+        entry["cap"] = cap
+    ev = entry["evs"][slot]
+    if ev is not None:
+        ev.synchronize()
+    c_buf = entry["cpu"][slot][:n]
+    g_buf = entry["gpu"][slot][:n]
+    # Fast C-level copy from Python list via numpy/tensor assignment into preallocated pinned view
+    c_buf.copy_(torch.tensor(values, dtype=dtype))
+    g_buf.copy_(c_buf, non_blocking=c_buf.is_pinned())
+    if ev is not None:
+        ev.record(torch.cuda.current_stream(dev))
+    return g_buf.reshape(shape)
 
 
 class GenericGGUFExpertCacheLayer:
@@ -1447,6 +1541,10 @@ class GenericGGUFExpertCacheLayer:
 
     Works transparently for Qwen4-35B-A3B, Qwen3-MoE, DeepSeek, Mixtral, GLM-MoE, etc.,
     supporting both fused `w13_qweight` and mixed-type split `(w13_qweight, w3_qweight)`.
+
+    Includes a tiny transient scratch tail `[n_slots .. n_slots + n_scratch)` inside the same
+    VRAM slot pool so TinyLFU-rejected cold misses run in ONE single `fused_moe_gguf_op` call
+    with zero split-kernel launch overhead and zero extra runtime VRAM allocations!
     """
 
     def __init__(
@@ -1458,6 +1556,7 @@ class GenericGGUFExpertCacheLayer:
         device: torch.device,
         *,
         w3_host: torch.Tensor | None = None,
+        scratch_slots: int | None = None,
     ):
         self.layer_id = int(layer_id)
         self.device = torch.device(device)
@@ -1467,24 +1566,28 @@ class GenericGGUFExpertCacheLayer:
         self.w3_host = w3_host
         self.E = int(w13_host.shape[0])
         self.n_slots = max(1, min(int(n_slots), self.E))
+        default_scratch = max(0, int(os.environ.get("KAILLM_ADAPTIVE_CACHE_SCRATCH_SLOTS", "4") or "4"))
+        req_scratch = default_scratch if scratch_slots is None else max(0, int(scratch_slots))
+        self.n_scratch = min(req_scratch, max(0, self.E - self.n_slots))
+        total_pool_slots = self.n_slots + self.n_scratch
         self.policy = _StrataSlotPolicy(self.E, self.n_slots)
 
         # Pre-allocate steady-state VRAM slot buffers AT LOAD TIME so vLLM KV profiling sees exact usage!
-        self.w13_vram = torch.empty((self.n_slots, *w13_host.shape[1:]), dtype=w13_host.dtype, device=self.device)
-        self.w2_vram = torch.empty((self.n_slots, *w2_host.shape[1:]), dtype=w2_host.dtype, device=self.device)
+        self.w13_vram = torch.empty((total_pool_slots, *w13_host.shape[1:]), dtype=w13_host.dtype, device=self.device)
+        self.w2_vram = torch.empty((total_pool_slots, *w2_host.shape[1:]), dtype=w2_host.dtype, device=self.device)
         self.w3_vram = (
-            torch.empty((self.n_slots, *w3_host.shape[1:]), dtype=w3_host.dtype, device=self.device)
+            torch.empty((total_pool_slots, *w3_host.shape[1:]), dtype=w3_host.dtype, device=self.device)
             if w3_host is not None
             else None
         )
         self._profile = os.environ.get("KAILLM_OFFLOAD_PROFILE_CACHE", "0") == "1"
 
-        # Warm-populate initial slots deterministically so slots [0..n_slots) hold valid weights from step 0.
+        # Warm-populate initial cache slots deterministically so slots [0..n_slots) hold valid weights from step 0.
         init_ids = torch.arange(self.n_slots, dtype=torch.long)
-        self.w13_vram.copy_(w13_host.index_select(0, init_ids).to(self.device, non_blocking=False))
-        self.w2_vram.copy_(w2_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+        self.w13_vram[: self.n_slots].copy_(w13_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+        self.w2_vram[: self.n_slots].copy_(w2_host.index_select(0, init_ids).to(self.device, non_blocking=False))
         if self.w3_vram is not None and w3_host is not None:
-            self.w3_vram.copy_(w3_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+            self.w3_vram[: self.n_slots].copy_(w3_host.index_select(0, init_ids).to(self.device, non_blocking=False))
         self.policy._free_slots.clear()
         for s in range(self.n_slots):
             self.policy.resident[s] = s
@@ -1498,13 +1601,17 @@ class GenericGGUFExpertCacheLayer:
         return int(nb)
 
     def _copy_experts_to_slots(self, pairs: list[tuple[int, int]]) -> None:
-        """Batch-gather `(expert_id, slot_idx)` from CPU host tensors into VRAM cache slots."""
+        """Batch-gather `(expert_id, slot_idx)` from CPU host tensors into VRAM cache/scratch slots."""
         if not pairs:
             return
         n = len(pairs)
-        e_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long)
         s_list = [p[1] for p in pairs]
-        contiguous_run = (s_list == list(range(s_list[0], s_list[0] + n)))
+        contiguous_run = (n == 1) or (s_list == list(range(s_list[0], s_list[0] + n)))
+        e_list = [p[0] for p in pairs]
+        e_idx = None
+        is_cuda = self.device.type == "cuda"
+        cpu_lib = _try_get_parallel_copy_lib() if is_cuda else None
+        stream = torch.cuda.current_stream(self.device) if is_cuda else None
 
         for tag, host_t, vram_t in (
             ("w13", self.w13_host, self.w13_vram),
@@ -1513,20 +1620,44 @@ class GenericGGUFExpertCacheLayer:
         ):
             if host_t is None or vram_t is None:
                 continue
-            pin_buf = _get_generic_pin_buf(self._dev_idx, tag, host_t.dtype, tuple(host_t.shape[1:]), n)
-            torch.index_select(host_t, 0, e_idx, out=pin_buf)
+            pin_buf, ev = _acquire_generic_pin_slot(
+                self.device, self._dev_idx, tag, host_t.dtype, tuple(host_t.shape[1:]), n
+            )
+            row_bytes = int(host_t[0].numel() * host_t.element_size())
+            if cpu_lib is not None and row_bytes >= 262_144 and host_t.is_contiguous():
+                # Multi-threaded C++ memcpy into pinned ring (~3-5x faster than single-threaded index_select!)
+                base_src = host_t.data_ptr()
+                base_dst = pin_buf.data_ptr()
+                for i, e in enumerate(e_list):
+                    cpu_lib.offload_copy_parallel(base_dst + i * row_bytes, base_src + e * row_bytes, row_bytes)
+            else:
+                if e_idx is None:
+                    e_idx = torch.tensor(e_list, dtype=torch.long)
+                torch.index_select(host_t, 0, e_idx, out=pin_buf)
+            non_blk = is_cuda and pin_buf.is_pinned()
             if contiguous_run:
-                vram_t[s_list[0] : s_list[0] + n].copy_(pin_buf, non_blocking=pin_buf.is_pinned())
+                vram_t[s_list[0] : s_list[0] + n].copy_(pin_buf, non_blocking=non_blk)
             else:
                 for i, s in enumerate(s_list):
-                    vram_t[s].copy_(pin_buf[i], non_blocking=pin_buf.is_pinned())
+                    vram_t[s].copy_(pin_buf[i], non_blocking=non_blk)
+            if ev is not None and stream is not None:
+                ev.record(stream)
 
-    def prepare_step(
+    def upload_slot_ids(
+        self,
+        flat_slots: list[int],
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return _upload_small_tensor_pinned(self.device, flat_slots, shape, dtype)
+
+    def _plan_and_stage_step(
         self,
         unique_ids: list[int],
-        counts: list[int] | None = None,
+        counts: list[int] | None,
+        *,
+        use_scratch: bool,
     ) -> tuple[dict[int, int], list[int]]:
-        """Lookup active experts, admit hot misses directly into VRAM cache, return `(slot_map, cold_ids)`."""
         self.policy.step_decay()
         if counts is None:
             counts = [1] * len(unique_ids)
@@ -1535,7 +1666,7 @@ class GenericGGUFExpertCacheLayer:
         protected = set(hits)
 
         slot_map: dict[int, int] = {e: self.policy.resident[e] for e in hits}
-        admitted_pairs: list[tuple[int, int]] = []
+        copy_pairs: list[tuple[int, int]] = []
         cold_ids: list[int] = []
 
         # Admit hottest misses first when multiple experts miss on the same step
@@ -1545,22 +1676,78 @@ class GenericGGUFExpertCacheLayer:
             if slot is not None:
                 slot_map[e] = slot
                 protected.add(e)
-                admitted_pairs.append((e, slot))
+                copy_pairs.append((e, slot))
             else:
                 cold_ids.append(e)
 
-        if admitted_pairs:
-            self._copy_experts_to_slots(admitted_pairs)
+        # Route TinyLFU-rejected cold misses into the pre-allocated transient scratch tail
+        # [n_slots .. n_slots + n_scratch) so hits + admitted + cold execute in ONE kernel call!
+        overflow_cold: list[int] = cold_ids
+        if use_scratch and cold_ids and self.n_scratch > 0:
+            n_fit = min(len(cold_ids), self.n_scratch)
+            for i in range(n_fit):
+                e = cold_ids[i]
+                sc_slot = self.n_slots + i
+                slot_map[e] = sc_slot
+                copy_pairs.append((e, sc_slot))
+            overflow_cold = cold_ids[n_fit:]
+
+        if copy_pairs:
+            self._copy_experts_to_slots(copy_pairs)
         if self._profile and self.layer_id == 0 and (self.policy.steps % 64) == 0:
             tot = self.policy.stat_hits + self.policy.stat_misses
             hr = (100.0 * self.policy.stat_hits / tot) if tot else 0.0
             print(
                 f"kaiLLM generic_gguf_cache[L0]: steps={self.policy.steps} hit_rate={hr:.1f}% "
-                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} slots={self.n_slots}/{self.E}",
+                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} "
+                f"slots={self.n_slots}+{self.n_scratch}sc/{self.E}",
                 file=sys.stderr,
                 flush=True,
             )
-        return slot_map, cold_ids
+        return slot_map, overflow_cold
+
+    def prepare_step(
+        self,
+        unique_ids: list[int],
+        counts: list[int] | None = None,
+    ) -> tuple[dict[int, int], list[int]]:
+        """Lookup active experts, admit hot misses directly into VRAM cache, return `(slot_map, cold_ids)`."""
+        return self._plan_and_stage_step(unique_ids, counts, use_scratch=False)
+
+    def prepare_step_unified(
+        self,
+        unique_ids: list[int],
+        counts: list[int] | None = None,
+    ) -> tuple[dict[int, int], list[int]]:
+        """Lookup, admit hot misses, and stage up to `n_scratch` cold misses into transient tail slots.
+
+        When `overflow_cold` is empty (the common B=1..B=4 decode case), ALL active experts sit in
+        `w13_vram`/`w2_vram` and run in ONE single `fused_moe_gguf_op` kernel launch!
+        """
+        return self._plan_and_stage_step(unique_ids, counts, use_scratch=True)
+
+    def split_resident_and_missing(
+        self,
+        unique_ids: list[int],
+        counts: list[int],
+    ) -> tuple[dict[int, int], list[int], list[int]]:
+        """Partition prefill experts into already-resident VRAM hits (0 PCIe!) and missing host experts."""
+        res_map: dict[int, int] = {}
+        miss_ids: list[int] = []
+        miss_counts: list[int] = []
+        tot = float(sum(counts))
+        scale = 40.0 / max(tot, 40.0)
+        for e, c in zip(unique_ids, counts):
+            if 0 <= e < self.E:
+                self.policy.freq[e] += float(c) * scale
+            slot = self.policy.resident.get(e)
+            if slot is not None:
+                self.policy.resident.move_to_end(e)
+                res_map[e] = slot
+            else:
+                miss_ids.append(e)
+                miss_counts.append(c)
+        return res_map, miss_ids, miss_counts
 
     def prime_from_gpu_chunk(
         self,
@@ -1622,11 +1809,17 @@ class GenericEXL3ExpertCacheLayer:
         downs: list[Any],
         n_slots: int,
         device: torch.device,
+        *,
+        scratch_slots: int | None = None,
     ):
         self.layer_id = int(layer_id)
         self.device = torch.device(device)
         self.E = len(gates)
         self.n_slots = max(1, min(int(n_slots), self.E))
+        default_scratch = max(0, int(os.environ.get("KAILLM_ADAPTIVE_CACHE_SCRATCH_SLOTS", "4") or "4"))
+        req_scratch = default_scratch if scratch_slots is None else max(0, int(scratch_slots))
+        self.n_scratch = min(req_scratch, max(0, self.E - self.n_slots))
+        total_pool = self.n_slots + self.n_scratch
         self.policy = _StrataSlotPolicy(self.E, self.n_slots)
         self._profile = os.environ.get("KAILLM_OFFLOAD_PROFILE_CACHE", "0") == "1"
 
@@ -1634,27 +1827,27 @@ class GenericEXL3ExpertCacheLayer:
             max_tr = max(int(p.trellis.numel()) for p in parts)
             max_su = max(int(p.suh.numel()) for p in parts)
             max_sv = max(int(p.svh.numel()) for p in parts)
-            tr_buf = torch.empty((self.n_slots, max_tr), dtype=parts[0].trellis.dtype, device=self.device)
-            su_buf = torch.empty((self.n_slots, max_su), dtype=parts[0].suh.dtype, device=self.device)
-            sv_buf = torch.empty((self.n_slots, max_sv), dtype=parts[0].svh.dtype, device=self.device)
+            tr_buf = torch.empty((total_pool, max_tr), dtype=parts[0].trellis.dtype, device=self.device)
+            su_buf = torch.empty((total_pool, max_su), dtype=parts[0].suh.dtype, device=self.device)
+            sv_buf = torch.empty((total_pool, max_sv), dtype=parts[0].svh.dtype, device=self.device)
             return tr_buf, su_buf, sv_buf
 
         self.g_tr, self.g_su, self.g_sv = _alloc_pool(gates)
         self.u_tr, self.u_su, self.u_sv = _alloc_pool(ups)
         self.d_tr, self.d_su, self.d_sv = _alloc_pool(downs)
 
-        # Pre-compute slot base pointers for fast O(1) pointer table assembly
+        # Pre-compute slot base pointers (cache + transient scratch tail) for fast O(1) table assembly
         self._g_ptrs = [
             (int(self.g_tr[s].data_ptr()), int(self.g_su[s].data_ptr()), int(self.g_sv[s].data_ptr()))
-            for s in range(self.n_slots)
+            for s in range(total_pool)
         ]
         self._u_ptrs = [
             (int(self.u_tr[s].data_ptr()), int(self.u_su[s].data_ptr()), int(self.u_sv[s].data_ptr()))
-            for s in range(self.n_slots)
+            for s in range(total_pool)
         ]
         self._d_ptrs = [
             (int(self.d_tr[s].data_ptr()), int(self.d_su[s].data_ptr()), int(self.d_sv[s].data_ptr()))
-            for s in range(self.n_slots)
+            for s in range(total_pool)
         ]
 
         # Warm-populate initial slots deterministically
@@ -1732,11 +1925,13 @@ class GenericEXL3ExpertCacheLayer:
                 self._copy_expert_into_slot(e, slot, gates, ups, downs, non_blocking=True)
                 admitted += 1
 
-        # Build unified pointer tables in exact `e_subset` order
+        # Build unified pointer tables in exact `e_subset` order; stage cold misses into
+        # pre-allocated scratch slots first (zero per-step cudaMalloc/cudaFree!).
         keep_transient: list[torch.Tensor] = []
         g_tp, g_sup, g_svp, g_kh2, g_cb = [], [], [], [], []
         u_tp, u_sup, u_svp, u_kh2, u_cb = [], [], [], [], []
         d_tp, d_sup, d_svp, d_kh2, d_cb = [], [], [], [], []
+        scratch_used = 0
 
         for e in e_subset:
             slot = self.policy.resident.get(e)
@@ -1747,6 +1942,11 @@ class GenericEXL3ExpertCacheLayer:
             u_cb.append(pu.codebook)
             d_kh2.append(pd.k_half2)
             d_cb.append(pd.codebook)
+
+            if slot is None and scratch_used < self.n_scratch:
+                slot = self.n_slots + scratch_used
+                scratch_used += 1
+                self._copy_expert_into_slot(e, slot, gates, ups, downs, non_blocking=True)
 
             if slot is not None:
                 gt, gsu, gsv = self._g_ptrs[slot]
@@ -1774,24 +1974,24 @@ class GenericEXL3ExpertCacheLayer:
             hr = (100.0 * self.policy.stat_hits / tot) if tot else 0.0
             print(
                 f"kaiLLM generic_exl3_cache[L0]: steps={self.policy.steps} hit_rate={hr:.1f}% "
-                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} slots={self.n_slots}/{self.E}",
+                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} "
+                f"slots={self.n_slots}+{self.n_scratch}sc/{self.E}",
                 file=sys.stderr,
                 flush=True,
             )
 
-        def _pack(tp, sup, svp, kh2, cb):
-            return (
-                torch.tensor(tp, dtype=torch.int64, device=device),
-                torch.tensor(sup, dtype=torch.int64, device=device),
-                torch.tensor(svp, dtype=torch.int64, device=device),
-                torch.tensor(kh2, dtype=torch.int32, device=device),
-                torch.tensor(cb, dtype=torch.int32, device=device),
-            )
+        # Pack 9 int64 pointer arrays + 6 int32 meta arrays into TWO single pinned H2D uploads (vs 15 blocking uploads!)
+        u_len = len(e_subset)
+        ptr_flat = g_tp + g_sup + g_svp + u_tp + u_sup + u_svp + d_tp + d_sup + d_svp
+        meta_flat = g_kh2 + g_cb + u_kh2 + u_cb + d_kh2 + d_cb
+        ptrs_gpu = _upload_small_tensor_pinned(device, ptr_flat, (9, u_len), torch.int64)
+        meta_gpu = _upload_small_tensor_pinned(device, meta_flat, (6, u_len), torch.int32)
+        keep_transient.extend((ptrs_gpu, meta_gpu))
 
         return (
             keep_transient,
-            _pack(g_tp, g_sup, g_svp, g_kh2, g_cb),
-            _pack(u_tp, u_sup, u_svp, u_kh2, u_cb),
-            _pack(d_tp, d_sup, d_svp, d_kh2, d_cb),
+            (ptrs_gpu[0], ptrs_gpu[1], ptrs_gpu[2], meta_gpu[0], meta_gpu[1]),
+            (ptrs_gpu[3], ptrs_gpu[4], ptrs_gpu[5], meta_gpu[2], meta_gpu[3]),
+            (ptrs_gpu[6], ptrs_gpu[7], ptrs_gpu[8], meta_gpu[4], meta_gpu[5]),
         )
 

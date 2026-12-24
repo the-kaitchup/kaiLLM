@@ -56,6 +56,7 @@ def muse_glimmer_config_dict(
     *,
     yaqa: bool = False,
     qk_scale_factor: float = 3.87,
+    vocab_size_hint: int | None = None,
 ) -> dict:
     if metadata.get("general.architecture") != ARCH:
         raise ValueError("Expected a muse-glimmer GGUF checkpoint")
@@ -93,11 +94,16 @@ def muse_glimmer_config_dict(
     layer_rope_theta = [rope_theta if swa else 0 for swa in is_swa]
 
     raw_vocab = metadata.get(f"{ARCH}.vocab_size")
-    vocab_size = (
-        int(_first_scalar(raw_vocab))
-        if raw_vocab is not None
-        else len(metadata["tokenizer.ggml.tokens"])
-    )
+    if raw_vocab is not None:
+        vocab_size = int(_first_scalar(raw_vocab))
+    elif "tokenizer.ggml.tokens" in metadata:
+        vocab_size = len(metadata["tokenizer.ggml.tokens"])
+    elif vocab_size_hint is not None and int(vocab_size_hint) > 0:
+        vocab_size = int(vocab_size_hint)
+    else:
+        raise ValueError(
+            f"Missing vocab size metadata ({ARCH}.vocab_size / tokenizer.ggml.tokens)"
+        )
     tie_word_embeddings = not any(t.startswith("output.") for t in tensor_names)
     output_multiplier = float(
         _first_scalar(metadata.get(f"{ARCH}.logit_scale", 1.0 / (26.0 ** 0.5)))
@@ -304,6 +310,14 @@ def prepare_muse_glimmer_metadata(
             tensor_names.update(profile["tensors"].keys())
         tensor_names.update(t.name for t in reader.tensors)
 
+    vocab_hint = None
+    for reader in readers:
+        for t in reader.tensors:
+            if t.name == "token_embd.weight" and len(getattr(t, "shape", ())) >= 2:
+                vocab_hint = int(t.shape[1])
+                break
+        if vocab_hint is not None:
+            break
     qk_scale_factor = _read_qk_scale_factor(readers[0])
     key = hashlib.sha256(
         json.dumps(
@@ -328,7 +342,11 @@ def prepare_muse_glimmer_metadata(
         root.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=".muse-glimmer-", dir=root.parent))
         config = muse_glimmer_config_dict(
-            md, tensor_names, yaqa=has_profile, qk_scale_factor=qk_scale_factor
+            md,
+            tensor_names,
+            yaqa=has_profile,
+            qk_scale_factor=qk_scale_factor,
+            vocab_size_hint=vocab_hint,
         )
         tok, tok_cfg = muse_glimmer_tokenizer_dicts(md)
         gen_cfg = muse_glimmer_generation_config(md)

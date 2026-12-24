@@ -743,8 +743,11 @@ def attach_generic_gguf_adaptive_caches(
     torch.cuda.empty_cache()
     free_now, total_vram = torch.cuda.mem_get_info(dev)
     kv_reserve = int(getattr(model, "_kaillm_adaptive_kv_reserve_bytes", 0) or default_kv_reserve_bytes(total_vram))
+    # Leave explicit transient headroom for prefill staging + MoE activation scratch so high
+    # `--gpu-memory-utilization` (e.g. 0.95) never OOMs on the first long prefill after profiling.
+    prefill_headroom = 384 * _MIB
     planned_budget = int(getattr(model, "_kaillm_adaptive_cache_budget_bytes", 0) or 0)
-    live_budget = max(0, int(free_now) - kv_reserve)
+    live_budget = max(0, int(free_now) - kv_reserve - prefill_headroom)
     eff_budget = min(planned_budget, live_budget) if planned_budget > 0 else live_budget
 
     layer_bytes: dict[int, int] = {}
@@ -834,7 +837,8 @@ def attach_generic_exl3_adaptive_caches(
     torch.cuda.empty_cache()
     free_now, total_vram = torch.cuda.mem_get_info(dev)
     kv_reserve = default_kv_reserve_bytes(total_vram)
-    live_budget = max(0, int(free_now) - kv_reserve)
+    prefill_headroom = 384 * _MIB
+    live_budget = max(0, int(free_now) - kv_reserve - prefill_headroom)
     eff_budget = (
         min(int(offload_plan.adaptive_cache_budget_bytes), live_budget)
         if offload_plan.adaptive_cache_budget_bytes > 0

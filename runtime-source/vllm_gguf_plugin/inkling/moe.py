@@ -470,7 +470,7 @@ class InklingExperts(nn.Module):
         return self._forward_fast_inner(x, ids, weights, pass_index, out_dtype)
 
     def _forward_fast_inner(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pass_index=None,
-                            out_dtype: torch.dtype | None = None) -> torch.Tensor:
+                            out_dtype: torch.dtype | None = None, *, has_masked_ids: bool = False) -> torch.Tensor:
         T = x.shape[0]
         k = ids.shape[1]
         target_dtype = out_dtype or x.dtype
@@ -479,7 +479,10 @@ class InklingExperts(nn.Module):
                 and not chima_verifier.active()):
             from .itq_moe import can_fuse_itq_combine, can_fuse_itq_pair, run_fused_itq_down_combine, run_fused_itq_pair
             if can_fuse_itq_pair(self.itq_gate_up, self.itq_down, k, target_dtype):
-                return run_fused_itq_pair(self.itq_gate_up, self.itq_down, x, ids, weights, self.beta, self.lb)
+                return run_fused_itq_pair(
+                    self.itq_gate_up, self.itq_down, x, ids, weights, self.beta, self.lb,
+                    has_masked_ids=has_masked_ids,
+                )
         if x.is_cuda:
             _vram = blackwell.total_memory_bytes(x)
             _chunk = 512 if _vram <= 8 * (1024 ** 3) else (1024 if _vram <= 12 * (1024 ** 3) else 0)

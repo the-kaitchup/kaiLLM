@@ -961,21 +961,46 @@ def _apply_cpu_offloaded_exl3_moe(
     num_experts = int(layer.exl3_num_experts)
 
     # Guard against padded/sentinel expert IDs during profiling or padded batches.
+    chunk_e = max(1, int(os.environ.get("KAILLM_EXL3_OFFLOAD_EXPERT_CHUNK", "32")))
+    cache = getattr(layer, "_kaillm_adaptive_cache", None)
     valid_mask = (topk_ids >= 0) & (topk_ids < num_experts)
-    if not bool(valid_mask.any()):
-        return torch.zeros_like(x)
     safe_w = torch.where(valid_mask, topk_weights, topk_weights.new_zeros(()))
     safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))
 
-    unique_e, inv, counts_e = torch.unique(
-        safe_ids.reshape(-1), sorted=True, return_inverse=True, return_counts=True
-    )
-    inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
-    unique_cpu = unique_e.to(device="cpu", dtype=torch.long).tolist()
-    counts_cpu = counts_e.to(device="cpu", dtype=torch.long).tolist()
-    u = len(unique_cpu)
-    chunk_e = max(1, int(os.environ.get("KAILLM_EXL3_OFFLOAD_EXPERT_CHUNK", "32")))
-    cache = getattr(layer, "_kaillm_adaptive_cache", None)
+    if int(safe_ids.numel()) <= 64:
+        # Fast B=1..B=8 decode path: 1 single D2H (eliminates bool(valid_mask.any()) + GPU torch.unique + 2 syncs!)
+        raw_flat = topk_ids.reshape(-1).to(device="cpu", dtype=torch.long).tolist()
+        if not any(0 <= e < num_experts for e in raw_flat):
+            return torch.zeros_like(x)
+        clamped_flat = [0 if e < 0 else (num_experts - 1 if e >= num_experts else e) for e in raw_flat]
+        pos_map: dict[int, int] = {}
+        unique_cpu: list[int] = []
+        counts_cpu: list[int] = []
+        inv_flat: list[int] = []
+        for e in clamped_flat:
+            idx = pos_map.get(e)
+            if idx is None:
+                idx = len(unique_cpu)
+                pos_map[e] = idx
+                unique_cpu.append(e)
+                counts_cpu.append(1)
+            else:
+                counts_cpu[idx] += 1
+            inv_flat.append(idx)
+        from ..adaptive_expert_cache import _upload_small_tensor_pinned
+
+        inv_2d = _upload_small_tensor_pinned(dev, inv_flat, tuple(safe_ids.shape), safe_ids.dtype)
+        u = len(unique_cpu)
+    else:
+        if not bool(valid_mask.any()):
+            return torch.zeros_like(x)
+        unique_e, inv, counts_e = torch.unique(
+            safe_ids.reshape(-1), sorted=True, return_inverse=True, return_counts=True
+        )
+        inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
+        unique_cpu = unique_e.to(device="cpu", dtype=torch.long).tolist()
+        counts_cpu = counts_e.to(device="cpu", dtype=torch.long).tolist()
+        u = len(unique_cpu)
 
     def _stage_list(src_list, ids_subset: list[int]):
         t_list = [src_list[e].trellis.to(dev, non_blocking=True) for e in ids_subset]

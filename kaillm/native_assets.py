@@ -14,7 +14,12 @@ from pathlib import Path
 
 def digest(path):
     with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            h.update(chunk)
+        return h.hexdigest()
 
 
 def contained(root, name):

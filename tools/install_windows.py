@@ -325,6 +325,12 @@ def run_install(args: argparse.Namespace) -> int:
     target_exe = venv_scripts_dir(venv_dir) / "kaillm.exe"
     write_windows_launcher(launcher_path, target_exe)
 
+    if getattr(args, "kernel_bundle", None) or os.environ.get("KAILLM_KERNEL_BUNDLE"):
+        kb_cmd = [str(venv_python(venv_dir)), "-IBu", "-m", "kaillm.kernel_bundle", "hydrate"]
+        if getattr(args, "kernel_bundle", None):
+            kb_cmd.append(str(args.kernel_bundle))
+        subprocess.run(kb_cmd, check=False)
+
     if not args.skip_gguf_ext:
         log = prefix / "gguf-extension-build.log"
         subprocess.run(
@@ -353,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vllm-no-deps", action="store_true", help="Pass --no-deps when installing the Windows vLLM wheel")
     ap.add_argument("--skip-torch", action="store_true", help="Skip installing PyTorch CUDA 13 wheels")
     ap.add_argument("--skip-gguf-ext", action="store_true", help="Skip building optional _C_gguf.pyd extension")
+    ap.add_argument("--kernel-bundle", help="Optional prebuilt arch-tagged CUDA kernel + _C_gguf bundle path or URL")
     ap.add_argument("--dry-run", action="store_true", help="Print installation plan and detected toolchain without modifying disk")
     args = ap.parse_args(argv)
     return run_install(args)

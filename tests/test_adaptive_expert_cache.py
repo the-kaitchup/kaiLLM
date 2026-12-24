@@ -162,6 +162,132 @@ class GenericAdaptiveExpertCacheExecutionTests(unittest.TestCase):
             self.assertTrue(torch.equal(cache.w13_vram[s], w13[e]))
             self.assertTrue(torch.equal(cache.w2_vram[s], w2[e]))
 
+    def test_generic_gguf_unified_scratch_slots_and_resident_prefill_split(self):
+        import ast
+        from vllm_gguf_plugin.adaptive_expert_cache import GenericGGUFExpertCacheLayer
+
+        # Extract the real `_stage_and_copy_experts` and `_apply_cpu_offloaded_gguf_moe` from
+        # `fused_moe.py` without requiring GPU-only `vllm` package in host CPU unit tests.
+        fm_path = RUNTIME / "vllm_gguf_plugin" / "quantization" / "fused_moe.py"
+        fm_src = fm_path.read_text(encoding="utf-8")
+        fm_tree = ast.parse(fm_src)
+        ns = {
+            "torch": torch,
+            "RoutedExperts": object,
+            "_OFFLOAD_STAGE": {},
+            "_moe_eager_break": lambda fn: fn,
+            "_split_gate_up_types": lambda lay: (lay.w13_qweight_type.weight_type, lay.w3_qweight_type.weight_type),
+        }
+        for node in fm_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_stage_and_copy_experts",
+                "_apply_cpu_offloaded_gguf_moe",
+            ):
+                mod = ast.Module(body=[node], type_ignores=[])
+                exec(compile(mod, str(fm_path), "exec"), ns)
+        _apply_cpu_offloaded_gguf_moe = ns["_apply_cpu_offloaded_gguf_moe"]
+
+        torch.manual_seed(11)
+        E, H = 24, 6
+        w13 = torch.randn((E, H, H), dtype=torch.float32)
+        w2 = torch.randn((E, H, H), dtype=torch.float32)
+
+        cache = GenericGGUFExpertCacheLayer(0, w13, w2, n_slots=6, device=torch.device("cpu"), scratch_slots=4)
+        self.assertEqual(cache.n_slots, 6)
+        self.assertEqual(cache.n_scratch, 4)
+        self.assertEqual(cache.w13_vram.shape[0], 10)
+
+        # Warm up 6 hot experts [0..5] past the TinyLFU grace period so cold 1-hit wonders get rejected.
+        for _ in range(20):
+            cache.prepare_step_unified([0, 1, 2, 3, 4, 5], [2, 2, 2, 2, 2, 2])
+        hot_before = set(cache.policy.resident.keys())
+        self.assertEqual(hot_before, {0, 1, 2, 3, 4, 5})
+
+        # Now request 2 hits + 3 cold 1-hit wonders: all 3 cold misses must fit in scratch slots [6..8]
+        # with ZERO overflow AND zero eviction of hot experts!
+        slot_map, overflow = cache.prepare_step_unified([0, 1, 18, 19, 20], [1, 1, 1, 1, 1])
+        self.assertEqual(overflow, [])
+        self.assertEqual(set(cache.policy.resident.keys()), hot_before)
+        for cold_e in (18, 19, 20):
+            sc = slot_map[cold_e]
+            self.assertGreaterEqual(sc, cache.n_slots)
+            self.assertTrue(torch.equal(cache.w13_vram[sc], w13[cold_e]))
+            self.assertTrue(torch.equal(cache.w2_vram[sc], w2[cold_e]))
+
+        # Resident-first prefill split partitions active experts cleanly with zero loss.
+        res_map, miss_ids, miss_counts = cache.split_resident_and_missing([0, 2, 15, 22], [10, 8, 5, 3])
+        self.assertEqual(set(res_map.keys()), {0, 2})
+        self.assertEqual(miss_ids, [15, 22])
+        self.assertEqual(miss_counts, [5, 3])
+
+        # End-to-end exactness of _apply_cpu_offloaded_gguf_moe for BOTH B=1 unified scratch decode
+        # and large-batch resident-first prefill against direct uncached reference!
+        def _fake_moe_op(x, w13_t, w2_t, topk_w, topk_i, *_args):
+            out = torch.zeros_like(x)
+            for t in range(x.shape[0]):
+                for j in range(topk_i.shape[1]):
+                    wt = topk_w[t, j]
+                    if wt == 0:
+                        continue
+                    e = int(topk_i[t, j].item())
+                    h = x[t] @ w13_t[e].t()
+                    out[t] += wt * (h @ w2_t[e].t())
+            return out
+
+        layer = types.SimpleNamespace(
+            w13_qweight=w13,
+            w2_qweight=w2,
+            w13_qweight_type=types.SimpleNamespace(weight_type=12),
+            w2_qweight_type=types.SimpleNamespace(weight_type=12),
+            activation=types.SimpleNamespace(value="silu"),
+            _kaillm_adaptive_cache=cache,
+        )
+        # B=1 decode with mix of hot + cold + overflow experts
+        x1 = torch.randn((1, H), dtype=torch.float32)
+        ids1 = torch.tensor([[0, 1, 14, 15, 16, 17, 21, 22]], dtype=torch.int32)
+        w1 = torch.softmax(torch.randn((1, 8), dtype=torch.float32), dim=-1)
+        ref1 = _fake_moe_op(x1, w13, w2, w1, ids1)
+        got1 = _apply_cpu_offloaded_gguf_moe(layer, x1, w1, ids1, _fake_moe_op)
+        self.assertTrue(torch.allclose(got1, ref1, atol=1e-5, rtol=1e-5))
+
+        # Prefill path (u > chunk_e=4) splits resident VRAM + streamed misses bit-accurately
+        x_pf = torch.randn((12, H), dtype=torch.float32)
+        ids_pf = torch.randint(0, E, (12, 4), dtype=torch.int32)
+        w_pf = torch.softmax(torch.randn((12, 4), dtype=torch.float32), dim=-1)
+        ref_pf = _fake_moe_op(x_pf, w13, w2, w_pf, ids_pf)
+        with mock.patch.dict(os.environ, {"KAILLM_GGUF_OFFLOAD_EXPERT_CHUNK": "4"}, clear=False):
+            got_pf = _apply_cpu_offloaded_gguf_moe(layer, x_pf, w_pf, ids_pf, _fake_moe_op)
+        self.assertTrue(torch.allclose(got_pf, ref_pf, atol=1e-5, rtol=1e-5))
+
+    def test_inkling_partial_uva_miss_backend_policy(self):
+        from vllm_gguf_plugin.inkling.expert_offload import OffloadedLayerController
+
+        ctrl = object.__new__(OffloadedLayerController)
+        ctrl.has_vram = True
+        ctrl.E = 64
+        ctrl._has_uva_host_alias = lambda: True
+        ctrl._avg_expert_bytes = lambda: int(2.0 * MIB)
+
+        # Slow PCIe x4 (RTX 3050): must stay 100% CPU (0 UVA slots)
+        ctrl._pcie_gbps = 2.8
+        with mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND": "auto"}, clear=False):
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 8), 0)
+
+        # Fast PCIe Gen4 + low/throttled container vCPUs (<=6): offload all misses to GPU UVA
+        ctrl._pcie_gbps = 14.0
+        with mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND": "auto"}, clear=False):
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 4), 8)
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 8), 6)
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 16), 4)
+
+        # Explicit overrides
+        with mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND": "cpu"}, clear=False):
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 4), 0)
+        with mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND": "uva"}, clear=False):
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 16), 8)
+        with mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND": "hybrid"}, clear=False):
+            self.assertEqual(ctrl._resolve_partial_uva_slots(1, 8, 16), 4)
+
     def test_generic_exl3_expert_cache_mixed_k_half2_exactness(self):
         from vllm_gguf_plugin.adaptive_expert_cache import GenericEXL3ExpertCacheLayer
 
@@ -340,6 +466,95 @@ class IncrementalEvictionAndLauncherTests(unittest.TestCase):
         with mock.patch.object(rp, "_device_capability", return_value=(12, 0)):
             self.assertFalse(rp.is_ampere_or_pre_fp8())
             self.assertFalse(rp.needs_non_deepgemm_indexer())
+
+    def test_inkling_native_profiling_kv_reserve_accounts_for_max_model_len(self):
+        from vllm_gguf_plugin.inkling import expert_offload as eo
+
+        tc = types.SimpleNamespace(
+            num_hidden_layers=24,
+            loop_start=6,
+            loop_end=18,
+            loop_count=3,
+            num_key_value_heads=4,
+            head_dim=128,
+            sliding_window=1024,
+            sliding_window_pattern=[(i % 2 == 0) for i in range(24)],
+        )
+        vcfg_exact = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(max_model_len=75776, hf_config=tc),
+            cache_config=types.SimpleNamespace(
+                kv_cache_memory_bytes=None,
+                gpu_memory_utilization=0.90,
+                cache_dtype="fp8",
+            ),
+            speculative_config=None,
+        )
+        vcfg_spec = types.SimpleNamespace(
+            model_config=vcfg_exact.model_config,
+            cache_config=vcfg_exact.cache_config,
+            speculative_config=types.SimpleNamespace(method="dflash", num_speculative_tokens=5),
+        )
+        est_exact = eo._estimate_kv_cache_bytes_from_vcfg(vcfg_exact)
+        est_spec = eo._estimate_kv_cache_bytes_from_vcfg(vcfg_spec)
+        # 24 full-attn logical layers * 75776 * 1024 B/tok ~= 1.73 GiB (+ alignment)
+        self.assertGreater(est_exact, int(1.5 * 1024 * MIB))
+        self.assertGreater(est_spec, int(est_exact * 1.2))
+
+        total_8g = int(7.67 * 1024 * MIB)
+        fake_vllm_cfg = types.SimpleNamespace(get_current_vllm_config_or_none=lambda: vcfg_exact)
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_KV_RESERVE_MIB": ""}, clear=False),
+            mock.patch.dict(sys.modules, {"vllm.config": fake_vllm_cfg}),
+        ):
+            kv_b, spec_b = eo._resolve_kv_and_spec_reserve(total_8g)
+        self.assertEqual(spec_b, 0)
+        # Must include BOTH (1 - util) headroom AND estimated KV for max_model_len!
+        self.assertGreater(kv_b, int(0.10 * total_8g) + int(1.5 * 1024 * MIB))
+
+        # Explicit KAILLM_OFFLOAD_KV_RESERVE_MIB must override native estimation
+        with (
+            mock.patch.dict(os.environ, {"KAILLM_OFFLOAD_KV_RESERVE_MIB": "2100"}, clear=False),
+            mock.patch.dict(sys.modules, {"vllm.config": fake_vllm_cfg}),
+        ):
+            kv_env, _ = eo._resolve_kv_and_spec_reserve(total_8g)
+        self.assertEqual(kv_env, 2100 * MIB)
+
+    def test_muse_glimmer_config_dict_handles_omitted_tokenizer_tokens(self):
+        from vllm_gguf_plugin.muse_glimmer_metadata import muse_glimmer_config_dict
+
+        # Simulate open_fast_gguf_reader(include_tokenizer_arrays=False) omitting tokenizer.ggml.tokens
+        md = {
+            "general.architecture": "muse-glimmer",
+            "muse-glimmer.block_count": 52,
+            "muse-glimmer.embedding_length": 5120,
+            "muse-glimmer.feed_forward_length": 16384,
+            "muse-glimmer.attention.head_count": 40,
+            "muse-glimmer.attention.head_count_kv": 8,
+            "muse-glimmer.attention.key_length": 128,
+            "muse-glimmer.context_length": 131072,
+            "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
+        }
+        cfg = muse_glimmer_config_dict(
+            md, {"token_embd.weight", "output_norm.weight"}, vocab_size_hint=201088
+        )
+        self.assertEqual(cfg["vocab_size"], 201088)
+        self.assertTrue(cfg["tie_word_embeddings"])
+
+    def test_mistral5_find_existing_uv_checks_managed_and_cargo_dirs(self):
+        from kaillm import mistral5_launcher as ml
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            managed_uv = root / "bin" / "uv"
+            managed_uv.parent.mkdir(parents=True)
+            managed_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+            managed_uv.chmod(0o755)
+            with (
+                mock.patch.object(ml.shutil, "which", return_value=None),
+                mock.patch.object(ml, "_mistral5_data_root", return_value=root),
+                mock.patch.object(Path, "home", return_value=root / "empty-home"),
+            ):
+                self.assertEqual(ml._find_existing_uv(), str(managed_uv))
 
 
 if __name__ == "__main__":

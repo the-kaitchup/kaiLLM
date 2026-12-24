@@ -3082,6 +3082,7 @@ static void execute_fused_moe_host(const LayerMoEDesc* desc, const uint16_t* x_b
     const int e = ids[s];
     if (e < 0 || e >= desc->gu.E) continue;
     if (desc->cpu_mask != nullptr && desc->cpu_mask[e] == 0) continue;
+    if (weights != nullptr && weights[s] == 0.0f) continue;
     const int t = s / k;
     if (!tok_active[t]) {
       tok_active[t] = true;

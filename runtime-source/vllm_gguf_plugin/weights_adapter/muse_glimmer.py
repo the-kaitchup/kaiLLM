@@ -159,13 +159,22 @@ class MuseGlimmerGGUFAdapter(BaseGGUFWeightsAdapter):
 
         names = set(tensors) | set(logical)
         qk_scale = _read_qk_scale_factor(readers[0])
+        config = model_config.hf_config.get_text_config()
+        vocab_hint: int | None = None
+        emb_tensor = tensors.get("token_embd.weight")
+        if emb_tensor is not None and len(getattr(emb_tensor, "shape", ())) >= 2:
+            vocab_hint = int(emb_tensor.shape[1])
+        if not vocab_hint:
+            cfg_vocab = getattr(config, "vocab_size", None)
+            if cfg_vocab:
+                vocab_hint = int(cfg_vocab)
         config_dict = muse_glimmer_config_dict(
             read_gguf_metadata(readers[0]),
             names,
             yaqa=has_profile,
             qk_scale_factor=qk_scale,
+            vocab_size_hint=vocab_hint,
         )
-        config = model_config.hf_config.get_text_config()
         for key in (
             "num_hidden_layers",
             "hidden_size",

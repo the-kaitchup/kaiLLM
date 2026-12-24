@@ -639,24 +639,116 @@ def resolve_offload_mode() -> str:
     return "cpu" if get_cpu_lib() is not None else "zerocopy"
 
 
+def _estimate_kv_cache_bytes_from_vcfg(vcfg) -> int:
+    """Estimate KV cache VRAM required for `max_model_len` when vLLM uses native profiling."""
+    try:
+        mc = getattr(vcfg, "model_config", None)
+        cc = getattr(vcfg, "cache_config", None)
+        if mc is None:
+            return 0
+        max_len = int(getattr(mc, "max_model_len", 0) or 0)
+        if max_len <= 0:
+            return 0
+        hf = getattr(mc, "hf_config", None)
+        tc = hf.get_text_config() if (hf is not None and hasattr(hf, "get_text_config")) else hf
+        if tc is None:
+            return 0
+        n_phys = int(getattr(tc, "num_hidden_layers", 0) or 0)
+        n_kv_heads = int(getattr(tc, "num_key_value_heads", 0) or getattr(tc, "num_attention_heads", 0) or 0)
+        head_dim = int(getattr(tc, "head_dim", 0) or 0)
+        if head_dim <= 0:
+            hid = int(getattr(tc, "hidden_size", 0) or 0)
+            n_q = int(getattr(tc, "num_attention_heads", 0) or 0)
+            if hid > 0 and n_q > 0:
+                head_dim = hid // n_q
+        if n_phys <= 0 or n_kv_heads <= 0 or head_dim <= 0:
+            return 0
+
+        loop_start = int(getattr(tc, "loop_start", 0) or 0)
+        loop_end = int(getattr(tc, "loop_end", 0) or 0)
+        loop_count = int(getattr(tc, "loop_count", 1) or 1)
+        if loop_count > 1 and 0 <= loop_start < loop_end <= n_phys:
+            visits = (
+                list(range(loop_start))
+                + list(range(loop_start, loop_end)) * loop_count
+                + list(range(loop_end, n_phys))
+            )
+        else:
+            visits = list(range(n_phys))
+
+        cache_dtype = str(getattr(cc, "cache_dtype", "auto") or "auto").lower() if cc is not None else "auto"
+        elem_bytes = 1 if "fp8" in cache_dtype else 2
+        per_layer_tok = 2 * n_kv_heads * head_dim * elem_bytes
+
+        swa_pat = getattr(tc, "sliding_window_pattern", None)
+        swa_len = int(getattr(tc, "sliding_window", 0) or 0)
+        n_full = 0
+        n_swa = 0
+        for lid in visits:
+            is_swa = False
+            if swa_pat is not None and isinstance(swa_pat, (list, tuple)) and lid < len(swa_pat):
+                is_swa = bool(swa_pat[lid])
+            if is_swa and swa_len > 0:
+                n_swa += 1
+            else:
+                n_full += 1
+
+        # Hybrid SWA + full-attention models in vLLM size full-attention groups for `max_len`
+        # and sliding-window groups for `min(max_len, swa_len + 2048)` plus block/page overhead.
+        if n_full > 0:
+            raw_kv = (
+                n_full * max_len * per_layer_tok
+                + n_swa * min(max_len, max(swa_len, 1024) + 2048) * per_layer_tok
+            )
+        else:
+            raw_kv = len(visits) * max_len * per_layer_tok
+
+        # Account for vLLM block alignment + hybrid page overhead (~8%) and draft KV cache (+28%)
+        # when speculative decoding (e.g. DSpark / DFlash) is enabled.
+        est = int(raw_kv * 1.08)
+        if getattr(vcfg, "speculative_config", None) is not None:
+            est = int(est * 1.28)
+        return max(0, est)
+    except Exception:
+        return 0
+
+
 def _resolve_kv_and_spec_reserve(
     total_vram: int, device: torch.device | None = None
 ) -> tuple[int, int]:
     kv_bytes = 0
     spec_reserve = 0
+    env_kv_raw = os.environ.get("KAILLM_OFFLOAD_KV_RESERVE_MIB", "").strip()
+    if env_kv_raw:
+        try:
+            env_kv_mib = int(env_kv_raw)
+            if env_kv_mib > 0:
+                kv_bytes = env_kv_mib * MIB
+        except ValueError:
+            pass
     try:
         from vllm.config import get_current_vllm_config_or_none
         vcfg = get_current_vllm_config_or_none()
         if vcfg is not None:
             cc = getattr(vcfg, "cache_config", None)
-            if cc is not None:
+            has_spec = getattr(vcfg, "speculative_config", None) is not None
+            if kv_bytes <= 0 and cc is not None:
                 kv_m = getattr(cc, "kv_cache_memory_bytes", None)
                 if kv_m and int(kv_m) > 0:
                     kv_bytes = int(kv_m)
                 else:
+                    # Under vLLM native memory profiling (`kv_cache_memory_bytes is None`), vLLM
+                    # holds back `total_vram * (1 - util)` OUTSIDE its usable budget and allocates
+                    # the KV cache INSIDE `total_vram * util`. Reserve BOTH so expert placement
+                    # always leaves enough free VRAM for `max_model_len` without KV init failure!
                     util = float(getattr(cc, "gpu_memory_utilization", 0.85) or 0.85)
-                    kv_bytes = int(max(0, total_vram * (1.0 - util)))
-            if getattr(vcfg, "speculative_config", None) is not None:
+                    unalloc_headroom = int(max(0, total_vram * max(0.0, 1.0 - util)))
+                    est_kv = _estimate_kv_cache_bytes_from_vcfg(vcfg)
+                    if est_kv > 0:
+                        kv_bytes = unalloc_headroom + est_kv
+                    else:
+                        kv_bytes = max(unalloc_headroom, 1024 * MIB)
+            if has_spec:
                 is_turing = False
                 if device is not None and device.type == "cuda":
                     try:
@@ -665,14 +757,14 @@ def _resolve_kv_and_spec_reserve(
                     except Exception:
                         pass
                 if total_vram <= 8 * GIB:
-                    default_spec = "1152" if is_turing else "960"
+                    default_spec = "1024" if is_turing else "640"
                 else:
                     default_spec = "550"
                 spec_reserve = int(os.environ.get("KAILLM_OFFLOAD_SPEC_RESERVE_MIB", default_spec)) * MIB
     except Exception:
         pass
     if kv_bytes <= 0:
-        kv_bytes = int(os.environ.get("KAILLM_OFFLOAD_KV_RESERVE_MIB", "1024")) * MIB
+        kv_bytes = 1024 * MIB
     return kv_bytes, spec_reserve
 
 
@@ -2218,6 +2310,62 @@ class OffloadedLayerController:
             out_dma = out_gpu
         return out_dma if target_dtype == torch.float32 else out_dma.to(target_dtype)
 
+    def _has_uva_host_alias(self) -> bool:
+        ex = self.experts
+        if ex.itq_gate_up is not None and ex.itq_down is not None:
+            return bool(getattr(ex.itq_gate_up, "words", None) is not None and ex.itq_gate_up.words.is_cuda
+                        and getattr(ex.itq_down, "words", None) is not None and ex.itq_down.words.is_cuda)
+        if ex.gate_up is not None and ex.down is not None:
+            return bool(ex.gate_up._gguf_moe_cuda and ex.down._gguf_moe_cuda
+                        and ex.gate_up.data.is_cuda and ex.down.data.is_cuda)
+        return False
+
+    def _avg_expert_bytes(self) -> int:
+        ex = self.experts
+        if ex.itq_gate_up is not None and ex.itq_down is not None:
+            tot = int(ex.itq_gate_up._cpu_words.numel() + ex.itq_down._cpu_words.numel()) * 4
+            return max(1, tot // max(self.E, 1))
+        if ex.gate_up is not None and ex.down is not None:
+            gu_b = int(ex.gate_up._cpu_data.numel() * ex.gate_up._cpu_data.element_size())
+            dn_b = int(ex.down._cpu_data.numel() * ex.down._cpu_data.element_size())
+            return max(1, (gu_b + dn_b) // max(self.E, 1))
+        return 4 * MIB
+
+    def _resolve_partial_uva_slots(self, T: int, k: int, cpu_threads: int) -> int:
+        """Choose how many active router columns [k_cpu..k) run cache misses over GPU PCIe UVA.
+
+        When a layer has partial/adaptive VRAM (`has_vram=True`), VRAM hits run on GDDR6 while
+        misses default to CPU AVX2. On fast PCIe Gen4/5 GPUs (>= 8 GB/s) paired with low/throttled
+        CPU thread counts or compact experts (<= 3.5 MiB/expert, e.g. Inkling Q1_0_S), offloading
+        some or all misses to GPU PCIe UVA avoids multi-millisecond CPU stalls while keeping 100%
+        CUDA-Graph capture safety and adaptive-cache route_ring tracking.
+        """
+        if not self.has_vram or k <= 1 or T > 8 or not self._has_uva_host_alias():
+            return 0
+        raw = os.environ.get("KAILLM_OFFLOAD_ADAPTIVE_MISS_BACKEND", "auto").strip().lower()
+        if raw in ("cpu", "0", "off", "false", "none"):
+            return 0
+        if raw in ("uva", "gpu", "zerocopy"):
+            return k
+        if raw == "hybrid":
+            return max(1, min(k - 1, k // 2))
+        if raw.isdigit():
+            return max(0, min(k, int(raw)))
+        if raw != "auto":
+            return 0
+        # Conservative PCIe floor: slow PCIe x4 (e.g. RTX 3050 at ~2.7 GB/s) stays 100% CPU DDR4.
+        if self._pcie_gbps < 8.0:
+            return 0
+        exp_mib = self._avg_expert_bytes() / float(MIB)
+        if exp_mib > 4.0:
+            return 0
+        # Fast PCIe + compact experts: split misses across BOTH CPU DDR4 and GPU PCIe UVA!
+        if self._pcie_gbps >= 12.0 and cpu_threads <= 6:
+            return k  # Throttled container CPU vs PCIe Gen4/5: GPU UVA beats CPU outright
+        if cpu_threads <= 8:
+            return max(1, min(k - 1, k - 2))
+        return max(1, min(k - 1, k // 2))
+
     def _resolve_hybrid_uva_slots(self, T: int, k: int) -> int:
         """Choose how many of the k active experts run on GPU PCIe UVA concurrently with CPU DDR4.
 
@@ -2291,7 +2439,9 @@ class OffloadedLayerController:
             w_h = torch.where(is_v, torch.zeros_like(weights), weights)
             # Note: for prefill (T > 64), running all experts once via double-buffered DMA is cleaner & faster
             if T <= 64:
-                out_h = self.experts._forward_fast_inner(x, ids_h, w_h, pass_index, torch.float32)
+                out_h = self.experts._forward_fast_inner(
+                    x, ids_h, w_h, pass_index, torch.float32, has_masked_ids=True
+                )
                 out_v.add_(out_h)
                 return out_v if target_dtype == torch.float32 else out_v.to(target_dtype)
             return self.experts._forward_fast_inner(x, ids, weights, pass_index, target_dtype)
@@ -2348,8 +2498,78 @@ class OffloadedLayerController:
                     raise RuntimeError(f"offload_fused_moe_cuda_async failed: rc={rc}")
                 return out_cpu if target_dtype == torch.float32 else out_cpu.to(target_dtype)
 
-            # Partially-offloaded layer: TRUE CONCURRENT GPU-VRAM + CPU-DDR4 EXECUTION!
+            # Partially-offloaded / adaptive-cache layer:
+            # Concurrent GPU-VRAM + optional GPU-PCIe-UVA + CPU-DDR4 execution!
             main_s = torch.cuda.current_stream(dev)
+            cpu_thr = int(lib.offload_num_threads()) if hasattr(lib, "offload_num_threads") else 8
+            k_uva = self._resolve_partial_uva_slots(T, k, cpu_thr)
+
+            if k_uva >= k:
+                # All cache misses run over GPU PCIe UVA (100% CUDA-Graph safe, 0 host sync).
+                # When adaptive caching is active, still trigger lightweight route_ring capture
+                # with zeroed weights (`st.num_active == 0` -> returns in ~2 us without CPU GEMVs!).
+                ev_done = None
+                if self._adaptive_cache is not None:
+                    off_s = _get_offload_stream(dev)
+                    ev_start = torch.cuda.Event()
+                    ev_done = torch.cuda.Event()
+                    ev_start.record(main_s)
+                    off_s.wait_event(ev_start)
+                    w_zero = torch.zeros_like(w32)
+                    rc = lib.offload_fused_moe_cuda_async(
+                        ctypes.byref(job), xin.data_ptr(), ids32.data_ptr(), w_zero.data_ptr(),
+                        out_cpu.data_ptr(), off_s.cuda_stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"offload_fused_moe_cuda_async (uva_route) failed: rc={rc}")
+                    ev_done.record(off_s)
+                out_gpu = self._run_vram_partial_decode(xin, ids32, w32, pass_index, torch.float32)
+                is_v = self.vram_slot_lut[ids32.clamp_min(0).long()] >= 0
+                ids_h = torch.where(is_v, torch.full_like(ids32, -1), ids32)
+                w_h = torch.where(is_v, torch.zeros_like(w32), w32)
+                out_uva = self.experts._forward_fast_inner(
+                    xin, ids_h, w_h, pass_index, torch.float32, has_masked_ids=True
+                )
+                out_gpu.add_(out_uva)
+                if ev_done is not None:
+                    main_s.wait_event(ev_done)
+                return out_gpu if target_dtype == torch.float32 else out_gpu.to(target_dtype)
+
+            if k_uva > 0:
+                # CONCURRENT TRIPLE-BUS: VRAM hits (GDDR6) + [k_cpu..k) misses (PCIe UVA) + [0..k_cpu) misses (CPU DDR4)!
+                # Zeroing w_cpu[:, k_cpu:] preserves 100% route_ring tracking for ALL k columns while
+                # skipping CPU compute for UVA-assigned columns!
+                k_cpu = k - k_uva
+                w_cpu = w32.clone()
+                w_cpu[:, k_cpu:] = 0.0
+                off_s = _get_offload_stream(dev)
+                ev_start = torch.cuda.Event()
+                ev_done = torch.cuda.Event()
+                ev_start.record(main_s)
+                off_s.wait_event(ev_start)
+                rc = lib.offload_fused_moe_cuda_async(
+                    ctypes.byref(job), xin.data_ptr(), ids32.data_ptr(), w_cpu.data_ptr(),
+                    out_cpu.data_ptr(), off_s.cuda_stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"offload_fused_moe_cuda_async (partial_hybrid) failed: rc={rc}")
+                ev_done.record(off_s)
+
+                out_gpu = self._run_vram_partial_decode(xin, ids32, w32, pass_index, torch.float32)
+                ids_u = ids32[:, k_cpu:].contiguous()
+                w_u = w32[:, k_cpu:].contiguous()
+                is_v_u = self.vram_slot_lut[ids_u.clamp_min(0).long()] >= 0
+                ids_u = torch.where(is_v_u, torch.full_like(ids_u, -1), ids_u)
+                w_u = torch.where(is_v_u, torch.zeros_like(w_u), w_u)
+                out_uva = self.experts._forward_fast_inner(
+                    xin, ids_u, w_u, pass_index, torch.float32, has_masked_ids=True
+                )
+                out_gpu.add_(out_uva)
+                main_s.wait_event(ev_done)
+                out_gpu.add_(out_cpu)
+                return out_gpu if target_dtype == torch.float32 else out_gpu.to(target_dtype)
+
+            # Standard partially-offloaded layer: TRUE CONCURRENT GPU-VRAM + CPU-DDR4 EXECUTION!
             off_s = _get_offload_stream(dev)
             ev_start = torch.cuda.Event()
             ev_done = torch.cuda.Event()

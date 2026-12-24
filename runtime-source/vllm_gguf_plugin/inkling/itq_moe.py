@@ -779,7 +779,7 @@ def _default_prefill_chunk_t(dev: torch.device, T: int) -> int:
     return 2048 if T > 4096 else 4096
 
 
-def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, beta: float, lb: float):
+def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, beta: float, lb: float, *, has_masked_ids: bool = False):
     """Full fused ITQ (v1 or v2 hybrid ITQ+NVFP4) gate_up -> (post+pos+SITU+prep) -> down -> (post+pos+combine)."""
     dev = x.device
     stream = torch.cuda.current_stream(dev).cuda_stream
@@ -802,8 +802,8 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
     gu_hyb = bool(gu.nv_experts)
     dn_hyb = bool(dn.nv_experts)
     any_hyb = gu_hyb or dn_hyb
-    use_hyb_ep = any_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
-    use_hyb_comb = dn_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
+    use_hyb_ep = any_hyb or has_masked_ids or k != 8 or blackwell.trust_me_bro_level() >= 2
+    use_hyb_comb = dn_hyb or has_masked_ids or k != 8 or blackwell.trust_me_bro_level() >= 2
     flib = None
     if use_hyb_ep or use_hyb_comb:
         from . import itq_moe_fast
@@ -1013,7 +1013,7 @@ def run_fused_itq_pair(gu: ITQExpertStage, dn: ITQExpertStage, x, ids, weights, 
     return out
 
 
-def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights):
+def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights, *, has_masked_ids: bool = False):
     """Fused ITQ (v1 or v2 hybrid) down -> (post+pos+combine) for layers whose gate_up is non-ITQ."""
     dev = h.device
     stream = torch.cuda.current_stream(dev).cuda_stream
@@ -1024,7 +1024,7 @@ def run_fused_itq_down_combine(dn: ITQExpertStage, h, ids, weights):
     w32 = weights if (weights.dtype == torch.float32 and weights.is_contiguous()) else weights.float().contiguous()
     pos_dn_ptr = None if dn.pos is None else dn.pos.data_ptr()
     dn_hyb = bool(dn.nv_experts)
-    use_hyb_comb = dn_hyb or k != 8 or blackwell.trust_me_bro_level() >= 2
+    use_hyb_comb = dn_hyb or has_masked_ids or k != 8 or blackwell.trust_me_bro_level() >= 2
     flib = None
     if use_hyb_comb:
         from . import itq_moe_fast
