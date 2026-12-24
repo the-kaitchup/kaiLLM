@@ -1,23 +1,21 @@
 # Muse Glimmer 1.5 30B
 
-Run [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) GGUF and `kaiPTQ` (`chimachima` ITQ `V=2, t=10`) checkpoints in kaiLLM with automatic CPU-pinned BF16 `token_embd`, built-in `muse_glimmer` reasoning/tool-call parsers, and optional DFlash-2 speculative decoding.
+Run [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) GGUF, `kaiPTQ`, and EXL3-KFC checkpoints in kaiLLM with automatic host-RAM embeddings (saving ~2.7 GB VRAM), built-in reasoning/tool parsers, and optional DFlash-2 speculative decoding. Back to the [README](../README.md#models).
 
-## Serve a GGUF or kaiPTQ checkpoint
+## Quick start
 
-### Dondon (`Q3_K_S`, 13.3 GB VRAM)
+Pick the command that matches your GPU memory:
 
-```bash
-kaillm serve kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF:Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf \
-  --tokenizer meta-models/Muse-Glimmer-1.5-30B \
-  --served-model-name meta-models/Muse-Glimmer-1.5-30B \
-  --max-model-len 262144 --kv-cache-dtype auto \
-  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
-  --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
-```
+| Your GPU | Recommended checkpoint | Max context |
+| --- | --- | --- |
+| **16 GB GPU** *(RTX 4060 Ti, 4070 Ti SUPER, 5060 Ti, 5070 Ti, 5080)* | **Chimachima `IQ2_M`** (11.5 GB VRAM) + optional NVFP4 DFlash-2 | 64k |
+| **24–32 GB GPU** *(RTX 3090, 4090, 5090)* | **Chimachima `IQ2_M`**, **Dondon `Q3_K_S`** (13.3 GB VRAM), or **EXL3-KFC `4.35bpw`** (16.7 GB VRAM) | 128k–262k |
+| **48–96 GB GPU** *(RTX PRO 6000)* | Any checkpoint + BF16 DFlash-2 | 262k |
 
-### Chimachima (`IQ2_M` kaiPTQ ITQ, 11.5 GB VRAM)
+### Standard serving (24 GB+ GPUs)
 
 ```bash
+# Chimachima kaiPTQ (IQ2_M, 11.5 GB VRAM)
 kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
   --tokenizer meta-models/Muse-Glimmer-1.5-30B \
   --served-model-name meta-models/Muse-Glimmer-1.5-30B \
@@ -26,45 +24,46 @@ kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30
   --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
 ```
 
-### Optional DFlash-2 speculative decoding
+For **Dondon (`Q3_K_S`, 13.3 GB VRAM)**, replace the first line with:
+`kaitchup/Muse-Glimmer-1.5-30B-dondon-GGUF:Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf`
 
-Add `--speculative-config` to pair any Muse Glimmer GGUF or `kaiPTQ` checkpoint with the official BF16 DFlash-2 assistant ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)) or the compact NVFP4 assistant ([`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), ~1.74 GiB vs ~5.2 GiB BF16):
-
+For **EXL3-KFC (`4.35bpw`, 16.7 GB VRAM)**:
 ```bash
-kaillm serve ./Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
-  --tokenizer meta-models/Muse-Glimmer-1.5-30B \
-  --served-model-name meta-models/Muse-Glimmer-1.5-30B \
-  --max-model-len 262144 --kv-cache-dtype auto \
-  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
-  --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15,"draft_sample_method":"probabilistic"}' \
-  --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
+kaillm serve spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw --max-model-len 32768
 ```
 
-### 16 GB GPUs (RTX 5060 Ti / 5070 Ti / 5080) with NVFP4 DFlash-2
+Public GGUFs from Unsloth, `ggml-org`, `bartowski`, and `ISTA-DASLab` (`GSQ-RCO`) work with the exact same command.
 
-On `<= 18 GiB` GPUs, kaiLLM automatically switches to the `compact` GGUF backend (skipping Humming's `lm_head`/attention repack peak), frees the replaced GPU `token_embd` buffer immediately, defers DFlash's unused `embed_tokens`/`lm_head` allocations, caps unscaled draft RoPE tables to `--max-model-len`, bridges the NVFP4 assistant's `exclude_modules` to `ignore`, sets `KAILLM_KV_GROUPS=auto` to avoid full-attention KV padding, and uses `ITQ_PREFILL=int8` on consumer GeForce Blackwell (`sm_120`).
+---
 
-```bash
-VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864 \
-kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
-  --tokenizer meta-models/Muse-Glimmer-1.5-30B \
-  --served-model-name meta-models/Muse-Glimmer-1.5-30B \
-  --max-model-len 65536 --kv-cache-dtype auto \
-  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
-  --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15,"draft_sample_method":"probabilistic"}' \
-  --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
-```
+## Speculative decoding (DFlash-2)
+
+Pair any Muse Glimmer GGUF or `kaiPTQ` checkpoint with Meta's DFlash-2 draft model for faster generation:
+
+- **16 GB GPUs:** Use the compact **NVFP4 assistant** (`~1.74 GiB` VRAM):
+  ```bash
+  VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864 \
+  kaillm serve kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ:Muse-Glimmer-1.5-30B-chimachima-IQ2_M.gguf \
+    --tokenizer meta-models/Muse-Glimmer-1.5-30B \
+    --served-model-name meta-models/Muse-Glimmer-1.5-30B \
+    --max-model-len 65536 --kv-cache-dtype auto \
+    --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+    --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15,"draft_sample_method":"probabilistic"}' \
+    --extra-vllm-args '["--language-model-only","--dtype","bfloat16","--trust-remote-code"]'
+  ```
+- **24 GB+ GPUs:** Use the full **BF16 assistant** (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `~5.2 GiB` VRAM) with `--max-model-len 262144`.
+
+---
 
 ## Request tips
 
-- Recommended sampling: `temperature=1.0`, `top_p=0.95`, `top_k=64`.
-- When using DFlash-2 at `temperature=1.0`, pass `"draft_sample_method":"probabilistic"` in `--speculative-config` for significantly higher acceptance rates than greedy drafting.
-- Set `chat_template_kwargs: {"reasoning_effort": "low" | "medium" | "high" | "xhigh"}` to control reasoning depth.
+- **Recommended sampling:** `temperature=1.0`, `top_p=0.95`, `top_k=64`.
+- **Sampling with DFlash-2:** Keep `"draft_sample_method":"probabilistic"` inside `--speculative-config` when using `temperature=1.0` for much higher draft acceptance.
+- **Reasoning depth:** Pass `chat_template_kwargs: {"reasoning_effort": "low" | "medium" | "high" | "xhigh"}` in your request body.
 
 ## Good to know
 
-- `token_embd.weight` (`2.69 GB` BF16 in Dondon, Chimachima, and ISTA-DASLab GGUFs) is automatically pinned in host RAM (`0 B` GPU VRAM, zero-copy CUDA UVA). Set `KAILLM_GLIMMER_CPU_EMBED=0` to keep it on GPU instead.
-- All 52 layers use a `3:1` sliding-window (`w=2048`) to full-attention (`iRoPE`) schedule (`13` full-attention layers, `2` KV heads, `head_dim=128`), which keeps long-context KV cache memory compact (`262k` context fits comfortably on a single GPU; `64k` fits on 16 GB GPUs with the NVFP4 assistant).
-- Public GGUFs from Unsloth, `ggml-org`, `bartowski`, and `ISTA-DASLab` (`GSQ-RCO`) work out of the box with the same command.
-- On `<= 18 GiB` GPUs, `VLLM_GGUF_BACKEND` defaults to `compact` (override with `VLLM_GGUF_BACKEND=humming` on `>= 24 GiB` GPUs or if desired). On consumer GeForce Blackwell (`sm_120`), `ITQ_PREFILL=auto` selects `int8` (~1.88× faster prefill and ~234 MiB lower peak workspace than `bf16`; override with `ITQ_PREFILL=bf16`).
-- Validated on RTX PRO 6000 (`sm_120`, 262k context) and 16 GB consumer Blackwell (RTX 5060 Ti, thanks to [@Hachann](https://github.com/the-kaitchup/kaiLLM/issues/10)).
+- **Automatic VRAM savings:** The `2.69 GB` embedding table (`token_embd.weight`) stays pinned in system RAM (`0 B` GPU VRAM) automatically. Set `KAILLM_GLIMMER_CPU_EMBED=0` if you prefer keeping it on the GPU.
+- **Compact long-context memory:** Muse Glimmer uses a 3:1 sliding-window to full-attention schedule (only 13 full-attention layers), so 262k context fits comfortably on 24 GB+ GPUs and 64k fits on 16 GB GPUs alongside the NVFP4 assistant.
+- **Automatic 16 GB tuning:** On `<= 18 GiB` GPUs, kaiLLM automatically lowers peak memory during loading and prefill so 16 GB cards (such as RTX 5060 Ti, thanks to [@Hachann](https://github.com/the-kaitchup/kaiLLM/issues/10)) boot smoothly without extra flags.
+- Validated on RTX PRO 6000 (262k context), RTX 5090 (EXL3-KFC), and RTX 5060 Ti 16 GB.

@@ -1,3 +1,51 @@
+# Release Notes
+
+Chronological changelog of kaiLLM releases, hardware optimizations, and newly supported model formats. For current setup instructions, start with the [README](../README.md) or [Install guide](install.md).
+
+[Dec 24](#december-24-2026) · [Dec 23](#december-23-2026) · [Dec 22](#december-22-2026) · [Dec 21](#december-21-2026) · [Dec 18](#december-18-2026) · [Dec 14](#december-14-2026) · [Dec 9](#december-9-2026) · [Dec 6](#december-6-2026) · [Dec 3](#december-3-2026) · [Dec 2](#december-2-2026) · [Nov 27](#november-27-2026) · [0.1.0rc3–rc6](#kaillm-010rc6)
+
+---
+
+# December 24, 2026
+
+- **Adaptive MoE hot-expert VRAM cache, hybrid miss backend & small-GPU 64k-output code benchmarks.**
+  Added a generalized per-layer adaptive hot-expert VRAM cache (`adaptive_expert_cache.py`: TinyLFU admission, LRU-K eviction, unified transient scratch slots, shadow-slot double-buffered async promotion, and hybrid VRAM + PCIe UVA + CPU miss backend) across Mistral 5, Inkling 2 Mini, Qwen4, generic GGUF MoEs, and EXL3 MoEs. On 16 GB RTX 4060 Ti (`NemoChonk Nano 95B-A7B`), adaptive caching lifts B=1 decode from `12.65` to **`21.12 tok/s`** (`+67.0%`) and B=4 from `16.23` to **`28.73 tok/s`** (`+77.0%`). Verified full 8k-in / 64k-out B=1 code decode on `Inkling 2 Mini Chimachima Q1_0_S` across 8–12 GB GPUs: **RTX 4060 (8 GB)** `45.8 tok/s` (GPU + CPU offload), **RTX 3060 (12 GB)** `53.8` / `81.9 tok/s` (Standard / DSpark), **RTX 3080 (10 GB)** `88.4` / `150.2 tok/s`, and **RTX 4070 SUPER (12 GB)** `86.6` / `177.8 tok/s`. [Speed tables](../speed.md#gpu-4070s-1-model-inkling)
+- **Zero-CUDA Windows laptop support (Intel Arc / AMD Radeon / CPU).**
+  `START-HERE.bat` and `install.ps1` now automatically detect Windows laptops without an NVIDIA GPU, install lightweight Python dependencies plus the official prebuilt Windows Vulkan `llama-server.exe` binary (with automatic AVX2 CPU fallback), correct Windows 11 Lunar Lake's `128 MB` WMI iGPU stub reporting (`Intel Arc 140V (16GB)`), and filter the catalog to compatible standard GGUFs. [Windows guide](windows.md#windows-laptops-without-an-nvidia-gpu)
+- **Expanded Mistral 5 Nano checkpoint format support.**
+  Added native kaiLLM support for **Project Maya** GGUFs (`Maya-S`/`Maya-M`/`Maya-L`), **Agention Gyro TQ** (`TQ2_T`, `TQK6`, `TQK7` with Hadamard rotation), **Mistral 5 EXL3**, **OXIL-Q3 & OXIL-Q2.5-FITQ**, and **Sushi-STQ** (`1.75bpw`/`2.75bpw`) safetensors packs. [Mistral 5 guide](mistral5.md)
+
+# December 23, 2026
+
+- **EXL3 v4.1b Tensor-Core MMA & native EXL3-KFC (`spiritbuun`) support.**
+  Replaced dequant-to-HBM EXL3 GEMM with zero-`W_hat` in-register `mma.sync.m16n8k16` Tensor-Core kernels (`exl3_cuda.cu` v4.1b, `sm_80+`, Linux & Windows), added zero-VRAM host-mmap `exl3_ngram_trellis` (`ng2`–`ng8`) PLE / Engram decoding, per-expert mixed fractional bitrates, `TP=2` multi-GPU support, and automatic built-in `c93e56` EXL3 MTP speculative decoding. Verified live on RTX 5090: `Qwen4-35B-A3B-EXL3-KFC-3.50bpw` reaches **`322.1 tok/s` B=1** (`200.2 tok/s` code) with built-in MTP and `16.5 GiB` VRAM; `Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw` loads in `2.49 s` (`16.7 GiB` VRAM). [EXL3 & EXL3-KFC](models.md#exl3--exl3-kfc)
+- **Generic frictionless CPU+VRAM offloading (`cpu_offload.py`).**
+  kaiLLM now treats total memory as **GPU VRAM + usable host RAM** across standard GGUF MoEs, EXL3 MoEs, EXL3 Dense models, and generic HF safetensors checkpoints (`--cpu-offload-gb`), automatically spilling excess layers to CPU RAM with a brief notice while keeping full-VRAM options ranked first in `kaillm deploy`.
+- **vLLM-native HF safetensors pass-through, 3× faster GGUF cold boot, RTX 40xx adaptive `MMQ_X`, `hf_xet` downloads & one-click Mistral 5.**
+  Auto-detects standard Hugging Face `FP8`, `AWQ`, `GPTQ`, `NVFP4`, and `BF16` repos and serves them directly via vLLM with automatic prefix caching; adds `FastGGUFReader` (`~3×` faster cold boot across generic HF GGUFs including Gemma 3, Granite, Cohere2, and DeepSeek2); adds adaptive `MMQ_X = 4/8/16/32` on RTX 40xx (`643.0 agg tok/s` B=8 on RTX 4090 Llama-3.1-8B Q4_K_M); prefers `hf_xet` multi-stream downloads in `kaillm deploy`; and wires one-click `kaillm serve` / `kaillm deploy` for Mistral 5 Nano Preview.
+- **Muse Glimmer 1.5 30B (`muse-glimmer`) GGUF, `kaiPTQ` ITQ, DFlash-2 & 16 GB GPU fixes (#10).**
+  Added native serving across Dondon (`Q3_K_S`), Chimachima (`IQ2_M`), and public GGUFs with automatic host-pinned BF16 `token_embd`, optional DFlash-2 (BF16 and NVFP4) speculative decoding, and 16 GB GPU memory fixes (compact backend default, freed GPU `token_embd` buffer, deferred DFlash allocations, and GeForce Blackwell INT8 ITQ prefill). [Glimmer guide](glimmer.md)
+
+# December 22, 2026
+
+- **One-click deployment (`./setup.sh`, `START-HERE.bat`, `kaillm deploy`), native Gemma 4 & GLM-4 GGUF, multi-GPU Chimachima (`PP>1` + DFlash2), and preinstalled FlashInfer JIT cache.**
+  Added GPU-aware interactive deployment sized for up to 262k context with custom `--repo owner/repo [--gguf ...]` Hugging Face browsing, automatic multi-GPU parallelism (`--device 0,1`), default `Auto-tune` + `--consensus auto` toggles, native Gemma 4 (E2B/E4B/26B-A4B/31B) and GLM-4 GGUF support, live-verified `PP=2` Qwen4 Chimachima on `2× RTX 5060 Ti 16 GB`, and arch-matched `flashinfer-jit-cache` installation.
+
+# December 21, 2026
+
+- **Mistral 5 Nano Preview (`mistral5` / `nemochonk`).**
+  Added serving for `mistralai/NemoChonk-Nano-95B-A7B-Preview` across the official checkpoint, Chimachima/Dondon, and public GGUFs (GPU-validated on RTX PRO 6000 and GH200), plus experimental multi-GPU (`TP>1`), Ampere, B200/B300, and DGX Spark support. [Mistral 5 guide](mistral5.md)
+
+# December 18, 2026
+
+- **DeepSeek-V4.1-Flash-1214 (`deepseek41`).**
+  Added TP4 serving across Chimachima `ITQ-MoE`, Dondon GGUFs, and Unsloth `UD-IQ1_S`/`UD-IQ1_M` with rank-local expert sharding, zero-VRAM host Engram (`--ple`), CPU BF16 embeddings, numeric `reasoning_effort`, and `deepseek_v41` reasoning/tool parsers. On [4× RTX PRO 6000](../speed.md#gpu-pro-6000-4), `UD-IQ1_S` reaches `71.5 tok/s` at `c=1` and `725.3 tok/s` at `c=64`.
+
+# December 14, 2026
+
+- **Serving plans (`--plan`), activation quantization (`--act`), unified `--consensus`, and native Windows support.**
+  Added `--plan exact|balanced|fast|max-speed`, `--act auto|i8|fp8|none`, quantized MTP draft weights, automatic free-VRAM KV sizing (up to `+32%` prefill and `+55%` batched MTP decode on RTX PRO 6000), unified zero-execution `--consensus` for coding and long HTML artifacts, and experimental native Windows x86-64 support (`install.ps1`). [Benchmarks](../speed.md#gpu-pro-6000-1-qwen4-actquant) · [Consensus](../consensus.md) · [Windows guide](windows.md)
+
 # December 9, 2026
 
 - **Nanbeige4.3-3B looped transformer (`nanbeige`), custom Blackwell BF16 GEMV/QKV/SwiGLU kernels, and `--tensor-parallel-size`.**
@@ -54,7 +102,7 @@ Broad Inkling 2 Mini kernel, memory, and batching optimizations for Blackwell GP
   `kaillm doctor` report the configuration.
 - Local GGUFs with unsupported architecture or Inkling layout fail during
   header inspection, before the engine starts.
-- Added an [Inkling source installer for DGX Spark](../README.md#dgx-spark), an
+- Added an [Inkling source installer for DGX Spark](install.md#dgx-spark), an
   optional DSpark-5 draft cache window, and opt-in parallel projections
   for single-request Dondon XS plain decoding.
 - Added opt-in Inkling Chimachima XS verification on RTX 5090

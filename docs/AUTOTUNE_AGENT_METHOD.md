@@ -1,6 +1,28 @@
-# kaiLLM `--autotune` & 10-Level `--trust-me-bro` Repeatable Agent Method
+# Auto-Tune (`kaillm autotune`) & `--trust-me-bro` Guide
 
-This document defines the **self-contained, repeatable protocol and agent prompt** for discovering, validating, and producing the 10-level `--trust-me-bro` (`Base` + `L1..L10`) Pareto speed tables for **any future `(model, GPU)` pair** in kaiLLM.
+Automatically find the fastest speed/quality profile for **your exact GPU and model**, or follow the repeatable protocol below when qualifying a new model family. Back to the [README](../README.md) · [How kaiLLM works](how-it-works.md).
+
+## Quick start (for users)
+
+You don't need to tune flags by hand — kaiLLM can benchmark and cache the best profile for your GPU automatically:
+
+```bash
+# Quick auto-tune (~20–60 min) and save results to ~/.cache/kaillm/autotune/
+kaillm autotune /path/to/model.gguf --mode quick
+
+# Launch with the best cached profile under a strict quality budget (ΔKL <= 0.02, EAR >= 0.95)
+kaillm serve /path/to/model.gguf --autotune --autotune-apply --autotune-budget 0.02 --autotune-min-ear 0.95
+```
+
+- **How it stays safe:** Every candidate level keeps 100% of the model's original stored weights untouched (no target weight modification or layer pruning) and must pass short-context, long-context, and sanity checks before it can be selected.
+- **One-click setup:** `./setup.sh`, `START-HERE.bat`, and `kaillm deploy` offer **Auto-tune** as an optional checkbox (pass `--no-autotune` to skip it and start immediately).
+- **Manual `--trust-me-bro` levels:** You can also pass `--trust-me-bro 1` (balanced) through higher levels directly to `kaillm serve` on supported checkpoints; omitting it runs unmodified default decoding.
+
+---
+
+## Developer & Agent Protocol
+
+The sections below define the **self-contained, repeatable protocol and agent prompt** for discovering, validating, and producing the 10-level `--trust-me-bro` (`Base` + `L1..L10`) Pareto speed tables for **any future `(model, GPU)` pair** in kaiLLM.
 
 Use this either automatically via `kaillm autotune <model>` or by handing the prompt in Section 1 to a coding/benchmarking agent with GPU access.
 

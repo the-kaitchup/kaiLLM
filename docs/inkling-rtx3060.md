@@ -1,95 +1,81 @@
-# Inkling 2 Mini on 12 GB RTX 30-series GPUs
+# Inkling 2 Mini on 12 GB RTX 30-Series GPUs
 
-Since December 1, 2026, `main` runs Inkling 2 Mini faster on GPUs with compute
-capability 8.6, such as the RTX 30-series. It was measured on an RTX 3060 12 GB.
-The new kernels and defaults apply to sm_86 only for now. Other GPUs keep their
-earlier paths, except for the changes listed at the end.
+How to run **Inkling 2 Mini** at full speed on 12 GB Ampere cards like the **RTX 3060** (compute capability `8.6`), including 64k-token code generation and optional DSpark speculative decoding. Back to the [README](../README.md#models).
 
-## What changed on sm_86
+## Quick start
 
-- **Prefill.** The IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and IQ2_S gate/up experts and
-  the Q2_0, Q1_0 and NVFP4 down experts run as grouped GEMMs on int8 tensor
-  cores, with llama.cpp's MMQ products: Q8_1 activations and the weights'
-  exact int8 codes. Before, these IQ experts ran one routed row at a time.
-- **Decode.** The IQ MoE dot-product kernels handle 4 rows per warp and 4 warps
-  per block, Q1_0 experts get their own decode tile, and the Chimachima ITQ
-  experts get a compiled epilogue and an occupancy-sized GEMV grid.
-- **FP8 KV cache.** Triton has no FP8 E4M3 type below sm_89, so
-  `--kv-cache-dtype fp8_e4m3` failed on these GPUs. The attention kernels now
-  read the cache bytes and convert them in software.
-- **Memory.** The memory of vLLM's start-up profile pass is released before
-  the KV cache is allocated (0.9 to 1.5 GB less at start-up on a 12 GB card),
-  and expert tensors move to the GPU as they load.
-- **GGUF CUDA extension.** The decode kernels and the int8 code workspace of
-  the IQ prefill are in kaiLLM's GGUF CUDA extension, which the release
-  archive doesn't include. `bash install.sh` builds it on these GPUs with the
-  installed CUDA compiler, and `kaillm doctor` reports it as
-  `GGUF_CUDA_extension`. Without it, decode falls back to Triton kernels and
-  runs about 4x slower.
+```bash
+# 64k-output code & long-context setup (fits 100% in 12 GB VRAM with FP8 KV cache)
+kaillm serve kaitchup/Inkling-2-Mini-chimachima-kaiPTQ:Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf \
+  --kv-cache-dtype fp8 --max-model-len 75776
 
-## Results
+# Add DSpark speculative decoding for faster coding & reasoning (~81.9 tok/s on RTX 3060)
+kaillm serve /path/to/Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf \
+  --kv-cache-dtype fp8 --max-model-len 75776 --max-num-seqs 1 \
+  --dspark /path/to/dspark-drafter.gguf
+```
 
-RTX 3060 12 GB, Linux, one GPU. llama.cpp is the b12870 release, with flash
-attention and an F16 KV cache.
+- **Important:** Run `kaillm doctor` after installing and confirm `GGUF_CUDA_extension` is built (automatic during `bash install.sh`). Without the compiled CUDA extension, decode falls back to Triton kernels and runs ~4× slower.
+- **Using the card for your desktop too?** If your desktop uses more than ~1 GB of VRAM, add `--max-num-batched-tokens 1024` to reduce startup peak memory by ~1.5 GB.
 
-| File | Cell | llama.cpp | kaiLLM |
-|---|---|---:|---:|
-| Dondon `Q2_K_XXS` (6.5 GB) | Prefill, 512 / 2,048 tokens | 649 / 674 | 738 / 995 |
-| Dondon `Q2_K_XXS` (6.5 GB) | Decode, batch 1 / 8 / 16 | 52.1 / 102.1 / 105.4 | 58.3 / 145.8 / 165.5 |
-| Dondon `Q2_K_S` (8 GB) | Prefill, 512 / 2,048 tokens | 686 / 692 | 641 / 729 |
-| Dondon `Q2_K_S` (8 GB) | Decode, batch 1 / 4 / 8 | 47.0 / 82.2 / 91.0 | 55.1 / 105.7 / 127.4 |
-| Dondon `Q2_K_S` (8 GB) | 76,000-token prompt: prefill / decode | 458 / 32.7 | 413 / 35.6 |
-| Chimachima `Q2_K_XXS` (6.5 GB) | Prefill, 512 / 2,048 tokens | - | 521 / 663 |
-| Chimachima `Q2_K_XXS` (6.5 GB) | Decode, batch 1 / 8 | - | 48.8 / 124.3 |
+---
 
-All numbers are tokens per second. Prefill is one request with a prompt of 512
-or 2,048 tokens of real text and one output token. Decode is the steady
-aggregate rate of 1 to 16 concurrent chat requests of 512 tokens each. kaiLLM's
-servers used 2,048-token prefill chunks (256 for the decode cells) and a BF16 KV
-cache for Dondon `Q2_K_XXS`, 1,024-token chunks and an FP8 KV cache for
-`Q2_K_S`, and 1,024-token chunks and a BF16 KV cache for Chimachima. For the
-76,000-token cell, kaiLLM's FP8 KV cache holds 77,787 tokens, llama.cpp used a
-q8_0 KV cache, and the card still had 1 GiB free with a desktop running on it.
-With a desktop using about 1 GB, these servers brought the card to 10.6 to 11.0
-GiB at start-up, so on a 12 GB card that also drives a display they keep 1 GiB
-free only while the desktop stays near 1 GB. With a heavier desktop,
-`--max-num-batched-tokens 1024` lowers the start-up peak by about 1.5 GB (Dondon
-`Q2_K_XXS` then prefills 2,048 tokens at 849 tok/s), and a smaller
-`--kv-cache-memory-bytes` helps for `Q2_K_S`. llama.cpp can't load Chimachima.
-On the same card, `main` before this update prefilled Dondon `Q2_K_XXS` at about
-208 tok/s at both lengths, and Chimachima at 485 / 584 tok/s with decode at
-47.5 / 122.2 tok/s.
+## Measured speed on RTX 3060 12 GB
 
-Accuracy on 64 held-out text windows against the BF16 model (KL divergence over
-the top-10 tokens, lower is better):
+### 64k-token code generation (8,192-token prompt → 65,536 output tokens, batch 1)
 
-| File | llama.cpp | Before | After |
-|---|---:|---:|---:|
-| Dondon `Q2_K_XXS` (6.5 GB) | 0.0993 | 0.0996 | 0.0998 |
-| Dondon `Q2_K_S` (8 GB) | 0.0689 | 0.0693 | 0.0690 |
-| Chimachima `Q2_K_XXS` (6.5 GB) | - | 0.0610 | 0.0615 |
+![Inkling 2 Mini Chimachima Q1_0_S — B=1 Code Decode (8k Input, 64k Output)](images/inkling-q1s-64k-small-gpu-b1-code.png)
 
-## Switches
+| Checkpoint | Mode | 8k Code Prefill (tok/s) | 64k-out Decode (tok/s) | Peak VRAM |
+| --- | --- | ---: | ---: | ---: |
+| Chimachima `Q1_0_S` (5.93 GB) | Standard (FP8 KV, Full GPU) | 826.1 | **53.8** | 10.6 GB |
+| Chimachima `Q1_0_S` (5.93 GB) | Speculative decoding (DSpark, Full GPU) | 822.2 | **81.9** | 10.9 GB |
 
-The main switches, read from the environment. Set one to `0` to turn its path
-off, or to `1` to force it on another GPU:
+### Comparison vs. llama.cpp (RTX 3060 12 GB, Linux)
+
+Measured against `llama.cpp` `b12870` (Flash Attention, F16 KV cache; `q8_0` KV for the 76k prompt). Numbers are tokens/s:
+
+| Checkpoint | Workload | llama.cpp | kaiLLM |
+| --- | --- | ---: | ---: |
+| Dondon `Q2_K_XXS` (6.5 GB) | Prefill, 512 / 2,048 tokens | 649 / 674 | **738 / 995** |
+| Dondon `Q2_K_XXS` (6.5 GB) | Decode, batch 1 / 8 / 16 | 52.1 / 102.1 / 105.4 | **58.3 / 145.8 / 165.5** |
+| Dondon `Q2_K_S` (8 GB) | Prefill, 512 / 2,048 tokens | 686 / 692 | 641 / **729** |
+| Dondon `Q2_K_S` (8 GB) | Decode, batch 1 / 4 / 8 | 47.0 / 82.2 / 91.0 | **55.1 / 105.7 / 127.4** |
+| Dondon `Q2_K_S` (8 GB) | 76,000-token prompt: prefill / decode | 458 / 32.7 | 413 / **35.6** |
+| Chimachima `Q2_K_XXS` (6.5 GB) | Prefill, 512 / 2,048 tokens | Unsupported | **521 / 663** |
+| Chimachima `Q2_K_XXS` (6.5 GB) | Decode, batch 1 / 8 | Unsupported | **48.8 / 124.3** |
+
+Accuracy on 64 held-out text windows vs. BF16 (top-10 KL divergence, lower is better):
+
+| Checkpoint | llama.cpp | kaiLLM |
+| --- | ---: | ---: |
+| Dondon `Q2_K_XXS` (6.5 GB) | 0.0993 | 0.0998 |
+| Dondon `Q2_K_S` (8 GB) | 0.0689 | 0.0690 |
+| Chimachima `Q2_K_XXS` (6.5 GB) | Unsupported | 0.0615 |
+
+---
+
+<details>
+<summary><b>Under the hood &amp; environment switches (advanced)</b></summary>
+
+### What was optimized for `sm_86`
+- **Prefill:** Grouped INT8 Tensor-Core GEMMs (`Q8_1` activations × quantized weight codes) across IQ1/IQ2, `Q2_0`, `Q1_0`, and `NVFP4` experts.
+- **Decode:** Multi-row CUDA dot-product kernels (4 rows/warp, 4 warps/block), dedicated `Q1_0` tiles, and occupancy-sized Chimachima ITQ kernels.
+- **FP8 KV cache on Ampere:** Software FP8 E4M3 decode inside the attention kernels so `--kv-cache-dtype fp8` works cleanly on `sm_86` cards without native FP8 Triton support.
+- **Lower startup peak:** vLLM's profiling pass memory is freed before KV allocation (saving 0.9–1.5 GB on 12 GB cards), and expert tensors stream onto the GPU as they load.
+
+### Environment switches
+
+Set any switch to `0` to turn it off, or `1` to force it on another GPU:
 
 | Variable | Path |
-|---|---|
-| `KAILLM_INKLING_IQ_MMQ` | int8 prefill GEMM for the IQ experts |
-| `KAILLM_INKLING_NT_MMQ` | int8 prefill GEMM for the Q2_0, Q1_0 and NVFP4 experts |
-| `KAILLM_INKLING_IQ_I8W` | int8 code workspace above 8,192 routed rows |
-| `KAILLM_MOE_VEC_MULTI` | rows per warp of the IQ decode kernels (`1`, `2` or `4`) |
-| `KAILLM_INKLING_FP8_SOFT` | software FP8 E4M3 decode in the attention kernels |
-| `KAILLM_ITQ_GLUE` | compiled ITQ epilogue |
+| --- | --- |
+| `KAILLM_INKLING_IQ_MMQ` | INT8 prefill GEMM for IQ experts |
+| `KAILLM_INKLING_NT_MMQ` | INT8 prefill GEMM for `Q2_0`, `Q1_0`, and `NVFP4` experts |
+| `KAILLM_INKLING_IQ_I8W` | INT8 code workspace above 8,192 routed rows |
+| `KAILLM_MOE_VEC_MULTI` | Rows per warp in IQ decode kernels (`1`, `2`, or `4`) |
+| `KAILLM_INKLING_FP8_SOFT` | Software FP8 E4M3 decode in attention kernels |
+| `KAILLM_ITQ_GLUE` | Compiled ITQ epilogue |
+| `KAILLM_INKLING_EAGER_MAX_T` | Set `combine:0` to re-enable compiled MoE combine |
 
-## Changes on every GPU
-
-- The MoE combine (routing weights times expert outputs, summed over the 8
-  slots) runs as eager PyTorch operations. With the fixed compile
-  configurations, the compiled combine got a very slow tile. The eager
-  operations are deterministic. Set `KAILLM_INKLING_EAGER_MAX_T=combine:0` to
-  compile it again.
-- The release of the profile pass's memory and the expert streaming at load
-  time. Neither changes the numerics.
-- The IQ dequantize kernels launch 8 warps per block. The outputs are the same.
+</details>

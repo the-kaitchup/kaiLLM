@@ -1,147 +1,141 @@
-# Native Windows Support for kaiLLM
+# kaiLLM on Windows
 
-This document describes how to install, build, and run **kaiLLM** natively on **Windows 10/11 (x86-64)** without WSL2 across **two modes**:
+Run kaiLLM natively on **Windows 10 / 11 (64-bit x86-64)** — no WSL2 required. Back to the [README](../README.md#install).
 
-1. **Zero-CUDA Laptop / iGPU Mode (Intel Arc / Lunar Lake / AMD Radeon / CPU-only):** Automatically detected when no NVIDIA GPU is present. Installs lightweight pure-Python dependencies + the official prebuilt `ggml-org/llama.cpp` Windows Vulkan binary (`llama-server.exe`, ~31 MB, with automatic AVX2 CPU fallback) — **no NVIDIA GPU, no 3 GB CUDA PyTorch, no CUDA Toolkit, and no MSVC Build Tools required**.
-2. **NVIDIA CUDA Mode (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`):** Uses PyTorch CUDA 13 + native Windows vLLM wheel + kaiLLM's CUDA/Triton kernels.
+## Quick start
+
+| Your Windows PC | What you need | How to start |
+| --- | --- | --- |
+| **Laptop without NVIDIA** *(Intel Arc 140V, AMD Radeon, Intel Iris/UHD, CPU)* | Nothing extra — drivers from Windows Update are enough | Double-click **`START-HERE.bat`** ([steps below](#windows-laptops-without-an-nvidia-gpu)) |
+| **PC with NVIDIA GPU** *(GTX 16 / RTX 20 / 30 / 40 / 50)* | NVIDIA CUDA 13 driver, CUDA Toolkit 13, VS Build Tools (C++), native Windows vLLM wheel | Double-click **`START-HERE.bat`** ([steps below](#windows-pc-with-an-nvidia-gpu)) |
+
+Missing 64-bit Python 3.12 is installed automatically for your user account (no administrator rights needed).
 
 ---
 
-## 1. Prerequisites
+## Windows laptops without an NVIDIA GPU
 
-### Option A — Windows 10/11 Laptop without NVIDIA GPU (Intel Arc 140V, AMD Radeon, Intel Iris/UHD, CPU)
+If you have an **Intel Core Ultra / Arc 140V**, **AMD Radeon**, **Intel Iris/UHD**, or **CPU-only** Windows laptop, kaiLLM detects it automatically and switches to **Zero-CUDA mode**:
 
-1. **Windows 10 / 11 (64-bit x86-64)** with current Intel/AMD Vulkan graphics drivers (Windows Update drivers work out of the box on Intel Core Ultra / Lunar Lake).
-2. **Python 3.10–3.13 (64-bit)** — installed automatically per-user by `START-HERE.bat` if missing.
-3. That's it! No CUDA Toolkit, no Visual Studio Build Tools, and no WSL2 needed.
+- Installs lightweight pure-Python dependencies plus the official prebuilt Windows Vulkan binary (`llama-server.exe`, ~31 MB, with automatic AVX2 CPU fallback).
+- **No NVIDIA GPU, no 3 GB CUDA PyTorch download, no CUDA Toolkit, and no Visual Studio Build Tools needed.**
+- Automatically handles Windows 11 Lunar Lake's `128 MB` WMI reporting quirk so `Intel Arc 140V (16GB)` uses its full shared GPU memory, and spills excess MoE layers cleanly to system RAM when needed.
+
+### Steps
+
+1. Make sure your Intel or AMD graphics driver is up to date (Windows Update drivers work out of the box).
+2. Double-click **`START-HERE.bat`** in File Explorer, or run in PowerShell:
 
 ```powershell
-# One-click interactive setup & launch (double-click START-HERE.bat or run):
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
+```
 
-# Or install CLI first, inspect detected Intel Arc / AMD Vulkan GPU, then deploy/serve:
+Or install the CLI first and pick a model manually:
+
+```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 kaillm doctor
 kaillm deploy
 kaillm serve kaitchup/Inkling-2-Mini-dondon-GGUF:Inkling-2-Mini-dondon-Q3_K_S.gguf
 ```
 
-> **Note:** On Intel Arc / AMD Vulkan / CPU laptops, kaiLLM serves standard GGUF checkpoints (Dondon GGUF, Unsloth GGUF, and any Hugging Face `.gguf` repo) with automatic `-ngl`, hybrid `--n-cpu-moe` CPU-RAM spill, `q8_0` KV cache, and Windows 11 Lunar Lake `128 MB` WMI iGPU memory correction (`Intel Arc 140V (16GB)`). CUDA-only Chimachima ITQ/YAQA, Humming, and EXL3 formats require an NVIDIA GPU and are automatically filtered out by `kaillm deploy`.
-
-### Option B — NVIDIA CUDA GPU
-
-1. **Windows 10 / 11 (64-bit x86-64)** with an NVIDIA GPU (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`).
-2. **NVIDIA Game Ready or Studio Driver** supporting CUDA 13.0+.
-3. **CUDA Toolkit 13.x for Windows** (`nvcc.exe`, `cudart64_13.dll`, `cudart.lib`), with `CUDA_PATH` or `CUDA_HOME` set.
-4. **Visual Studio 2022 or 2026 Build Tools** with the **"Desktop development with C++"** workload (`cl.exe`, Windows SDK) — required for JIT-compiling kaiLLM's CUDA kernels (`.dll`) and optional `_C_gguf.pyd` extension.
-5. **Python 3.12** (64-bit) and optionally [`uv`](https://docs.astral.sh/uv/).
-6. **Native Windows vLLM wheel** (for example from [`SystemPanic/vllm-windows`](https://github.com/SystemPanic/vllm-windows) matching Python 3.12 + PyTorch CUDA 13).
+> **Model note:** Zero-CUDA laptop mode runs standard **GGUF** checkpoints (Dondon, Unsloth, `ggml-org`, and any Hugging Face `.gguf` repo). CUDA-only Chimachima `kaiPTQ`, Humming, and EXL3 formats require an NVIDIA GPU and are automatically filtered out by `kaillm deploy`.
 
 ---
 
-## 2. One-Click Deployment & Manual Installation
+## Windows PC with an NVIDIA GPU
 
-### One-Click (Recommended)
+### Prerequisites
 
-Double-click **`START-HERE.bat`** in File Explorer (or run from PowerShell):
+1. **NVIDIA Game Ready or Studio Driver** supporting CUDA 13.0+.
+2. **CUDA Toolkit 13.x for Windows** (with `CUDA_PATH` or `CUDA_HOME` set).
+3. **Visual Studio 2022 or 2026 Build Tools** with the **"Desktop development with C++"** workload (used to compile kaiLLM's CUDA kernels).
+4. **Native Windows vLLM wheel** matching Python 3.12 + PyTorch CUDA 13 (for example from [`SystemPanic/vllm-windows`](https://github.com/SystemPanic/vllm-windows)).
+
+### One-click setup (recommended)
+
+Double-click **`START-HERE.bat`** or run from PowerShell:
 
 ```powershell
+# Interactive setup & launch
 .\START-HERE.bat
-# Or preview GPU recommendations and planned command without modifying disk:
+
+# Preview recommendations without downloading anything
 .\START-HERE.bat --check
-# Or via install.ps1:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
+
+# Pass a local Windows vLLM wheel explicitly if needed
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy --vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl --vllm-no-deps
 ```
 
-`START-HERE.bat` automatically installs 64-bit Python 3.12 (per-user via `winget` / `python.org`, no admin needed) if missing, detects your NVIDIA GPU and VRAM, recommends models in **Chimachima → Dondon → Public** order sized for **262k context** (or max below 262k), supports custom Hugging Face GGUF repositories (`--repo owner/repo [--gguf Q4_K_M]`, including native Gemma 4 E2B/E4B/26B-A4B/31B GGUFs), offers **Auto-tune** (checked by default, with a multi-hour time warning) and **Consensus** (checked by default, auto-adjusted `N`), downloads all model shards, writes a double-clickable `run-kaillm.bat`, and launches the server. Pass `--vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl` if PyPI lacks a prebuilt Windows vLLM wheel for your Python/CUDA version.
+`START-HERE.bat` detects your NVIDIA GPU and VRAM, recommends the best fitting checkpoint (Chimachima → Dondon → Public, or any custom Hugging Face `--repo`), lets you toggle **Auto-tune** and **Consensus decoding**, downloads all model files, writes a double-clickable **`run-kaillm.bat`**, and starts your local server at `http://127.0.0.1:8000/v1`.
 
-### Manual PowerShell Installation
+### Manual PowerShell install
 
-Run from a PowerShell terminal (or an **x64 Native Tools Command Prompt for VS** so `cl.exe` is on `PATH`):
+Run from PowerShell (or an **x64 Native Tools Command Prompt for VS** so `cl.exe` is on `PATH`):
 
 ```powershell
-# Preview the installation plan and detected toolchain (nvcc.exe, cl.exe, nvidia-smi):
+# Preview detected toolchain (nvcc.exe, cl.exe, nvidia-smi)
 powershell -ExecutionPolicy Bypass -File .\install.ps1 --dry-run
 
-# Install using a local native Windows vLLM wheel:
+# Install using a local native Windows vLLM wheel
 powershell -ExecutionPolicy Bypass -File .\install.ps1 --vllm-wheel C:\path\to\vllm-cp312-win_amd64.whl --vllm-no-deps
 
-# Or install from a Windows wheel index:
+# Or install from a Windows wheel index
 powershell -ExecutionPolicy Bypass -File .\install.ps1 --vllm-index https://your-windows-wheel-index/simple
 ```
 
-The installer:
-1. Creates an isolated virtual environment under `%LOCALAPPDATA%\kaillm\venv`.
-2. Installs PyTorch CUDA 13.0 Windows wheels (`requirements-torch.txt`) and Windows-filtered runtime dependencies (`requirements-windows.txt`, substituting `triton-windows` and omitting Linux-only `uvloop`, `nccl`, `nvshmem`, `cufile`).
-3. Overlays `runtime-source/` (`vllm_gguf_plugin`, `deployment`, `gguf-reader`) into the environment.
-4. Writes a managed `%LOCALAPPDATA%\kaillm\bin\kaillm.cmd` wrapper.
-5. Builds `_C_gguf.pyd` on Turing/Ampere GPUs if `nvcc.exe` and `cl.exe` are available (otherwise cleanly falls back to Triton kernels).
-6. Runs `kaillm doctor` to verify GPU detection and toolchain configuration.
+This creates an isolated environment under `%LOCALAPPDATA%\kaillm\venv`, writes `%LOCALAPPDATA%\kaillm\bin\kaillm.cmd`, builds optional CUDA extensions on Turing/Ampere GPUs when `nvcc.exe` + `cl.exe` are present, and runs `kaillm doctor`.
 
 ---
 
-## 3. Usage
+## Everyday usage
 
 ```powershell
-# Inspect installation, GPU compute capability, nvcc.exe, and MSVC cl.exe:
+# Check detected hardware and toolchain
 kaillm doctor
 
-# Dry-run launch configuration without starting the server:
+# Preview launch command without starting
 kaillm serve C:\models\Qwen4-35B-A3B-dondon-IQ2_XXS.gguf --dry-run
 
-# Start an OpenAI-compatible server:
+# Start an OpenAI-compatible server
 kaillm serve C:\models\Qwen4-35B-A3B-dondon-IQ2_XXS.gguf ^
   --ple C:\models\Qwen4-35B-A3B-engram-IQ4_NL.gguf_file ^
   --max-model-len 32768 --port 8000
 ```
 
-### Useful Windows Environment Variables
+### Helpful environment variables
 
-| Variable | Purpose |
-|---|---|
-| `CUDA_PATH` / `CUDA_HOME` | Path to CUDA Toolkit 13.x root (e.g. `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0`) |
-| `NVCC_CCBIN` | Explicit path to MSVC `cl.exe` if not on `PATH` and not auto-discovered via `vswhere.exe` |
+| Variable | When to set it |
+| --- | --- |
+| `CUDA_PATH` / `CUDA_HOME` | Point to CUDA Toolkit 13.x root (e.g. `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0`) |
+| `NVCC_CCBIN` | Explicit path to MSVC `cl.exe` if not auto-discovered via `PATH` or `vswhere.exe` |
 | `KAILLM_CUDA_CAPABILITY` | Override compute capability (e.g. `8.6`, `12.0`) for GPU-less builds |
-| `XDG_CACHE_HOME` | Override JIT kernel cache location (defaults to `%LOCALAPPDATA%\kaillm\cache`) |
+| `XDG_CACHE_HOME` | Change kernel cache folder (defaults to `%LOCALAPPDATA%\kaillm\cache`) |
 
 ---
 
-## 4. What Changed Under the Hood
+## Known Windows limitations
 
-- **Cross-platform OS layer (`kaillm/_platform.py`, `vllm_gguf_plugin/native/platform_compat.py`):**
-  - Replaces `os.execve` with `subprocess.run` on Windows so Ctrl+C, exit codes, and console I/O behave cleanly.
-  - Replaces `fcntl.flock` with `msvcrt.locking` on Windows.
-  - Uses `nvcuda.dll` / `cudart64_*.dll` instead of `libcuda.so.1` / `libcudart.so.*`.
-  - Uses `GlobalMemoryStatusEx` instead of `/proc/meminfo` for Qwen4 Engram RAM auto-sizing.
-  - Registers CUDA and library directories via `os.add_dll_directory()` before `ctypes.CDLL()` across all 45 native kernel loaders.
-  - Fixes hardcoded `:` `PATH` separators to `os.pathsep`.
-  - Replaces `os.killpg` / `start_new_session` in `cpu_fit.py` with `CREATE_NEW_PROCESS_GROUP` + `taskkill /F /T`.
-- **CUDA & C++ JIT Compilation (`yaqa_cuda.py`, `cuda_toolchain.py`, `gguf_extension.py`, `cuda_host_compiler.py`, `expert_offload.py`):**
-  - Discovers `nvcc.exe` and MSVC `cl.exe` (via `PATH` or `vswhere.exe`).
-  - Stages `.cu` sources on Windows with `__declspec(dllexport)` on every `extern "C"` API (preserving exact Linux SHA-256 hashes of all frozen `.cu` files).
-  - Builds `.dll` with `-Xcompiler=/MD,/O2,/EHsc` and `-L<cuda_lib_x64> -lcudart` (instead of `-fPIC` / `-rpath`), and skips the Linux glibc-2.43 `rsqrtf` header patch on MSVC.
-  - Ports `inkling_offload_cuda.cu` from `<dlfcn.h>` to `<windows.h>` (`GetModuleHandleA` / `LoadLibraryA` / `GetProcAddress`) + `cl.exe /LD /arch:AVX2`.
-  - Builds `_C_gguf.pyd` with MSVC flags `/O2 /std:c++17`.
-- **Linux Zero-Regression Guarantee:** All Linux paths (`os.execve`, `fcntl.flock`, `libcuda.so.1`, `.so`, `-fPIC`, glibc header probe, frozen `.cu` hashes) remain untouched.
+- **Single-GPU only:** Multi-GPU parallelism (`--tensor-parallel-size > 1` / `--pipeline-parallel-size > 1`) requires NCCL (Linux-only).
+- **Linux-only caches skipped automatically:** `/dev/shm` tmpfs prefill caches and Linux FlashInfer JIT cache wheels are skipped cleanly on Windows.
+- **WDDM driver overhead:** On consumer NVIDIA cards under Windows WDDM, kernel launch overhead can be slightly higher than Linux; CUDA graph capture mitigates most decode overhead.
 
 ---
 
-## 5. Verification Matrix (Verified vs. Requires Physical Windows GPU Host)
+<details>
+<summary><b>Technical details &amp; verification status (for developers)</b></summary>
+
+### Cross-platform OS &amp; compiler layer
+- **OS compatibility (`kaillm/_platform.py`, `vllm_gguf_plugin/native/platform_compat.py`):** Uses `subprocess.run` (clean Ctrl+C), `msvcrt.locking`, `nvcuda.dll` / `cudart64_*.dll`, `GlobalMemoryStatusEx` (Engram RAM sizing), `os.add_dll_directory()` across all 45 native kernel loaders, `os.pathsep`, and `CREATE_NEW_PROCESS_GROUP` + `taskkill /F /T`.
+- **JIT compilation (`yaqa_cuda.py`, `cuda_toolchain.py`, `gguf_extension.py`, `cuda_host_compiler.py`, `expert_offload.py`):** Auto-discovers `nvcc.exe` and `cl.exe` (`vswhere.exe`), stages `.cu` sources with `__declspec(dllexport)` without modifying frozen Linux `.cu` SHA-256 hashes, builds `.dll` with `-Xcompiler=/MD,/O2,/EHsc`, and ports `inkling_offload_cuda.cu` to `<windows.h>` + `cl.exe /LD /arch:AVX2`.
+
+### Verification matrix
 
 | Component | Status | Notes |
-|---|---|---|
-| Cross-platform Python modules (zero unguarded POSIX imports) | **Verified** | Automated AST scan + mocked `win32` unit suite (`tests/test_windows_compat.py`) |
-| `kaillm doctor`, `kaillm serve --dry-run`, `cli.py`, `deployment/serve.py` | **Verified** | Tested on Linux + mocked Windows (`win32`, `os.pathsep`, `subprocess.run`) |
-| `nvcc.exe` / `cl.exe` / `vswhere.exe` discovery & Windows `nvcc --shared` command generation | **Verified** | Unit-tested in `tests/test_windows_compat.py` |
-| Automatic `__declspec(dllexport)` staging across all 54 `extern "C"` C++/CUDA files | **Verified** | Verified on all 54 repo `.cu`/`.cpp` files; frozen Linux `.cu` SHA-256 unchanged |
-| `inkling_offload_cuda.cu` cross-platform bridge (`<dlfcn.h>` / `<windows.h>`) | **Linux compiled; Windows MSVC unverified** | Compiled & symbol-checked with `g++` on Linux; MSVC `cl.exe` compile needs Windows host |
-| End-to-end `nvcc.exe` + MSVC `cl.exe` DLL compilation & `_C_gguf.pyd` build | **Unverified (needs Windows GPU host)** | Requires physical Windows x64 + CUDA 13 + VS Build Tools |
-| Live `vllm-windows` + `triton-windows` server inference & CUDA graph replay | **Unverified (needs Windows GPU host)** | Depends on upstream Windows vLLM wheel ABI + WDDM/TCC driver behavior |
-| Linux regression suite | **Verified** | All existing Linux unit tests pass with zero regressions |
+| --- | --- | --- |
+| Zero-CUDA laptop detection, WMI Lunar Lake `128 MB` fix & Vulkan `llama-server.exe` launcher | **Unit-tested** | Mocked `win32` & Vulkan unit suite |
+| Cross-platform Python modules, `kaillm doctor`, `serve --dry-run`, `nvcc.exe`/`cl.exe` discovery & `__declspec(dllexport)` staging | **Verified** | AST scan + mocked `win32` suite (`tests/test_windows_compat.py`) |
+| Native MSVC DLL compilation, `_C_gguf.pyd` build & live `vllm-windows` CUDA replay | **Needs physical Windows NVIDIA host** | Depends on upstream Windows vLLM wheel ABI + WDDM driver |
+| Linux zero-regression suite | **Verified** | All Linux unit tests pass unchanged |
 
-### Known Windows-Specific Limitations
-- **Canonical tmpfs CPU cache (`VLLM_GGUF_YAQA_PREFILL_CPU_CACHE=ram-bf16-v1`)**: Disabled by default (`none`); explicitly enabling it raises a clear error on Windows because it requires Linux `/dev/shm` tmpfs.
-- **Multi-GPU Tensor/Pipeline Parallelism (`--tensor-parallel-size > 1` / `--pipeline-parallel-size > 1`)**: Requires NCCL (Linux-only); single-GPU (`TP=1`, `PP=1`) is supported on Windows.
-- **Arch-matched FlashInfer JIT cache wheels (`kaillm/flashinfer_cache.py`)**: Published by FlashInfer for Linux `manylinux_2_28` only; skipped cleanly on Windows.
-- **Native Linux prebuilt release bundle (`install_native_runtime.py` / `patchelf` / `ld-linux`)**: Not used on Windows; `install.ps1` uses a standard Python 3.12 venv + native Windows wheels.
-- **WDDM vs. TCC CUDA Graph overhead**: On consumer GeForce GPUs under Windows WDDM, kernel launch overhead can be higher than Linux; CUDA Graph capture (`FULL_DECODE_ONLY` / `FULL`) mitigates most decode overhead.
+</details>

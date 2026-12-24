@@ -1,14 +1,22 @@
-# kaiLLM prefill and decode speed
+# kaiLLM Benchmarks (Prefill & Decode Speed)
 
-Prefill and decode are aggregate tokens/s across the batch. Historical comparison tables use 8,192 input and 65,536 output tokens per request unless their section states a different workload.
+Measured prefill and decode speeds (tokens/s, aggregate across the batch) across consumer, workstation, and multi-GPU NVIDIA systems. Back to the [README](README.md) · [Choose a model for your GPU](docs/models.md#pick-by-memory).
 
-[Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
+> **How to read these tables**
+> - Historical comparison tables use **8,192 input tokens** and **65,536 output tokens** per request unless a section notes a different workload.
+> - **Red** marks a kaiLLM result where `llama.cpp` was more than 10% faster on the matched workload (*not yet optimized*). A dash (`—`) means not measured; `†` marks output that differed from a standard run on the same engine and sampler.
+> - **Archived greedy** uses temperature 0; **Model-recommended** uses the model publisher's default sampling settings.
 
-[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 4060](#gpu-4060-1) · [1 × RTX 4060 Ti](#gpu-4060-ti-1) · [1 × RTX 4070 SUPER](#gpu-4070s-1) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [4 × RTX PRO 6000](#gpu-pro-6000-4) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoint files](#checkpoint-files) · [Raw timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
+### Jump to your GPU
 
-**Archived greedy** selects the highest-probability token at each step (temperature 0). **Model-recommended** samples using the model publisher’s settings. Sampling can change the generated text and can affect draft acceptance and decode speed.
+| Class | GPUs |
+| --- | --- |
+| **6–12 GB GPUs** | [GTX 1660 SUPER](#gpu-1660s-1) · [RTX 2060](#gpu-2060-1) · [RTX 3050](#gpu-3050-1) · [RTX 3060](#gpu-3060-1) · [RTX 3080](#gpu-3080-1) · [RTX 4060](#gpu-4060-1) · [RTX 4070 SUPER](#gpu-4070s-1) |
+| **16–24 GB GPUs** | [RTX 4060 Ti / 4070 Ti SUPER](#gpu-4060-ti-1) · [RTX 5070 Ti](#gpu-5070-ti-1) · [RTX 5080](#gpu-5080-1) · [RTX 3090](#gpu-3090-1) |
+| **32–96 GB & Unified** | [RTX 5090](#gpu-5090-1) · [RTX PRO 6000](#gpu-pro-6000-1) · [DGX Spark](#gpu-dgx-spark-1) |
+| **Multi-GPU** | [2 × RTX 5090](#gpu-5090-2) · [4 × RTX 3090](#gpu-3090-4) · [4 × RTX 5080](#gpu-5080-4) · [4 × RTX PRO 6000](#gpu-pro-6000-4) |
 
 <a id="gpu-1660s-1"></a>
 
