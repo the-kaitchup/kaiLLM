@@ -247,4 +247,8 @@ class EXL3ModelLoader(BaseModelLoader):
         if offload_plan is not None and offload_plan.active:
             maybe_evict_file_cache([model_dir / f for f in shards_to_open])
         process_weights_after_loading(model, model_config, target_device)
+        if offload_plan is not None and offload_plan.active and offload_scope == "moe":
+            from ..cpu_offload import attach_generic_exl3_adaptive_caches
+
+            attach_generic_exl3_adaptive_caches(model, target_device, offload_plan)
         return model.eval()

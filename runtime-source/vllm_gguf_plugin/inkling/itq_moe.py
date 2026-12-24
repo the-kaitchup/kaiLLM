@@ -499,7 +499,10 @@ class ITQExpertStage:
         if w8 is None and self.E > 4 and (env_echunk is not None or (self.E * self.m * self.n > (200 << 20) and (low_vram or small_l2))):
             if env_echunk is not None:
                 e_chunk = int(env_echunk)
-            elif blackwell.is_ampere(dev) and total_mem > int(7.5 * (1024 ** 3)):
+            elif (
+                (blackwell.is_ampere(dev) and total_mem > int(7.5 * (1024 ** 3)))
+                or (blackwell.is_ada(dev) and total_mem > int(9.0 * (1024 ** 3)))
+            ):
                 if total_mem >= 20 * (1024 ** 3):
                     # RTX 3090 (24 GB, 6 MiB L2): 340 MiB workspace gives ec=64 (gate_up, 2 chunks) and
                     # ec=128 (down, 1 chunk) in the exact same 324 MiB buffer (+8.2% over ec=32).

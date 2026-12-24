@@ -178,6 +178,7 @@ class HardwareProfile:
     matched_gpu_profile: str
     exact_gpu_match: bool
     unified_memory: bool = False
+    backend: str = "cuda"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -910,38 +911,62 @@ def detect_hardware(
     if arch == "amd64":
         arch = "x86_64"
 
+    backend = "cuda"
+    non_cuda_unified = False
     if gpu_override is not None:
         gpu_name = str(gpu_override.get("name") or "Simulated GPU")
         capability = str(gpu_override.get("compute_capability") or "8.6")
         total_mib = gpu_override.get("total_memory_MiB")
         free_mib = gpu_override.get("free_memory_MiB", total_mib)
         gpu_count = int(gpu_override.get("gpu_count", 1) or 1)
+        backend = str(
+            gpu_override.get("backend")
+            or ("vulkan" if capability == "vulkan" else ("cpu" if capability == "cpu" else "cuda"))
+        ).lower()
+        non_cuda_unified = bool(gpu_override.get("unified_memory", backend in ("vulkan", "cpu")))
     else:
-        completed = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=compute_cap,memory.total,memory.free,name",
-                "--format=csv,noheader,nounits",
-                "-i",
-                device,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-        if not lines:
-            raise RuntimeError("nvidia-smi returned no CUDA devices")
-        rows = [tuple(part.strip() for part in line.split(",", 3)) for line in lines]
-        capability = rows[0][0]
-        total_mib = None if any("N/A" in r[1] for r in rows) else min(int(r[1]) for r in rows)
-        free_mib = None if any("N/A" in r[2] for r in rows) else min(int(r[2]) for r in rows)
-        gpu_name = rows[0][3] if len(rows) == 1 else f"{len(rows)}x {rows[0][3]}"
-        gpu_count = len(rows)
+        try:
+            completed = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=compute_cap,memory.total,memory.free,name",
+                    "--format=csv,noheader,nounits",
+                    "-i",
+                    device,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            lines = [line for line in completed.stdout.splitlines() if line.strip()]
+            if not lines:
+                raise RuntimeError("nvidia-smi returned no CUDA devices")
+            rows = [tuple(part.strip() for part in line.split(",", 3)) for line in lines]
+            capability = rows[0][0]
+            total_mib = None if any("N/A" in r[1] for r in rows) else min(int(r[1]) for r in rows)
+            free_mib = None if any("N/A" in r[2] for r in rows) else min(int(r[2]) for r in rows)
+            gpu_name = rows[0][3] if len(rows) == 1 else f"{len(rows)}x {rows[0][3]}"
+            gpu_count = len(rows)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            from .vulkan_backend import detect_non_cuda_gpu
 
-    unified = capability == "12.1" or total_mib is None
-    matched_name, exact_match = match_gpu_profile(gpu_name, capability, total_mib)
+            nc = detect_non_cuda_gpu()
+            gpu_name = str(nc.get("name") or "CPU")
+            backend = str(nc.get("backend") or "cpu").lower()
+            capability = str(nc.get("compute_capability") or backend)
+            total_mib = nc.get("total_memory_MiB")
+            free_mib = nc.get("free_memory_MiB", total_mib)
+            gpu_count = 1
+            non_cuda_unified = bool(nc.get("unified_memory", True))
+
+    if backend in ("vulkan", "cpu"):
+        unified = non_cuda_unified
+        matched_name = f"{gpu_name} ({backend.upper()})"
+        exact_match = False
+    else:
+        unified = capability == "12.1" or total_mib is None
+        matched_name, exact_match = match_gpu_profile(gpu_name, capability, total_mib)
     host_ram = available_host_ram_gib()
 
     target_dir = Path(models_dir) if models_dir else models_root()
@@ -966,6 +991,7 @@ def detect_hardware(
         matched_gpu_profile=matched_name,
         exact_gpu_match=exact_match,
         unified_memory=unified,
+        backend=backend,
     )
 
 
@@ -998,6 +1024,129 @@ def evaluate_checkpoint_fit(
     """Evaluate exact VRAM fit, highest context <= 262k, KV mode, and auto Consensus N."""
     desired_ctx = min(int(max_context_cap), int(entry.native_context_len))
     warnings: list[str] = []
+
+    if hw.backend in ("vulkan", "cpu"):
+        from .vulkan_backend import VULKAN_UNSUPPORTED_ARCHS
+
+        if (
+            entry.tier == "chimachima"
+            or entry.is_directory
+            or entry.companion_ple is not None
+            or (entry.architecture or "").lower() in VULKAN_UNSUPPORTED_ARCHS
+        ):
+            return FitEvaluation(
+                entry=entry,
+                fits=False,
+                reason="Requires NVIDIA CUDA GPU (use a standard Dondon/Unsloth GGUF on Vulkan/CPU)",
+                target_context=0,
+                kv_mode="auto",
+                kv_bytes=0,
+                vram_budget_bytes=0,
+                vram_used_bytes=0,
+                vram_utilization=0.0,
+                est_kv_tokens=0,
+                auto_consensus_n=1,
+                use_dflash=False,
+                use_dspark=False,
+                uses_cpu_offload=False,
+            )
+
+        base_bpt = float(
+            entry.kv_bytes_per_token_bf16
+            if entry.kv_bytes_per_token_bf16 and entry.kv_bytes_per_token_bf16 > 0
+            else _ARCH_KV_BPT_BF16.get(entry.architecture, 32_768)
+        )
+        # Vulkan/CPU uses q8_0 KV cache (represented as "fp8" in kaiLLM CLI -> `-ctk q8_0 -ctv q8_0`).
+        eff_bpt = base_bpt * 0.55
+        fixed_kv = 256 * _MIB
+        gpu_total_b = int((hw.total_vram_mib or 0) * _MIB)
+        gpu_budget_b = int(gpu_total_b * (0.85 if hw.unified_memory else 0.88)) if hw.backend == "vulkan" else 0
+        ram_total_gib = hw.host_ram_gib if hw.host_ram_gib is not None else (gpu_total_b / _GIB if gpu_total_b else 16.0)
+        ram_budget_b = int(ram_total_gib * _GIB * 0.82)
+        weights_padded = int(entry.vram_weight_bytes * 1.06)
+        overhead = 512 * _MIB
+
+        full_gpu_avail_kv = max(0, _align_down(gpu_budget_b - weights_padded - overhead, 64 * _MIB))
+        min_4k_kv = _align_up(int(4096 * eff_bpt) + fixed_kv, 64 * _MIB)
+        uses_offload = False
+
+        if hw.backend == "vulkan" and full_gpu_avail_kv >= min_4k_kv:
+            avail_kv = full_gpu_avail_kv
+            budget_used_ref = max(gpu_budget_b, 1)
+        else:
+            # Hybrid Vulkan + CPU RAM offload (or CPU-only).
+            pool_budget_b = max(gpu_budget_b, ram_budget_b)
+            # For Qwen4 with bundled Engram table, ensure total disk/active RAM fits comfortably.
+            total_active_w = weights_padded + int(entry.host_engram_bytes * 0.35)
+            hybrid_avail_kv = max(0, _align_down(pool_budget_b - total_active_w - overhead, 64 * _MIB))
+            if hybrid_avail_kv < min_4k_kv:
+                return FitEvaluation(
+                    entry=entry,
+                    fits=False,
+                    reason=(
+                        f"Weights ({entry.vram_weight_bytes / _GIB:.1f} GiB) exceed available "
+                        f"{hw.backend.upper()}/RAM budget ({pool_budget_b / _GIB:.1f} GiB)"
+                    ),
+                    target_context=0,
+                    kv_mode="q8_0",
+                    kv_bytes=0,
+                    vram_budget_bytes=pool_budget_b,
+                    vram_used_bytes=total_active_w + overhead,
+                    vram_utilization=1.0,
+                    est_kv_tokens=0,
+                    auto_consensus_n=1,
+                    use_dflash=False,
+                    use_dspark=False,
+                    uses_cpu_offload=True,
+                )
+            uses_offload = True
+            avail_kv = hybrid_avail_kv
+            budget_used_ref = max(pool_budget_b, 1)
+            if hw.backend == "vulkan":
+                warnings.append(
+                    f"Exceeds Vulkan iGPU pool ({gpu_total_b / _GIB:.1f} GiB); spills overflow layers/experts "
+                    f"to CPU RAM ({ram_total_gib:.1f} GiB available) — slower than full-GPU."
+                )
+            else:
+                warnings.append("Running on CPU (no Vulkan/CUDA GPU detected).")
+
+        laptop_ctx_cap = min(desired_ctx, 131_072)
+        chosen_ctx = max(
+            (c for c in _CONTEXT_LADDER if c <= laptop_ctx_cap and _align_up(int(c * eff_bpt) + fixed_kv, 64 * _MIB) <= avail_kv),
+            default=4096,
+        )
+        kv_alloc = min(avail_kv, _align_up(int(chosen_ctx * eff_bpt) + fixed_kv, 64 * _MIB))
+        est_tok = max(chosen_ctx, int(max(0, kv_alloc - fixed_kv) / max(eff_bpt, 1.0)))
+        if entry.host_engram_bytes > 0 and hw.unified_memory and ram_total_gib > 0:
+            engram_gib = entry.host_engram_bytes / float(_GIB)
+            if (entry.vram_weight_bytes / float(_GIB)) + engram_gib > ram_total_gib * 0.90:
+                warnings.append(
+                    f"Bundled Engram table ({engram_gib:.1f} GiB) streams lazily from OS page cache/SSD."
+                )
+        if hw.disk_free_gib is not None and entry.disk_bytes > 0:
+            disk_need_gib = entry.disk_bytes / float(_GIB)
+            if disk_need_gib > hw.disk_free_gib * 0.95:
+                warnings.append(
+                    f"Model requires ~{disk_need_gib:.1f} GiB disk space (only {hw.disk_free_gib:.1f} GiB free)."
+                )
+        vram_used = weights_padded + overhead + kv_alloc
+        return FitEvaluation(
+            entry=entry,
+            fits=True,
+            reason=None,
+            target_context=chosen_ctx,
+            kv_mode="q8_0",
+            kv_bytes=kv_alloc,
+            vram_budget_bytes=budget_used_ref,
+            vram_used_bytes=vram_used,
+            vram_utilization=round(min(1.0, vram_used / budget_used_ref), 4),
+            est_kv_tokens=est_tok,
+            auto_consensus_n=1,
+            use_dflash=False,
+            use_dspark=False,
+            uses_cpu_offload=uses_offload,
+            warnings=tuple(warnings),
+        )
 
     if hw.compute_capability not in entry.supported_capabilities:
         return FitEvaluation(
@@ -1432,6 +1581,10 @@ def find_checkpoint_by_id(checkpoint_id: str) -> CheckpointEntry | None:
 
 def gpu_match_badge(entry: CheckpointEntry, hw: HardwareProfile) -> str:
     """Human-readable label indicating whether the checkpoint is optimized for this GPU or nearest."""
+    if hw.backend == "vulkan":
+        return f"Vulkan GPU ({hw.gpu_name})"
+    if hw.backend == "cpu":
+        return "CPU mode (llama.cpp)"
     if hw.matched_gpu_profile in entry.optimized_gpus:
         if hw.exact_gpu_match:
             return f"Optimized for {hw.matched_gpu_profile}"

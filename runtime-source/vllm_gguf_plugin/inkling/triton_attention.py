@@ -221,6 +221,7 @@ def _prefill_paged_exp2_kernel(
     scale_log2, window, E, first_kv_head,
     BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
@@ -272,6 +273,9 @@ def _prefill_paged_exp2_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :])
         v = tl.load(base[:, None] + D + offs_d[None, :])
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -294,6 +298,9 @@ def _prefill_paged_exp2_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -327,6 +334,7 @@ def _decode_exp2_split_kernel(
     scale_log2, window, E,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
@@ -367,6 +375,9 @@ def _decode_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -434,6 +445,7 @@ def _verify_fused_exp2_split_kernel(
     scale_log2, window, E,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
@@ -482,6 +494,9 @@ def _verify_fused_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -548,6 +563,7 @@ def _quest_update_pages_kernel(
     CACHE, BT, SEQ, QSL, KMIN, KMAX,
     stride_cb, stride_ch, stride_cn, stride_bt, stride_mb, stride_mh,
     HKV: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
 ):
     p_off = tl.program_id(0)
     rk = tl.program_id(1)
@@ -571,8 +587,13 @@ def _quest_update_pages_kernel(
     offs_d = tl.arange(0, D)
     n_mask = offs_n < n_valid
     base = CACHE + blk * stride_cb + kvh * stride_ch + offs_n[:, None] * stride_cn + offs_d[None, :]
-    k_lo = tl.load(base, mask=n_mask[:, None], other=1.0e4).to(tl.float32)
-    k_hi = tl.load(base, mask=n_mask[:, None], other=-1.0e4).to(tl.float32)
+    if FP8_SOFT:
+        k_raw = _e4m3_soft(tl.load(base, mask=n_mask[:, None], other=0))
+        k_lo = tl.where(n_mask[:, None], k_raw, 1.0e4)
+        k_hi = tl.where(n_mask[:, None], k_raw, -1.0e4)
+    else:
+        k_lo = tl.load(base, mask=n_mask[:, None], other=1.0e4).to(tl.float32)
+        k_hi = tl.load(base, mask=n_mask[:, None], other=-1.0e4).to(tl.float32)
     kmin = tl.min(k_lo, axis=0).to(KMIN.dtype.element_ty)
     kmax = tl.max(k_hi, axis=0).to(KMAX.dtype.element_ty)
     dst = blk * stride_mb + kvh * stride_mh + offs_d
@@ -656,6 +677,7 @@ def _decode_quest_exp2_split_kernel(
     scale_log2, E, BUDGET,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
@@ -699,6 +721,9 @@ def _decode_quest_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (offs_n % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -812,6 +837,7 @@ def _verify_quest_exp2_split_kernel(
     scale_log2, E, BUDGET,
     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     S: tl.constexpr, WIDTH: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     req = tl.program_id(0)
@@ -861,6 +887,9 @@ def _verify_quest_exp2_split_kernel(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (offs_n % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :], mask=k_ok[:, None], other=0.0)
         v = tl.load(base[:, None] + D + offs_d[None, :], mask=k_ok[:, None], other=0.0)
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale_log2
         else:
@@ -1019,6 +1048,7 @@ def _rel_attn_fast_prefill(
     scale2, log2e, window, E, first_kv_head,
     BIAS_HEADS: tl.constexpr, G: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    FP8_SOFT: tl.constexpr = False,
     NO_TC: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
@@ -1072,6 +1102,9 @@ def _rel_attn_fast_prefill(
         base = CACHE + blk * stride_cb + kvh * stride_ch + (kpos % PAGE) * stride_cn
         k = tl.load(base[:, None] + offs_d[None, :])
         v = tl.load(base[:, None] + D + offs_d[None, :])
+        if FP8_SOFT:
+            k = _e4m3_soft(k)
+            v = _e4m3_soft(v)
         if NO_TC:
             s = tl.dot(q, tl.trans(k.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32) * scale2
         else:
@@ -1430,7 +1463,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
             cache, bt, md.seq_lens, md.query_start_loc, quest_kmin, quest_kmax,
             cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
             quest_kmin.stride(0), quest_kmin.stride(1),
-            HKV=Hkv, D=D, PAGE=16, num_warps=4)
+            HKV=Hkv, D=D, PAGE=16, FP8_SOFT=soft, num_warps=4)
 
     tmb_level = blackwell.trust_me_bro_level()
     default_q_budget = "64" if tmb_level >= 3 else ("112" if tmb_level >= 2 else "256")
@@ -1514,7 +1547,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=64,
-                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                    FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
                 _decode_exp2_reduce[(requests, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, num_warps=4)
@@ -1533,7 +1566,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, BLOCK_M=max(16, triton.next_power_of_2(G)), BLOCK_N=bn,
-                NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
             _decode_exp2_reduce[(requests, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, num_warps=4)
@@ -1569,7 +1602,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     sel_pages.stride(0), sel_pages.stride(1),
                     float(scale) * LOG2E, int(extent), budget,
                     H=H, G=G, D=D, PAGE=16, S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=64,
-                    NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
+                    FP8_SOFT=soft, NO_TC=no_tc, num_warps=4, num_stages=1 if no_tc else 2)
                 _verify_fused_exp2_reduce[(requests * width, H)](
                     ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                     H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1600,7 +1633,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                 cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0),
                 float(scale) * LOG2E, win_i, int(extent),
                 H=H, G=G, D=D, PAGE=cache.shape[2], S=S, WIDTH=width, BLOCK_M=bm_v, BLOCK_N=bn_v,
-                NO_TC=no_tc, num_warps=nw_v, num_stages=1 if no_tc else 2)
+                FP8_SOFT=soft, NO_TC=no_tc, num_warps=nw_v, num_stages=1 if no_tc else 2)
             _verify_fused_exp2_reduce[(requests * width, H)](
                 ml, acc, sink_c, md.query_start_loc, out, sink_c.stride(0), out.stride(0), out.stride(1),
                 H=H, D=D, S=S, WIDTH=width, num_warps=4)
@@ -1676,7 +1709,7 @@ def rel_attention_triton(q, rel, sink, bias, positions, cache, md, scale: float,
                     cache.stride(0), cache.stride(1), cache.stride(2), bt.stride(0), out.stride(0), out.stride(1),
                     float(scale) * LOG2E, win_i, int(extent), first,
                     BIAS_HEADS=count * G, G=G, D=D, PAGE=cache.shape[2], BLOCK_M=pf_bm, BLOCK_N=pf_bn,
-                    NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
+                    FP8_SOFT=soft, NO_TC=no_tc, num_warps=pf_nw, num_stages=pf_stages)
             del P
         return out
     if block_m != BLOCK_M and not serial_attention:

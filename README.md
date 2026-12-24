@@ -616,5 +616,8 @@ Thanks to the [vLLM](https://github.com/vllm-project/vllm),
 & procedural codebooks), [QTIP](https://github.com/Cornell-RelaxML/qtip) (Tseng
 et al., 2024 — trellis quantization & Hadamard incoherence processing),
 [`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp) (MIT —
-EXL3-KFC mixed-`K` & `exl3_ngram_trellis` `ng2`–`ng8` specification), PyTorch,
+EXL3-KFC mixed-`K` & `exl3_ngram_trellis` `ng2`–`ng8` specification),
+[Strata](https://github.com/Cintu07/strata) (Apache-2.0 — memory-hierarchy MoE
+expert caching, frequency-gated TinyLFU admission & LRU-K eviction inspiration
+for kaiLLM's per-layer adaptive hot-expert VRAM cache), PyTorch,
 Humming, and model-author communities.

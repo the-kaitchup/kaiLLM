@@ -139,6 +139,45 @@ def available_host_ram_gib(
     return round(min(candidates), 2) if candidates else None
 
 
+def total_host_ram_gib(
+    *,
+    proc_meminfo: Path = Path("/proc/meminfo"),
+) -> float | None:
+    """Return total physical host RAM in GiB (Windows GlobalMemoryStatusEx, Linux /proc/meminfo)."""
+    gib = float(2**30)
+    if IS_WINDOWS:
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullTotalPhys / gib, 2)
+        except (AttributeError, OSError):
+            return None
+        return None
+    try:
+        for line in proc_meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return round((int(parts[1]) * 1024) / gib, 2)
+    except OSError:
+        pass
+    return None
+
+
 def enable_windows_ansi() -> bool:
     """Enable VT100 ANSI escape processing on Windows 10/11 consoles (no-op on POSIX)."""
     if not IS_WINDOWS:

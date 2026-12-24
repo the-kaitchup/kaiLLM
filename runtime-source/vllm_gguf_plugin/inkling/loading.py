@@ -73,6 +73,8 @@ def load_inkling_weights(model, weights) -> set[str]:
                         "itq-moe experts (and compensators) were not read; serve the .gguf path itself "
                         "or owner/repository:file.gguf") from e
                 raise
+    if getattr(plan, "adaptive_manager", None) is not None:
+        plan.adaptive_manager.attach_to_model(model)
     return loaded
 
 

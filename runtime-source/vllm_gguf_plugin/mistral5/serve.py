@@ -387,6 +387,25 @@ class M5LinearMethod(LinearMethodBase):
         layer.m5_pad_rows = max(0, layer.m5_rows - r)
         layer.m5_meta = meta
         layer.m5_src = []
+        # Incrementally evict dead OS page-cache pages for GGUF linear tensors whose rows have
+        # finished copying to VRAM so 32 GB hosts avoid boot-time swap spikes during load.
+        plan = getattr(M5Loader, "OFFLOAD_PLAN", None)
+        refcounts = getattr(M5Loader, "LINEAR_REFCOUNTS", None)
+        if plan is not None and plan.active and isinstance(refcounts, dict):
+            done_gnames: list[str] = []
+            for _, _, gname, _, _ in src:
+                rem = refcounts.get(gname, 0) - 1
+                if rem <= 0:
+                    refcounts.pop(gname, None)
+                    done_gnames.append(gname)
+                else:
+                    refcounts[gname] = rem
+            if done_gnames:
+                from .offload import evict_gguf_tensor_pagecache
+
+                ev = evict_gguf_tensor_pagecache(view, done_gnames)
+                if ev > 0:
+                    M5Loader.INCREMENTAL_EVICTED_BYTES = getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0) + ev
 
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         pad_rows = int(getattr(layer, "m5_pad_rows", 0))
@@ -642,6 +661,8 @@ class M5Loader(BaseModelLoader):
     VIEW = None
     CLAMP = None
     OFFLOAD_PLAN = None
+    LINEAR_REFCOUNTS: dict[str, int] = {}
+    INCREMENTAL_EVICTED_BYTES: int = 0
 
     def create_model(self, *args, **kwargs):
         _patch_fused_ar_wide_residual()
@@ -656,8 +677,12 @@ class M5Loader(BaseModelLoader):
             from .offload import evict_dead_gguf_pagecache
 
             evicted = evict_dead_gguf_pagecache(M5Loader.VIEW, plan)
-            if evicted > 0:
-                STATS["evicted_dead_pagecache_mib"] = round(evicted / (1024 * 1024), 1)
+            total_ev = max(evicted, getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0))
+            if total_ev > 0:
+                STATS["evicted_dead_pagecache_mib"] = round(total_ev / (1024 * 1024), 1)
+                STATS["incremental_evicted_pagecache_mib"] = round(
+                    getattr(M5Loader, "INCREMENTAL_EVICTED_BYTES", 0) / (1024 * 1024), 1
+                )
         return model
 
     def download_model(self, model_config) -> None:
@@ -680,6 +705,8 @@ class M5Loader(BaseModelLoader):
         M5Loader.VIEW = view
         M5Loader.CLAMP = float(cfg.activation_tanh_clamp_scale)
         M5Loader.OFFLOAD_PLAN = None
+        M5Loader.LINEAR_REFCOUNTS = {}
+        M5Loader.INCREMENTAL_EVICTED_BYTES = 0
         bf16 = _decode_bf16()
         sub = blocks_of_sublayers(cfg.hybrid_layer_pattern)
         stacked = model._packed_weights_mapper().orig_to_new_stacked
@@ -757,6 +784,7 @@ class M5Loader(BaseModelLoader):
                         adopted.append(path)
                     off, local_n, src_g0, src_g1 = _plan_linear_shard(mod, shard, g, n)
                     mod.m5_src.append((off, off + local_n, gname, src_g0, src_g1))
+                    M5Loader.LINEAR_REFCOUNTS[gname] = M5Loader.LINEAR_REFCOUNTS.get(gname, 0) + 1
                     g += n
                 placed["linear"] += 1
                 continue
@@ -779,8 +807,11 @@ class M5Loader(BaseModelLoader):
             _count("router", router.nbytes)
             setattr(mods[parent], leaf, router)
         _host_embedding(model, view)
-        from .offload import plan_m5_offload
+        from .offload import evict_gguf_tensor_pagecache, plan_m5_offload
 
+        emb_ev = evict_gguf_tensor_pagecache(view, ("token_embd.weight",))
+        if emb_ev > 0:
+            M5Loader.INCREMENTAL_EVICTED_BYTES += emb_ev
         M5Loader.OFFLOAD_PLAN = plan_m5_offload(model, view, device=device, decode_bf16=bf16)
         if M5Loader.OFFLOAD_PLAN.active:
             STATS["expert_offload"] = M5Loader.OFFLOAD_PLAN.summary

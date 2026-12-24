@@ -170,6 +170,9 @@ class GGUFModelLoader(BaseModelLoader):
             if generic_offload_plan is not None and generic_offload_plan.active:
                 maybe_evict_file_cache(adapter.load_spec.weights_source)
             process_weights_after_loading(model, model_config, target_device)
+            from .cpu_offload import attach_generic_gguf_adaptive_caches
+
+            attach_generic_gguf_adaptive_caches(model, target_device)
         from .quantization.shared_body_prefill_cache import prepare_model
 
         prepare_model(model, vllm_config=vllm_config)

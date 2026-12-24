@@ -1249,6 +1249,12 @@ def parser():
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--served-model-name", default="kaillm")
     serve.add_argument("--device", help="Comma-separated CUDA device IDs or UUIDs")
+    serve.add_argument(
+        "--backend",
+        choices=("auto", "cuda", "vulkan", "cpu"),
+        default="auto",
+        help="Inference backend: auto (CUDA if NVIDIA GPU present, else non-CUDA Vulkan/CPU via llama-server)",
+    )
     serve.add_argument("--cuda-home", help="CUDA toolkit directory. The isolated toolkit is used by default.")
     serve.add_argument("--pipeline-parallel-size", type=int, default=1,
                        help="Number of GPUs to use for successive model layers")
@@ -1325,6 +1331,45 @@ def prepare_serve(args, forwarded):
     selected = [value.strip() for value in device.split(",") if value.strip()]
     if len(set(selected)) < world_size:
         raise ValueError("Select at least one distinct CUDA device per parallel worker")
+    req_backend = (getattr(args, "backend", None) or os.environ.get("KAILLM_BACKEND") or "auto").strip().lower()
+    if req_backend in ("vulkan", "cpu") or (
+        req_backend == "auto" and not args.compute_capability
+    ):
+        from .vulkan_backend import (
+            build_vulkan_serve_command,
+            detect_non_cuda_gpu,
+            ensure_llama_server,
+            find_llama_server,
+            has_nvidia_cuda,
+        )
+
+        use_non_cuda = req_backend in ("vulkan", "cpu") or not has_nvidia_cuda()
+        if use_non_cuda:
+            model = resolve_model(args.model, filename=args.filename, revision=args.revision, dry_run=args.dry_run)
+            target_bk = "cpu" if req_backend == "cpu" else "vulkan"
+            if args.dry_run:
+                llama_exe, _ = find_llama_server()
+                if llama_exe is None:
+                    llama_exe = Path("llama-server.exe" if IS_WINDOWS else "llama-server")
+                gpu_nc = detect_non_cuda_gpu(llama_server=llama_exe if llama_exe.is_file() else None)
+                if req_backend == "cpu":
+                    gpu_nc["backend"] = "cpu"
+                    gpu_nc["compute_capability"] = "cpu"
+            else:
+                llama_exe, active_bk = ensure_llama_server(backend=target_bk)
+                gpu_nc = detect_non_cuda_gpu(llama_server=llama_exe)
+                if req_backend == "cpu" or active_bk == "cpu":
+                    gpu_nc["backend"] = "cpu"
+                    gpu_nc["compute_capability"] = "cpu"
+            return build_vulkan_serve_command(
+                args,
+                forwarded,
+                model=model,
+                llama_server=llama_exe,
+                gpu=gpu_nc,
+                ple=getattr(args, "ple", None),
+            )
+
     gpu = None if args.compute_capability else query_gpu(device)
     capability = args.compute_capability or gpu["compute_capability"]
     if capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "10.3", "12.0", "12.1"):
@@ -1864,18 +1909,29 @@ def main(argv=None):
                 status["checkout_source"] = source
             try:
                 status["GPU"] = query_gpu(args.device)
+                status["backend"] = "cuda"
             except (OSError, subprocess.SubprocessError, ValueError) as error:
-                status["GPU_error"] = str(error)
-            if "GPU" in status:
+                from .vulkan_backend import detect_non_cuda_gpu, find_llama_server
+
+                llama_exe, llama_bk = find_llama_server()
+                nc_gpu = detect_non_cuda_gpu(llama_server=llama_exe)
+                status["GPU"] = nc_gpu
+                status["backend"] = nc_gpu.get("backend", llama_bk)
+                status["llama_server"] = str(llama_exe) if llama_exe is not None else None
+                status["llama_server_present"] = bool(llama_exe is not None and llama_exe.is_file())
+                status["CUDA_note"] = str(error)
+            if status.get("backend") == "cuda" and "GPU" in status:
                 from .gguf_extension import status as extension_status
 
                 extension = extension_status(status["GPU"]["compute_capability"])
                 if extension is not None:
                     status["GGUF_CUDA_extension"] = extension
-            compiler = check_host_compiler(os.environ)
-            if compiler is not None:
-                status["CUDA_host_compiler"] = compiler
+                compiler = check_host_compiler(os.environ)
+                if compiler is not None:
+                    status["CUDA_host_compiler"] = compiler
             print(json.dumps(status, indent=2))
+            if status.get("backend") in ("vulkan", "cpu"):
+                return 0 if status.get("llama_server_present") else 1
             return 0 if status["runtime_payload_present"] and "GPU" in status else 1
         if args.command == "autotune":
             from . import autotune
@@ -1897,6 +1953,10 @@ def main(argv=None):
         command, environment = prepare_serve(args, forwarded)
         if getattr(args, "dry_run", False) or os.environ.get("KAILLM_NO_AUTO_ADJUST", "").strip() == "1":
             return exec_or_run(command, environment)
+        if environment.get("KAILLM_ACTIVE_BACKEND") in ("vulkan", "cpu"):
+            from .vulkan_backend import serve_vulkan_with_auto_adjust
+
+            return serve_vulkan_with_auto_adjust(command, environment)
         return _serve_with_auto_adjust(command, environment)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
         arguments.exit(2, "kaillm: " + str(error) + "\n")

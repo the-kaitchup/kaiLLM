@@ -967,11 +967,15 @@ def _apply_cpu_offloaded_exl3_moe(
     safe_w = torch.where(valid_mask, topk_weights, topk_weights.new_zeros(()))
     safe_ids = topk_ids.clamp(0, max(num_experts - 1, 0))
 
-    unique_e, inv = torch.unique(safe_ids.reshape(-1), sorted=True, return_inverse=True)
+    unique_e, inv, counts_e = torch.unique(
+        safe_ids.reshape(-1), sorted=True, return_inverse=True, return_counts=True
+    )
     inv_2d = inv.reshape_as(safe_ids).to(safe_ids.dtype)
     unique_cpu = unique_e.to(device="cpu", dtype=torch.long).tolist()
+    counts_cpu = counts_e.to(device="cpu", dtype=torch.long).tolist()
     u = len(unique_cpu)
     chunk_e = max(1, int(os.environ.get("KAILLM_EXL3_OFFLOAD_EXPERT_CHUNK", "32")))
+    cache = getattr(layer, "_kaillm_adaptive_cache", None)
 
     def _stage_list(src_list, ids_subset: list[int]):
         t_list = [src_list[e].trellis.to(dev, non_blocking=True) for e in ids_subset]
@@ -984,11 +988,31 @@ def _apply_cpu_offloaded_exl3_moe(
         cb = torch.tensor([src_list[e].codebook for e in ids_subset], dtype=torch.int32, device=dev)
         return (t_list, su_list, sv_list), ptrs_t, ptrs_su, ptrs_sv, kh2, cb
 
-    def _run_chunk(x_sub: torch.Tensor, w_sub: torch.Tensor, ids_sub: torch.Tensor, e_subset: list[int]) -> torch.Tensor:
+    def _run_chunk(
+        x_sub: torch.Tensor,
+        w_sub: torch.Tensor,
+        ids_sub: torch.Tensor,
+        e_subset: list[int],
+        c_subset: list[int] | None = None,
+    ) -> torch.Tensor:
         if uniform_shapes and not layer.exl3_has_offset:
-            _keep_g, g_tp, g_sup, g_svp, g_kh2, g_cb = _stage_list(layer.exl3_gates, e_subset)
-            _keep_u, u_tp, u_sup, u_svp, u_kh2, u_cb = _stage_list(layer.exl3_ups, e_subset)
-            _keep_d, d_tp, d_sup, d_svp, d_kh2, d_cb = _stage_list(layer.exl3_downs, e_subset)
+            if cache is not None:
+                _keep_tr, (g_tp, g_sup, g_svp, g_kh2, g_cb), (u_tp, u_sup, u_svp, u_kh2, u_cb), (d_tp, d_sup, d_svp, d_kh2, d_cb) = (
+                    cache.fetch_stage_ptrs(
+                        e_subset,
+                        layer.exl3_gates,
+                        layer.exl3_ups,
+                        layer.exl3_downs,
+                        dev,
+                        counts=c_subset,
+                        is_prefill=(x_sub.shape[0] > 16),
+                    )
+                )
+                _keep_g = _keep_u = _keep_d = _keep_tr
+            else:
+                _keep_g, g_tp, g_sup, g_svp, g_kh2, g_cb = _stage_list(layer.exl3_gates, e_subset)
+                _keep_u, u_tp, u_sup, u_svp, u_kh2, u_cb = _stage_list(layer.exl3_ups, e_subset)
+                _keep_d, d_tp, d_sup, d_svp, d_kh2, d_cb = _stage_list(layer.exl3_downs, e_subset)
             if x_sub.shape[0] <= 16 and not apply_router_weight_on_input:
                 out_c = exl3_moe_decode_fused(
                     x_sub,
@@ -1049,7 +1073,7 @@ def _apply_cpu_offloaded_exl3_moe(
         return out_c
 
     if u <= chunk_e:
-        return _run_chunk(x, safe_w, inv_2d, unique_cpu)
+        return _run_chunk(x, safe_w, inv_2d, unique_cpu, counts_cpu)
 
     acc = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=dev)
     zeros_w = torch.zeros_like(safe_w)
@@ -1062,7 +1086,7 @@ def _apply_cpu_offloaded_exl3_moe(
             continue
         w_sub = torch.where(in_chunk[tok_mask], safe_w[tok_mask], zeros_w[tok_mask])
         id_sub = torch.where(in_chunk[tok_mask], inv_2d[tok_mask] - c0, zeros_id[tok_mask])
-        y_sub = _run_chunk(x[tok_mask], w_sub, id_sub, unique_cpu[c0:c1])
+        y_sub = _run_chunk(x[tok_mask], w_sub, id_sub, unique_cpu[c0:c1], counts_cpu[c0:c1])
         acc[tok_mask] += y_sub.float()
     return acc.to(x.dtype)
 

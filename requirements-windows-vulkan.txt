@@ -1,0 +1,19 @@
+# Lightweight native Windows x86_64 dependencies for kaiLLM Vulkan / CPU mode
+# (Intel Arc / Lunar Lake / AMD Radeon / CPU-only laptops without NVIDIA CUDA).
+#
+# No 3 GB CUDA PyTorch, no triton-windows, no MSVC Build Tools, and no CUDA Toolkit required.
+# Inference runs natively via the official prebuilt llama.cpp Windows Vulkan/CPU binary
+# managed automatically by `kaillm.vulkan_backend`.
+fastapi>=0.115.0
+hf-xet>=1.1.0
+httpx>=0.28.1
+huggingface-hub>=1.0.0
+numpy>=2.1.0
+packaging>=24.2
+psutil>=7.0.0
+pydantic>=2.11.0
+requests>=2.32.3
+rich>=13.9.4
+setuptools>=78,<81
+uvicorn>=0.34.0
+wheel>=0.45.0

@@ -15,12 +15,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
-from ._platform import IS_WINDOWS
+from ._platform import IS_WINDOWS, find_nvcc
 
 MISTRAL5_FORK_REPO = "https://github.com/mistral/Mistral5-NemoChonk-Preview.git"
 MISTRAL5_PRECOMPILED_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
@@ -204,6 +206,291 @@ def _gguf_serve_dir_key(gguf_path: Path) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _find_mistral5_cuda_home(python_exe: Path) -> Path | None:
+    """Locate a CUDA toolkit (`nvcc`) usable by the Mistral 5 venv (venv wheels first, then env/system).
+
+    Checking the venv's own `nvidia/cu13` / `nvidia/cuda_nvcc` wheels BEFORE `$CUDA_HOME` or
+    `/usr/local/cuda` guarantees the `nvcc` major/minor version matches the venv's PyTorch build
+    (e.g. `torch==2.14.0+cu130` running inside a CUDA 12.8 container).
+    """
+    nvcc_exe = "nvcc.exe" if IS_WINDOWS else "nvcc"
+
+    # 1. Prefer the venv's own matching nvidia/cu13 or nvidia/cuda_nvcc wheels first!
+    # Do NOT call `.resolve()` on `python_exe`: uv venvs symlink bin/python to the base CPython!
+    venv_root = Path(os.path.abspath(str(python_exe))).parent.parent
+    lib_dir = venv_root / ("Lib/site-packages" if IS_WINDOWS else "lib")
+    site_candidates: list[Path] = []
+    if IS_WINDOWS:
+        site_candidates.append(lib_dir)
+    elif lib_dir.is_dir():
+        site_candidates.extend(sorted(lib_dir.glob("python*/site-packages")))
+    for sp in site_candidates:
+        for rel in ("nvidia/cu13", "nvidia/cuda_nvcc"):
+            cand = sp / rel
+            if (cand / "bin" / nvcc_exe).is_file():
+                return cand.resolve()
+
+    # 2. Fallback to configured CUDA_HOME / system nvcc
+    env_home = os.environ.get("CUDA_HOME") or (os.environ.get("CUDA_PATH") if IS_WINDOWS else None)
+    if env_home and (Path(env_home) / "bin" / nvcc_exe).is_file():
+        return Path(env_home).resolve()
+
+    found = find_nvcc()
+    if found:
+        return Path(found).resolve().parents[1]
+    for sys_home in (Path("/usr/local/cuda"),):
+        if (sys_home / "bin" / nvcc_exe).is_file():
+            return sys_home.resolve()
+    return None
+
+
+def _probe_mistral5_c_gguf(python_exe: Path, plugin_rt_dir: Path) -> bool:
+    """Return True if `vllm_gguf_plugin._C_gguf` imports cleanly in `python_exe` with required ops."""
+    from . import gguf_extension as ge
+
+    probe_code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import torch; import vllm_gguf_plugin._C_gguf; "
+        "ns = torch.ops._C_gguf; "
+        "ok = all(hasattr(ns, op) for op in sys.argv[2:]); "
+        "sys.exit(0 if ok else 2)"
+    )
+    try:
+        res = subprocess.run(
+            [str(python_exe), "-c", probe_code, str(plugin_rt_dir), *ge.REQUIRED_OPS],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_mistral5_c_gguf(
+    python_exe: Path,
+    payload_root: Path,
+    plugin_rt_dir: Path,
+    *,
+    device: str = "0",
+) -> bool:
+    """Verify or auto-build `vllm_gguf_plugin._C_gguf` for the Mistral 5 venv on Turing/Ampere/Ada GPUs.
+
+    On compute capabilities 7.5/8.0/8.6/8.9, `_C_gguf` provides native dp4a linear & MoE kernels
+    (avoiding ~+68 ms/tok Triton fallbacks). Skips cleanly on Blackwell/Hopper (where native
+    kernels are used) and never fails server launch if nvcc or a host C++ compiler is unavailable.
+    """
+    if IS_WINDOWS or os.environ.get("KAILLM_SKIP_C_GGUF_BUILD", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+
+    from . import gguf_extension as ge
+
+    dev_idx = str(device).split(",")[0].strip() or "0"
+    capability = ge.gpu_capability(dev_idx)
+    if not ge.wanted(capability, payload_root):
+        return False
+
+    plugin_dir = payload_root / "vllm_gguf_plugin"
+    csrc_dir = plugin_dir / "csrc"
+    if not csrc_dir.is_dir():
+        return False
+
+    src_hash = ge.csrc_sha256(payload_root)
+    ext_path = plugin_dir / ge.EXTENSION
+    stamp_path = plugin_rt_dir / "_C_gguf.mistral5.json"
+
+    # Fast path (< 2 ms): stamp matches current GPU arch, csrc hash, and venv Python.
+    if ext_path.is_file() and stamp_path.is_file():
+        try:
+            st = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if (
+                st.get("capability") == capability
+                and st.get("csrc_sha256") == src_hash
+                and st.get("python") == str(python_exe.resolve())
+                and st.get("extension_sha256") == ge.file_sha256(ext_path)
+            ):
+                return True
+        except (OSError, ValueError):
+            pass
+
+    # Next: if `_C_gguf` already exists and imports cleanly in the Mistral 5 venv (e.g. built by
+    # install.sh for the same compute capability), record stamp and skip rebuild!
+    if ext_path.is_file() and ge.up_to_date(capability, payload_root) and _probe_mistral5_c_gguf(python_exe, plugin_rt_dir):
+        try:
+            stamp_path.write_text(
+                json.dumps(
+                    {
+                        "capability": capability,
+                        "csrc_sha256": src_hash,
+                        "python": str(python_exe.resolve()),
+                        "extension_sha256": ge.file_sha256(ext_path),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        return True
+
+    cuda_home = _find_mistral5_cuda_home(python_exe)
+    if cuda_home is None:
+        print(
+            f"kaiLLM: warning — `_C_gguf` missing for sm_{capability.replace('.', '')} and nvcc not found; "
+            "Mistral 5 GGUF linears will use slower Triton fallbacks.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+    print(
+        f"kaiLLM: building native GGUF CUDA extension (`_C_gguf`) for sm_{capability.replace('.', '')} "
+        f"in Mistral 5 runtime (one-time)...",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        from .cuda_host_compiler import check_host_compiler
+
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        compiler = check_host_compiler(env, cuda_home=str(cuda_home))
+        if compiler is not None:
+            if compiler["status"] in ("needs_compatible_gcc", "needs_msvc"):
+                raise RuntimeError(compiler["message"])
+            env.update(compiler["environment"])
+
+        nvcc = cuda_home / "bin" / "nvcc"
+        env.update(
+            {
+                "CUDA_HOME": str(cuda_home),
+                "PATH": os.pathsep.join(
+                    (str(cuda_home / "bin"), str(python_exe.parent), env.get("PATH", os.defpath))
+                ),
+                "TORCH_CUDA_ARCH_LIST": capability,
+                "MAX_JOBS": env.get("MAX_JOBS") or str(max(1, min(4, os.cpu_count() or 1))),
+            }
+        )
+        cuda_lib_dirs = [d for d in (cuda_home / "lib", cuda_home / "lib64") if d.is_dir()]
+        if cuda_lib_dirs:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                filter(None, (*(str(d) for d in cuda_lib_dirs), env.get("LD_LIBRARY_PATH")))
+            )
+
+        # Select glibc-compatible CUDA headers if needed (e.g. glibc 2.43 + CUDA 13.0)
+        try:
+            selection = ge.load_cuda_toolchain(payload_root).select_cuda_headers(str(nvcc), str(cuda_home))
+            if selection["identity"]["strategy"] != "stock":
+                inc = selection["include_directory"]
+                env["NVCC_PREPEND_FLAGS"] = " ".join(
+                    filter(None, (env.get("NVCC_PREPEND_FLAGS", ""), "-I" + shlex.quote(inc)))
+                )
+        except Exception:
+            pass
+
+        # Probe target Python's build flags against host C++ compiler
+        cxx = env.get("CXX") or "c++"
+        flags_out = subprocess.run(
+            [
+                str(python_exe),
+                "-c",
+                "import json, shlex, sysconfig; "
+                "vs = sysconfig.get_config_vars(); "
+                "toks = [t for k in ('CFLAGS','CCSHARED','LDSHARED','LDCXXSHARED','LDFLAGS') "
+                "if isinstance(vs.get(k), str) for t in shlex.split(vs[k]) if t.startswith('-')]; "
+                "print(json.dumps(list(dict.fromkeys(toks))))",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        try:
+            py_flags = json.loads(flags_out.stdout) if flags_out.returncode == 0 else []
+        except ValueError:
+            py_flags = []
+        drop = ge.rejected_flags(cxx, py_flags, env)
+
+        build_parent = _mistral5_cache_root()
+        build_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="m5-c-gguf-", dir=build_parent) as tmp_str:
+            work = Path(tmp_str)
+            # If cuda_home has `libcudart.so.13` (or `.12`) without unversioned `libcudart.so`,
+            # create a temporary symlink shim dir and expose it via LIBRARY_PATH + LDFLAGS!
+            has_unversioned = any((d / "libcudart.so").exists() for d in cuda_lib_dirs)
+            if not has_unversioned:
+                for d in cuda_lib_dirs:
+                    versioned = sorted(d.glob("libcudart.so.*"))
+                    if versioned:
+                        shim_dir = work / "libshim"
+                        shim_dir.mkdir(exist_ok=True)
+                        os.symlink(str(versioned[0].resolve()), str(shim_dir / "libcudart.so"))
+                        env["LIBRARY_PATH"] = os.pathsep.join(
+                            filter(None, (str(shim_dir), str(d), env.get("LIBRARY_PATH")))
+                        )
+                        env["LDFLAGS"] = " ".join(filter(None, (f"-L{shim_dir}", f"-L{d}", env.get("LDFLAGS", ""))))
+                        break
+
+            shutil.copytree(csrc_dir, work / "vllm_gguf_plugin/csrc")
+            (work / "setup.py").write_text(
+                ge.SETUP.format(drop=json.dumps(drop), sources=list(ge.SOURCES)),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [str(python_exe), "-I", "setup.py", "build_ext", "--inplace"],
+                cwd=work,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=1800,
+            )
+            built = work / "vllm_gguf_plugin" / ge.EXTENSION
+            if res.returncode != 0 or not built.is_file():
+                tail = "\n".join(res.stdout.splitlines()[-12:])
+                raise RuntimeError(f"build_ext exited {res.returncode}:\n{tail}")
+
+            staged = plugin_dir / (ge.EXTENSION + ".tmp")
+            shutil.copyfile(built, staged)
+            staged.chmod(0o755)
+            staged.replace(ext_path)
+
+        if not _probe_mistral5_c_gguf(python_exe, plugin_rt_dir):
+            ext_path.unlink(missing_ok=True)
+            raise RuntimeError("built extension failed import/op verification")
+
+        stamp_path.write_text(
+            json.dumps(
+                {
+                    "capability": capability,
+                    "csrc_sha256": src_hash,
+                    "python": str(python_exe.resolve()),
+                    "extension_sha256": ge.file_sha256(ext_path),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        print(
+            f"kaiLLM: installed native `_C_gguf` ({ext_path.name}) for sm_{capability.replace('.', '')}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(
+            f"kaiLLM: warning — auto-building `_C_gguf` for Mistral 5 failed ({exc}); "
+            "continuing with Triton linear fallbacks.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+
 def ensure_mistral5_serve_dir(
     gguf_path: Path,
     python_exe: Path,
@@ -262,6 +549,7 @@ def prepare_mistral5_serve(
     else:
         python_exe = ensure_mistral5_venv()
         plugin_rt_dir = wire_mistral5_plugin_dir(payload_root)
+        ensure_mistral5_c_gguf(python_exe, payload_root, plugin_rt_dir, device=device)
 
     serve_dir = ensure_mistral5_serve_dir(gguf_path, python_exe, plugin_rt_dir, dry_run=dry_run)
 

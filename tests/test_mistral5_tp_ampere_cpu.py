@@ -1158,9 +1158,9 @@ class TestAmpereDSAIndexerFallback:
 
     @pytest.mark.parametrize(
         "cap",
-        [Capability(8, 9), Capability(9, 0), Capability(10, 0), Capability(10, 3), Capability(12, 0), Capability(12, 1)],
+        [Capability(9, 0), Capability(10, 0), Capability(10, 3), Capability(12, 0), Capability(12, 1)],
     )
-    def test_hopper_ada_blackwell_completely_untouched(self, cap):
+    def test_hopper_blackwell_completely_untouched(self, cap):
         modules, _ = _build_ampere_fork_stubs(cap)
         rp_name = "vllm_gguf_plugin.mistral5.runtime_patches"
         nvidia = "vllm.models.mistral.mistral_large5.nvidia"
@@ -1182,6 +1182,7 @@ class TestAmpereDSAIndexerFallback:
                 rp = importlib.import_module(rp_name)
                 applied = rp.install(force=True)
                 assert rp.is_ampere_or_pre_fp8() is False
+                assert rp.is_pre_hopper_indexer() is False
                 assert "ampere_dsa_indexer" not in applied
                 assert (
                     idx_mod.indexer_cache_row,
@@ -1197,6 +1198,22 @@ class TestAmpereDSAIndexerFallback:
                 cfg = SimpleNamespace(index_head_dim=128, dsa_fp8_indexer=True)
                 assert idx_mod.indexer_cache_row(cfg) == (132, torch.uint8)
                 assert mla_mod.has_deep_gemm() is True
+            finally:
+                sys.modules.pop(rp_name, None)
+
+    def test_ada_sm89_uses_non_deepgemm_indexer_while_keeping_fp8_kv(self):
+        modules, _ = _build_ampere_fork_stubs(Capability(8, 9))
+        rp_name = "vllm_gguf_plugin.mistral5.runtime_patches"
+        mla_mod = modules["vllm.v1.attention.backends.mla.indexer"]
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop(rp_name, None)
+            try:
+                rp = importlib.import_module(rp_name)
+                applied = rp.install(force=True)
+                assert rp.is_ampere_or_pre_fp8() is False
+                assert rp.is_pre_hopper_indexer() is True
+                assert "ampere_dsa_indexer" in applied
+                assert mla_mod.has_deep_gemm() is False
             finally:
                 sys.modules.pop(rp_name, None)
 

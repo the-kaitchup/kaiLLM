@@ -126,18 +126,45 @@ class ThreadPool {
       int hw = static_cast<int>(std::thread::hardware_concurrency());
       n = hw > 0 ? hw : 4;
 #ifndef _WIN32
-      // Respect Linux cgroup v2 CPU quota so worker threads never trigger CFS throttling!
-      if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
-        char qbuf[64] = {0};
-        long long period = 0;
-        if (std::fscanf(f, "%63s %lld", qbuf, &period) == 2 && qbuf[0] != 'm' && period > 0) {
-          long long quota = std::atoll(qbuf);
+      // Respect Linux cgroup v2 (`cpu.max`) AND cgroup v1 (`cpu.cfs_quota_us` / `cpu.cfs_period_us`)
+      // CPU quotas so persistent spin-wait worker threads never trigger CFS throttling!
+      auto apply_cgroup_quota = [&](long long quota, long long period) {
+        if (quota > 0 && period > 0) {
           int q_cpus = static_cast<int>(quota / period);
           // Leave 1 CPU of cgroup headroom for EngineCore + CUDA driver callbacks to prevent CFS throttling
           if (q_cpus >= 4) q_cpus -= 1;
           if (q_cpus >= 1 && n > q_cpus) n = q_cpus;
         }
+      };
+      bool got_cgroup = false;
+      if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char qbuf[64] = {0};
+        long long period = 0;
+        if (std::fscanf(f, "%63s %lld", qbuf, &period) == 2 && qbuf[0] != 'm' && period > 0) {
+          apply_cgroup_quota(std::atoll(qbuf), period);
+          got_cgroup = true;
+        }
         std::fclose(f);
+      }
+      if (!got_cgroup) {
+        const char* v1_dirs[2] = {"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"};
+        for (int di = 0; di < 2 && !got_cgroup; ++di) {
+          char qpath[128], ppath[128];
+          std::snprintf(qpath, sizeof(qpath), "%s/cpu.cfs_quota_us", v1_dirs[di]);
+          std::snprintf(ppath, sizeof(ppath), "%s/cpu.cfs_period_us", v1_dirs[di]);
+          FILE* fq = std::fopen(qpath, "r");
+          FILE* fp = std::fopen(ppath, "r");
+          if (fq && fp) {
+            long long quota = -1, period = -1;
+            if (std::fscanf(fq, "%lld", &quota) == 1 && std::fscanf(fp, "%lld", &period) == 1 &&
+                quota > 0 && period > 0) {
+              apply_cgroup_quota(quota, period);
+              got_cgroup = true;
+            }
+          }
+          if (fq) std::fclose(fq);
+          if (fp) std::fclose(fp);
+        }
       }
 #endif
     }

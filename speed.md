@@ -4,7 +4,7 @@ Prefill and decode are aggregate tokens/s across the batch. Historical compariso
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [4 × RTX PRO 6000](#gpu-pro-6000-4) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 4060](#gpu-4060-1) · [1 × RTX 4060 Ti](#gpu-4060-ti-1) · [1 × RTX 4070 SUPER](#gpu-4070s-1) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [4 × RTX PRO 6000](#gpu-pro-6000-4) · [1 × DGX Spark](#gpu-dgx-spark-1)
 
 Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
 
@@ -187,6 +187,17 @@ The RTX 3060 runs use 512- and 2,048-token prompts from held-out text for prefil
 
 The 76,000-token cell and the Chimachima rows were measured on the same code before it reached main.
 
+#### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, `>= 128k` FP8 KV, December 24)
+
+100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 3060 (`sm_86`, 12,288 MiB GDDR6) with `--kv-cache-dtype fp8 --max-model-len 131072` using Ampere `FP8_SOFT` software E4M3 dequantization in Triton attention (`inkling/triton_attention.py`), `--no-enable-prefix-caching`, `--max-num-batched-tokens 2048`, and 256-token outputs (Prose / Coding, aggregate tok/s; `MATH` sanity exact `17*23=391` on both modes).
+
+| Mode | Placement & FP8 KV Capacity | 2k B1 pf / dec (P / C) | 8k B1 pf (P / C) | 8k B1 Greedy / Sampled (P / C) | 8k B4 / B8¹ (P / C) | 32k B1 pf / dec (P / C) | 128k (125k) B1 pf / dec (P / C) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact FP8 KV** | 100% GPU · `196,915` KV (`1.50×`) | 916.7 / 914.6<br>**62.4 / 63.2** | 868.3 / 868.4 | g: **61.3 / 61.8**<br>s: **60.8 / 61.4** | B4: **118.3 / 124.1**<br>B8: **143.5 / 153.3** | 722.5 / 727.9<br>**56.3 / 56.6** | 461.6 / 461.2<br>**43.4 / 43.6** | 11,151 MiB |
+| **Lossless `--dspark K=5`** | 100% GPU · `143,656` KV (`1.10×`) | 909.7 / 898.2<br>**60.4 / 102.0** | 558.0 / 861.4 | g: **69.7 / 93.0**<br>s: **39.3 / 80.7** | B4: **132.5 / 191.0** | 718.9 / 724.8<br>**42.8 / 100.8** | 451.6 / 459.4<br>**38.2 / 38.2** | 11,609 MiB |
+
+¹ Concurrent `8k` waves (`(tot_ctok - B) / (wall_s - max_ttft_s)`). Exact mode also completed `8k B=16` concurrently with zero OOMs inside `196,915` FP8 KV tokens.
+
 <a id="gpu-3080-1"></a>
 
 ## 1 × RTX 3080
@@ -223,6 +234,14 @@ Strictly **exact decoding only** (no `--trust-me-bro`) with an **exact BF16 KV c
 | kaiPTQ `Q2_K_XS` + `--dspark K=5` | 96.6% VRAM (`10,535` KV) | 1,386–1,701 | 23.5 (`1.67`) / 30.8 (`2.22`) | — | 47.3 (`3.40`) / 78.8 (`5.51`) | — | 9,773 MiB |
 
 **Exactness & quality (16,376 pos/domain `8×2k` exact PPL vs `KAILLM_INKLING_BLACKWELL_FAST=0`):** `kaiPTQ Q2_K_XXS` Prose `+0.030%` (`7.34060 → 7.34282`) / Coding `+0.094%` (`2.06316 → 2.06510`); `Dondon Q2_K_XXS` Prose `-0.020%` (`7.82441 → 7.82281`) / Coding `-0.030%` (`2.10172 → 2.10110`). At 57k context, `kaiPTQ Q2_K_XXS` achieved `2/3` code needle recall, `0/8` loops (`uniq4_ratio = 0.842–1.000`, `max16_rep <= 2`), and `2/2` greedy Python AST.
+
+#### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, `>= 128k` FP8 KV, December 24)
+
+100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 10 GB RTX 3080 (`sm_86`, 10,240 MiB GDDR6X) with `KAILLM_HOST_EMBEDDING=1`, `--kv-cache-dtype fp8 --max-model-len 131072` (Ampere `FP8_SOFT` Triton attention), `--no-enable-prefix-caching`, `--max-num-batched-tokens 2048`, and 256-token outputs (Prose / Coding, aggregate tok/s; `MATH` sanity exact `17*23=391`). `--dspark K=5` at `>= 131k` FP8 KV exceeds 10 GB prefill headroom (`9,909 / 10,240 MiB`).
+
+| Mode | Placement & FP8 KV Capacity | 2k B1 pf / dec (P / C) | 8k B1 pf (P / C) | 8k B1 Greedy / Sampled (P / C) | 8k B4 / B8 (P / C) | 32k B1 pf / dec (P / C) | 128k (125k) B1 pf / dec (P / C) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact FP8 KV** | 100% GPU + host emb · `169,562` KV (`1.29×`) | 1,954.9 / 1,955.0<br>**98.4 / 99.0** | 1,851.6 / 1,854.9 | g: **96.3 / 96.6**<br>s: **95.1 / 95.8** | B4: **210.7 / 217.5**<br>B8: **277.9 / 289.0** | 1,554.8 / 1,570.2<br>**90.5 / 90.9** | 1,023.9 / 1,023.7<br>**75.6 / 75.4** | 9,837 MiB |
 
 <a id="gpu-3090-1"></a>
 
@@ -477,6 +496,56 @@ Measured on a single 24 GB RTX 3090 (`sm_86`) serving [unsloth/Qwen4-35B-A3B-GGU
 ## 4 × RTX 3090
 
 No full-length benchmark results.
+
+<a id="gpu-4060-1"></a>
+
+## 1 × RTX 4060
+
+<a id="gpu-4060-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, `>= 128k` FP8 KV + Adaptive Expert Cache, December 24)
+
+8 GB RTX 4060 (`sm_89`, 8,188 MiB GDDR6) serving `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) with `--kv-cache-dtype fp8 --max-model-len 131072` (`169,704` FP8 KV tokens = `1.29×` concurrency at 128k), `--no-enable-prefix-caching`, `--max-num-batched-tokens 1024`, pinned host `embed_tokens` (`883.4 MiB` freed), and automatic Looped-First + per-layer adaptive hot-expert VRAM caching (`12` full-VRAM layers + `12` adaptive-cached layers averaging `14.0 + 2.0` shadow slots/layer, `37.3/48 = 77.7%` layer visits in VRAM, `43.8%` adaptive cache hit rate across `2,368` steps; `MATH` sanity exact `17*23=391`).
+
+| Mode | Placement & FP8 KV Capacity | 2k B1 pf / dec (P / C) | 8k B1 pf (P / C) | 8k B1 Greedy / Sampled (P / C) | 8k B4 / B8 (P / C) | 32k B1 pf / dec (P / C) | 128k (125k) B1 pf / dec (P / C) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact FP8 KV (adaptive cache)** | 12 full + 12 adaptive (`77.7%` VRAM) · `169,704` KV (`1.29×`) | 606.0 / 607.0<br>**8.69 / 8.80** | 579.4 / 598.6 | g: **7.57 / 9.92**<br>s: **8.23 / 8.77** | B4: **10.5 / 14.1**<br>B8: **12.5 / 17.0** | 553.1 / 559.0<br>**7.74 / 8.44** | 416.6 / 408.6<br>**7.45 / 7.23** | 7,788 MiB |
+
+<a id="gpu-4060-ti-1"></a>
+
+## 1 × RTX 4060 Ti (16 GB)
+
+#### Generalized per-layer adaptive hot-expert VRAM cache on 16 GB consumer GPU (December 24)
+
+16 GB RTX 4060 Ti (`sm_89`, 15.6 GiB usable VRAM) validating kaiLLM's generalized per-layer adaptive hot-expert VRAM cache (TinyLFU admission + LRU-K eviction, inspired by [Strata](https://github.com/Cintu07/strata)) vs static layer offload across **Mistral 5 Nano Preview 95B-A7B (`chimachima-29.5GB`, `220k–225k` FP8 KV)** and **Qwen3-30B-A3B (`Q4_K_M`, `17.3 GiB`, `26k–28k` KV, `GenericGGUFExpertCacheLayer`)**. Both verify exact math (`17*23=391`).
+
+| Model & Checkpoint | Mode | VRAM Cache Hit Rate | B1 Short (tok/s) | B1 Long Prefill / Decode | B4 Aggregate (tok/s) | B1 Code Refactor (tok/s) |
+|---|---|---:|---:|---:|---:|---:|
+| **NemoChonk Nano 95B-A7B** (`chimachima-29.5GB`) | Static offload (`KAILLM_ADAPTIVE_EXPERT_CACHE=0`) | — | 12.65 | 372.9 / 12.75 | 16.23 | 12.61 |
+| **NemoChonk Nano 95B-A7B** (`chimachima-29.5GB`) | **Adaptive hot-expert cache (`auto`, default)** | **73.3%** | **21.12** (`+67.0%`) | 330.2 / **20.43** (`+60.2%`) | **28.73** (`+77.0%`) | **23.35** (`+85.2%`) |
+| **Qwen3-30B-A3B** (`Q4_K_M`, `17.3 GiB`) | Static offload (`32/48` VRAM + `16/48` CPU) | — | **9.74** | **949.2** / **10.99** | 22.09 | — |
+| **Qwen3-30B-A3B** (`Q4_K_M`, `17.3 GiB`) | **Adaptive hot-expert cache (`48×86/128` slots)** | **69.5%** | 8.49 | 436.2 / 8.96 | **32.81** (`+48.5%`) | — |
+
+<a id="gpu-4070s-1"></a>
+
+## 1 × RTX 4070 SUPER
+
+<a id="gpu-4070s-1-model-inkling"></a>
+
+### Inkling 2 Mini
+
+#### [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (`Q1_0_S`, `>= 128k` FP8 KV, December 24)
+
+100% GPU-resident `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (`5.93 GB`) on a 12 GB RTX 4070 SUPER (`sm_89`, 12,282 MiB GDDR6X) with `--kv-cache-dtype fp8 --max-model-len 131072`, Ada 12 GB 85 MiB chunked prefill workspace (`inkling/itq_moe.py`, lifting 8k prefill `2.40×` from `851 → 2,038 tok/s`), `--no-enable-prefix-caching`, `--max-num-batched-tokens 2048`, and 256-token outputs (Prose / Coding, aggregate tok/s; `MATH` sanity exact `17*23=391` on both modes).
+
+| Mode | Placement & FP8 KV Capacity | 2k B1 pf / dec (P / C) | 8k B1 pf (P / C) | 8k B1 Greedy / Sampled (P / C) | 8k B4 / B8¹ (P / C) | 32k B1 pf / dec (P / C) | 128k (125k) B1 pf / dec (P / C) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact FP8 KV** | 100% GPU · `196,915` KV (`1.50×`) | 1,969.0 / 1,813.0<br>**100.2 / 101.1** | 2,037.5 / 2,029.4 | g: **97.6 / 98.6**<br>s: **97.0 / 98.0** | B4: **219.4 / 224.7**<br>B8: **293.1 / 303.1** | 1,723.4 / 1,745.5<br>**89.8 / 90.2** | 1,195.3 / 1,192.6<br>**70.6 / 70.3** | 11,333 MiB |
+| **Lossless `--dspark K=5`** | 100% GPU · `143,656` KV (`1.10×`) | 1,911.5 / 1,896.3<br>**125.8 / 192.4** | 1,994.8 / 2,001.0² | g: **140.8 / 192.0**<br>s: **81.3 / 159.8** | B4: **244.6 / 345.8** | 1,719.4 / 1,739.4<br>**122.0 / 193.1** | 1,150.9 / 1,189.6<br>**91.8 / 83.4** | 11,809 MiB |
+
+¹ Concurrent `8k` waves (`(tot_ctok - B) / (wall_s - max_ttft_s)`). Exact mode also completed `8k B=16` concurrently with zero OOMs inside `196,915` FP8 KV tokens. ² Warm `8k` sampled prefill (`2001.7 tok/s` greedy code).
 
 <a id="gpu-5070-ti-1"></a>
 
@@ -1886,6 +1955,7 @@ See configuration limits under each checkpoint and GPU.
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q4_K_XL) | ordinary | `Inkling-2-Mini-UD-Q4_K_XL.gguf` |
 | Inkling 2 Mini | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1) (UD-Q8_K_XL) | ordinary | `Inkling-2-Mini-UD-Q8_K_XL.gguf` |
 | Inkling 2 Mini | [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/0bdc580634ceac4c4d921f452777bf44228de9af) (IQ4_NL) | ordinary | `Inkling-2-Mini-IQ4_NL.gguf` |
+| Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ) (Q1_0_S) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q1_0_S.gguf` (5.93 GB) |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_XXS) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XXS.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/73d6fcab60517d8ec4d678640e2ee4c2f5f632a5) (Q2_K_S) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_S.gguf` |
 | Inkling 2 Mini | [kaitchup/Inkling-2-Mini-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Inkling-2-Mini-chimachima-kaiPTQ/tree/1b27e927c15a6cde7f717926a25b2ce831d08fc1) (Q2_K_XS) | kaiPTQ | `Inkling-2-Mini-chimachima-kaiPTQ-Q2_K_XS.gguf` |

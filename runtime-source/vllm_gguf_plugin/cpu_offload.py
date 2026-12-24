@@ -59,6 +59,8 @@ class OffloadPlan:
     fits_in_pool: bool
     kind: str = "MoE"
     warning: str | None = None
+    adaptive_cache_budget_bytes: int = 0
+    adaptive_cache_slots: dict[int, int] | None = None
 
 
 def cpu_offload_env_mode() -> str:
@@ -480,16 +482,83 @@ def plan_generic_gguf_cpu_offload(
     if not plan.active:
         return plan
 
-    pin_experts = os.environ.get("KAILLM_CPU_OFFLOAD_PIN", "0").strip().lower() in ("1", "true", "yes")
-    for idx in plan.offloaded_layer_ids:
-        routed = routed_by_layer.get(idx)
-        if routed is None:
+    # Check if Strata-inspired Adaptive Per-Layer Hot-Expert VRAM Cache should distribute
+    # the expert VRAM budget across ALL MoE layers instead of pinning only a few full layers.
+    from .adaptive_expert_cache import plan_generic_adaptive_slots
+
+    kv_reserve = default_kv_reserve_bytes(int(total_bytes))
+    exp_vram_budget = 0 if offload_all else max(0, int(free_bytes) - eff_non_exp - kv_reserve)
+    layer_E: dict[int, int] = {}
+    for idx, routed in routed_by_layer.items():
+        if idx not in local_layer_exp:
             continue
-        for pname in ("w13_qweight", "w2_qweight", "w3_qweight"):
-            param = getattr(routed, pname, None)
-            if param is not None:
-                param._kaillm_cpu_offload = True
-                param._kaillm_cpu_pin = pin_experts
+        w13 = getattr(routed, "w13_qweight", None)
+        tshape = getattr(w13, "tensor_shape", None) if w13 is not None else None
+        if tshape and len(tshape) >= 1 and int(tshape[0]) > 0:
+            layer_E[idx] = int(tshape[0])
+        else:
+            e_attr = getattr(routed, "local_num_experts", None) or getattr(routed, "global_num_experts", None)
+            if e_attr and int(e_attr) > 0:
+                layer_E[idx] = int(e_attr)
+
+    adaptive_slots = (
+        plan_generic_adaptive_slots(local_layer_exp, layer_E, exp_vram_budget)
+        if (not offload_all and exp_vram_budget > 0 and len(layer_E) == len(local_layer_exp))
+        else None
+    )
+
+    pin_experts = os.environ.get("KAILLM_CPU_OFFLOAD_PIN", "0").strip().lower() in ("1", "true", "yes")
+    if adaptive_slots:
+        all_ids = tuple(sorted(local_layer_exp.keys()))
+        total_off_b = sum(int(local_layer_exp[i]) for i in all_ids)
+        for idx in all_ids:
+            routed = routed_by_layer.get(idx)
+            if routed is None:
+                continue
+            for pname in ("w13_qweight", "w2_qweight", "w3_qweight"):
+                param = getattr(routed, pname, None)
+                if param is not None:
+                    param._kaillm_cpu_offload = True
+                    param._kaillm_cpu_pin = pin_experts
+            routed._kaillm_adaptive_cache_slots = int(adaptive_slots[idx])
+            routed._kaillm_adaptive_cache_layer_id = int(idx)
+        model._kaillm_adaptive_cache_budget_bytes = int(exp_vram_budget)
+        model._kaillm_adaptive_kv_reserve_bytes = int(kv_reserve)
+        avg_slots = sum(adaptive_slots.values()) / max(len(adaptive_slots), 1)
+        avg_E = sum(layer_E.values()) / max(len(layer_E), 1)
+        plan = OffloadPlan(
+            active=True,
+            offloaded_layer_ids=all_ids,
+            resident_layer_ids=(),
+            offloaded_bytes=total_off_b,
+            resident_bytes=0,
+            non_layer_bytes=plan.non_layer_bytes,
+            free_vram_bytes=plan.free_vram_bytes,
+            total_vram_bytes=plan.total_vram_bytes,
+            usable_host_ram_bytes=plan.usable_host_ram_bytes,
+            total_pool_bytes=plan.total_pool_bytes,
+            fits_in_pool=(plan.usable_host_ram_bytes <= 0) or (total_off_b <= plan.usable_host_ram_bytes),
+            kind=plan.kind,
+            warning=(
+                f"kaiLLM: model weights ({(plan.non_layer_bytes + total_off_b) / _GIB:.1f} GiB) exceed GPU VRAM "
+                f"({plan.free_vram_bytes / _GIB:.1f} GiB free / {plan.total_vram_bytes / _GIB:.1f} GiB total); "
+                f"enabling adaptive per-layer hot-expert VRAM cache (~{avg_slots:.0f}/{avg_E:.0f} slots/layer across "
+                f"{len(all_ids)} {plan.kind} layers, {exp_vram_budget / _GIB:.1f} GiB VRAM budget + "
+                f"{total_off_b / _GIB:.1f} GiB host RAM)."
+            ),
+            adaptive_cache_budget_bytes=int(exp_vram_budget),
+            adaptive_cache_slots=adaptive_slots,
+        )
+    else:
+        for idx in plan.offloaded_layer_ids:
+            routed = routed_by_layer.get(idx)
+            if routed is None:
+                continue
+            for pname in ("w13_qweight", "w2_qweight", "w3_qweight"):
+                param = getattr(routed, pname, None)
+                if param is not None:
+                    param._kaillm_cpu_offload = True
+                    param._kaillm_cpu_pin = pin_experts
 
     downgrade_cudagraph_mode_for_cpu_offload(vllm_config, "GGUF MoE CPU-RAM expert offload active")
     _emit_offload_warning(plan.warning)
@@ -515,8 +584,10 @@ def plan_generic_exl3_cpu_offload(
 
     tp_size = _tp_world_size()
     moe_layer_bytes: dict[int, int] = {}
+    moe_layer_experts: dict[int, set[int]] = {}
     dense_layer_bytes: dict[int, int] = {}
     other_bytes = 0
+    _exl3_exp_re = re.compile(r"\.experts\.(\d+)\.")
 
     model_cfg = getattr(vllm_config, "model_config", None) if vllm_config is not None else None
     mm_cfg = getattr(model_cfg, "multimodal_config", None) if model_cfg is not None else None
@@ -543,6 +614,9 @@ def plan_generic_exl3_cpu_offload(
         idx = int(m.group(1))
         if ".experts." in prefix or ".block_sparse_moe.experts." in prefix:
             moe_layer_bytes[idx] = moe_layer_bytes.get(idx, 0) + nbytes
+            em = _exl3_exp_re.search(prefix)
+            if em is not None:
+                moe_layer_experts.setdefault(idx, set()).add(int(em.group(1)))
         else:
             dense_layer_bytes[idx] = dense_layer_bytes.get(idx, 0) + nbytes
 
@@ -575,6 +649,44 @@ def plan_generic_exl3_cpu_offload(
             kind="EXL3 MoE expert",
         )
         if plan.active:
+            from .adaptive_expert_cache import plan_generic_adaptive_slots
+
+            kv_reserve = default_kv_reserve_bytes(int(total_bytes))
+            exp_vram_budget = 0 if offload_all else max(0, int(free_bytes) - non_moe - kv_reserve)
+            layer_E = {k: len(v) for k, v in moe_layer_experts.items() if len(v) > 0}
+            adaptive_slots = (
+                plan_generic_adaptive_slots(scaled_moe, layer_E, exp_vram_budget)
+                if (not offload_all and exp_vram_budget > 0 and len(layer_E) == len(scaled_moe))
+                else None
+            )
+            if adaptive_slots:
+                all_ids = tuple(sorted(scaled_moe.keys()))
+                total_off_b = sum(int(scaled_moe[i]) for i in all_ids)
+                avg_slots = sum(adaptive_slots.values()) / max(len(adaptive_slots), 1)
+                avg_E = sum(layer_E.values()) / max(len(layer_E), 1)
+                plan = OffloadPlan(
+                    active=True,
+                    offloaded_layer_ids=all_ids,
+                    resident_layer_ids=(),
+                    offloaded_bytes=total_off_b,
+                    resident_bytes=0,
+                    non_layer_bytes=plan.non_layer_bytes,
+                    free_vram_bytes=plan.free_vram_bytes,
+                    total_vram_bytes=plan.total_vram_bytes,
+                    usable_host_ram_bytes=plan.usable_host_ram_bytes,
+                    total_pool_bytes=plan.total_pool_bytes,
+                    fits_in_pool=(plan.usable_host_ram_bytes <= 0) or (total_off_b <= plan.usable_host_ram_bytes),
+                    kind=plan.kind,
+                    warning=(
+                        f"kaiLLM: model weights ({(plan.non_layer_bytes + total_off_b) / _GIB:.1f} GiB) exceed GPU VRAM "
+                        f"({plan.free_vram_bytes / _GIB:.1f} GiB free / {plan.total_vram_bytes / _GIB:.1f} GiB total); "
+                        f"enabling adaptive per-layer hot-expert VRAM cache (~{avg_slots:.0f}/{avg_E:.0f} slots/layer across "
+                        f"{len(all_ids)} {plan.kind} layers, {exp_vram_budget / _GIB:.1f} GiB VRAM budget + "
+                        f"{total_off_b / _GIB:.1f} GiB host RAM)."
+                    ),
+                    adaptive_cache_budget_bytes=int(exp_vram_budget),
+                    adaptive_cache_slots=adaptive_slots,
+                )
             downgrade_cudagraph_mode_for_cpu_offload(vllm_config, "EXL3 MoE CPU-RAM expert offload active")
             _emit_offload_warning(plan.warning)
         return plan, "moe"
@@ -597,3 +709,184 @@ def plan_generic_exl3_cpu_offload(
         return plan, "dense"
 
     return None, "none"
+
+
+def attach_generic_gguf_adaptive_caches(
+    model: torch.nn.Module,
+    device: torch.device | str,
+) -> int:
+    """Allocate pre-sized per-layer hot-expert VRAM caches for offloaded generic GGUF MoE layers.
+
+    Runs right after `model.load_weights(...)` and BEFORE vLLM KV cache profiling so vLLM sees
+    exact steady-state VRAM usage and never over-allocates KV cache.
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return 0
+
+    candidates: list[tuple[int, torch.nn.Module, int]] = []
+    for mod in model.modules():
+        slots = int(getattr(mod, "_kaillm_adaptive_cache_slots", 0) or 0)
+        if slots <= 0:
+            continue
+        w13 = getattr(mod, "w13_qweight", None)
+        w2 = getattr(mod, "w2_qweight", None)
+        if w13 is None or w2 is None or w13.is_cuda or w2.is_cuda:
+            continue
+        lid = int(getattr(mod, "_kaillm_adaptive_cache_layer_id", len(candidates)))
+        candidates.append((lid, mod, slots))
+    if not candidates:
+        return 0
+
+    from .adaptive_expert_cache import GenericGGUFExpertCacheLayer, plan_generic_adaptive_slots
+
+    torch.cuda.empty_cache()
+    free_now, total_vram = torch.cuda.mem_get_info(dev)
+    kv_reserve = int(getattr(model, "_kaillm_adaptive_kv_reserve_bytes", 0) or default_kv_reserve_bytes(total_vram))
+    planned_budget = int(getattr(model, "_kaillm_adaptive_cache_budget_bytes", 0) or 0)
+    live_budget = max(0, int(free_now) - kv_reserve)
+    eff_budget = min(planned_budget, live_budget) if planned_budget > 0 else live_budget
+
+    layer_bytes: dict[int, int] = {}
+    layer_E: dict[int, int] = {}
+    mod_by_lid: dict[int, torch.nn.Module] = {}
+    for lid, mod, _ in candidates:
+        w13 = mod.w13_qweight
+        w2 = mod.w2_qweight
+        w3 = getattr(mod, "w3_qweight", None)
+        nb = w13.numel() * w13.element_size() + w2.numel() * w2.element_size()
+        if w3 is not None:
+            nb += w3.numel() * w3.element_size()
+        layer_bytes[lid] = int(nb)
+        layer_E[lid] = int(w13.shape[0])
+        mod_by_lid[lid] = mod
+
+    final_slots = plan_generic_adaptive_slots(layer_bytes, layer_E, eff_budget)
+    if not final_slots:
+        return 0
+
+    attached = 0
+    total_vram_used = 0
+    for lid in sorted(final_slots.keys()):
+        mod = mod_by_lid[lid]
+        n_slots = min(int(final_slots[lid]), int(getattr(mod, "_kaillm_adaptive_cache_slots", final_slots[lid])))
+        if n_slots < 4:
+            continue
+        w3 = getattr(mod, "w3_qweight", None)
+        cache = GenericGGUFExpertCacheLayer(
+            lid,
+            mod.w13_qweight.data,
+            mod.w2_qweight.data,
+            n_slots,
+            dev,
+            w3_host=None if w3 is None else w3.data,
+        )
+        mod._kaillm_adaptive_cache = cache
+        total_vram_used += cache.vram_bytes
+        attached += 1
+
+    if attached > 0:
+        avg_s = sum(getattr(mod_by_lid[l]._kaillm_adaptive_cache, "n_slots", 0) for l in final_slots if hasattr(mod_by_lid[l], "_kaillm_adaptive_cache")) / attached
+        avg_e = sum(layer_E.values()) / max(len(layer_E), 1)
+        print(
+            f"kaiLLM adaptive_cache (generic GGUF MoE): attached to {attached} layers "
+            f"(avg {avg_s:.1f}/{avg_e:.0f} slots/layer, {total_vram_used / _GIB:.2f} GiB VRAM; "
+            f"live_free_before={free_now / _GIB:.2f} GiB, reserve={kv_reserve / _GIB:.2f} GiB)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return attached
+
+
+def attach_generic_exl3_adaptive_caches(
+    model: torch.nn.Module,
+    device: torch.device | str,
+    offload_plan: OffloadPlan | None,
+) -> int:
+    """Allocate pre-sized per-layer hot-expert VRAM caches for offloaded EXL3 MoE layers."""
+    dev = torch.device(device)
+    if (
+        offload_plan is None
+        or not offload_plan.active
+        or not offload_plan.adaptive_cache_slots
+        or dev.type != "cuda"
+        or not torch.cuda.is_available()
+    ):
+        return 0
+
+    from .adaptive_expert_cache import GenericEXL3ExpertCacheLayer, plan_generic_adaptive_slots
+
+    candidates: list[tuple[int, torch.nn.Module]] = []
+    for name, mod in model.named_modules():
+        if not getattr(mod, "exl3_cpu_offload", False):
+            continue
+        if not (hasattr(mod, "exl3_gates") and hasattr(mod, "exl3_ups") and hasattr(mod, "exl3_downs")):
+            continue
+        if not bool(getattr(mod, "exl3_uniform_shapes", True)) or bool(getattr(mod, "exl3_has_offset", False)):
+            continue
+        m = _EXL3_LAYER_RE.search(name)
+        lid = int(m.group(1)) if m is not None else len(candidates)
+        if lid in offload_plan.adaptive_cache_slots:
+            candidates.append((lid, mod))
+    if not candidates:
+        return 0
+
+    torch.cuda.empty_cache()
+    free_now, total_vram = torch.cuda.mem_get_info(dev)
+    kv_reserve = default_kv_reserve_bytes(total_vram)
+    live_budget = max(0, int(free_now) - kv_reserve)
+    eff_budget = (
+        min(int(offload_plan.adaptive_cache_budget_bytes), live_budget)
+        if offload_plan.adaptive_cache_budget_bytes > 0
+        else live_budget
+    )
+
+    layer_bytes: dict[int, int] = {}
+    layer_E: dict[int, int] = {}
+    mod_by_lid: dict[int, torch.nn.Module] = {}
+    for lid, mod in candidates:
+        E = len(mod.exl3_gates)
+        # Account for flat max-slot sizing so mixed-precision EXL3-KFC pools never exceed budget!
+        max_slot_b = 0
+        for parts in (mod.exl3_gates, mod.exl3_ups, mod.exl3_downs):
+            max_slot_b += max(p.trellis.numel() * p.trellis.element_size() for p in parts)
+            max_slot_b += max(p.suh.numel() * p.suh.element_size() for p in parts)
+            max_slot_b += max(p.svh.numel() * p.svh.element_size() for p in parts)
+        layer_bytes[lid] = int(max_slot_b * E)
+        layer_E[lid] = int(E)
+        mod_by_lid[lid] = mod
+
+    final_slots = plan_generic_adaptive_slots(layer_bytes, layer_E, eff_budget)
+    if not final_slots:
+        return 0
+
+    attached = 0
+    total_vram_used = 0
+    for lid in sorted(final_slots.keys()):
+        mod = mod_by_lid[lid]
+        n_slots = min(int(final_slots[lid]), int(offload_plan.adaptive_cache_slots.get(lid, final_slots[lid])))
+        if n_slots < 4:
+            continue
+        cache = GenericEXL3ExpertCacheLayer(
+            lid,
+            list(mod.exl3_gates),
+            list(mod.exl3_ups),
+            list(mod.exl3_downs),
+            n_slots,
+            dev,
+        )
+        mod._kaillm_adaptive_cache = cache
+        total_vram_used += cache.vram_bytes
+        attached += 1
+
+    if attached > 0:
+        avg_s = sum(getattr(mod_by_lid[l]._kaillm_adaptive_cache, "n_slots", 0) for l in final_slots if hasattr(mod_by_lid[l], "_kaillm_adaptive_cache")) / attached
+        avg_e = sum(layer_E.values()) / max(len(layer_E), 1)
+        print(
+            f"kaiLLM adaptive_cache (generic EXL3 MoE): attached to {attached} layers "
+            f"(avg {avg_s:.1f}/{avg_e:.0f} slots/layer, {total_vram_used / _GIB:.2f} GiB VRAM; "
+            f"live_free_before={free_now / _GIB:.2f} GiB, reserve={kv_reserve / _GIB:.2f} GiB)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return attached

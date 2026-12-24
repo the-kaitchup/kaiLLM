@@ -1387,6 +1387,70 @@ def build_offloaded_m5_layer(reader, blk: int, clamp: float, *, device: str | to
     return mod
 
 
+def _build_fadvise_index(view) -> dict[str, tuple[str, int, int]]:
+    """Build (cached on `view`) mapping `gguf_tensor_name -> (filepath, file_offset, nbytes)`."""
+    cached = getattr(view, "_kaillm_fadvise_index", None)
+    if cached is not None:
+        return cached
+    index: dict[str, tuple[str, int, int]] = {}
+    reader = getattr(view, "reader", None)
+    if reader is not None:
+        parts = getattr(reader, "parts", None) or [reader]
+        for part in parts:
+            mm = getattr(part, "data", None)
+            fn = getattr(mm, "filename", None)
+            if not fn:
+                continue
+            base_off = int(getattr(part, "data_offset", 0))
+            for t in getattr(part, "tensors", ()):
+                nb = int(getattr(t, "n_bytes", 0) or t.data.nbytes)
+                off = base_off + int(getattr(t, "data_offset", 0))
+                index[t.name] = (fn, off, nb)
+    try:
+        view._kaillm_fadvise_index = index
+    except Exception:
+        pass
+    return index
+
+
+def evict_gguf_tensor_pagecache(view, tensor_names, *, min_bytes: int = 512 * 1024) -> int:
+    """Incrementally advise Linux to drop OS file page cache for already-loaded GGUF tensors.
+
+    Called immediately after `token_embd` pins to host RAM and after each GPU linear finishes
+    copying its rows to VRAM, preventing multi-GiB dead page-cache spikes that otherwise push
+    anonymous memory to swap during model load on 32 GB RAM hosts.
+    """
+    if view is None or not tensor_names or not hasattr(os, "posix_fadvise"):
+        return 0
+    index = _build_fadvise_index(view)
+    if not index:
+        return 0
+    by_file: dict[str, list[tuple[int, int]]] = {}
+    for gname in tensor_names:
+        info = index.get(gname)
+        if info is None:
+            continue
+        fn, off, nb = info
+        if nb < min_bytes:
+            continue
+        by_file.setdefault(fn, []).append((off, nb))
+    evicted = 0
+    for fn, ranges in by_file.items():
+        try:
+            fd = os.open(fn, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            for off, nb in ranges:
+                os.posix_fadvise(fd, off, nb, os.POSIX_FADV_DONTNEED)
+                evicted += nb
+        except Exception:
+            pass
+        finally:
+            os.close(fd)
+    return evicted
+
+
 def evict_dead_gguf_pagecache(view, plan: M5OffloadPlan | None) -> int:
     """Advise Linux to drop file page-cache pages for tensors already copied to GPU/pinned RAM.
 

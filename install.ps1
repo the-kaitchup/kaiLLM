@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# Native Windows PowerShell installer for kaiLLM (x86-64, CPython 3.12, CUDA 13).
+# Native Windows PowerShell installer for kaiLLM (x86-64: NVIDIA CUDA 13 OR Intel Arc / AMD Vulkan / CPU).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 --backend vulkan
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 --vllm-wheel C:\path\to\vllm-windows.whl
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 --dry-run
 
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DeployFlag = $false
 $ForwardArgs = @()

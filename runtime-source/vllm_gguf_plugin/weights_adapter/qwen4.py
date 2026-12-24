@@ -1000,9 +1000,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             pin_experts = True
         else:
             pin_experts = False
-        kept_vram = 0
-        offloaded_layers: list[int] = []
-        used = 0
+
+        routed_by_idx: dict[int, torch.nn.Module] = {}
+        local_exp_bytes: dict[int, int] = {}
+        layer_E: dict[int, int] = {}
         for idx, layer in enumerate(layers_list):
             mlp = getattr(layer, "mlp", None)
             experts = getattr(mlp, "experts", None)
@@ -1018,30 +1019,86 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 )
             if routed is None:
                 continue
-            lbytes = self._layer_expert_bytes.get(idx, 0) // tp_size
-            if not force and used + lbytes <= vram_budget:
-                used += lbytes
-                kept_vram += 1
+            routed_by_idx[idx] = routed
+            local_exp_bytes[idx] = self._layer_expert_bytes.get(idx, 0) // tp_size
+            w13 = getattr(routed, "w13_qweight", None)
+            tshape = getattr(w13, "tensor_shape", None) if w13 is not None else None
+            if tshape and len(tshape) >= 1 and int(tshape[0]) > 0:
+                layer_E[idx] = int(tshape[0])
             else:
+                e_attr = getattr(routed, "local_num_experts", None) or getattr(routed, "global_num_experts", None)
+                if e_attr and int(e_attr) > 0:
+                    layer_E[idx] = int(e_attr)
+
+        # Strata-inspired Adaptive Per-Layer Hot-Expert VRAM Cache: when <75% of MoE layers fit
+        # in VRAM, distribute vram_budget across ALL MoE layers as hot-expert VRAM slot pools!
+        adaptive_slots = None
+        offload_all = os.environ.get("KAILLM_QWEN4_OFFLOAD_ALL", "0") == "1"
+        if (
+            not getattr(self, "is_mtp", False)
+            and not offload_all
+            and vram_budget > 0
+            and local_exp_bytes
+            and len(layer_E) == len(local_exp_bytes)
+        ):
+            from ..adaptive_expert_cache import plan_generic_adaptive_slots
+
+            adaptive_slots = plan_generic_adaptive_slots(local_exp_bytes, layer_E, vram_budget)
+
+        kept_vram = 0
+        offloaded_layers: list[int] = []
+        used = 0
+        if adaptive_slots:
+            for idx, routed in routed_by_idx.items():
                 for name in ("w13_qweight", "w2_qweight", "w3_qweight"):
                     param = getattr(routed, name, None)
                     if param is not None:
                         param._kaillm_cpu_offload = True
                         param._kaillm_cpu_pin = pin_experts
+                routed._kaillm_adaptive_cache_slots = int(adaptive_slots[idx])
+                routed._kaillm_adaptive_cache_layer_id = int(idx)
                 offloaded_layers.append(idx)
+            model._kaillm_adaptive_cache_budget_bytes = int(vram_budget)
+            model._kaillm_adaptive_kv_reserve_bytes = int(kv_reserve)
+        else:
+            for idx, routed in routed_by_idx.items():
+                lbytes = local_exp_bytes.get(idx, 0)
+                if not force and used + lbytes <= vram_budget:
+                    used += lbytes
+                    kept_vram += 1
+                else:
+                    for name in ("w13_qweight", "w2_qweight", "w3_qweight"):
+                        param = getattr(routed, name, None)
+                        if param is not None:
+                            param._kaillm_cpu_offload = True
+                            param._kaillm_cpu_pin = pin_experts
+                    offloaded_layers.append(idx)
         self._cpu_expert_offload_active = bool(offloaded_layers)
         if offloaded_layers:
             mem_mode = "pinned" if pin_experts else "pageable"
             ram_info = (
                 f", eff_RAM={eff_total / (1 << 30):.2f} GiB" if eff_total is not None else ""
             )
-            print(
-                f"kaiLLM qwen4: CPU-RAM expert offload active ({len(offloaded_layers)}/{len(layers_list)} layers "
-                f"in {mem_mode} host RAM, {kept_vram} layers in VRAM; GPU free={free_bytes / (1 << 30):.2f} GiB / "
-                f"{total_bytes / (1 << 30):.2f} GiB, experts={total_exp / (1 << 30):.2f} GiB{ram_info})",
-                file=sys.stderr,
-                flush=True,
-            )
+            if adaptive_slots:
+                avg_s = sum(adaptive_slots.values()) / max(len(adaptive_slots), 1)
+                avg_e = sum(layer_E.values()) / max(len(layer_E), 1)
+                print(
+                    f"kaiLLM qwen4: adaptive per-layer hot-expert VRAM cache planned "
+                    f"(~{avg_s:.0f}/{avg_e:.0f} slots/layer across {len(offloaded_layers)}/{len(layers_list)} layers "
+                    f"in {mem_mode} host RAM + {vram_budget / (1 << 30):.2f} GiB VRAM cache budget; "
+                    f"GPU free={free_bytes / (1 << 30):.2f} GiB / {total_bytes / (1 << 30):.2f} GiB, "
+                    f"experts={total_exp / (1 << 30):.2f} GiB{ram_info})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"kaiLLM qwen4: CPU-RAM expert offload active ({len(offloaded_layers)}/{len(layers_list)} layers "
+                    f"in {mem_mode} host RAM, {kept_vram} layers in VRAM; GPU free={free_bytes / (1 << 30):.2f} GiB / "
+                    f"{total_bytes / (1 << 30):.2f} GiB, experts={total_exp / (1 << 30):.2f} GiB{ram_info})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def _attach_input_gather(self, module: torch.nn.Module, columns: torch.Tensor) -> None:
         if getattr(module, "_kaillm_vhead_gather_installed", False):

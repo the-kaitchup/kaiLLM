@@ -568,6 +568,8 @@ class OffloadPlan:
         self.embed_bytes: int = 0
         self.non_expert_bytes: int = 0
         self.expert_vram_budget: int = 0
+        self.adaptive_specs: dict[int, Any] | None = None
+        self.adaptive_manager: Any = None
         self.summary: str = ""
 
     def is_layer_offloaded(self, layer_idx: int) -> bool:
@@ -856,6 +858,96 @@ def _install_low_vram_logits_guards(model) -> None:
         lp._kaillm_inplace_cap = True
 
 
+def _inspect_inkling_adaptive_layer_infos(
+    model,
+    candidate_layers: list[int],
+    E: int,
+    layer_exp: dict[int, int],
+    visit_weight_fn,
+) -> dict[int, dict[str, Any]] | None:
+    """Inspect GGUF/ITQ headers for `candidate_layers` to build `plan_adaptive_layer_specs` input."""
+    from .. import yaqa_gguf as yg
+    from ..weight_utils import open_fast_gguf_reader
+
+    paths = list(getattr(model, "gguf_paths", []) or [])
+    if not paths or not candidate_layers:
+        return None
+    manifest: dict[str, dict[str, Any]] = {}
+    tensor_bytes: dict[str, int] = {}
+    for path in paths:
+        try:
+            reader = open_fast_gguf_reader(path)
+        except Exception:
+            continue
+        try:
+            manifest.update(yg.read_yaqa_manifest(reader))
+        except Exception:
+            pass
+        for t in getattr(reader, "tensors", ()):
+            tensor_bytes[t.name] = int(getattr(t, "n_bytes", 0) or 0)
+
+    layer_infos: dict[int, dict[str, Any]] = {}
+    for L in candidate_layers:
+        gu_name = f"blk.{L}.ffn_gate_up_exps.weight"
+        dn_name = f"blk.{L}.ffn_down_exps.weight"
+        g_name = f"blk.{L}.ffn_gate_exps.weight"
+        u_name = f"blk.{L}.ffn_up_exps.weight"
+        vw = float(visit_weight_fn(L))
+        if gu_name in manifest and dn_name in manifest:
+            du, dd = manifest[gu_name], manifest[dn_name]
+            if du.get("codec") != "itq-moe" or dd.get("codec") != "itq-moe":
+                return None
+            fu = yg.itq_moe_formats(du)
+            fd = yg.itq_moe_formats(dd)
+            ou = yg.itq_moe_offsets(du)
+            od = yg.itq_moe_offsets(dd)
+            if len(fu) != E or len(fd) != E:
+                return None
+            up_w = [(ou[i + 1] - ou[i]) // 4 for i in range(E)]
+            dn_w = [(od[i + 1] - od[i]) // 4 for i in range(E)]
+            up_c = [0 if V == 0 else (bps if V == 4 else 32 + bps) for V, bps in fu]
+            dn_c = [0 if V == 0 else (bps if V == 4 else 32 + bps) for V, bps in fd]
+            _, m_u, n_u = du["shape"]
+            _, m_d, n_d = dd["shape"]
+            meta_b = 32
+            for d_desc, m_dim, n_dim in ((du, m_u, n_u), (dd, m_d, n_d)):
+                comps = d_desc.get("components", {})
+                if "post_output_scale" in comps:
+                    meta_b += int(m_dim) * 4
+                if "post_input_scale" in comps:
+                    meta_b += int(n_dim) * 4
+                if "pass_output_scale" in comps:
+                    meta_b += int(m_dim) * 4 * max(1, int(getattr(model.config, "loop_count", 1)))
+            layer_infos[L] = {
+                "kind": "itq",
+                "E": E,
+                "total_bytes": int(layer_exp.get(L, 0)),
+                "weight": vw,
+                "up_words": up_w,
+                "dn_words": dn_w,
+                "up_codes": up_c,
+                "dn_codes": dn_c,
+                "meta_bytes_per_slot": meta_b,
+            }
+        elif g_name in manifest or u_name in manifest:
+            # Split ITQ gate/up uses SplitGateUp wrapper; keep on static offload path.
+            return None
+        elif dn_name in tensor_bytes and (gu_name in tensor_bytes or (g_name in tensor_bytes and u_name in tensor_bytes)):
+            gu_b = tensor_bytes[gu_name] if gu_name in tensor_bytes else (tensor_bytes[g_name] + tensor_bytes[u_name])
+            dn_b = tensor_bytes[dn_name]
+            layer_infos[L] = {
+                "kind": "ggml",
+                "E": E,
+                "total_bytes": int(layer_exp.get(L, 0)),
+                "weight": vw,
+                "up_bytes_per_exp": max(1, gu_b // max(E, 1)),
+                "dn_bytes_per_exp": max(1, dn_b // max(E, 1)),
+            }
+        else:
+            return None
+    return layer_infos if len(layer_infos) == len(candidate_layers) else None
+
+
 def finalize_load_plan(model, device: torch.device, plan: OffloadPlan) -> OffloadPlan:
     """Phase 2 (after non-expert weights stream & fuse, BEFORE loading any VRAM experts):
     Repacks all non-expert Humming/compact weights while VRAM is free, measures ACTUAL live free
@@ -966,46 +1058,95 @@ def finalize_load_plan(model, device: torch.device, plan: OffloadPlan) -> Offloa
     total_visits = sum(_visit_weight(L) for L in range(n_layers))
     vram_visits = 0.0
 
-    for L in layer_order:
-        lbytes = layer_exp.get(L, 0)
-        vw = _visit_weight(L)
-        if lbytes <= rem:
-            plan.layer_full_vram.add(L)
-            plan.layer_vram_experts[L] = list(range(E))
-            plan.layer_host_experts[L] = []
-            rem -= lbytes
-            vram_visits += vw
-        elif allow_partial and lbytes > 0 and rem >= max(16 * (lbytes // E), 24 * MIB):
-            bpe = lbytes / float(E)
-            m_vram = max(1, min(E - 1, int(rem / bpe)))
-            m_vram = (m_vram // 4) * 4
-            if m_vram >= 8:
-                order = hot_order.get(L, list(range(E)))
-                v_list = sorted(order[:m_vram])
-                v_set = set(v_list)
-                h_list = [e for e in range(E) if e not in v_set]
-                plan.layer_vram_experts[L] = v_list
-                plan.layer_host_experts[L] = h_list
-                rem -= int(m_vram * bpe)
-                vram_visits += vw * (m_vram / float(E))
+    # When looped core layers exist (`loop_count > 1`, e.g., Inkling-2-Mini where core layers
+    # account for 75% of all layer visits), pin full looped core layers into VRAM first while
+    # they fit, then consider Strata-inspired adaptive per-layer hot-expert caching across all
+    # remaining offloaded layers (or all layers when `loop_count == 1`).
+    if loop_count > 1 and placement != "sequential":
+        for L in layer_order:
+            if _visit_weight(L) <= 1:
+                continue
+            lbytes = layer_exp.get(L, 0)
+            if lbytes <= rem:
+                plan.layer_full_vram.add(L)
+                plan.layer_vram_experts[L] = list(range(E))
+                plan.layer_host_experts[L] = []
+                rem -= lbytes
+                vram_visits += _visit_weight(L)
+
+    remaining_layers = [L for L in layer_order if L not in plan.layer_full_vram]
+    adaptive_specs = None
+    if mode == "cpu" and rem > 0 and remaining_layers:
+        from ..adaptive_expert_cache import AdaptiveExpertCacheManager, plan_adaptive_layer_specs
+
+        layer_infos = _inspect_inkling_adaptive_layer_infos(
+            model, remaining_layers, E, layer_exp, _visit_weight
+        )
+        if layer_infos:
+            n_sh = max(1, int(os.environ.get("KAILLM_ADAPTIVE_CACHE_SHADOW_SLOTS", "1")))
+            adaptive_specs = plan_adaptive_layer_specs(layer_infos, rem, n_shadow_per_tier=n_sh)
+
+    if adaptive_specs is not None:
+        from ..adaptive_expert_cache import AdaptiveExpertCacheManager
+
+        plan.adaptive_specs = adaptive_specs
+        plan.adaptive_manager = AdaptiveExpertCacheManager(device)
+        for L in remaining_layers:
+            spec = adaptive_specs[L]
+            plan.layer_vram_experts[L] = []
+            plan.layer_host_experts[L] = list(range(E))
+            rem = max(0, rem - spec.total_bytes)
+            vram_visits += _visit_weight(L) * (spec.total_active / float(max(E, 1)))
+    else:
+        for L in remaining_layers:
+            lbytes = layer_exp.get(L, 0)
+            vw = _visit_weight(L)
+            if lbytes <= rem:
+                plan.layer_full_vram.add(L)
+                plan.layer_vram_experts[L] = list(range(E))
+                plan.layer_host_experts[L] = []
+                rem -= lbytes
+                vram_visits += vw
+            elif allow_partial and lbytes > 0 and rem >= max(16 * (lbytes // E), 24 * MIB):
+                bpe = lbytes / float(E)
+                m_vram = max(1, min(E - 1, int(rem / bpe)))
+                m_vram = (m_vram // 4) * 4
+                if m_vram >= 8:
+                    order = hot_order.get(L, list(range(E)))
+                    v_list = sorted(order[:m_vram])
+                    v_set = set(v_list)
+                    h_list = [e for e in range(E) if e not in v_set]
+                    plan.layer_vram_experts[L] = v_list
+                    plan.layer_host_experts[L] = h_list
+                    rem -= int(m_vram * bpe)
+                    vram_visits += vw * (m_vram / float(E))
+                else:
+                    plan.layer_vram_experts[L] = []
+                    plan.layer_host_experts[L] = list(range(E))
             else:
                 plan.layer_vram_experts[L] = []
                 plan.layer_host_experts[L] = list(range(E))
-        else:
-            plan.layer_vram_experts[L] = []
-            plan.layer_host_experts[L] = list(range(E))
 
     full_cnt = len(plan.layer_full_vram)
     part_cnt = sum(1 for L in range(n_layers) if 0 < len(plan.layer_vram_experts[L]) < E)
-    host_cnt = n_layers - full_cnt - part_cnt
+    adap_cnt = len(plan.adaptive_specs) if plan.adaptive_specs else 0
+    host_cnt = n_layers - full_cnt - part_cnt - adap_cnt
     vram_used_exp = (expert_budget - rem) / MIB
     host_used_exp = (total_exp_bytes - (expert_budget - rem)) / MIB
+    if adap_cnt > 0 and plan.adaptive_specs:
+        avg_act = sum(s.total_active for s in plan.adaptive_specs.values()) / max(adap_cnt, 1)
+        avg_sh = sum(s.total_slots - s.total_active for s in plan.adaptive_specs.values()) / max(adap_cnt, 1)
+        layer_desc = (
+            f"layers: {full_cnt} full-VRAM, {adap_cnt} adaptive_cache "
+            f"(avg_slots={avg_act:.1f}+{avg_sh:.1f}shadow/layer), {host_cnt} host-only"
+        )
+    else:
+        layer_desc = f"layers: {full_cnt} full-VRAM, {part_cnt} partial, {host_cnt} host-only"
     plan.summary = (
         f"mode={mode} place={placement} | gpu={total_vram / GIB:.2f}GiB non_exp={non_exp_live / MIB:.0f}MiB "
         f"free={free_vram / MIB:.0f}MiB kv={kv_bytes / MIB:.0f}MiB rsv={runtime_reserve / MIB:.0f}MiB "
         f"host_emb={plan.host_embedding} | exp_vram={vram_used_exp:.0f}MiB exp_host={host_used_exp:.0f}MiB | "
-        f"layers: {full_cnt} full-VRAM, {part_cnt} partial, {host_cnt} host-only "
-        f"({vram_visits:.1f}/{total_visits} visits = {100.0 * vram_visits / max(total_visits, 1):.1f}% in VRAM)"
+        f"{layer_desc} ({vram_visits:.1f}/{total_visits} visits = {100.0 * vram_visits / max(total_visits, 1):.1f}% in VRAM)"
     )
     print(f"kaiLLM expert_offload: {plan.summary}", file=sys.stderr, flush=True)
     return plan
@@ -1356,6 +1497,28 @@ class OffloadedLayerController:
         self._keep_refs: list[Any] = [self._cpu_mask_np]
         self._setup_stages(device)
 
+        # Optional Strata-inspired Adaptive Per-Layer Hot-Expert VRAM Cache
+        self._adaptive_cache = None
+        self._adaptive_manager = plan.adaptive_manager
+        ac_spec = plan.adaptive_specs.get(layer_idx) if plan.adaptive_specs else None
+        if ac_spec is not None:
+            from ..adaptive_expert_cache import AdaptiveExpertCacheLayer
+
+            host_gu = experts.itq_gate_up if ac_spec.kind == "itq" else experts.gate_up
+            host_dn = experts.itq_down if ac_spec.kind == "itq" else experts.down
+            if host_gu is not None and host_dn is not None:
+                ac = AdaptiveExpertCacheLayer(ac_spec, host_gu, host_dn, device)
+                self._adaptive_cache = ac
+                if self._adaptive_manager is not None:
+                    self._adaptive_manager.add_layer(ac)
+                self.vram_gu = ac.vram_up
+                self.vram_dn = ac.vram_dn
+                self.vram_slot_lut = ac.vram_slot_lut
+                self._cpu_mask_np = ac.cpu_mask_np
+                self.has_vram = True
+                self.has_host = True
+                self._keep_refs.extend([ac.cpu_mask_np, ac.route_ring_np, ac.route_ring_head_np])
+
         # Build C++ LayerMoEDesc for CPU AVX2+ThreadPool execution
         self._c_desc = None
         self._jobs: dict[tuple[int, int, int, int], _HostMoEJobC] = {}
@@ -1495,6 +1658,14 @@ class OffloadedLayerController:
         desc.F = self.F
         desc.beta = float(self.experts.beta)
         desc.lb = float(self.experts.lb)
+        if self._adaptive_cache is not None:
+            desc.route_ring = self._adaptive_cache.route_ring_np.ctypes.data
+            desc.route_ring_head = self._adaptive_cache.route_ring_head_np.ctypes.data
+            desc.route_ring_cap = self._adaptive_cache.RING_CAP
+        else:
+            desc.route_ring = 0
+            desc.route_ring_head = 0
+            desc.route_ring_cap = 0
         return desc
 
     def _get_host_job(self, T: int, k: int, pass_index: int, is_fp16: bool = False) -> _HostMoEJobC:
@@ -1575,15 +1746,20 @@ class OffloadedLayerController:
             ), "offload_vram_post_combine")
             return out if target_dtype == torch.float32 else out.to(target_dtype)
 
-        # Generic GGUF partial-VRAM path (zero-initialized output buffers so skipped -1 slots contribute 0!)
-        gu_out = torch.zeros((R, 2 * self.F), dtype=torch.float32, device=dev)
-        gu_out = self.vram_gu.run(x, ids_vram, True, pass_index, out=gu_out)
-        valid_mask = (ids32 >= 0).unsqueeze(1)
+        # Generic GGUF / non-fused ITQ partial-VRAM path (skipped -1 slots contribute 0!)
+        if isinstance(self.vram_gu, ITQExpertStage):
+            gu_out = self.vram_gu.run(x, ids_vram, True, pass_index)
+        else:
+            gu_out = torch.zeros((R, 2 * self.F), dtype=torch.float32, device=dev)
+            gu_out = self.vram_gu.run(x, ids_vram, True, pass_index, out=gu_out)
         gu_scale = getattr(self.vram_gu, "scale", None)
-        h = G.gate_up_epilogue(gu_out, gu_scale, ids_vram, self.F, self.experts.beta, self.experts.lb, x.dtype)
+        h = G.gate_up_epilogue(gu_out, gu_scale, ids_vram.clamp_min(0), self.F, self.experts.beta, self.experts.lb, x.dtype)
         del gu_out
-        y_dn = torch.zeros((R, self.D), dtype=torch.float32, device=dev)
-        y_dn = self.vram_dn.run(h, ids_vram, False, pass_index, out=y_dn)
+        if isinstance(self.vram_dn, ITQExpertStage):
+            y_dn = self.vram_dn.run(h, ids_vram, False, pass_index)
+        else:
+            y_dn = torch.zeros((R, self.D), dtype=torch.float32, device=dev)
+            y_dn = self.vram_dn.run(h, ids_vram, False, pass_index, out=y_dn)
         del h
         w_masked = torch.where(ids_vram >= 0, w32, torch.zeros_like(w32))
         dn_scale = getattr(self.vram_dn, "scale", None)
@@ -2073,6 +2249,22 @@ class OffloadedLayerController:
                 return min(1, k - 1)
         return 0
 
+    def _prime_adaptive_from_prefill(self, ids: torch.Tensor) -> None:
+        if (
+            self._adaptive_cache is not None
+            and ids.shape[0] >= 32
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            mgr = self._adaptive_manager
+            if mgr is not None:
+                mgr.flush_before_prefill()
+                stage_buf = mgr.get_prefill_stage_buf()
+                copy_s = mgr.copy_stream
+            else:
+                stage_buf = None
+                copy_s = None
+            self._adaptive_cache.prime_from_prefill(ids.clamp_min(0), copy_s=copy_s, stage_buf=stage_buf)
+
     def forward(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
                 pass_index=None, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         from . import chima_verifier, glue as G
@@ -2213,10 +2405,12 @@ class OffloadedLayerController:
             if self.experts.itq_gate_up is not None and self.experts.itq_down is not None:
                 res = self._run_prefill_fused_itq(x, ids, weights, pass_index, target_dtype)
                 if res is not None:
+                    self._prime_adaptive_from_prefill(ids)
                     return res
             elif self.experts.gate_up is not None and self.experts.down is not None:
                 res = self._run_prefill_fused_gguf(x, ids, weights, target_dtype)
                 if res is not None:
+                    self._prime_adaptive_from_prefill(ids)
                     return res
 
         # Legacy 2-stage double-buffered prefill fallback (e.g. chima_verifier or non-fused quant types)
@@ -2245,6 +2439,7 @@ class OffloadedLayerController:
             dn_scale = self.experts.down.scale
             is_itq_dn = False
         del h
+        self._prime_adaptive_from_prefill(ids)
         return chima_verifier.combine(G.combine, y, weights, dn_scale, ids, target_dtype, itq=is_itq_dn)
 
     @staticmethod

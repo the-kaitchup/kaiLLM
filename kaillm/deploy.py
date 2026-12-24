@@ -843,6 +843,7 @@ def download_checkpoint_bundle(
     target_models_dir: Path,
     *,
     dry_run: bool = False,
+    skip_ple: bool = False,
 ) -> dict[str, str | None]:
     """Download all shards + optional PLE + optional drafter into `target_models_dir`."""
     entry = fit.entry
@@ -859,7 +860,7 @@ def download_checkpoint_bundle(
         local_tokenizer = None
 
     local_ple: Path | None = None
-    if entry.companion_ple is not None:
+    if entry.companion_ple is not None and not skip_ple:
         local_ple = target_models_dir / "shared" / Path(entry.companion_ple.path).name
 
     local_dflash: Path | None = None
@@ -928,7 +929,7 @@ def download_checkpoint_bundle(
                     label=Path(rel_path).name,
                 )
 
-    if entry.companion_ple is not None and local_ple is not None:
+    if entry.companion_ple is not None and local_ple is not None and not skip_ple:
         _download_hf_file(
             entry.companion_ple.repo_id,
             entry.companion_ple.path,
@@ -994,9 +995,14 @@ def build_serve_spec(
         "--max-model-len", str(safe_ctx),
         "--host", str(host),
         "--port", str(port),
-        "--device", str(device),
         "--served-model-name", "kaillm",
     ]
+    if hw is not None and hw.backend in ("vulkan", "cpu"):
+        args.extend(["--backend", hw.backend])
+        if fit.kv_mode and fit.kv_mode != "auto":
+            args.extend(["--kv-cache-dtype", fit.kv_mode])
+        return args, {"KAILLM_BACKEND": hw.backend}
+    args.extend(["--device", str(device)])
     if entry.architecture == "nemochonk":
         # Mistral 5 Nano runs via isolated Mistral fork venv (`mistral5_launcher`); uses exact BF16 KV & single-stream.
         enable_consensus = False
@@ -1168,6 +1174,7 @@ def _install_runtime(
     vllm_wheel: str | None = None,
     vllm_index: str | None = None,
     vllm_no_deps: bool = False,
+    backend: str = "cuda",
     dry_run: bool = False,
 ) -> Path | None:
     """Install or update the isolated kaiLLM runtime using the platform-native installer."""
@@ -1185,19 +1192,26 @@ def _install_runtime(
             if existing is not None:
                 return existing
             raise RuntimeError("Windows installer tools/install_windows.py not found in this checkout.")
-        cmd = [sys.executable, str(installer)]
-        if vllm_wheel:
-            cmd.extend(["--vllm-wheel", vllm_wheel])
-        if vllm_index:
-            cmd.extend(["--vllm-index", vllm_index])
-        if vllm_no_deps:
-            cmd.append("--vllm-no-deps")
-        print("  Installing kaiLLM Windows runtime (venv + PyTorch CUDA + Triton-Windows + runtime overlay)...", flush=True)
+        cmd = [sys.executable, str(installer), "--backend", backend]
+        if backend == "cuda":
+            if vllm_wheel:
+                cmd.extend(["--vllm-wheel", vllm_wheel])
+            if vllm_index:
+                cmd.extend(["--vllm-index", vllm_index])
+            if vllm_no_deps:
+                cmd.append("--vllm-no-deps")
+            print("  Installing kaiLLM Windows runtime (venv + PyTorch CUDA + Triton-Windows + runtime overlay)...", flush=True)
+        else:
+            print(f"  Installing kaiLLM Windows {backend.upper()} runtime (lightweight venv + official llama.cpp Vulkan/CPU)...", flush=True)
         res = subprocess.run(cmd, check=False)
         if res.returncode != 0:
+            if backend == "cuda":
+                raise RuntimeError(
+                    "Windows runtime installation failed. If PyPI has no native Windows vLLM wheel for your Python/CUDA, "
+                    "re-run with `--vllm-wheel <path-or-url-to-vllm-windows.whl>` (see docs/windows.md)."
+                )
             raise RuntimeError(
-                "Windows runtime installation failed. If PyPI has no native Windows vLLM wheel for your Python/CUDA, "
-                "re-run with `--vllm-wheel <path-or-url-to-vllm-windows.whl>` (see docs/windows.md)."
+                f"Windows {backend.upper()} runtime installation failed. Check internet connectivity and retry `install.ps1`."
             )
         return find_installed_kaillm()
 
@@ -1252,8 +1266,14 @@ def _render_hardware(hw: HardwareProfile, st: _Style) -> None:
     )
     print(st.bold("[1/6] Hardware & Environment"))
     print(f"  OS / Arch       : {hw.os_name} {hw.arch}")
-    print(f"  GPU             : {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}, {vram_txt})")
-    print(f"  Matched Profile : {st.green(match_txt)}")
+    if hw.backend in ("vulkan", "cpu"):
+        bk_tag = "Vulkan (llama.cpp)" if hw.backend == "vulkan" else "CPU (llama.cpp)"
+        mem_tag = f"{vram_txt}, unified" if hw.unified_memory else vram_txt
+        print(f"  Accelerator     : {hw.gpu_name} ({bk_tag}, {mem_tag})")
+        print(f"  Backend         : {st.green(bk_tag)} (no NVIDIA CUDA required)")
+    else:
+        print(f"  GPU             : {hw.gpu_name} (sm_{hw.compute_capability.replace('.', '')}, {vram_txt})")
+        print(f"  Matched Profile : {st.green(match_txt)}")
     if hw.host_ram_gib is not None:
         print(f"  System RAM      : {hw.host_ram_gib:.1f} GiB available")
         if hw.total_vram_mib is not None and not hw.unified_memory:
@@ -1269,19 +1289,25 @@ def _render_hardware(hw: HardwareProfile, st: _Style) -> None:
             )
     if hw.disk_free_gib is not None:
         print(f"  Disk Free       : {hw.disk_free_gib:.1f} GiB")
-    nvcc = find_nvcc()
-    if IS_WINDOWS:
-        cl = find_msvc_cl()
-        print(f"  Windows Tools   : nvcc={'ok' if nvcc else 'missing (CUDA 13 needed)'}, MSVC cl.exe={'ok' if cl else 'missing (VS C++ Build Tools)'}")
-    else:
-        print(f"  CUDA Compiler   : {nvcc or 'bundled/auto'}")
+    if hw.backend == "cuda":
+        nvcc = find_nvcc()
+        if IS_WINDOWS:
+            cl = find_msvc_cl()
+            print(f"  Windows Tools   : nvcc={'ok' if nvcc else 'missing (CUDA 13 needed)'}, MSVC cl.exe={'ok' if cl else 'missing (VS C++ Build Tools)'}")
+        else:
+            print(f"  CUDA Compiler   : {nvcc or 'bundled/auto'}")
     print()
 
 
 def _render_model_table(recs: list[FitEvaluation], hw: HardwareProfile, st: _Style, *, expanded: bool = False) -> None:
-    title = "All Compatible Checkpoints" if expanded else "Recommended Models for Your GPU"
+    title = "All Compatible Checkpoints" if expanded else (
+        f"Recommended Models for Your {hw.backend.upper()} Accelerator" if hw.backend in ("vulkan", "cpu") else "Recommended Models for Your GPU"
+    )
     print(st.bold(f"[2/6] {title}"))
-    print(st.dim("  Priority: Chimachima (kaiPTQ) -> Dondon (GGUF) -> Public · Sized to maximize VRAM at 262k (or max below 262k)"))
+    if hw.backend in ("vulkan", "cpu"):
+        print(st.dim("  Priority: Dondon (GGUF) -> Public · Standard GGUFs accelerated natively via Vulkan/CPU (Chimachima ITQ is CUDA-only)"))
+    else:
+        print(st.dim("  Priority: Chimachima (kaiPTQ) -> Dondon (GGUF) -> Public · Sized to maximize VRAM at 262k (or max below 262k)"))
     print()
     hdr = f"  {'#':>2}  {'Model':<16} {'Checkpoint':<29} {'Tier':<11} {'Weights':>8} {'Context':>8} {'KV':>5} {'Auto-N':>7}"
     print(st.bold(hdr))
@@ -1665,6 +1691,10 @@ def _prompt_options(
     non_interactive: bool,
 ) -> tuple[bool, str, bool]:
     """Interactive checkboxes with Auto-tune (with multi-hour warning) & Consensus checked by default."""
+    if hw.backend in ("vulkan", "cpu"):
+        print(st.bold("[3/6] Deployment Options"))
+        print(st.dim(f"  Running on {hw.backend.upper()} backend (llama.cpp): CUDA auto-tune and multi-stream consensus are skipped for peak single-stream speed.\n"))
+        return False, autotune_mode, False
     auto_on = autotune_enabled
     mode = autotune_mode
     cons_on = consensus_enabled
@@ -2298,8 +2328,14 @@ def _launch_server_with_recovery(
         full_env = {**os.environ, **cur_env}
         t0 = time.monotonic()
         ring: list[str] = []
+        # On Windows, invoke python.exe -m kaillm.cli directly when kaillm_bin is a .cmd/.bat wrapper
+        # to avoid cmd.exe quoting issues with spaces in user profile paths and preserve clean Ctrl+C.
+        if IS_WINDOWS and kaillm_bin.suffix.lower() in (".cmd", ".bat") and python_exe.is_file():
+            launch_cmd = [str(python_exe), "-m", "kaillm.cli", *cur_args]
+        else:
+            launch_cmd = [str(kaillm_bin), *cur_args]
         proc = subprocess.Popen(
-            [str(kaillm_bin), *cur_args],
+            launch_cmd,
             env=full_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -2562,6 +2598,11 @@ def _launch_saved_profile(saved: dict[str, Any], st: _Style, *, no_start: bool) 
     if no_start:
         return 0
     full_env = {**os.environ, **serve_env}
+    exe_path = Path(kaillm_exe)
+    if IS_WINDOWS and exe_path.suffix.lower() in (".cmd", ".bat"):
+        py_exe = find_installed_python(exe_path)
+        if py_exe.is_file():
+            return exec_or_run([str(py_exe), "-m", "kaillm.cli", *serve_args], full_env)
     return exec_or_run([kaillm_exe, *serve_args], full_env)
 
 
@@ -2595,6 +2636,14 @@ def _resolve_requested_model(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if IS_WINDOWS:
+        # Prevent cp1252 UnicodeEncodeError on box-drawing / star glyphs when launched without PYTHONUTF8=1.
+        for _stream in (sys.stdout, sys.stderr):
+            try:
+                if hasattr(_stream, "reconfigure"):
+                    _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     ap = build_parser()
     args = ap.parse_args(argv)
     st = _Style(_use_color() and not args.emit_json)
@@ -2626,8 +2675,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         hw = detect_hardware(device=args.device, models_dir=target_models_dir, gpu_override=gpu_override)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-        print(st.red(f"Error detecting NVIDIA GPU: {exc}"), file=sys.stderr)
-        print("Ensure an NVIDIA driver is installed and `nvidia-smi` is on PATH.", file=sys.stderr)
+        print(st.red(f"Error detecting hardware: {exc}"), file=sys.stderr)
         return 2
 
     if args.dry_run and args.emit_json:
@@ -2699,7 +2747,7 @@ def main(argv: list[str] | None = None) -> int:
         for w in chosen.warnings:
             print(st.yellow(f"  Note: {w}"))
         print()
-    if chosen.entry.architecture in ("qwen35", "qwen35moe") and chosen.entry.tier != "chimachima" and hw.compute_capability != "12.0":
+    if hw.backend == "cuda" and chosen.entry.architecture in ("qwen35", "qwen35moe") and chosen.entry.tier != "chimachima" and hw.compute_capability != "12.0":
         print(
             st.yellow(
                 f"  Note: Non-kaiPTQ Qwen3.5/Qwen3.8 GGUF on sm_{hw.compute_capability.replace('.', '')} uses "
@@ -2728,10 +2776,16 @@ def main(argv: list[str] | None = None) -> int:
             vllm_wheel=args.vllm_wheel,
             vllm_index=args.vllm_index,
             vllm_no_deps=bool(args.vllm_no_deps),
+            backend=hw.backend,
             dry_run=args.dry_run,
         ) or Path("kaillm")
 
-    paths = download_checkpoint_bundle(chosen, target_models_dir, dry_run=args.dry_run)
+    paths = download_checkpoint_bundle(
+        chosen,
+        target_models_dir,
+        dry_run=args.dry_run,
+        skip_ple=(hw.backend in ("vulkan", "cpu")),
+    )
     print()
 
     # Refine custom/local checkpoint metadata from the real downloaded GGUF/Humming header
@@ -2875,7 +2929,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     print(st.green("Starting kaiLLM server (Ctrl+C to stop)..."))
-    print(st.dim("  First start compiles GPU CUDA kernels for your exact architecture (~3–10 min once; cached for fast future launches).\n"), flush=True)
+    if hw.backend in ("vulkan", "cpu"):
+        print(st.dim(f"  Loading model on {hw.gpu_name} via llama.cpp ({hw.backend.upper()}) (~5–20s)...\n"), flush=True)
+    else:
+        print(st.dim("  First start compiles GPU CUDA kernels for your exact architecture (~3–10 min once; cached for fast future launches).\n"), flush=True)
     return _launch_server_with_recovery(
         kaillm_bin,
         py_exe,

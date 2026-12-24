@@ -53,6 +53,7 @@ _INSTALLED = False
 MOE_BACKEND_ENV = "KAILLM_MISTRAL5_MOE_BACKEND"
 _SM12X_MAJOR = 12
 _MIN_FP8_CAPABILITY = (8, 9)
+_MIN_DEEPGEMM_CAPABILITY = (9, 0)
 
 
 def _device_capability() -> tuple[int, int] | None:
@@ -86,9 +87,15 @@ def is_sm12x() -> bool:
 
 
 def is_ampere_or_pre_fp8() -> bool:
-    """True on CUDA GPUs without hardware FP8 E4M3 / DeepGEMM support (Ampere sm_80/sm_86, < 8.9)."""
+    """True on CUDA GPUs without hardware FP8 E4M3 support (Ampere sm_80/sm_86, < 8.9)."""
     cap = _device_capability()
     return cap is not None and cap < _MIN_FP8_CAPABILITY
+
+
+def needs_non_deepgemm_indexer() -> bool:
+    """True on CUDA GPUs without Hopper+ DeepGEMM WGMMA support (Ampere sm_80/sm_86 and Ada sm_89, < 9.0)."""
+    cap = _device_capability()
+    return cap is not None and cap < _MIN_DEEPGEMM_CAPABILITY
 
 
 def _mark(name: str, detail: str) -> None:
@@ -188,14 +195,15 @@ class _AmpereConfigProxy:
 
 
 def _patch_ampere_dsa_indexer() -> None:
-    """Install Ampere (sm_80 / sm_86, cap < 8.9) BF16/FP32 DSA indexer fallback and KV cache dtype guard.
+    """Install pre-Hopper (sm_80 / sm_86 / sm_89, cap < 9.0) BF16/FP32 DSA indexer fallback and Ampere KV guard.
 
-    On Ada/Hopper/Blackwell (>= 8.9), skips installation completely so Hopper/Blackwell paths remain
-    100% untouched with zero runtime overhead. When capability is not yet known (None), installs
-    capability-gated wrappers that only activate if capability is < 8.9 at call time.
+    DeepGEMM (`fp8_fp4_mqa_logits`) requires Hopper (sm_90+) WGMMA, so both Ampere (< 8.9) and Ada (8.9)
+    route the DSA indexer through our vectorized BF16/FP32 `AmpereSparseAttnIndexer` + Breakable PIECEWISE
+    CUDA graphs, while Ada (8.9) keeps native `fp8_ds_mla` SparseMQA KV cache. On Hopper/Blackwell (>= 9.0),
+    skips installation completely with zero runtime overhead.
     """
     cap = _device_capability()
-    if cap is not None and cap >= _MIN_FP8_CAPABILITY:
+    if cap is not None and cap >= _MIN_DEEPGEMM_CAPABILITY:
         return
     try:
         from vllm.models.mistral.mistral_large5.nvidia import indexer as ml5_indexer
@@ -206,21 +214,21 @@ def _patch_ampere_dsa_indexer() -> None:
 
     from .ampere_indexer import AmpereSparseAttnIndexer, register_ampere_splitting_op
 
-    # 0. Register Ampere custom op in CompilationConfig._attention_ops / splitting_ops when on Ampere
-    #    (never mutate CompilationConfig._attention_ops on >= 8.9 or unknown capability).
-    if is_ampere_or_pre_fp8():
+    # 0. Register pre-Hopper custom op in CompilationConfig._attention_ops / splitting_ops when < 9.0
+    #    (never mutate CompilationConfig._attention_ops on >= 9.0 or unknown capability).
+    if needs_non_deepgemm_indexer():
         register_ampere_splitting_op()
 
-    # 1. BF16 indexer K cache row layout (instead of FP8 uint8 + 4-byte scale) on Ampere.
+    # 1. BF16 indexer K cache row layout (instead of FP8 uint8 + 4-byte scale) on pre-Hopper (< 9.0).
     orig_cache_row = getattr(ml5_indexer, "indexer_cache_row", None)
     if orig_cache_row is not None and not getattr(orig_cache_row, "_kaillm_mistral5", False):
 
         @wraps(orig_cache_row)
         def indexer_cache_row(config):
-            if is_ampere_or_pre_fp8():
+            if needs_non_deepgemm_indexer():
                 _mark_used(
                     "ampere_dsa_indexer",
-                    "Ampere (< sm_89): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM / FP8)",
+                    "Pre-Hopper (< sm_90): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM)",
                 )
                 return config.index_head_dim, torch.bfloat16
             return orig_cache_row(config)
@@ -228,15 +236,15 @@ def _patch_ampere_dsa_indexer() -> None:
         indexer_cache_row._kaillm_mistral5 = True  # type: ignore[attr-defined]
         ml5_indexer.indexer_cache_row = indexer_cache_row
 
-    # 2. Swap SparseAttnIndexer factory -> AmpereSparseAttnIndexer on Ampere (never calls DeepGEMM check or FP8 warmup).
+    # 2. Swap SparseAttnIndexer factory -> AmpereSparseAttnIndexer on pre-Hopper (< 9.0).
     orig_sparse_op = getattr(ml5_indexer, "SparseAttnIndexer", None)
     if orig_sparse_op is not None and not getattr(orig_sparse_op, "_kaillm_mistral5", False):
 
         def _sparse_attn_indexer_factory(*args, **kwargs):
-            if is_ampere_or_pre_fp8():
+            if needs_non_deepgemm_indexer():
                 _mark_used(
                     "ampere_dsa_indexer",
-                    "Ampere (< sm_89): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM / FP8)",
+                    "Pre-Hopper (< sm_90): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM)",
                 )
                 return AmpereSparseAttnIndexer(*args, **kwargs)
             return orig_sparse_op(*args, **kwargs)
@@ -245,7 +253,7 @@ def _patch_ampere_dsa_indexer() -> None:
         _sparse_attn_indexer_factory._kaillm_orig = orig_sparse_op  # type: ignore[attr-defined]
         ml5_indexer.SparseAttnIndexer = _sparse_attn_indexer_factory
 
-    # 3. Force dsa_fp8_indexer=False when constructing MistralLarge5Indexer on Ampere (keeps config unmutated).
+    # 3. Force dsa_fp8_indexer=False when constructing MistralLarge5Indexer on pre-Hopper (< 9.0).
     indexer_cls = getattr(ml5_indexer, "MistralLarge5Indexer", None)
     if indexer_cls is not None:
         orig_init = indexer_cls.__init__
@@ -253,7 +261,7 @@ def _patch_ampere_dsa_indexer() -> None:
 
             @wraps(orig_init)
             def _ampere_indexer_init(self, *args, **kwargs):
-                if is_ampere_or_pre_fp8():
+                if needs_non_deepgemm_indexer():
                     vllm_cfg = kwargs.get("vllm_config") if "vllm_config" in kwargs else (args[0] if args else None)
                     register_ampere_splitting_op(getattr(vllm_cfg, "compilation_config", None))
                     if "config" in kwargs and kwargs["config"] is not None:
@@ -262,14 +270,14 @@ def _patch_ampere_dsa_indexer() -> None:
                         args = (args[0], _AmpereConfigProxy(args[1]), *args[2:])
                     _mark_used(
                         "ampere_dsa_indexer",
-                        "Ampere (< sm_89): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM / FP8)",
+                        "Pre-Hopper (< sm_90): DSA indexer uses BF16 K cache and FP32 MQA logits (no DeepGEMM)",
                     )
                 return orig_init(self, *args, **kwargs)
 
             _ampere_indexer_init._kaillm_mistral5 = True  # type: ignore[attr-defined]
             indexer_cls.__init__ = _ampere_indexer_init
 
-    # 4. Prevent DeepseekV32IndexerMetadataBuilder from calling DeepGEMM get_paged_mqa_logits_metadata on Ampere.
+    # 4. Prevent DeepseekV32IndexerMetadataBuilder from calling DeepGEMM get_paged_mqa_logits_metadata on < 9.0.
     try:
         from vllm.v1.attention.backends.mla import indexer as mla_indexer
     except ImportError:
@@ -281,10 +289,10 @@ def _patch_ampere_dsa_indexer() -> None:
 
             @wraps(orig_has_dg)
             def _has_deep_gemm_ampere_safe(*args, **kwargs):
-                if is_ampere_or_pre_fp8():
+                if needs_non_deepgemm_indexer():
                     _mark_used(
                         "ampere_dsa_metadata",
-                        "Ampere (< sm_89): disabled DeepGEMM paged MQA schedule metadata in indexer metadata builder",
+                        "Pre-Hopper (< sm_90): disabled DeepGEMM paged MQA schedule metadata in indexer metadata builder",
                     )
                     return False
                 return orig_has_dg(*args, **kwargs)
@@ -292,7 +300,7 @@ def _patch_ampere_dsa_indexer() -> None:
             _has_deep_gemm_ampere_safe._kaillm_mistral5 = True  # type: ignore[attr-defined]
             mla_indexer.has_deep_gemm = _has_deep_gemm_ampere_safe
 
-        # Downgrade FULL CUDA graph capture -> PIECEWISE on Ampere (KimiK3IndexerMetadataBuilder inherits this).
+        # Downgrade FULL CUDA graph capture -> PIECEWISE on < 9.0 (KimiK3IndexerMetadataBuilder inherits this).
         builder_cls = getattr(mla_indexer, "DeepseekV32IndexerMetadataBuilder", None)
         if builder_cls is not None:
             orig_cg = getattr(builder_cls, "get_cudagraph_support", None)
@@ -306,10 +314,10 @@ def _patch_ampere_dsa_indexer() -> None:
                 if AttentionCGSupport is not None:
 
                     def _ampere_get_cudagraph_support(cls, vllm_config, kv_cache_spec):
-                        if is_ampere_or_pre_fp8():
+                        if needs_non_deepgemm_indexer():
                             _mark_used(
                                 "ampere_dsa_cudagraph",
-                                "Ampere (< sm_89): indexer metadata builder returns AttentionCGSupport.NEVER "
+                                "Pre-Hopper (< sm_90): indexer metadata builder returns AttentionCGSupport.NEVER "
                                 "(downgrades FULL_AND_PIECEWISE -> PIECEWISE)",
                             )
                             return AttentionCGSupport.NEVER
@@ -318,7 +326,7 @@ def _patch_ampere_dsa_indexer() -> None:
                     _ampere_get_cudagraph_support._kaillm_mistral5 = True  # type: ignore[attr-defined]
                     builder_cls.get_cudagraph_support = classmethod(_ampere_get_cudagraph_support)
 
-    # 4b. Preserve PIECEWISE breakable CUDA graphs when downgrading FULL_AND_PIECEWISE on Ampere.
+    # 4b. Preserve PIECEWISE breakable CUDA graphs when downgrading FULL_AND_PIECEWISE on < 9.0.
     #     Mistral's fork enables VLLM_USE_BREAKABLE_CUDAGRAPH=1 with mode=NONE, but
     #     CompilationConfig.resolve_cudagraph_mode_and_sizes only checked mode==VLLM_COMPILE
     #     when downgrading AttentionCGSupport.NEVER -> PIECEWISE, accidentally dropping to NONE.
@@ -343,7 +351,7 @@ def _patch_ampere_dsa_indexer() -> None:
                 **kwargs,
             ):
                 if (
-                    is_ampere_or_pre_fp8()
+                    needs_non_deepgemm_indexer()
                     and min_cg_support == _AttnCG.NEVER
                     and getattr(self, "use_breakable_cudagraph", False)
                     and kwargs.get("piecewise_capture_available", True)
@@ -353,7 +361,7 @@ def _patch_ampere_dsa_indexer() -> None:
                 ):
                     _mark_used(
                         "ampere_breakable_piecewise_cg",
-                        "Ampere (< sm_89): preserving Breakable PIECEWISE CUDA graphs instead of NONE",
+                        "Pre-Hopper (< sm_90): preserving Breakable PIECEWISE CUDA graphs instead of NONE",
                     )
                     self.cudagraph_mode = _CGMode.PIECEWISE
                 return orig_resolve_cg(self, min_cg_support, min_cg_attn_backend, *args, **kwargs)

@@ -26,6 +26,14 @@ components retain their existing copyright and license terms.
   decoder (`exl3/ngram_trellis.py`) and per-expert mixed fractional bitrate
   compatibility follow the EXL3-KFC checkpoint format and row-trellis
   specification documented by `spiritbuun`. `buun-llama-cpp` is not bundled.
+- **Strata (MoE expert-caching design inspiration):** Apache-2.0
+  ([`Cintu07/strata`](https://github.com/Cintu07/strata)). kaiLLM's clean-room
+  per-layer adaptive hot-expert VRAM cache (`adaptive_expert_cache.py` across
+  Mistral 5, Inkling, Qwen4, generic GGUF MoEs, and EXL3 MoEs) draws inspiration
+  from Strata's memory-hierarchy MoE caching design (per-layer hot-expert slot
+  distribution, frequency-gated TinyLFU admission with LRU-K victim selection,
+  and prefill-to-decode priming), extended with shadow-slot double-buffered async
+  promotion for CUDA-graph compatibility. No Strata source code is bundled.
 - **PyTorch, Triton, NVIDIA CUDA and other installed dependencies:** their own
   licenses apply. The installer retrieves pinned upstream distributions.
 - **GNU C/C++ runtime libraries:** their original notices are retained with the

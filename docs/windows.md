@@ -1,12 +1,36 @@
 # Native Windows Support for kaiLLM
 
-This document describes how to install, build, and run **kaiLLM** natively on **Windows 10/11 (x86-64)** without WSL2, along with a transparent status matrix of what has been implemented, verified in automated tests, and what remains to be validated on a physical Windows CUDA GPU machine.
+This document describes how to install, build, and run **kaiLLM** natively on **Windows 10/11 (x86-64)** without WSL2 across **two modes**:
+
+1. **Zero-CUDA Laptop / iGPU Mode (Intel Arc / Lunar Lake / AMD Radeon / CPU-only):** Automatically detected when no NVIDIA GPU is present. Installs lightweight pure-Python dependencies + the official prebuilt `ggml-org/llama.cpp` Windows Vulkan binary (`llama-server.exe`, ~31 MB, with automatic AVX2 CPU fallback) — **no NVIDIA GPU, no 3 GB CUDA PyTorch, no CUDA Toolkit, and no MSVC Build Tools required**.
+2. **NVIDIA CUDA Mode (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`):** Uses PyTorch CUDA 13 + native Windows vLLM wheel + kaiLLM's CUDA/Triton kernels.
 
 ---
 
 ## 1. Prerequisites
 
-1. **Windows 10 / 11 (64-bit x86-64)** with an NVIDIA GPU (Turing `sm_75`, Ampere `sm_86`, Blackwell `sm_120`).
+### Option A — Windows 10/11 Laptop without NVIDIA GPU (Intel Arc 140V, AMD Radeon, Intel Iris/UHD, CPU)
+
+1. **Windows 10 / 11 (64-bit x86-64)** with current Intel/AMD Vulkan graphics drivers (Windows Update drivers work out of the box on Intel Core Ultra / Lunar Lake).
+2. **Python 3.10–3.13 (64-bit)** — installed automatically per-user by `START-HERE.bat` if missing.
+3. That's it! No CUDA Toolkit, no Visual Studio Build Tools, and no WSL2 needed.
+
+```powershell
+# One-click interactive setup & launch (double-click START-HERE.bat or run):
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Deploy
+
+# Or install CLI first, inspect detected Intel Arc / AMD Vulkan GPU, then deploy/serve:
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+kaillm doctor
+kaillm deploy
+kaillm serve kaitchup/Inkling-2-Mini-dondon-GGUF:Inkling-2-Mini-dondon-Q3_K_S.gguf
+```
+
+> **Note:** On Intel Arc / AMD Vulkan / CPU laptops, kaiLLM serves standard GGUF checkpoints (Dondon GGUF, Unsloth GGUF, and any Hugging Face `.gguf` repo) with automatic `-ngl`, hybrid `--n-cpu-moe` CPU-RAM spill, `q8_0` KV cache, and Windows 11 Lunar Lake `128 MB` WMI iGPU memory correction (`Intel Arc 140V (16GB)`). CUDA-only Chimachima ITQ/YAQA, Humming, and EXL3 formats require an NVIDIA GPU and are automatically filtered out by `kaillm deploy`.
+
+### Option B — NVIDIA CUDA GPU
+
+1. **Windows 10 / 11 (64-bit x86-64)** with an NVIDIA GPU (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Blackwell `sm_120`).
 2. **NVIDIA Game Ready or Studio Driver** supporting CUDA 13.0+.
 3. **CUDA Toolkit 13.x for Windows** (`nvcc.exe`, `cudart64_13.dll`, `cudart.lib`), with `CUDA_PATH` or `CUDA_HOME` set.
 4. **Visual Studio 2022 or 2026 Build Tools** with the **"Desktop development with C++"** workload (`cl.exe`, Windows SDK) — required for JIT-compiling kaiLLM's CUDA kernels (`.dll`) and optional `_C_gguf.pyd` extension.

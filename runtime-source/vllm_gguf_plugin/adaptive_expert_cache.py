@@ -143,15 +143,42 @@ def plan_adaptive_layer_specs(
                 return None
 
     n_layers = len(layer_infos)
-    # Give each layer budget proportional to its total_bytes
+    # Give each layer budget proportional to its total_bytes * optional visit weight
+    # (e.g., Inkling looped core layers visited 3x per token get 3x budget weight).
+    lids_sorted = sorted(layer_infos.keys())
+    raw_weights = {
+        lid: max(1e-6, float(layer_infos[lid]["total_bytes"]) * float(layer_infos[lid].get("weight", 1.0)))
+        for lid in lids_sorted
+    }
+    layer_budgets: dict[int, int] = {}
+    rem_budget = int(exp_vram_budget)
+    uncapped = list(lids_sorted)
+    while uncapped and rem_budget > 0:
+        w_sum = sum(raw_weights[lid] for lid in uncapped)
+        if w_sum <= 0.0:
+            break
+        newly_capped: list[int] = []
+        for lid in uncapped:
+            share = int(rem_budget * (raw_weights[lid] / w_sum))
+            cap = int(layer_infos[lid]["total_bytes"])
+            if share >= cap:
+                layer_budgets[lid] = cap
+                rem_budget = max(0, rem_budget - cap)
+                newly_capped.append(lid)
+        if not newly_capped:
+            for lid in uncapped:
+                layer_budgets[lid] = int(rem_budget * (raw_weights[lid] / w_sum))
+            break
+        uncapped = [lid for lid in uncapped if lid not in set(newly_capped)]
+
     specs: dict[int, AdaptiveLayerSpec] = {}
     max_slots_cap = int(os.environ.get("KAILLM_ADAPTIVE_CACHE_MAX_SLOTS", "0") or "0")
 
-    for lid in sorted(layer_infos.keys()):
+    for lid in lids_sorted:
         info = layer_infos[lid]
         E = int(info["E"])
         kind = info["kind"]
-        layer_budget = int(exp_vram_budget * (int(info["total_bytes"]) / total_exp))
+        layer_budget = int(layer_budgets.get(lid, 0))
 
         if kind == "ggml":
             up_b = int(info["up_bytes_per_exp"])
@@ -383,6 +410,11 @@ def _build_adaptive_itq_vram_stage(host_stage, spec: AdaptiveLayerSpec, is_up: b
         if host_stage.per_expert_sv else host_stage.sv
     )
 
+    v_pass_scale = None
+    if getattr(host_stage, "_cpu_pass_scale", None) is not None:
+        ps_cpu = host_stage._cpu_pass_scale
+        v_pass_scale = torch.ones((ps_cpu.shape[0], total_slots, *ps_cpu.shape[2:]), dtype=torch.float32, device=device)
+
     sub = object.__new__(ITQExpertStage)
     sub.descriptor = host_stage.descriptor
     sub.E, sub.m, sub.n = total_slots, host_stage.m, host_stage.n
@@ -408,7 +440,7 @@ def _build_adaptive_itq_vram_stage(host_stage, spec: AdaptiveLayerSpec, is_up: b
     sub.tables = host_stage.tables
     sub.pis = v_pis
     sub.pos = v_pos
-    sub.pass_scale = None
+    sub.pass_scale = v_pass_scale
     sub.nv_experts = []
     sub.nv_stage = None
     sub.nv_is_u8 = None
@@ -550,6 +582,9 @@ class AdaptiveExpertCacheLayer:
                     vram_st.su[slot].copy_(host_st._cpu_su[e], non_blocking=False)
                 if vram_st.per_expert_sv and host_st._cpu_sv.dim() == 2:
                     vram_st.sv[slot].copy_(host_st._cpu_sv[e], non_blocking=False)
+                if vram_st.pass_scale is not None and getattr(host_st, "_cpu_pass_scale", None) is not None:
+                    for p_i in range(int(vram_st.pass_scale.shape[0])):
+                        vram_st.pass_scale[p_i, slot].copy_(host_st._cpu_pass_scale[p_i, e], non_blocking=False)
         else:
             for host_st, vram_st in ((self.host_up, self.vram_up), (self.host_down, self.vram_dn)):
                 src = host_st._cpu_data[e]
@@ -619,6 +654,10 @@ class AdaptiveExpertCacheLayer:
                 need += self.vram_up.m
             if self.vram_dn.per_expert_sv and self.host_down._cpu_sv.dim() == 2:
                 need += self.vram_dn.m
+            for host_st, vram_st in ((self.host_up, self.vram_up), (self.host_down, self.vram_dn)):
+                if vram_st.pass_scale is not None and getattr(host_st, "_cpu_pass_scale", None) is not None:
+                    ps_cpu = host_st._cpu_pass_scale
+                    need += int(ps_cpu.shape[0]) * int(ps_cpu[0, 0].numel()) * 4
             if pin_off + need > pin_cap:
                 return None
 
@@ -683,6 +722,23 @@ class AdaptiveExpertCacheLayer:
                         snb,
                     ))
                     pin_off += snb
+                if vram_st.pass_scale is not None and getattr(host_st, "_cpu_pass_scale", None) is not None:
+                    ps_cpu = host_st._cpu_pass_scale
+                    ps_vram = vram_st.pass_scale
+                    n_p = int(ps_cpu.shape[0])
+                    row_nb = int(ps_cpu[0, 0].numel()) * 4
+                    cpu_stride_p = int(ps_cpu.stride(0)) * 4
+                    vram_stride_p = int(ps_vram.stride(0)) * 4
+                    cpu_base = int(ps_cpu.data_ptr())
+                    vram_base = int(ps_vram.data_ptr())
+                    for p_i in range(n_p):
+                        ops_out.append((
+                            pin_base + pin_off,
+                            cpu_base + p_i * cpu_stride_p + e_new * row_nb,
+                            vram_base + p_i * vram_stride_p + target_slot * row_nb,
+                            row_nb,
+                        ))
+                        pin_off += row_nb
             return pin_off
 
         # GGML uniform slot pool
@@ -1214,3 +1270,528 @@ class AdaptiveExpertCacheManager:
         _wrapped_compute_logits._kaillm_adaptive_cache = True  # type: ignore[attr-defined]
         model.compute_logits = _wrapped_compute_logits
         model._kaillm_adaptive_cache_manager = mgr
+
+
+# ============================================================================
+# Generic Per-Layer Hot-Expert VRAM Cache for GGUF & EXL3 MoE Offloading
+# ============================================================================
+def plan_generic_adaptive_slots(
+    layer_bytes: dict[int, int],
+    layer_E: dict[int, int],
+    vram_budget: int,
+    *,
+    min_active_per_layer: int = 8,
+) -> dict[int, int] | None:
+    """Plan per-layer hot-expert VRAM slot counts for generic GGUF / EXL3 MoE layers.
+
+    Activates when `< 75%` of total MoE layer bytes fit in `vram_budget` (unless forced via
+    `KAILLM_ADAPTIVE_EXPERT_CACHE=1`) and `vram_budget` funds at least `min_active_per_layer`
+    slots per MoE layer. Returns `{layer_id: n_slots}` or `None` to fall back to static
+    full-layer pinning.
+    """
+    env = adaptive_cache_env()
+    if env in ("0", "false", "no", "off"):
+        return None
+    force_on = env in ("1", "true", "yes", "on")
+
+    valid_ids = sorted(lid for lid, b in layer_bytes.items() if b > 0 and layer_E.get(lid, 0) > 0)
+    if not valid_ids or vram_budget <= 0:
+        return None
+
+    total_bytes = sum(int(layer_bytes[lid]) for lid in valid_ids)
+    if total_bytes <= 0:
+        return None
+    if not force_on and vram_budget >= int(total_bytes * 0.75):
+        return None
+
+    max_slots_cap = int(os.environ.get("KAILLM_ADAPTIVE_CACHE_MAX_SLOTS", "0") or "0")
+    slots_out: dict[int, int] = {}
+    for lid in valid_ids:
+        E = int(layer_E[lid])
+        b_tot = int(layer_bytes[lid])
+        b_per_exp = max(1, (b_tot + E - 1) // E)
+        layer_budget = int(vram_budget * (b_tot / total_bytes))
+        n_slots = layer_budget // b_per_exp
+        if max_slots_cap > 0:
+            n_slots = min(n_slots, max_slots_cap)
+        n_slots = min(n_slots, E)
+        if n_slots < min_active_per_layer:
+            return None
+        slots_out[lid] = int(n_slots)
+    return slots_out
+
+
+class _StrataSlotPolicy:
+    """Shared Strata-inspired LRU-8 + TinyLFU admission policy for fixed-size expert slot pools."""
+
+    def __init__(self, num_experts: int, n_slots: int, *, admit_mode: str | None = None):
+        self.E = int(num_experts)
+        self.n_slots = max(1, min(int(n_slots), self.E))
+        self.resident: OrderedDict[int, int] = OrderedDict()  # expert_id -> slot_idx
+        self._free_slots: list[int] = list(range(self.n_slots - 1, -1, -1))
+        self.freq = np.zeros(self.E, dtype=np.float32)
+        self.steps = 0
+        self.admit_mode = (
+            admit_mode
+            if admit_mode is not None
+            else os.environ.get("KAILLM_ADAPTIVE_CACHE_ADMIT", "lfu").strip().lower()
+        )
+        self.stat_hits = 0
+        self.stat_misses = 0
+        self.stat_swaps = 0
+        self.stat_prefill_primes = 0
+
+    def step_decay(self) -> None:
+        self.steps += 1
+        if (self.steps & 31) == 0:
+            self.freq *= 0.90
+
+    def touch_and_split(
+        self,
+        expert_ids: list[int],
+        counts: list[int] | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Update frequencies & LRU positions; return `(hits, misses)` preserving `expert_ids`."""
+        hits: list[int] = []
+        misses: list[int] = []
+        if counts is None:
+            counts = [1] * len(expert_ids)
+        for e, c in zip(expert_ids, counts):
+            if 0 <= e < self.E:
+                self.freq[e] += float(c)
+                if e in self.resident:
+                    self.resident.move_to_end(e)
+                    hits.append(e)
+                    self.stat_hits += int(c)
+                else:
+                    misses.append(e)
+                    self.stat_misses += int(c)
+        return hits, misses
+
+    def try_admit(
+        self,
+        e_new: int,
+        recent_protected: set[int],
+        *,
+        miss_count: int = 1,
+        force_admit: bool = False,
+    ) -> int | None:
+        """Decide whether to admit `e_new` into the cache; returns assigned `slot` or `None`."""
+        if e_new in self.resident:
+            self.resident.move_to_end(e_new)
+            return self.resident[e_new]
+
+        if self._free_slots:
+            slot = self._free_slots.pop()
+            self.resident[e_new] = slot
+            self.stat_swaps += 1
+            return slot
+
+        # Strata LRU-8 hybrid eviction: lowest decayed frequency among 8 oldest non-protected entries.
+        best_v_score = float("inf")
+        victim_e = -1
+        victim_slot = -1
+        checked = 0
+        for cand_e, cand_slot in self.resident.items():
+            if cand_e in recent_protected:
+                continue
+            v_score = float(self.freq[cand_e])
+            if v_score < best_v_score:
+                best_v_score = v_score
+                victim_e = cand_e
+                victim_slot = cand_slot
+            checked += 1
+            if checked >= 8:
+                break
+        if victim_e < 0:
+            return None
+
+        # TinyLFU admission filter after warm-up: keep 1-hit wonders from thrashing hot experts.
+        if not force_admit and self.admit_mode != "lru" and self.steps > 12:
+            f_new = float(self.freq[e_new])
+            if miss_count < 2 and f_new < 1.5:
+                return None
+            if f_new < best_v_score * 0.85:
+                return None
+
+        self.resident.pop(victim_e, None)
+        self.resident[e_new] = victim_slot
+        self.stat_swaps += 1
+        return victim_slot
+
+
+_GENERIC_PIN_STAGE: dict[tuple[int, str, torch.dtype, tuple[int, ...]], torch.Tensor] = {}
+
+
+def _get_generic_pin_buf(
+    dev_idx: int,
+    tag: str,
+    dtype: torch.dtype,
+    tail_shape: tuple[int, ...],
+    rows: int,
+) -> torch.Tensor:
+    key = (dev_idx, tag, dtype, tail_shape)
+    buf = _GENERIC_PIN_STAGE.get(key)
+    if buf is None or buf.shape[0] < rows:
+        cap = max(rows, 16)
+        try:
+            buf = torch.empty((cap, *tail_shape), dtype=dtype, device="cpu", pin_memory=True)
+        except RuntimeError:
+            buf = torch.empty((cap, *tail_shape), dtype=dtype, device="cpu")
+        _GENERIC_PIN_STAGE[key] = buf
+    return buf[:rows]
+
+
+class GenericGGUFExpertCacheLayer:
+    """Pre-allocated per-layer hot-expert VRAM slot cache for ANY generic GGUF MoE layer.
+
+    Works transparently for Qwen4-35B-A3B, Qwen3-MoE, DeepSeek, Mixtral, GLM-MoE, etc.,
+    supporting both fused `w13_qweight` and mixed-type split `(w13_qweight, w3_qweight)`.
+    """
+
+    def __init__(
+        self,
+        layer_id: int,
+        w13_host: torch.Tensor,
+        w2_host: torch.Tensor,
+        n_slots: int,
+        device: torch.device,
+        *,
+        w3_host: torch.Tensor | None = None,
+    ):
+        self.layer_id = int(layer_id)
+        self.device = torch.device(device)
+        self._dev_idx = self.device.index if self.device.index is not None else 0
+        self.w13_host = w13_host
+        self.w2_host = w2_host
+        self.w3_host = w3_host
+        self.E = int(w13_host.shape[0])
+        self.n_slots = max(1, min(int(n_slots), self.E))
+        self.policy = _StrataSlotPolicy(self.E, self.n_slots)
+
+        # Pre-allocate steady-state VRAM slot buffers AT LOAD TIME so vLLM KV profiling sees exact usage!
+        self.w13_vram = torch.empty((self.n_slots, *w13_host.shape[1:]), dtype=w13_host.dtype, device=self.device)
+        self.w2_vram = torch.empty((self.n_slots, *w2_host.shape[1:]), dtype=w2_host.dtype, device=self.device)
+        self.w3_vram = (
+            torch.empty((self.n_slots, *w3_host.shape[1:]), dtype=w3_host.dtype, device=self.device)
+            if w3_host is not None
+            else None
+        )
+        self._profile = os.environ.get("KAILLM_OFFLOAD_PROFILE_CACHE", "0") == "1"
+
+        # Warm-populate initial slots deterministically so slots [0..n_slots) hold valid weights from step 0.
+        init_ids = torch.arange(self.n_slots, dtype=torch.long)
+        self.w13_vram.copy_(w13_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+        self.w2_vram.copy_(w2_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+        if self.w3_vram is not None and w3_host is not None:
+            self.w3_vram.copy_(w3_host.index_select(0, init_ids).to(self.device, non_blocking=False))
+        self.policy._free_slots.clear()
+        for s in range(self.n_slots):
+            self.policy.resident[s] = s
+
+    @property
+    def vram_bytes(self) -> int:
+        nb = self.w13_vram.numel() * self.w13_vram.element_size()
+        nb += self.w2_vram.numel() * self.w2_vram.element_size()
+        if self.w3_vram is not None:
+            nb += self.w3_vram.numel() * self.w3_vram.element_size()
+        return int(nb)
+
+    def _copy_experts_to_slots(self, pairs: list[tuple[int, int]]) -> None:
+        """Batch-gather `(expert_id, slot_idx)` from CPU host tensors into VRAM cache slots."""
+        if not pairs:
+            return
+        n = len(pairs)
+        e_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+        s_list = [p[1] for p in pairs]
+        contiguous_run = (s_list == list(range(s_list[0], s_list[0] + n)))
+
+        for tag, host_t, vram_t in (
+            ("w13", self.w13_host, self.w13_vram),
+            ("w2", self.w2_host, self.w2_vram),
+            ("w3", self.w3_host, self.w3_vram),
+        ):
+            if host_t is None or vram_t is None:
+                continue
+            pin_buf = _get_generic_pin_buf(self._dev_idx, tag, host_t.dtype, tuple(host_t.shape[1:]), n)
+            torch.index_select(host_t, 0, e_idx, out=pin_buf)
+            if contiguous_run:
+                vram_t[s_list[0] : s_list[0] + n].copy_(pin_buf, non_blocking=pin_buf.is_pinned())
+            else:
+                for i, s in enumerate(s_list):
+                    vram_t[s].copy_(pin_buf[i], non_blocking=pin_buf.is_pinned())
+
+    def prepare_step(
+        self,
+        unique_ids: list[int],
+        counts: list[int] | None = None,
+    ) -> tuple[dict[int, int], list[int]]:
+        """Lookup active experts, admit hot misses directly into VRAM cache, return `(slot_map, cold_ids)`."""
+        self.policy.step_decay()
+        if counts is None:
+            counts = [1] * len(unique_ids)
+        count_map = {e: int(c) for e, c in zip(unique_ids, counts)}
+        hits, misses = self.policy.touch_and_split(unique_ids, counts)
+        protected = set(hits)
+
+        slot_map: dict[int, int] = {e: self.policy.resident[e] for e in hits}
+        admitted_pairs: list[tuple[int, int]] = []
+        cold_ids: list[int] = []
+
+        # Admit hottest misses first when multiple experts miss on the same step
+        ranked_misses = sorted(misses, key=lambda e: (-(float(self.policy.freq[e]) + count_map.get(e, 1)), e))
+        for e in ranked_misses:
+            slot = self.policy.try_admit(e, protected, miss_count=count_map.get(e, 1))
+            if slot is not None:
+                slot_map[e] = slot
+                protected.add(e)
+                admitted_pairs.append((e, slot))
+            else:
+                cold_ids.append(e)
+
+        if admitted_pairs:
+            self._copy_experts_to_slots(admitted_pairs)
+        if self._profile and self.layer_id == 0 and (self.policy.steps % 64) == 0:
+            tot = self.policy.stat_hits + self.policy.stat_misses
+            hr = (100.0 * self.policy.stat_hits / tot) if tot else 0.0
+            print(
+                f"kaiLLM generic_gguf_cache[L0]: steps={self.policy.steps} hit_rate={hr:.1f}% "
+                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} slots={self.n_slots}/{self.E}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return slot_map, cold_ids
+
+    def prime_from_gpu_chunk(
+        self,
+        ids_c: list[int],
+        counts_c: list[int],
+        w13_c: torch.Tensor,
+        w2_c: torch.Tensor,
+        w3_c: torch.Tensor | None = None,
+        *,
+        max_prime: int = 8,
+    ) -> int:
+        """Zero-PCIe GPU-to-GPU prefill priming: copy hot prompt experts from an in-VRAM prefill chunk."""
+        if not ids_c or max_prime <= 0:
+            return 0
+        tot = float(sum(counts_c))
+        scale = 40.0 / max(tot, 40.0)
+        for e, c in zip(ids_c, counts_c):
+            if 0 <= e < self.E:
+                self.policy.freq[e] += float(c) * scale
+        ranked = sorted(range(len(ids_c)), key=lambda i: (-counts_c[i], ids_c[i]))
+        protected = {ids_c[i] for i in ranked[: self.n_slots] if ids_c[i] in self.policy.resident}
+        primed = 0
+        for local_i in ranked:
+            if primed >= max_prime:
+                break
+            e = ids_c[local_i]
+            if e in self.policy.resident:
+                self.policy.resident.move_to_end(e)
+                continue
+            slot = self.policy.try_admit(e, protected, miss_count=max(2, counts_c[local_i]), force_admit=True)
+            if slot is None:
+                continue
+            protected.add(e)
+            # Direct GPU-to-GPU D2D copy (~500-900 GB/s, zero PCIe!)
+            self.w13_vram[slot].copy_(w13_c[local_i], non_blocking=True)
+            self.w2_vram[slot].copy_(w2_c[local_i], non_blocking=True)
+            if self.w3_vram is not None and w3_c is not None:
+                self.w3_vram[slot].copy_(w3_c[local_i], non_blocking=True)
+            primed += 1
+        if primed:
+            self.policy.stat_prefill_primes += primed
+        return primed
+
+
+class GenericEXL3ExpertCacheLayer:
+    """Pre-allocated per-layer hot-expert VRAM slot cache for ANY EXL3 / EXL3-KFC MoE layer.
+
+    Pre-allocates flat `int16` trellis slot pools (`[n_slots, max_trellis_elems]`) and `fp16`
+    Hadamard sign pools (`suh`, `svh`) so mixed bit-width EXL3-KFC checkpoints (varying `k_half2`
+    / `codebook` per expert) run in a SINGLE `exl3_moe_decode_fused` / `exl3_moe_prefill_batched`
+    pointer-table kernel call with zero runtime VRAM growth!
+    """
+
+    def __init__(
+        self,
+        layer_id: int,
+        gates: list[Any],
+        ups: list[Any],
+        downs: list[Any],
+        n_slots: int,
+        device: torch.device,
+    ):
+        self.layer_id = int(layer_id)
+        self.device = torch.device(device)
+        self.E = len(gates)
+        self.n_slots = max(1, min(int(n_slots), self.E))
+        self.policy = _StrataSlotPolicy(self.E, self.n_slots)
+        self._profile = os.environ.get("KAILLM_OFFLOAD_PROFILE_CACHE", "0") == "1"
+
+        def _alloc_pool(parts: list[Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            max_tr = max(int(p.trellis.numel()) for p in parts)
+            max_su = max(int(p.suh.numel()) for p in parts)
+            max_sv = max(int(p.svh.numel()) for p in parts)
+            tr_buf = torch.empty((self.n_slots, max_tr), dtype=parts[0].trellis.dtype, device=self.device)
+            su_buf = torch.empty((self.n_slots, max_su), dtype=parts[0].suh.dtype, device=self.device)
+            sv_buf = torch.empty((self.n_slots, max_sv), dtype=parts[0].svh.dtype, device=self.device)
+            return tr_buf, su_buf, sv_buf
+
+        self.g_tr, self.g_su, self.g_sv = _alloc_pool(gates)
+        self.u_tr, self.u_su, self.u_sv = _alloc_pool(ups)
+        self.d_tr, self.d_su, self.d_sv = _alloc_pool(downs)
+
+        # Pre-compute slot base pointers for fast O(1) pointer table assembly
+        self._g_ptrs = [
+            (int(self.g_tr[s].data_ptr()), int(self.g_su[s].data_ptr()), int(self.g_sv[s].data_ptr()))
+            for s in range(self.n_slots)
+        ]
+        self._u_ptrs = [
+            (int(self.u_tr[s].data_ptr()), int(self.u_su[s].data_ptr()), int(self.u_sv[s].data_ptr()))
+            for s in range(self.n_slots)
+        ]
+        self._d_ptrs = [
+            (int(self.d_tr[s].data_ptr()), int(self.d_su[s].data_ptr()), int(self.d_sv[s].data_ptr()))
+            for s in range(self.n_slots)
+        ]
+
+        # Warm-populate initial slots deterministically
+        self.policy._free_slots.clear()
+        for s in range(self.n_slots):
+            self._copy_expert_into_slot(s, s, gates, ups, downs, non_blocking=False)
+            self.policy.resident[s] = s
+
+    @property
+    def vram_bytes(self) -> int:
+        tensors = (
+            self.g_tr, self.g_su, self.g_sv,
+            self.u_tr, self.u_su, self.u_sv,
+            self.d_tr, self.d_su, self.d_sv,
+        )
+        return sum(int(t.numel() * t.element_size()) for t in tensors)
+
+    def _copy_expert_into_slot(
+        self,
+        e: int,
+        slot: int,
+        gates: list[Any],
+        ups: list[Any],
+        downs: list[Any],
+        *,
+        non_blocking: bool = True,
+    ) -> None:
+        for parts, tr_pool, su_pool, sv_pool in (
+            (gates, self.g_tr, self.g_su, self.g_sv),
+            (ups, self.u_tr, self.u_su, self.u_sv),
+            (downs, self.d_tr, self.d_su, self.d_sv),
+        ):
+            p = parts[e]
+            tr_flat = p.trellis.reshape(-1)
+            tr_pool[slot, : tr_flat.numel()].copy_(tr_flat, non_blocking=non_blocking)
+            su_pool[slot, : p.suh.numel()].copy_(p.suh, non_blocking=non_blocking)
+            sv_pool[slot, : p.svh.numel()].copy_(p.svh, non_blocking=non_blocking)
+
+    def fetch_stage_ptrs(
+        self,
+        e_subset: list[int],
+        gates: list[Any],
+        ups: list[Any],
+        downs: list[Any],
+        device: torch.device,
+        *,
+        counts: list[int] | None = None,
+        is_prefill: bool = False,
+    ) -> tuple[
+        list[torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ]:
+        """Resolve `e_subset` into unified GPU pointer tables (cached VRAM hits + staged misses)."""
+        self.policy.step_decay()
+        if counts is None:
+            counts = [1] * len(e_subset)
+        count_map = {e: int(c) for e, c in zip(e_subset, counts)}
+        hits, misses = self.policy.touch_and_split(e_subset, counts)
+        protected = set(hits)
+
+        # Admit hot misses into cache slots (during prefill, cap promotions per chunk to avoid thrash)
+        admit_budget = 8 if is_prefill else len(misses)
+        admitted = 0
+        ranked_misses = sorted(misses, key=lambda e: (-(float(self.policy.freq[e]) + count_map.get(e, 1)), e))
+        for e in ranked_misses:
+            if admitted >= admit_budget:
+                break
+            slot = self.policy.try_admit(
+                e, protected, miss_count=count_map.get(e, 1), force_admit=is_prefill
+            )
+            if slot is not None:
+                protected.add(e)
+                self._copy_expert_into_slot(e, slot, gates, ups, downs, non_blocking=True)
+                admitted += 1
+
+        # Build unified pointer tables in exact `e_subset` order
+        keep_transient: list[torch.Tensor] = []
+        g_tp, g_sup, g_svp, g_kh2, g_cb = [], [], [], [], []
+        u_tp, u_sup, u_svp, u_kh2, u_cb = [], [], [], [], []
+        d_tp, d_sup, d_svp, d_kh2, d_cb = [], [], [], [], []
+
+        for e in e_subset:
+            slot = self.policy.resident.get(e)
+            pg, pu, pd = gates[e], ups[e], downs[e]
+            g_kh2.append(pg.k_half2)
+            g_cb.append(pg.codebook)
+            u_kh2.append(pu.k_half2)
+            u_cb.append(pu.codebook)
+            d_kh2.append(pd.k_half2)
+            d_cb.append(pd.codebook)
+
+            if slot is not None:
+                gt, gsu, gsv = self._g_ptrs[slot]
+                ut, usu, usv = self._u_ptrs[slot]
+                dt, dsu, dsv = self._d_ptrs[slot]
+                g_tp.append(gt); g_sup.append(gsu); g_svp.append(gsv)
+                u_tp.append(ut); u_sup.append(usu); u_svp.append(usv)
+                d_tp.append(dt); d_sup.append(dsu); d_svp.append(dsv)
+            else:
+                for p, tp, sup, svp in (
+                    (pg, g_tp, g_sup, g_svp),
+                    (pu, u_tp, u_sup, u_svp),
+                    (pd, d_tp, d_sup, d_svp),
+                ):
+                    t_g = p.trellis.to(device, non_blocking=True)
+                    su_g = p.suh.to(device, non_blocking=True)
+                    sv_g = p.svh.to(device, non_blocking=True)
+                    keep_transient.extend((t_g, su_g, sv_g))
+                    tp.append(int(t_g.data_ptr()))
+                    sup.append(int(su_g.data_ptr()))
+                    svp.append(int(sv_g.data_ptr()))
+
+        if self._profile and self.layer_id == 0 and (self.policy.steps % 64) == 0:
+            tot = self.policy.stat_hits + self.policy.stat_misses
+            hr = (100.0 * self.policy.stat_hits / tot) if tot else 0.0
+            print(
+                f"kaiLLM generic_exl3_cache[L0]: steps={self.policy.steps} hit_rate={hr:.1f}% "
+                f"({self.policy.stat_hits}/{tot}) swaps={self.policy.stat_swaps} slots={self.n_slots}/{self.E}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _pack(tp, sup, svp, kh2, cb):
+            return (
+                torch.tensor(tp, dtype=torch.int64, device=device),
+                torch.tensor(sup, dtype=torch.int64, device=device),
+                torch.tensor(svp, dtype=torch.int64, device=device),
+                torch.tensor(kh2, dtype=torch.int32, device=device),
+                torch.tensor(cb, dtype=torch.int32, device=device),
+            )
+
+        return (
+            keep_transient,
+            _pack(g_tp, g_sup, g_svp, g_kh2, g_cb),
+            _pack(u_tp, u_sup, u_svp, u_kh2, u_cb),
+            _pack(d_tp, d_sup, d_svp, d_kh2, d_cb),
+        )
+
