@@ -169,6 +169,11 @@ class GGUFModelLoader(BaseModelLoader):
             )
             if generic_offload_plan is not None and generic_offload_plan.active:
                 maybe_evict_file_cache(adapter.load_spec.weights_source)
+            # GGUF models use lazy GGUFUninitializedWeightParameter placeholders
+            # (e.g. for YAQA / compact-GGUF tensors) that do not support direct
+            # reload layout inspection (`t.untyped_storage()`).
+            if not hasattr(model, "_ckpt_param_names"):
+                model._ckpt_param_names = frozenset()
             process_weights_after_loading(model, model_config, target_device)
             from .cpu_offload import attach_generic_gguf_adaptive_caches
 

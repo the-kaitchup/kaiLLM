@@ -493,13 +493,22 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         tensor_meta: dict[str, dict] = {}
         shard_tensor_names: dict[Path, set[str]] = {}
         engram_info: dict | None = None
+        ple_override_env = os.environ.get("KAILLM_QWEN4_PLE", "").strip()
+        ple_override_path = Path(ple_override_env).expanduser().resolve() if ple_override_env else None
         for shard in paths:
             _, entries, _ = read_gguf_header_full(shard)
             s_names: set[str] = set()
             for entry in entries:
                 name = entry["name"]
                 if name in tensor_meta:
-                    raise ValueError(f"Duplicate GGUF tensor across shards: {name}")
+                    if (
+                        name == "per_layer_token_embd.weight"
+                        and ple_override_path is not None
+                        and shard.resolve() == ple_override_path
+                    ):
+                        pass
+                    else:
+                        raise ValueError(f"Duplicate GGUF tensor across shards: {name}")
                 entry["path"] = str(shard)
                 tensor_meta[name] = entry
                 s_names.add(name)

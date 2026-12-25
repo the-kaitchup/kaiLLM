@@ -242,6 +242,98 @@ def _patch_ngram_embedding() -> None:
             self.ngram_embedding.supports_prefetch,
         )
 
+    orig_load_weights = getattr(cls, "load_weights", None)
+    if callable(orig_load_weights):
+        nvfp4_cls = getattr(mod, "Qwen4ExpPLENvFp4EmbeddingMethod", None)
+        fp8_cls = getattr(mod, "Qwen4ExpPLEFp8EmbeddingMethod", None)
+
+        def _dequant_mxfp8_shard(
+            w_f8: torch.Tensor,
+            s_u8: torch.Tensor,
+            target_dtype: torch.dtype,
+        ) -> torch.Tensor:
+            rows, dim = w_f8.shape
+            n_groups = s_u8.shape[1]
+            blk = dim // n_groups
+            dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            out = torch.empty((rows, dim), dtype=target_dtype, device="cpu")
+            chunk = 131072 if dev.type == "cuda" else 65536
+            one = torch.ones(1, dtype=torch.float32, device=dev)
+            nan_val = torch.tensor(float("nan"), dtype=torch.float32, device=dev)
+            for r0 in range(0, rows, chunk):
+                r1 = min(r0 + chunk, rows)
+                wf = w_f8[r0:r1].to(device=dev, dtype=torch.float32).view(r1 - r0, n_groups, blk)
+                su = s_u8[r0:r1].to(device=dev)
+                scale = torch.ldexp(one, su.to(torch.int32) - 127)
+                if bool((su == 255).any()):
+                    scale = torch.where(su == 255, nan_val, scale)
+                deq = (wf * scale.unsqueeze(-1)).reshape(r1 - r0, dim).to(target_dtype)
+                out[r0:r1].copy_(deq, non_blocking=False)
+            return out
+
+        @wraps(orig_load_weights)
+        def load_weights(self, weights):
+            embedding = getattr(self, "ngram_embedding", None)
+            method = getattr(embedding, "embedding_method", None)
+            param_w = getattr(embedding, "weight", None)
+            can_dequant_mxfp8 = (
+                param_w is not None
+                and param_w.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and (nvfp4_cls is None or not isinstance(method, nvfp4_cls))
+                and (fp8_cls is None or not isinstance(method, fp8_cls))
+            )
+            if not can_dequant_mxfp8:
+                return orig_load_weights(self, weights)
+
+            pending_w: dict[int, torch.Tensor] = getattr(self, "_kaillm_mxfp8_pending_w", {})
+            pending_s: dict[int, torch.Tensor] = getattr(self, "_kaillm_mxfp8_pending_s", {})
+            self._kaillm_mxfp8_pending_w = pending_w
+            self._kaillm_mxfp8_pending_s = pending_s
+            shard_prefix = "ngram_embedding.shard_"
+            target_dtype = param_w.dtype
+            logged = getattr(self, "_kaillm_mxfp8_logged", False)
+
+            def _iter_dequant():
+                nonlocal logged
+                for name, tensor in weights:
+                    if name.startswith(shard_prefix):
+                        shard_text, _, suffix = name[len(shard_prefix) :].partition(".")
+                        if shard_text.isdigit():
+                            idx = int(shard_text)
+                            if suffix == "weight" and tensor.dtype == torch.float8_e4m3fn:
+                                if idx in pending_s:
+                                    s_u8 = pending_s.pop(idx)
+                                    if not logged:
+                                        logged = True
+                                        self._kaillm_mxfp8_logged = True
+                                        logger.info(
+                                            "kaiLLM qwen4 PLE: dequantizing MXFP8 ngram_embedding shards to %s",
+                                            target_dtype,
+                                        )
+                                    yield name, _dequant_mxfp8_shard(tensor, s_u8, target_dtype)
+                                else:
+                                    pending_w[idx] = tensor
+                                continue
+                            if suffix == "weight_scale" and tensor.dtype == torch.uint8:
+                                if idx in pending_w:
+                                    w_f8 = pending_w.pop(idx)
+                                    if not logged:
+                                        logged = True
+                                        self._kaillm_mxfp8_logged = True
+                                        logger.info(
+                                            "kaiLLM qwen4 PLE: dequantizing MXFP8 ngram_embedding shards to %s",
+                                            target_dtype,
+                                        )
+                                    yield f"{shard_prefix}{idx}.weight", _dequant_mxfp8_shard(w_f8, tensor, target_dtype)
+                                else:
+                                    pending_s[idx] = tensor
+                                continue
+                    yield name, tensor
+
+            return orig_load_weights(self, _iter_dequant())
+
+        cls.load_weights = load_weights
+
     cls.__init__ = __init__
     cls._kaillm_gguf_patched = True
 
@@ -2029,16 +2121,23 @@ def _patch_qsa_sm75() -> None:
             idx_proj = getattr(idx, "index_qk_proj", None)
             qkv_qm = getattr(qkv_proj, "quant_method", None)
             idx_qm = getattr(idx_proj, "quant_method", None)
+            qkv_scheme = getattr(qkv_proj, "scheme", None)
+            idx_scheme = getattr(idx_proj, "scheme", None)
+            scheme_diff = (type(qkv_scheme) is not type(idx_scheme)) or (
+                qkv_scheme is not None and repr(qkv_scheme) != repr(idx_scheme)
+            )
             if (
                 eff_quant is not None
                 and qkv_qm is not None
                 and idx_qm is not None
-                and type(qkv_qm) is not type(idx_qm)
+                and (type(qkv_qm) is not type(idx_qm) or scheme_diff)
             ):
                 restore_unfused_index_qk.append(
                     (idx_proj, type(qkv_qm).__name__, type(idx_qm).__name__)
                 )
                 return qkv_proj
+            if orig_qkv_pmm is not None and pmm is not None:
+                pmm["qkv_proj"] = orig_qkv_pmm
             return orig_qkv_idx_cls(qkv_proj, index_size, *a, **kw)
 
         def _restore_unfused_if_needed() -> None:
@@ -2060,6 +2159,15 @@ def _patch_qsa_sm75() -> None:
                 )
 
         orig_dtype = vllm_config.model_config.dtype
+        pmm = getattr(quant_config, "packed_modules_mapping", None) if guard_mixed_qkv_indexer else None
+        orig_qkv_pmm = None
+        if (
+            isinstance(pmm, dict)
+            and isinstance(pmm.get("qkv_proj"), (list, tuple))
+            and "indexer.index_qk_proj" in pmm["qkv_proj"]
+        ):
+            orig_qkv_pmm = pmm["qkv_proj"]
+            pmm["qkv_proj"] = [s for s in orig_qkv_pmm if s != "indexer.index_qk_proj"]
         if skip_temp:
             qsa_mod.QKVParallelLinear = _make_temp_wrapper(orig_qkv_cls)
             qsa_mod.QSAIndexer = _make_temp_wrapper(orig_idx_cls)
@@ -2107,6 +2215,8 @@ def _patch_qsa_sm75() -> None:
             )
             _restore_unfused_if_needed()
         finally:
+            if orig_qkv_pmm is not None and pmm is not None:
+                pmm["qkv_proj"] = orig_qkv_pmm
             if guard_mixed_qkv_indexer:
                 qsa_mod.Qwen4ExpQSAQKVIndexerLinear = orig_qkv_idx_cls
             if skip_temp:

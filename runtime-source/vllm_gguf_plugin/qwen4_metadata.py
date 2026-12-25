@@ -781,11 +781,20 @@ def prepare_qwen4_metadata(
     tensor_shapes: dict[str, tuple[int, ...]] = {
         t["name"]: t["shape"] for t in shard0_tensors
     }
+    ple_override = Path(os.environ.get("KAILLM_QWEN4_PLE", "").strip()).expanduser().resolve() if os.environ.get("KAILLM_QWEN4_PLE", "").strip() else None
     for shard in shards[1:]:
         _, shard_tensors, _ = read_gguf_header_full(shard)
         names = {t["name"] for t in shard_tensors}
-        if tensor_names & names:
-            raise ValueError(f"Duplicate tensors in GGUF shard {shard}")
+        dup = tensor_names & names
+        if dup:
+            if (
+                dup == {"per_layer_token_embd.weight"}
+                and ple_override is not None
+                and shard.resolve() == ple_override
+            ):
+                pass
+            else:
+                raise ValueError(f"Duplicate tensors in GGUF shard {shard}")
         tensor_names.update(names)
         for t in shard_tensors:
             tensor_shapes[t["name"]] = t["shape"]
