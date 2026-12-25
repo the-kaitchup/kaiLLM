@@ -29,10 +29,12 @@ def _extract_exl3_layer_idx(prefix: str | None) -> int | None:
 
 from .cuda_ops import (
     exl3_linear,
+    exl3_linear_cached_bf16,
     exl3_linear_multi,
     exl3_moe_decode_fused,
     exl3_moe_prefill_batched,
     exl3_moe_proj,
+    exl3_reconstruct_bf16,
 )
 from .format import (
     EXL3LayerSpec,
@@ -70,7 +72,6 @@ class PackedEXL3Part(nn.Module):
         bias: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
-        self.register_buffer("trellis", trellis.contiguous())
         self.register_buffer("suh", suh.to(torch.float16).contiguous())
         self.register_buffer("svh", svh.to(torch.float16).contiguous())
         if bias is not None:
@@ -83,13 +84,22 @@ class PackedEXL3Part(nn.Module):
         self.out_features = int(out_features)
         self.in_pad_offset = int(in_pad_offset)
         self.out_trim_offset = int(out_trim_offset)
+        self._n_pad = int(trellis.shape[1]) * 16
+        if (
+            os.getenv("KAILLM_EXL3_CACHE_BF16", "0").strip().lower() in ("1", "true", "yes", "on")
+            and trellis.is_cuda
+        ):
+            self.register_buffer("w_bf16", exl3_reconstruct_bf16(trellis, self.k_half2, self.codebook))
+            self.register_buffer("trellis", None)
+        else:
+            self.register_buffer("w_bf16", None)
+            self.register_buffer("trellis", trellis.contiguous())
 
     def forward(self, x: torch.Tensor, extra_bias: torch.Tensor | None = None) -> torch.Tensor:
         inp = x
         if self.in_pad_offset > 0:
             inp = F.pad(inp, (self.in_pad_offset, 0))
         dev = inp.device
-        trellis = self.trellis.to(dev, non_blocking=self.trellis.is_pinned()) if self.trellis.device != dev else self.trellis
         suh = self.suh.to(dev, non_blocking=self.suh.is_pinned()) if self.suh.device != dev else self.suh
         svh = self.svh.to(dev, non_blocking=self.svh.is_pinned()) if self.svh.device != dev else self.svh
         local_bias = (
@@ -97,19 +107,30 @@ class PackedEXL3Part(nn.Module):
             if (self.bias is not None and self.bias.device != dev)
             else self.bias
         )
-        n_pad = int(trellis.shape[1]) * 16
+        n_pad = self._n_pad
         need_cols = self.out_trim_offset + self.out_features
         valid_cols = min(need_cols, n_pad)
-        y = exl3_linear(
-            inp,
-            trellis,
-            suh,
-            svh,
-            self.k_half2,
-            self.codebook,
-            out_features=valid_cols,
-            bias=local_bias if (self.out_trim_offset == 0 and valid_cols == need_cols) else None,
-        )
+        if self.w_bf16 is not None:
+            y = exl3_linear_cached_bf16(
+                inp,
+                self.w_bf16,
+                suh,
+                svh,
+                out_features=valid_cols,
+                bias=local_bias if (self.out_trim_offset == 0 and valid_cols == need_cols) else None,
+            )
+        else:
+            trellis = self.trellis.to(dev, non_blocking=self.trellis.is_pinned()) if self.trellis.device != dev else self.trellis
+            y = exl3_linear(
+                inp,
+                trellis,
+                suh,
+                svh,
+                self.k_half2,
+                self.codebook,
+                out_features=valid_cols,
+                bias=local_bias if (self.out_trim_offset == 0 and valid_cols == need_cols) else None,
+            )
         if valid_cols < need_cols:
             y = F.pad(y, (0, need_cols - valid_cols))
         if self.out_trim_offset > 0 or valid_cols < need_cols:
@@ -554,7 +575,7 @@ class EXL3LinearMethod(LinearMethodBase):
         layer.exl3_parts = nn.ModuleList(parts)
         layer.exl3_out_sizes = [p.out_features for p in parts]
         layer.exl3_cpu_offload = bool(cpu_offload)
-        all_exl3_parts = all(isinstance(p, PackedEXL3Part) for p in parts)
+        all_exl3_parts = all(isinstance(p, PackedEXL3Part) and p.w_bf16 is None for p in parts)
         layer.exl3_can_fast_multi = (
             not cpu_offload
             and all_exl3_parts

@@ -160,6 +160,94 @@ def prebuild_exl3_library(architecture: str | None = None) -> dict | None:
     return build_cuda_library(_KERNEL_SRC, _CONTRACT, _STEM, architecture=arch)
 
 
+def exl3_reconstruct_bf16(
+    trellis: torch.Tensor,
+    k_half2: int,
+    codebook: int,
+    *,
+    slice_tiles: int = 1024,
+) -> torch.Tensor:
+    """Reconstruct an entire EXL3 trellis matrix `[tk, tn, words]` once to BF16 `[k_pad, n_pad]`."""
+    lib = _load_exl3_lib()
+    if lib is None or not trellis.is_cuda:
+        raise RuntimeError("exl3_reconstruct_bf16 requires CUDA and compiled EXL3 library")
+    tk_count = int(trellis.shape[0])
+    tn_total = int(trellis.shape[1])
+    k_pad = tk_count * 16
+    n_pad = tn_total * 16
+    stream = _cuda_stream_ptr(trellis.device)
+    if tn_total <= slice_tiles:
+        w_hat = torch.empty((k_pad, n_pad), dtype=torch.bfloat16, device=trellis.device)
+        err = lib.exl3_reconstruct_c(
+            trellis.data_ptr(), w_hat.data_ptr(),
+            tk_count, tn_total, 0, tn_total, int(k_half2), int(codebook), 1, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_reconstruct_c failed with CUDA error {err}")
+        return w_hat
+    w_hat = torch.empty((k_pad, n_pad), dtype=torch.bfloat16, device=trellis.device)
+    w_buf = torch.empty((k_pad, slice_tiles * 16), dtype=torch.bfloat16, device=trellis.device)
+    for tn0 in range(0, tn_total, slice_tiles):
+        tn_cur = min(slice_tiles, tn_total - tn0)
+        col0 = tn0 * 16
+        col_pad = tn_cur * 16
+        w_slice = w_buf[:, :col_pad] if tn_cur == slice_tiles else torch.empty(
+            (k_pad, col_pad), dtype=torch.bfloat16, device=trellis.device
+        )
+        err = lib.exl3_reconstruct_c(
+            trellis.data_ptr(), w_slice.data_ptr(),
+            tk_count, tn_total, tn0, tn_cur, int(k_half2), int(codebook), 1, stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"exl3_reconstruct_c slice failed with CUDA error {err}")
+        w_hat[:, col0 : col0 + col_pad].copy_(w_slice)
+    return w_hat
+
+
+def exl3_linear_cached_bf16(
+    x: torch.Tensor,
+    w_bf16: torch.Tensor,
+    suh: torch.Tensor,
+    svh: torch.Tensor,
+    *,
+    out_features: int = 0,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact cached-BF16 EXL3 linear: `(((x * suh) @ H_128) @ w_bf16) @ H_128 * svh + bias`."""
+    orig_shape = x.shape
+    in_dim = orig_shape[-1]
+    k_pad, n_pad = int(w_bf16.shape[0]), int(w_bf16.shape[1])
+    out_dim = n_pad if out_features <= 0 else int(out_features)
+    rows = x.numel() // in_dim if in_dim > 0 else 0
+    if rows == 0:
+        return torch.empty((*orig_shape[:-1], out_dim), dtype=x.dtype, device=x.device)
+    lib = _load_exl3_lib()
+    assert lib is not None
+    x2 = x.reshape(rows, in_dim).to(torch.bfloat16).contiguous()
+    stream = _cuda_stream_ptr(x2.device)
+    x_h = torch.empty((rows, k_pad), dtype=torch.bfloat16, device=x2.device)
+    err = lib.exl3_had_128_c(
+        x2.data_ptr(), x_h.data_ptr(),
+        suh.data_ptr(), 0, 0,
+        rows, in_dim, k_pad, k_pad, k_pad, 1, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"exl3_had_128_c (in) failed with CUDA error {err}")
+    y_h = torch.mm(x_h, w_bf16)
+    bias_work = bias.to(torch.bfloat16).contiguous() if bias is not None else None
+    y = torch.empty((rows, out_dim), dtype=torch.bfloat16, device=x2.device)
+    err = lib.exl3_had_128_c(
+        y_h.data_ptr(), y.data_ptr(),
+        0, svh.data_ptr(), bias_work.data_ptr() if bias_work is not None else 0,
+        rows, n_pad, n_pad, out_dim, out_dim, 1, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"exl3_had_128_c (out) failed with CUDA error {err}")
+    if y.dtype != x.dtype:
+        y = y.to(x.dtype)
+    return y.reshape(*orig_shape[:-1], out_dim)
+
+
 def _cuda_stream_ptr(device: torch.device) -> int:
     return int(torch.cuda.current_stream(device).cuda_stream)
 

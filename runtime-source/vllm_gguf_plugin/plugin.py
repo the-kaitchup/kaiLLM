@@ -67,6 +67,16 @@ def _patch_engine_args() -> None:
     def create_model_config(self, *args, **kwargs):
         if not _is_gguf_reference(self.model) and self.model:
             try:
+                from .glimmer_formats.readers import detect_glimmer_ext_format
+
+                if detect_glimmer_ext_format(self.model) is not None:
+                    if self.quantization in (None, "glimmer_ext"):
+                        self.quantization = "glimmer_ext"
+                    if self.load_format in ("auto", "glimmer_ext"):
+                        self.load_format = "glimmer_ext"
+            except Exception:
+                pass
+            try:
                 from .exl3.format import is_exl3_dir
 
                 if is_exl3_dir(self.model):
@@ -620,6 +630,23 @@ def _register_exl3_support() -> None:
         pass
 
 
+def _register_glimmer_ext_support() -> None:
+    """Register Muse-Glimmer extended dense formats (Meta INT4, FITQ 1.0, Basalt STQ, Honey E8) and NVFP4 embed."""
+    try:
+        from .glimmer_formats.loader import GlimmerExtModelLoader
+        from .glimmer_formats.nvfp4_embed import install_modelopt_nvfp4_embedding
+        from .glimmer_formats.quant_config import GlimmerExtConfig
+
+        register_quantization_config("glimmer_ext")(GlimmerExtConfig)
+        if "glimmer_ext" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(
+            get_model_loader(LoadConfig(load_format="glimmer_ext")), GlimmerExtModelLoader
+        ):
+            register_model_loader("glimmer_ext")(GlimmerExtModelLoader)
+        install_modelopt_nvfp4_embedding()
+    except Exception:
+        pass
+
+
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
     from .deepseek41_registration import register_deepseek41
@@ -635,6 +662,7 @@ def register() -> None:
     register_nanbeige()
     register_quantization_config("gguf")(GGUFConfig)
     _register_exl3_support()
+    _register_glimmer_ext_support()
     _register_omni_diffusion_quantization()
 
     if "gguf" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(
