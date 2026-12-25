@@ -284,7 +284,7 @@ def _fitq_dequant_tensor(
         unit_val = float(m["unit"])
         st_np = np.frombuffer(_mv("streams"), dtype=np.uint32).copy()
         streams = torch.from_numpy(st_np.view(np.int32)).to(device).contiguous()
-        wc = fitq10_dequant_bf16(streams, s_row, N, K, code_id, unit_val)
+        wc = fitq10_dequant_bf16(streams, s_row, N=N, K=K, code_id=code_id, unit_val=unit_val)
         if rot_in > 1:
             wc = fwht_sign_apply(wc, block_size=rot_in, apply_before=False, sign_bits=sign_in_t)
         if rot_out > 1:
@@ -323,7 +323,10 @@ def iter_qwen4_fitq_weights(fitq_path: Path, device: torch.device) -> Iterator[t
             else:
                 yield hf_base, w
     finally:
-        mm.close()
+        try:
+            mm.close()
+        except BufferError:
+            pass
         fp.close()
 
 
@@ -657,7 +660,10 @@ def iter_qwen4_basalt_stq_weights(
             yield f"model.language_model.layers.{li}.mlp.experts.{ei}.up_proj.weight", wu
             yield f"model.language_model.layers.{li}.mlp.experts.{ei}.down_proj.weight", wd
     finally:
-        mm.close()
+        try:
+            mm.close()
+        except BufferError:
+            pass
         fp.close()
 
 

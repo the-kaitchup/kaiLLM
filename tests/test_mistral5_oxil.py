@@ -2,7 +2,7 @@
 """CPU unit and integration tests for Mistral 5 OXIL-Q3 and OXIL-Q2.5-FITQ support.
 
 Run without touching the GPU:
-    CUDA_VISIBLE_DEVICES="" /home/ubuntu/quant-mistral5/.venv-gpu/bin/python -m pytest tests/test_mistral5_oxil.py
+    CUDA_VISIBLE_DEVICES="" python3 -m pytest tests/test_mistral5_oxil.py
 """
 
 from __future__ import annotations

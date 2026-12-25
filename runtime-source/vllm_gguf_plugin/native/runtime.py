@@ -253,7 +253,9 @@ def install_scheduler_hook():
 
     from .scheduling import install_llama_batch_schedule, reserve_prefill_boundary
 
-    original = Scheduler._reserve_prefill_lookahead
+    original = getattr(Scheduler, '_reserve_prefill_lookahead', None)
+    if original is None:
+        return
     if getattr(original, "_gguf_native_tail_hook", False):
         install_llama_batch_schedule()
         return

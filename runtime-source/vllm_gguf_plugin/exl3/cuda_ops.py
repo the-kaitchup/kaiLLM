@@ -18,7 +18,7 @@ _LIB_LOCK = threading.Lock()
 _MMA_CAP_CACHE: dict[int, bool] = {}
 
 _KERNEL_SRC = Path(__file__).resolve().parents[1] / "native" / "kernels" / "exl3_cuda.cu"
-_CONTRACT = "kaillm-exl3-cuda-v4b"
+_CONTRACT = "kaillm-exl3-cuda-v4c"
 _STEM = "kaillm_exl3_cuda"
 
 

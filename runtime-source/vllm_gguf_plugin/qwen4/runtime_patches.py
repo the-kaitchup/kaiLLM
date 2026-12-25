@@ -1358,7 +1358,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             return loaded
 
         @wraps(orig_layer_init)
-        def layer_init(self, vllm_config, layer_type, prefix=""):
+        def layer_init(self, vllm_config, layer_type, *args, prefix="", **kwargs):
             dtype = vllm_config.model_config.dtype
             if dtype != torch.bfloat16:
                 def _hc_cfg(*a, **kw):
@@ -1367,11 +1367,11 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 prev = model_mod.HyperConnectionConfig
                 model_mod.HyperConnectionConfig = _hc_cfg
                 try:
-                    res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+                    res = orig_layer_init(self, vllm_config, layer_type, *args, prefix=prefix, **kwargs)
                 finally:
                     model_mod.HyperConnectionConfig = prev
             else:
-                res = orig_layer_init(self, vllm_config, layer_type, prefix=prefix)
+                res = orig_layer_init(self, vllm_config, layer_type, *args, prefix=prefix, **kwargs)
             if not _is_mtp_prefix(prefix):
                 skip_ple_prefill = os.environ.get("KAILLM_QWEN4_SKIP_PLE_PREFILL", "0").strip().lower() in (
                     "1",
@@ -1954,7 +1954,7 @@ def _patch_qsa_sm75() -> None:
     orig_idx_init = idx_mod.QSAIndexer.__init__
 
     @wraps(orig_idx_init)
-    def idx_init(self, *, vllm_config, config, layer_id, rotary_emb, quant_config=None, prefix=""):
+    def idx_init(self, *, vllm_config, config, layer_id, rotary_emb, quant_config=None, prefix="", **kwargs):
         orig_dtype = vllm_config.model_config.dtype
         if orig_dtype == torch.float16:
             vllm_config.model_config.dtype = torch.bfloat16
@@ -1967,6 +1967,7 @@ def _patch_qsa_sm75() -> None:
                     rotary_emb=rotary_emb,
                     quant_config=quant_config,
                     prefix=prefix,
+                    **kwargs,
                 )
             finally:
                 vllm_config.model_config.dtype = orig_dtype
@@ -1986,10 +1987,11 @@ def _patch_qsa_sm75() -> None:
             rotary_emb=rotary_emb,
             quant_config=quant_config,
             prefix=prefix,
+            **kwargs,
         )
 
     @wraps(orig_qsa_init)
-    def qsa_init(self, *, vllm_config, config, layer_id, quant_config=None, reduce_results=True, prefix=""):
+    def qsa_init(self, *, vllm_config, config, layer_id, quant_config=None, reduce_results=True, prefix="", **kwargs):
         # When fuse_indexer_projection=True (lora_config is None), Qwen4ExpQSAAttention
         # builds throw-away 3-shard QKVParallelLinear & QSAIndexer.index_qk_proj before
         # immediately replacing both with the 4-shard Qwen4ExpQSAQKVIndexerLinear.
@@ -2075,6 +2077,7 @@ def _patch_qsa_sm75() -> None:
                         quant_config=quant_config,
                         reduce_results=reduce_results,
                         prefix=prefix,
+                        **kwargs,
                     )
                 finally:
                     vllm_config.model_config.dtype = orig_dtype
@@ -2100,6 +2103,7 @@ def _patch_qsa_sm75() -> None:
                 quant_config=quant_config,
                 reduce_results=reduce_results,
                 prefix=prefix,
+                **kwargs,
             )
             _restore_unfused_if_needed()
         finally:

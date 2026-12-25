@@ -510,8 +510,8 @@ __global__ void exl3_moe_had_in_kernel(
     int K_pad,
     int share_input
 ) {
-    const int blk = blockIdx.x;
-    const int pair = blockIdx.y;
+    const int pair = blockIdx.x;
+    const int blk = blockIdx.y;
     if (pair >= num_pairs) return;
     const int e = topk_ids[pair];
     const int lane = threadIdx.x;
@@ -683,8 +683,8 @@ __global__ void exl3_moe_mid_act_had_kernel(
     int inter_dim,
     int act_kind
 ) {
-    const int blk = blockIdx.x;
-    const int pair = blockIdx.y;
+    const int pair = blockIdx.x;
+    const int blk = blockIdx.y;
     if (pair >= num_pairs) return;
     const int e = expert_ids[pair];
     const int lane = threadIdx.x;
@@ -763,8 +763,8 @@ __global__ void exl3_moe_had_out_kernel(
     int N_pad,
     int out_dim
 ) {
-    const int blk = blockIdx.x;
-    const int pair = blockIdx.y;
+    const int pair = blockIdx.x;
+    const int blk = blockIdx.y;
     if (pair >= num_pairs) return;
     const int e = topk_ids[pair];
     const int lane = threadIdx.x;
@@ -860,7 +860,7 @@ static void launch_exl3_moe_t(
 ) {
     const int K_pad = tk_count * 16;
     const int N_pad = tn_count * 16;
-    exl3_moe_had_in_kernel<ActT><<<dim3(K_pad / 128, num_pairs, 1), dim3(32, 1, 1), 0, stream>>>(
+    exl3_moe_had_in_kernel<ActT><<<dim3(num_pairs, K_pad / 128, 1), dim3(32, 1, 1), 0, stream>>>(
         reinterpret_cast<const ActT*>(x), reinterpret_cast<ActT*>(x_h),
         suh_ptrs, topk_ids, num_pairs, top_k, num_experts, in_dim, K_pad, share_input
     );
@@ -868,7 +868,7 @@ static void launch_exl3_moe_t(
         reinterpret_cast<const ActT*>(x_h), trellis_ptrs, k_half2_arr, cb_arr, topk_ids,
         reinterpret_cast<float*>(y_f32), num_pairs, num_experts, tk_count, tn_count, -1, stream
     );
-    exl3_moe_had_out_kernel<float, ActT><<<dim3(N_pad / 128, num_pairs, 1), dim3(32, 1, 1), 0, stream>>>(
+    exl3_moe_had_out_kernel<float, ActT><<<dim3(num_pairs, N_pad / 128, 1), dim3(32, 1, 1), 0, stream>>>(
         reinterpret_cast<const float*>(y_f32), reinterpret_cast<ActT*>(y_out),
         svh_ptrs, nullptr, topk_ids, num_pairs, num_experts, N_pad, out_dim
     );
@@ -2180,7 +2180,7 @@ EXL3_API int exl3_moe_had_in_c(
 ) {
     if (num_pairs <= 0 || K_pad <= 0 || (K_pad % 128) != 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    dim3 grid(static_cast<unsigned>(K_pad / 128), static_cast<unsigned>(num_pairs), 1);
+    dim3 grid(static_cast<unsigned>(num_pairs), static_cast<unsigned>(K_pad / 128), 1);
     dim3 block(32, 1, 1);
     if (is_bf16) {
         exl3_moe_had_in_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
@@ -2262,7 +2262,7 @@ EXL3_API int exl3_moe_mid_act_had_c(
 ) {
     if (num_pairs <= 0 || inter_pad <= 0 || (inter_pad % 128) != 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    dim3 grid(static_cast<unsigned>(inter_pad / 128), static_cast<unsigned>(num_pairs), 1);
+    dim3 grid(static_cast<unsigned>(num_pairs), static_cast<unsigned>(inter_pad / 128), 1);
     dim3 block(32, 1, 1);
     const auto* svg = reinterpret_cast<const int64_t*>(svh_g_ptrs);
     const auto* svu = reinterpret_cast<const int64_t*>(svh_u_ptrs);
@@ -2316,7 +2316,7 @@ EXL3_API int exl3_moe_had_out_c(
 ) {
     if (num_pairs <= 0 || N_pad <= 0 || (N_pad % 128) != 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    dim3 grid(static_cast<unsigned>(N_pad / 128), static_cast<unsigned>(num_pairs), 1);
+    dim3 grid(static_cast<unsigned>(num_pairs), static_cast<unsigned>(N_pad / 128), 1);
     dim3 block(32, 1, 1);
     const auto* svp = reinterpret_cast<const int64_t*>(svh_ptrs);
     const auto* wp = reinterpret_cast<const float*>(weights_f32);

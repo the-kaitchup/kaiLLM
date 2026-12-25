@@ -4,7 +4,7 @@
 
 Run on CPU without touching any GPU:
     CUDA_VISIBLE_DEVICES="" PYTHONPATH=runtime-source:runtime-source/gguf-reader \
-        /home/ubuntu/quant-mistral5/.venv-gpu/bin/python -m pytest tests/test_mistral5_maya_gyro.py -v
+        python3 -m pytest tests/test_mistral5_maya_gyro.py -v
 """
 
 from __future__ import annotations

@@ -2324,10 +2324,11 @@ def _builtin_probe_benchmark(
 
 
 def _find_external_scripts() -> tuple[Path | None, Path | None]:
-    candidates = [
-        Path("/home/ubuntu/kaillm-tmb10-runs/scripts"),
-        Path(__file__).resolve().parents[1] / "scripts",
-    ]
+    candidates: list[Path] = []
+    env_dir = os.environ.get("KAILLM_AUTOTUNE_SCRIPTS_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(Path(__file__).resolve().parents[1] / "scripts")
     for root in candidates:
         sm = root / "run_speed_matrix.py"
         fv = root / "run_fast_val.py"

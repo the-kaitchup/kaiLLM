@@ -169,7 +169,7 @@ Every feasible level is validated through three escalating stages (via `run_fast
 
 1. **Stage 1A — Short Teacher-Forced Fidelity (≈1–2 min/level)**:
    - Compute exact FP64 top-10 renormalized **EAR@10 (vs BF16)** and **ΔKL@10 (vs Base)** with **paired 95% bootstrap CI** across `hc2`, `hc2-L`, and `voxel-dev`.
-   - Formula (exact match with `kindex-eval/score_fidelity.py`):
+   - Formula:
      $$\text{EAR}(p, q) = \min\!\Big(1, \sum_{i \in \text{top-}k} \min(p_i, q_i)\Big), \qquad \text{KLD}(p \| q) = \max\!\Big(0, \sum_{i \in \text{top-}k} p_i (\log p_i - \log q_i)\Big)$$
 2. **Stage 1B — Long-Context Fidelity & 60-Point Discriminative `LongCtx` Suite (≈1–2 min/level)**:
    - Teacher-forced paired `Long KLD` / `Long EAR` vs Base at **16k, 32k, and 57k** prefix lengths.
@@ -185,7 +185,7 @@ Every feasible level is validated through three escalating stages (via `run_fast
    - Computes `val_acc`, `loop_rate`, `hmm`/`wait` hesitation counts, authentic natural-EOS `Chat MTP Len`, and **strict penalty-only Token Efficiency** (`min(1.0, Base_tokens / level_tokens)` — never grants a `>1.0x` speedup bonus for shorter/truncated outputs even when `loop_breaker` is enabled, while strictly penalizing token inflation `< 1.0`):
      $$\text{Effective Decode tok/s}(L, B) = \text{Raw Decode tok/s}(L, B) \times \min\!\Big(1.0,\ \text{TokenEfficiency}(L)\Big)$$
 4. **Stage 3 — Targeted Real-Eval Spot Check**:
-   - Run the top 2–3 Pareto-optimal levels on a full downstream benchmark slice (`kindex-eval` / coding / GPQA / long-context eval) before publishing final defaults.
+   - Run the top 2–3 Pareto-optimal levels on a full downstream benchmark slice (coding, GPQA, and long-context evaluations) before publishing final defaults.
 
 ---
 

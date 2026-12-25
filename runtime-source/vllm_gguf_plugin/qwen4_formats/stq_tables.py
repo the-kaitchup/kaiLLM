@@ -302,7 +302,7 @@ def decode_stq_matrix_bf16(
         else:
             tr_pm = trellis_u16.reshape(tk, N // 32, 2, rate_n).permute(1, 0, 2, 3).contiguous()
         tr_u32 = tr_pm.view(torch.int32).contiguous()
-        w = basalt_stq_dequant_bf16(tr_u32, N, K, rate_n)
+        w = basalt_stq_dequant_bf16(tr_u32, rows=N, K=K, rate_n=rate_n)
         w = fwht_sign_apply(w, block_size=128, apply_before=False, vec_f16=suh.to(dev))
         w = fwht_sign_apply(w.T.contiguous(), block_size=128, apply_before=False, vec_f16=svh.to(dev)).T.contiguous()
         return w

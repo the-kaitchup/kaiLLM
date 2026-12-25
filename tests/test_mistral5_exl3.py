@@ -19,7 +19,7 @@ Covers:
      sharding via `M5EXL3View.build_experts`.
 
 Run on CPU only (zero GPU touch):
-    CUDA_VISIBLE_DEVICES="" /home/ubuntu/quant-mistral5/.venv-gpu/bin/python -m pytest tests/test_mistral5_exl3.py -v
+    CUDA_VISIBLE_DEVICES="" python3 -m pytest tests/test_mistral5_exl3.py -v
 """
 
 from __future__ import annotations

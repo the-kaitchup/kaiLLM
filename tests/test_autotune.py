@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = Path("/home/ubuntu/kaillm-tmb10-runs/scripts")
+SCRIPTS_DIR = Path(os.environ.get("KAILLM_AUTOTUNE_SCRIPTS_DIR") or (ROOT / "scripts"))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -19,6 +20,8 @@ from kaillm import autotune, cli, trust_me_bro as tmb
 
 
 def _load_module(name: str, path: Path):
+    if not path.is_file():
+        raise unittest.SkipTest(f"Optional external autotune script not present: {path.name}")
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

@@ -61,6 +61,67 @@ def _is_vision_tensor_name(name: str) -> bool:
     )
 
 
+def _decode_exl3_trellis_embedding(
+    trellis: torch.Tensor,
+    signs: torch.Tensor,
+    hidden_size: int | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Bit-exact ExLlamaV3 ngram_codec decoder for `<prefix>.trellis + <prefix>.signs` embeddings."""
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    vocab_size, row_words = int(trellis.shape[0]), int(trellis.shape[1])
+    groups = int(signs.shape[0])
+    group_dim = int(signs.shape[1])
+    assert group_dim == 256, f"Unexpected EXL3 embedding group_dim={group_dim}"
+    words_per_group = row_words // groups
+    K = (words_per_group - 1) // 16
+    assert row_words == groups * (1 + 16 * K), f"Bad EXL3 embed row_words={row_words} groups={groups} K={K}"
+    eff_hidden = int(hidden_size) if (hidden_size and int(hidden_size) <= groups * group_dim) else (groups * group_dim)
+
+    # Bit-exact mul1 codebook (ExLlamaV3 ngram_codec.mul1_codebook)
+    s = torch.arange(65536, dtype=torch.int64, device=dev)
+    prod = (s * 0x83DCD12D) & 0xFFFFFFFF
+    bsum = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
+    h = (1024 + bsum).float()
+    k_inv = torch.tensor([0x1EEE], dtype=torch.uint16).view(torch.float16).float().item()
+    k_bias = torch.tensor([0xC931], dtype=torch.uint16).view(torch.float16).float().item()
+    codebook = (h * k_inv + k_bias).to(torch.float16).float()
+
+    signs_f = signs.to(device=dev, dtype=torch.float32)
+    bit = torch.arange(group_dim, dtype=torch.int64, device=dev) * K
+    w_idx0 = bit >> 4
+    w_idx1 = (w_idx0 + 1) % (words_per_group - 1)
+    shift = bit & 15
+    sym_mask = (1 << K) - 1
+    n_rolls = (15 + K) // K
+    inv_sqrt_d = group_dim ** -0.5
+
+    out_full = torch.empty((vocab_size, eff_hidden), dtype=out_dtype, device="cpu")
+    chunk = 4096
+    for i in range(0, vocab_size, chunk):
+        j = min(vocab_size, i + chunk)
+        u = j - i
+        rings = trellis[i:j].to(dev).reshape(u * groups, words_per_group)
+        scales = rings[:, 0].contiguous().view(torch.float16).float()
+        stream = rings[:, 1:].contiguous().view(torch.uint16).to(torch.int64)
+        window = stream[:, w_idx0] | (stream[:, w_idx1] << 16)
+        symbols = (window >> shift) & sym_mask
+        states = torch.zeros_like(symbols)
+        for r in range(n_rolls):
+            states |= torch.roll(symbols, r, dims=1) << (r * K)
+        states &= 0xFFFF
+        x = codebook[states] * scales.unsqueeze(1)
+        # Orthonormal Walsh-Hadamard transform over 256
+        step = 1
+        while step < group_dim:
+            xv = x.view(-1, group_dim // (2 * step), 2, step)
+            x = torch.stack((xv[:, :, 0] + xv[:, :, 1], xv[:, :, 0] - xv[:, :, 1]), dim=2).reshape(-1, group_dim)
+            step *= 2
+        x = (x * inv_sqrt_d).view(u, groups, group_dim) * signs_f.unsqueeze(0)
+        out_full[i:j] = x.reshape(u, groups * group_dim)[:, :eff_hidden].to(out_dtype).cpu()
+    return out_full
+
+
 def _iter_non_exl3_weights(
     index: EXL3ModelIndex,
     *,
@@ -71,8 +132,20 @@ def _iter_non_exl3_weights(
     skip_keys: set[str] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Stream all non-EXL3 tensors (embeddings, norms, routers, unquantized linears)."""
+    # Detect EXL3 trellis-quantized embeddings (`<prefix>.trellis` + `<prefix>.signs`)
+    trellis_embeds: dict[str, tuple[str, str]] = {}
+    for name in list(index.non_exl3_keys.keys()):
+        if name.endswith(".trellis"):
+            pfx = name[: -len(".trellis")]
+            signs_k = f"{pfx}.signs"
+            if signs_k in index.non_exl3_keys:
+                trellis_embeds[pfx] = (name, signs_k)
+    consumed_embed_keys: set[str] = {k for pair in trellis_embeds.values() for k in pair}
+
     by_file: dict[str, list[str]] = {}
     for name, fname in index.non_exl3_keys.items():
+        if name in consumed_embed_keys:
+            continue
         if skip_keys and name in skip_keys:
             continue
         if skip_vision and _is_vision_tensor_name(name):
@@ -91,6 +164,30 @@ def _iter_non_exl3_weights(
         with safe_open(str(fpath), framework="pt", device="cpu") as fh:
             for name in by_file[fname]:
                 yield name, fh.get_tensor(name)
+
+    if trellis_embeds:
+        tcfg = index.config.get("text_config") or index.config
+        hidden_size = tcfg.get("hidden_size") if isinstance(tcfg, dict) else None
+        for pfx, (tk, sk) in sorted(trellis_embeds.items()):
+            w_name = f"{pfx}.weight"
+            if skip_vision and _is_vision_tensor_name(w_name):
+                continue
+            is_mtp_key = w_name.startswith("mtp.") or ".mtp." in w_name
+            if only_mtp and not (is_mtp_key or w_name.endswith("embed_tokens.weight")):
+                continue
+            if (not only_mtp) and skip_mtp and is_mtp_key:
+                continue
+            with safe_open(str(index.model_dir / index.non_exl3_keys[tk]), framework="pt", device="cpu") as fht:
+                trellis_t = fht.get_tensor(tk)
+            with safe_open(str(index.model_dir / index.non_exl3_keys[sk]), framework="pt", device="cpu") as fhs:
+                signs_t = fhs.get_tensor(sk)
+            logger.info(
+                "EXL3 loader: decoding trellis-quantized embedding %s (trellis=%s, signs=%s)",
+                w_name,
+                tuple(trellis_t.shape),
+                tuple(signs_t.shape),
+            )
+            yield w_name, _decode_exl3_trellis_embedding(trellis_t, signs_t, hidden_size=hidden_size)
 
 
 class EXL3ModelLoader(BaseModelLoader):

@@ -313,6 +313,13 @@ class EXL3HostEngramTable:
     supports both GGUF and EXL3-KFC PLE tables with identical UVA / demand-paged paths.
     """
 
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        memo[id(self)] = self
+        return self
+
     def __init__(
         self,
         spec: EXL3NGramSpec,

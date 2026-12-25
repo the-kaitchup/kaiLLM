@@ -491,6 +491,24 @@ class EXL3LinearMethod(LinearMethodBase):
             # replacing it with 4-partition Qwen4ExpQSAQKVIndexerLinear (same prefix).
             if len(eff_specs) == 4 and len(output_partition_sizes) == 3:
                 eff_specs = eff_specs[:3]
+            if len(eff_specs) == 3 and len(output_partition_sizes) == 4 and self.prefix.endswith(".qkv_proj"):
+                idx_obj = self.quant_config.exl3_index
+                mtp_off = int(getattr(self.quant_config, "_qwen4_mtp_layer_offset", 0) or 0)
+                if idx_obj is not None:
+                    for cp in _rewrite_mtp_layer_prefix(self.prefix, mtp_off):
+                        if cp.endswith(".qkv_proj"):
+                            sub_p = cp[: -len("qkv_proj")] + "indexer.index_qk_proj"
+                            s4 = idx_obj.layers.get(sub_p)
+                            if s4 is not None:
+                                eff_specs.append(s4)
+                                break
+                            wk = f"{sub_p}.weight"
+                            wf = idx_obj.non_exl3_keys.get(wk)
+                            if wf is not None:
+                                bk = f"{sub_p}.bias" if f"{sub_p}.bias" in idx_obj.non_exl3_keys else None
+                                bf = idx_obj.non_exl3_keys.get(bk) if bk else None
+                                eff_specs.append(_UnquantizedPartSpec(sub_p, wk, wf, bk, bf))
+                                break
 
             # GatedDeltaNet `in_proj_qkvz`: 2 checkpoint specs (`in_proj_qkv`, `in_proj_z`)
             # backing 4 logical partitions `[q, k, v, z]`.

@@ -249,6 +249,13 @@ _eager_break = _eager_break_decorator()
 class Qwen4HostEngramTable:
     """Memory-mapped host storage for `per_layer_token_embd.weight` (0 MiB VRAM)."""
 
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        memo[id(self)] = self
+        return self
+
     def __init__(
         self,
         path: str,

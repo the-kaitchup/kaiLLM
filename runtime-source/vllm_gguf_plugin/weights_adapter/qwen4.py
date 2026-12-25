@@ -867,7 +867,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 if shared_topk is None:
                     shared_topk = buf
                 elif tuple(buf.shape) == tuple(shared_topk.shape) and buf.dtype == shared_topk.dtype:
-                    sa.register_buffer("topk_indices_buffer", shared_topk, persistent=False)
+                    if hasattr(sa, "topk_indices_buffer"):
+                        sa.topk_indices_buffer = shared_topk
+                    else:
+                        sa.register_buffer("topk_indices_buffer", shared_topk, persistent=False)
 
         text_config = self.config.get_text_config()
         hc_valid_rows = int(text_config.hc_lowrank) + int(text_config.hc_count)
@@ -1231,6 +1234,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 sep
                 and shard_name in _QSA_PACKED_WEIGHT_NAMES
                 and f"{layer_prefix}.self_attn" in getattr(self, "_quantized_qkv_layers", set())
+                and not (shard_name == "indexer.index_qk_proj.weight" and name in getattr(self, "_parameter_dtypes", {}))
             ):
                 qtype_id = _SCALAR_DTYPE_TO_QTYPE.get(weight.dtype)
                 if qtype_id is not None:
