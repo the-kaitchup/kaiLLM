@@ -66,16 +66,27 @@ def _patch_engine_args() -> None:
     @wraps(original_create_model_config)
     def create_model_config(self, *args, **kwargs):
         if not _is_gguf_reference(self.model) and self.model:
+            q4_ext_matched = False
             try:
-                from .glimmer_formats.readers import detect_glimmer_ext_format
+                from .qwen4_formats.loader import detect_qwen4_ext_format
 
-                if detect_glimmer_ext_format(self.model) is not None:
-                    if self.quantization in (None, "glimmer_ext"):
-                        self.quantization = "glimmer_ext"
-                    if self.load_format in ("auto", "glimmer_ext"):
-                        self.load_format = "glimmer_ext"
+                if detect_qwen4_ext_format(self.model) is not None:
+                    q4_ext_matched = True
+                    if self.load_format in ("auto", "qwen4_ext"):
+                        self.load_format = "qwen4_ext"
             except Exception:
                 pass
+            if not q4_ext_matched:
+                try:
+                    from .glimmer_formats.readers import detect_glimmer_ext_format
+
+                    if detect_glimmer_ext_format(self.model) is not None:
+                        if self.quantization in (None, "glimmer_ext"):
+                            self.quantization = "glimmer_ext"
+                        if self.load_format in ("auto", "glimmer_ext"):
+                            self.load_format = "glimmer_ext"
+                except Exception:
+                    pass
             try:
                 from .exl3.format import is_exl3_dir
 
@@ -647,6 +658,19 @@ def _register_glimmer_ext_support() -> None:
         pass
 
 
+def _register_qwen4_ext_support() -> None:
+    """Register Qwen4-35B-A3B extended formats (FITQ 1.0, Sushi-STQ, Basalt v2 MoE STQ)."""
+    try:
+        from .qwen4_formats.loader import Qwen4ExtModelLoader
+
+        if "qwen4_ext" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(
+            get_model_loader(LoadConfig(load_format="qwen4_ext")), Qwen4ExtModelLoader
+        ):
+            register_model_loader("qwen4_ext")(Qwen4ExtModelLoader)
+    except Exception:
+        pass
+
+
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
     from .deepseek41_registration import register_deepseek41
@@ -663,6 +687,7 @@ def register() -> None:
     register_quantization_config("gguf")(GGUFConfig)
     _register_exl3_support()
     _register_glimmer_ext_support()
+    _register_qwen4_ext_support()
     _register_omni_diffusion_quantization()
 
     if "gguf" not in _LOAD_FORMAT_TO_MODEL_LOADER or not isinstance(
