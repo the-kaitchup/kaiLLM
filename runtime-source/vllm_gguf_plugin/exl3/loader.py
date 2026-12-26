@@ -226,8 +226,27 @@ class EXL3ModelLoader(BaseModelLoader):
             vllm_config.quant_config = qcfg
 
         hf_cfg_chk = getattr(model_config, "hf_config", None)
+        hf_text_chk = getattr(model_config, "hf_text_config", None) or hf_cfg_chk
         archs_chk = [str(a) for a in (getattr(hf_cfg_chk, "architectures", None) or [])]
         is_mtp_draft = any("MTP" in a for a in archs_chk) or str(prefix or "").startswith("mtp")
+
+        # Specialized path for `inkling2_loop` (`Inkling2LoopForCausalLM`): dequantize EXL3
+        # projections & routed experts cleanly to BF16 and feed `Inkling2LoopForCausalLM.load_weights`.
+        if (not is_mtp_draft) and getattr(hf_text_chk, "model_type", None) == "inkling2_loop":
+            from dataclasses import replace as _dc_replace
+            from .inkling_loader import iter_inkling_exl3_weights
+
+            init_vllm_config = _dc_replace(vllm_config, quant_config=None)
+            with set_default_torch_dtype(model_config.dtype):
+                with target_device:
+                    model = initialize_model(
+                        vllm_config=init_vllm_config,
+                        model_config=model_config,
+                        prefix=prefix,
+                    )
+            model.load_weights(iter_inkling_exl3_weights(index, target_device, hf_text_chk))
+            process_weights_after_loading(model, model_config, target_device)
+            return model.eval()
 
         # Attach zero-VRAM host-mmap `exl3_ngram_trellis` PLE/Engram table if present
         # (e.g. `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-*`'s `ngram_embedding.safetensors`).

@@ -451,6 +451,80 @@ def _normalize_exl3_compat_config(
                 out[top_key] = json.loads(json.dumps(cfg[top_key]))
         return out
 
+    # Bridge 3: inkling2_loop HF VLM/nested text_config -> Inkling2LoopConfig (Inkling2LoopForCausalLM)
+    if (
+        language_model_only
+        and model_type in ("inkling2_loop", "inkling2_loop_text")
+        and (
+            isinstance(cfg.get("text_config"), dict)
+            or any(a == "Inkling2LoopForConditionalGeneration" for a in archs)
+        )
+    ):
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        n_layers = int(tc["num_hidden_layers"])
+        local_ids = set(tc.get("local_layer_ids") or [])
+        if local_ids:
+            swa_pat = [i in local_ids for i in range(n_layers)]
+        elif isinstance(tc.get("layer_types"), list) and len(tc["layer_types"]) == n_layers:
+            swa_pat = [str(t) == "hybrid_sliding" for t in tc["layer_types"]]
+        else:
+            swa_pat = [i % 6 != 5 for i in range(n_layers)]
+        loop = tc.get("loop_config") or {}
+        out = {
+            "architectures": ["Inkling2LoopForCausalLM"],
+            "model_type": "inkling2_loop",
+            "vocab_size": int(tc.get("vocab_size", 201024)),
+            "vocab_size_unpadded": int(tc.get("unpadded_vocab_size", 200058)),
+            "hidden_size": int(tc.get("hidden_size", 2304)),
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": int(tc.get("num_attention_heads", 24)),
+            "num_key_value_heads": int(tc.get("num_key_value_heads", 8)),
+            "head_dim": int(tc.get("head_dim", 128)),
+            "num_experts": int(tc.get("n_routed_experts", tc.get("num_experts", 128))),
+            "num_experts_per_tok": int(tc.get("num_experts_per_tok", 8)),
+            "moe_intermediate_size": int(tc.get("moe_intermediate_size", tc.get("intermediate_size", 1152))),
+            "intermediate_size": int(tc.get("intermediate_size", 1152)),
+            "sliding_window": int(tc.get("sliding_window_size", tc.get("sliding_window", 1024))),
+            "sliding_window_pattern": swa_pat,
+            "rms_norm_eps": float(tc.get("rms_norm_eps", 1e-6)),
+            "max_position_embeddings": int(tc.get("model_max_length", tc.get("max_position_embeddings", 1048576))),
+            "relative_length": int(tc.get("d_rel", 16)),
+            "relative_extent": int(tc.get("rel_extent", 1024)),
+            "relative_clip": float(tc.get("rel_l2_clip_threshold", 8.0)),
+            "qk_clip": float(tc.get("qk_l2_clip_threshold", 22.627416997969522)),
+            "log_scale_floor": int(tc.get("log_scaling_n_floor", 8192)),
+            "log_scale_alpha": float(tc.get("log_scaling_alpha", 0.1)),
+            "conv_L_cache": int(tc.get("sconv_kernel_size", 4)),
+            "attn_res_block_size": int(tc.get("n_layers_per_attn_res_block", 6)),
+            "situ_beta": float(tc.get("mlp_gate_softcap", 4.0)),
+            "situ_linear_beta": float(tc.get("mlp_up_softcap", 25.0)),
+            "expert_weights_scale": float(tc.get("route_scale", 8.0)),
+            "final_logit_softcapping": float(tc.get("final_logit_softcapping", 30.0)),
+            "loop_start": int(loop.get("core_start", tc.get("loop_start", 6))),
+            "loop_end": int(loop.get("core_end", tc.get("loop_end", 18))),
+            "loop_count": int(loop.get("num_passes", tc.get("loop_count", 3))),
+            "loop_gate_rank": int(loop.get("gate_rank", tc.get("loop_gate_rank", 64))),
+            "tie_word_embeddings": False,
+            "eos_token_id": cfg.get("eos_token_id", 200006),
+            "torch_dtype": "bfloat16",
+            "dtype": "bfloat16",
+        }
+        qcfg_file = root / "quantization_config.json"
+        if qcfg_file.is_file():
+            try:
+                qc_disk = json.loads(qcfg_file.read_text(encoding="utf-8"))
+                if isinstance(qc_disk, dict) and qc_disk.get("quant_method") == "exl3":
+                    out["quantization_config"] = {"quant_method": "exl3"}
+            except (OSError, ValueError):
+                pass
+        elif isinstance(cfg.get("quantization_config"), dict) and cfg["quantization_config"].get("quant_method") == "exl3":
+            out["quantization_config"] = {"quant_method": "exl3"}
+        else:
+            out["quantization_config"] = {"quant_method": "exl3"}
+        if isinstance(cfg.get("quantization"), dict):
+            out["quantization"] = json.loads(json.dumps(cfg["quantization"]))
+        return out
+
     return None
 
 
