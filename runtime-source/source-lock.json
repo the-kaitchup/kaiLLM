@@ -243,7 +243,7 @@
     "vllm_gguf_plugin/exl3/cuda_ops.py": "8a9ae018fc2309bb70d80e9e1162f1e524cd2b3686db019e749f0c2a61a40c48",
     "vllm_gguf_plugin/exl3/format.py": "2353ecaff0963b8dce55522465183946df1a798025fafe782cbf3883d7325313",
     "vllm_gguf_plugin/exl3/inkling_loader.py": "2c84ce07d680819647fb552664318b659774b11c5a1275b1089939855cd38cfc",
-    "vllm_gguf_plugin/exl3/loader.py": "aecced06ca5e4e50051792fd8364e29f3835554f6dc5adce6e4070ac94c77acb",
+    "vllm_gguf_plugin/exl3/loader.py": "5942131f9214b38383285d0baace9bd7a4ea314be0115c312f3f3397cb2786a9",
     "vllm_gguf_plugin/exl3/ngram_trellis.py": "4800c1e7c0d910b542049d855cb67521cf7c2fd9ed6029355a60ad68445b8aee",
     "vllm_gguf_plugin/exl3/quant_config.py": "6511d407efe2c5a617d2f04d827b54aff1378e171de70ac9ffe053b54b666a54",
     "vllm_gguf_plugin/gdn_deferred.py": "d908765ec2fde7a69d41ba24ddc307e4eae951098ffb19f233554f683058080d",

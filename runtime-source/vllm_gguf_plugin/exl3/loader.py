@@ -237,6 +237,7 @@ class EXL3ModelLoader(BaseModelLoader):
             from .inkling_loader import iter_inkling_exl3_weights
 
             init_vllm_config = _dc_replace(vllm_config, quant_config=None)
+            init_vllm_config.quant_config = None
             with set_default_torch_dtype(model_config.dtype):
                 with target_device:
                     model = initialize_model(
