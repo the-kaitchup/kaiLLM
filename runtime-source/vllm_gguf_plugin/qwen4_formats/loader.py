@@ -406,22 +406,37 @@ def iter_qwen4_sushi_stq_weights(model_dir: Path, device: torch.device) -> Itera
             cb = str(meta.get("codebook", exp_cb))
             win = int(meta.get("window", exp_win))
             for proj in ("gate_proj", "up_proj", "down_proj"):
-                # Locate exact prefix (`language_model.model.layers.{l}.mlp.switch_mlp.{proj}` or `model.layers...`)
+                # Locate either ungrouped (`...{proj}.trellis`) or rate-grouped (`...{proj}.g{i}.trellis`),
+                # where the checkpoint router `mlp.gate.weight` is already ordered by g0, g1, ..., g{G-1}.
                 match_k = next((k for k in f.keys() if k.endswith(f".{proj}.trellis")), None)
-                if match_k is None:
+                if match_k is not None:
+                    group_keys = [match_k]
+                else:
+                    pat = re.compile(rf"\.{re.escape(proj)}\.g(\d+)\.trellis$")
+                    matched = []
+                    for k in f.keys():
+                        m = pat.search(k)
+                        if m is not None:
+                            matched.append((int(m.group(1)), k))
+                    matched.sort(key=lambda pair: pair[0])
+                    group_keys = [k for _, k in matched]
+                if not group_keys:
                     continue
-                base = match_k[: -len(".trellis")]
-                tr_all = f.get_tensor(f"{base}.trellis")
-                su_all = f.get_tensor(f"{base}.suh")
-                sv_all = f.get_tensor(f"{base}.svh")
-                num_exp = int(tr_all.shape[0])
-                rate_n = int(tr_all.shape[-1])
-                for e in range(num_exp):
-                    w = decode_stq_matrix_bf16(
-                        tr_all[e].to(device), su_all[e].to(device), sv_all[e].to(device),
-                        codebook=cb, rate_n=rate_n, window=win, pair_major=False,
-                    )
-                    yield f"model.language_model.layers.{l_idx}.mlp.experts.{e}.{proj}.weight", w
+                e_out = 0
+                for gk in group_keys:
+                    base = gk[: -len(".trellis")]
+                    tr_all = f.get_tensor(f"{base}.trellis")
+                    su_all = f.get_tensor(f"{base}.suh")
+                    sv_all = f.get_tensor(f"{base}.svh")
+                    num_exp = int(tr_all.shape[0])
+                    rate_n = int(tr_all.shape[-1])
+                    for e in range(num_exp):
+                        w = decode_stq_matrix_bf16(
+                            tr_all[e].to(device), su_all[e].to(device), sv_all[e].to(device),
+                            codebook=cb, rate_n=rate_n, window=win, pair_major=False,
+                        )
+                        yield f"model.language_model.layers.{l_idx}.mlp.experts.{e_out}.{proj}.weight", w
+                        e_out += 1
 
     # 4. ngram-*.safetensors (exact BF16 host Engram shards)
     for ngp in sorted(model_dir.glob("ngram-*.safetensors")):

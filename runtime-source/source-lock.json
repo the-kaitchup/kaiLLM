@@ -560,7 +560,7 @@
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "a0dffaf620aa2433c44e35d1c7232dd6436bcc6618bbe26906bf747f589791b1",
     "vllm_gguf_plugin/qwen4_formats/__init__.py": "ea57843f096bc70aa424cab22be5c6e1ac1eef1db5b27aab9a9d502b9c582e38",
-    "vllm_gguf_plugin/qwen4_formats/loader.py": "b8851e7808e11649a47e1058756927e256c9ca847b20858cc2225bb330bd87dc",
+    "vllm_gguf_plugin/qwen4_formats/loader.py": "3da5c83d8f0d2bb0cccf26277d64ad81670e6ff0863c7314c5ee5ce8d47ad491",
     "vllm_gguf_plugin/qwen4_formats/stq_tables.py": "2a13cd321d1f8811eb329a7bac2ba5a9007d7c807c54920e2e05fb329b041c75",
     "vllm_gguf_plugin/qwen4_metadata.py": "0ccfa2eaf84314edda253ba5c3ca997365f92a7ad40aef7e6b230aac60dc020e",
     "vllm_gguf_plugin/qwen4_vision.py": "9a0ef726f5d4e7370abb61c6eeb1918a2313460b39959f81f85ada06b631a335",
