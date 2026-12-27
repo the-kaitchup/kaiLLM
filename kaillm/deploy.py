@@ -151,12 +151,12 @@ def find_installed_kaillm(*, is_windows: bool | None = None) -> Path | None:
     if win:
         local = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
         for cand in (
-            local / "kaillm/venv/Scripts/kaillm.exe",
             local / "kaillm/bin/kaillm.cmd",
+            local / "kaillm/venv/Scripts/kaillm.exe",
         ):
             if cand.is_file():
                 return cand
-        found = shutil.which("kaillm.exe") or shutil.which("kaillm.cmd") or shutil.which("kaillm")
+        found = shutil.which("kaillm.cmd") or shutil.which("kaillm.exe") or shutil.which("kaillm")
         return Path(found) if found else None
 
     bin_dir = Path(os.environ.get("KAILLM_BIN_DIR") or (Path.home() / ".local/bin")).expanduser()

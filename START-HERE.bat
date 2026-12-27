@@ -14,24 +14,13 @@ call :findpy
 if defined PY_EXE goto run
 
 echo.
-echo  Python 3.12 (64-bit) was not found. Installing Python 3.12 for your user account (no admin needed)...
-where winget >nul 2>nul
-if errorlevel 1 goto pyorg
-winget install -e --id Python.Python.3.12 --scope user --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
-call :findpy
-if defined PY_EXE goto run
-
-:pyorg
-echo  Downloading official 64-bit Python 3.12 installer from python.org...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile \"$env:TEMP\kaillm-python-setup.exe\""
-if exist "%TEMP%\kaillm-python-setup.exe" "%TEMP%\kaillm-python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
-call :findpy
-if defined PY_EXE goto run
-
+echo  64-bit Python 3.10+ (3.12 recommended) was not found.
 echo.
-echo  Python 3.12 could not be installed automatically.
-echo  Please install 64-bit Python 3.12 from https://www.python.org/downloads/ ("Add python.exe to PATH"),
-echo  then double-click START-HERE.bat again.
+echo  Please install Python once using either option below, then double-click START-HERE.bat again:
+echo    1. In PowerShell or Terminal:  winget install Python.Python.3.12
+echo    2. Official installer:         https://www.python.org/downloads/windows/
+echo       (Check "Add python.exe to PATH" during setup)
+echo.
 pause
 exit /b 1
 
@@ -52,28 +41,43 @@ exit /b %RC%
 :findpy
 set "PY_EXE="
 set "PY_ARG="
-py -3.12 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+where /q py >nul 2>nul
 if not errorlevel 1 (
-  set "PY_EXE=py"
-  set "PY_ARG=-3.12"
-  goto :eof
-)
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
-if not errorlevel 1 (
-  set "PY_EXE=py"
-  set "PY_ARG=-3"
-  goto :eof
-)
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
-if not errorlevel 1 (
-  set "PY_EXE=python"
-  goto :eof
+  py -3.12 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+  if not errorlevel 1 (
+    set "PY_EXE=py"
+    set "PY_ARG=-3.12"
+    goto :eof
+  )
+  py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+  if not errorlevel 1 (
+    set "PY_EXE=py"
+    set "PY_ARG=-3"
+    goto :eof
+  )
 )
 for %%V in (312 313 311 310) do (
   if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" (
     "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
     if not errorlevel 1 (
       set "PY_EXE=%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
+      goto :eof
+    )
+  )
+  if exist "%ProgramFiles%\Python%%V\python.exe" (
+    "%ProgramFiles%\Python%%V\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+    if not errorlevel 1 (
+      set "PY_EXE=%ProgramFiles%\Python%%V\python.exe"
+      goto :eof
+    )
+  )
+)
+for /f "delims=" %%P in ('where python 2^>nul') do (
+  echo "%%P" | findstr /i "\\WindowsApps\\" >nul 2>nul
+  if errorlevel 1 (
+    "%%P" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+    if not errorlevel 1 (
+      set "PY_EXE=%%P"
       goto :eof
     )
   )

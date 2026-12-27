@@ -109,7 +109,8 @@ def build_install_plan(
         steps.append({
             "step": "write_launcher",
             "path": str(launcher),
-            "target": str(venv_dir / "Scripts" / "kaillm.exe"),
+            "target": str(py),
+            "module": "kaillm.cli",
         })
         steps.append({
             "step": "doctor",
@@ -151,7 +152,8 @@ def build_install_plan(
     steps.append({
         "step": "write_launcher",
         "path": str(launcher),
-        "target": str(venv_dir / "Scripts" / "kaillm.exe"),
+        "target": str(py),
+        "module": "kaillm.cli",
     })
     if not skip_gguf_ext:
         steps.append({
@@ -172,14 +174,24 @@ def build_install_plan(
     }
 
 
-def write_windows_launcher(launcher_path: Path, target_exe: Path) -> None:
-    """Write a managed `kaillm.cmd` wrapper next to `%LOCALAPPDATA%\\kaillm\\bin`."""
+def write_windows_launcher(
+    launcher_path: Path,
+    target_exe: Path,
+    *,
+    module: str | None = None,
+) -> None:
+    """Write a managed `kaillm.cmd` wrapper next to `%LOCALAPPDATA%\\kaillm\\bin`.
+
+    Invoking signed `python.exe -m kaillm.cli` (when ``module`` is set) avoids
+    pip's unsigned generated `kaillm.exe` stub in `%LOCALAPPDATA%`.
+    """
     launcher_path.parent.mkdir(parents=True, exist_ok=True)
+    invoke = f'"{target_exe}" -m {module} %*' if module else f'"{target_exe}" %*'
     content = (
         "@echo off\r\n"
         "REM Managed by kaiLLM Windows installer.\r\n"
         'set "PYTHONUTF8=1"\r\n'
-        f'"{target_exe}" %*\r\n'
+        f"{invoke}\r\n"
     )
     launcher_path.write_text(content, encoding="utf-8")
 
@@ -290,8 +302,7 @@ def run_install(args: argparse.Namespace) -> int:
         copy_runtime_payload(PROJECT, purelib, backend=active_backend)
 
         launcher_path = Path(plan["launcher"])
-        target_exe = venv_scripts_dir(venv_dir) / "kaillm.exe"
-        write_windows_launcher(launcher_path, target_exe)
+        write_windows_launcher(launcher_path, venv_python(venv_dir), module="kaillm.cli")
 
         print(f"\nkaiLLM ({active_backend.upper()}) installed to {prefix}")
         print(f"Inference engine: {llama_exe}")
@@ -322,8 +333,7 @@ def run_install(args: argparse.Namespace) -> int:
     copy_runtime_payload(PROJECT, purelib, backend="cuda")
 
     launcher_path = Path(plan["launcher"])
-    target_exe = venv_scripts_dir(venv_dir) / "kaillm.exe"
-    write_windows_launcher(launcher_path, target_exe)
+    write_windows_launcher(launcher_path, venv_python(venv_dir), module="kaillm.cli")
 
     if getattr(args, "kernel_bundle", None) or os.environ.get("KAILLM_KERNEL_BUNDLE"):
         kb_cmd = [str(venv_python(venv_dir)), "-IBu", "-m", "kaillm.kernel_bundle", "hydrate"]

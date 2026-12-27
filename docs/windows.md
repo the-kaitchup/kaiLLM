@@ -9,7 +9,7 @@ Run kaiLLM natively on **Windows 10 / 11 (64-bit x86-64)** — no WSL2 required.
 | **Laptop without NVIDIA** *(Intel Arc 140V, AMD Radeon, Intel Iris/UHD, CPU)* | Nothing extra — drivers from Windows Update are enough | Double-click **`START-HERE.bat`** ([steps below](#windows-laptops-without-an-nvidia-gpu)) |
 | **PC with NVIDIA GPU** *(GTX 16 / RTX 20 / 30 / 40 / 50)* | NVIDIA CUDA 13 driver, CUDA Toolkit 13, VS Build Tools (C++), native Windows vLLM wheel | Double-click **`START-HERE.bat`** ([steps below](#windows-pc-with-an-nvidia-gpu)) |
 
-Missing 64-bit Python 3.12 is installed automatically for your user account (no administrator rights needed).
+Requires 64-bit **Python 3.10+** (**3.12 recommended**): install once via `winget install Python.Python.3.12` or [python.org/downloads/windows/](https://www.python.org/downloads/windows/) (check *"Add python.exe to PATH"*), then double-click **`START-HERE.bat`**.
 
 ---
 

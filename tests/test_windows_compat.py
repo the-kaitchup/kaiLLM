@@ -152,10 +152,11 @@ class WindowsCompatTests(unittest.TestCase):
                 ],
             )
             launcher = prefix / "bin" / "kaillm.cmd"
-            mod.write_windows_launcher(launcher, prefix / "venv" / "Scripts" / "kaillm.exe")
+            mod.write_windows_launcher(launcher, prefix / "venv" / "Scripts" / "python.exe", module="kaillm.cli")
             txt = launcher.read_text(encoding="utf-8")
             self.assertIn("Managed by kaiLLM Windows installer", txt)
-            self.assertIn("kaillm.exe", txt)
+            self.assertIn("python.exe", txt)
+            self.assertIn("-m kaillm.cli", txt)
 
     def test_requirements_windows_excludes_linux_only_packages(self):
         lines = [
@@ -261,6 +262,12 @@ class WindowsCompatTests(unittest.TestCase):
         bat = (PROJECT / "START-HERE.bat").read_text(encoding="utf-8")
         self.assertIn('set "PY_EXE=', bat)
         self.assertNotIn('set "PY="%LOCALAPPDATA%', bat)
+        # Never silently download/execute installers from a .bat (triggers Windows AV IDP.Generic heuristics)
+        self.assertNotIn("Invoke-WebRequest", bat)
+        self.assertNotIn("ExecutionPolicy Bypass", bat)
+        self.assertNotIn("/quiet", bat)
+        self.assertNotIn("--silent", bat)
+        self.assertIn(r"\\WindowsApps\\", bat)
         ps1 = (PROJECT / "install.ps1").read_text(encoding="utf-8")
         self.assertIn("Test-PythonCandidate", ps1)
         self.assertIn("sys.version_info", ps1)
